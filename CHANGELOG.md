@@ -8,6 +8,10 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 - Synced the shared palette with Bordeaux GNOME: charcoal dark surfaces, the `#9E2A47`
   accent, and a darker light-theme gold.
 
+### Fixed
+- The keyboard form now shows the same default colours as a running gradient effect that
+  has no saved colours.
+
 ## [0.3.1] - 2026-11-22
 
 ### Added

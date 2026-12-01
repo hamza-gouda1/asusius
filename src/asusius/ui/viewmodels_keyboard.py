@@ -221,11 +221,14 @@ class KbdForm:
             and 1 in self.modes
             and not hardware_two_colour(self.device_type)
         ):
-            # the keyboard shows Breathe's two-colour fade (frames are Static writes)
+            # the keyboard shows Breathe's two-colour fade (frames are Static writes);
+            # unset colours fall back to the effect's own palette defaults
+            from ..effects.plugins import BORDEAUX, BRAND_GOLD
+
             base = self.builtins.get(1, KbdEffect(1))
             try:
-                c1 = hex_to_rgb(g.get("colour1", "#8e2a44"))
-                c2 = hex_to_rgb(g.get("colour2", "#c9ae86"))
+                c1 = hex_to_rgb(g.get("colour1", BORDEAUX))
+                c2 = hex_to_rgb(g.get("colour2", BRAND_GOLD))
             except ValidationError:
                 c1, c2 = base.colour1, base.colour2
             speed = _period_speed(g.get("period", 4.0))

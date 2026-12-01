@@ -7,6 +7,7 @@ import unittest
 from asusius.backends.fake import FakeBackend, build_fake_tree
 from asusius.controller import Controller
 from asusius.core import KbdEffect
+from asusius.effects.plugins import GradientBreatheEffect
 from asusius.ui import viewmodels as vm
 
 WINE, GOLD, BLUE = (142, 42, 68), (201, 174, 134), (0, 0, 255)
@@ -114,6 +115,14 @@ class Form(unittest.TestCase):
         self.assertEqual(f.controls.breathe, "blend")
         f.set_blend(False)
         self.assertTrue(f.dirty)
+
+    def test_running_gradient_without_colours_shows_the_effect_defaults(self):
+        f = vm.KbdForm()
+        f.load(tuf_info(), {"active": "gradient", "params": {}})
+        defaults = GradientBreatheEffect({})
+        self.assertTrue(f.blend)
+        self.assertEqual((f.current.colour1, f.current.colour2),
+                         (defaults.colour("colour1"), defaults.colour("colour2")))
 
     def test_palettes_are_valid_pairs(self):
         names = [p[0] for p in vm.PALETTES]
