@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) Hamza Gouda
  */
-/* Dark: warm near-black with a wine cast. */
+/* Dark: neutral charcoal with a wine accent. */
 
 /* BEGIN GENERATED BORDEAUX PALETTE */
 @define-color accent_bg_color #9E2A47;
@@ -29,6 +29,7 @@
 @define-color tile_border alpha(#F2F0F0, 0.06);
 /* END GENERATED BORDEAUX PALETTE */
 
+checkbutton check:checked, checkbutton radio:checked { color: @gold_color; }
 .tile { box-shadow: none; }
 .navigation-sidebar > row:selected { background-color: alpha(@accent_bg_color, 0.38); }
 .profile-chip { background-color: alpha(@accent_bg_color, 0.35); }
@@ -55,12 +56,12 @@ button.suggested-action:disabled {
   border-color: alpha(@gold_color, 0.32);
 }
 
-/* the softer secondary text that is fine on dark */
-.dim-label, .subtitle, row.property > box.header > box.title > .title, .stat-unit, .mini-label, .about-version { opacity: 0.55; }
+/* Softer secondary text: 64 % keeps 4.5:1 on cards, stat cells, entries and popovers. */
+.dim-label, .subtitle, row.property > box.header > box.title > .title, .stat-unit, .mini-label, .about-version { opacity: 0.64; }
 .stat-caption { opacity: 0.64; }
 .stat-sub { opacity: 0.66; }
 .section-caption { opacity: 0.62; }
 /* monitor-note keeps AA contrast on both schemes: explicit colour, no opacity dim */
 .monitor-note { color: alpha(@window_fg_color, 0.85); }
 .profile-card .card-sub { opacity: 0.68; }
-entry > text > placeholder, searchentry > text > placeholder { opacity: 0.55; }
+entry > text > placeholder, searchentry > text > placeholder { opacity: 0.64; }

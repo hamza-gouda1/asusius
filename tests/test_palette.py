@@ -5,11 +5,12 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
-from asusius.brand_palette import ACCENTS, HEX_PALETTES
+from asusius.brand_palette import ACCENTS, HEX_PALETTES, rgb
 from asusius.effects import plugins, theme
 
 REPO = Path(__file__).resolve().parents[1]
@@ -17,6 +18,53 @@ SPEC = importlib.util.spec_from_file_location(
     "sync_tuf_palette", REPO / "tools/sync_tuf_palette.py")
 sync = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sync)
+
+
+def mix(top, base, alpha):
+    return tuple(t * alpha + b * (1 - alpha) for t, b in zip(top, base))
+
+
+def contrast(a, b):
+    def luminance(colour):
+        r, g, bl = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in colour)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class StylesheetContrastTests(unittest.TestCase):
+    """Hand-written rules must stay readable when the generated palette changes."""
+
+    def test_dark_secondary_text_is_readable_on_every_surface(self):
+        css = (REPO / "src/asusius/ui/style-dark.css").read_text()
+        palette = {key: rgb(value) for key, value in HEX_PALETTES["dark"].items()}
+        fg, card, popover = palette["fg-0"], palette["bg-2"], palette["bg-3"]
+        surfaces = {
+            "window": palette["bg-1"], "card": card, "sidebar": palette["sidebar"],
+            "popover": popover, "stat cell": mix(fg, card, 0.035),
+            "entry on window": mix(fg, palette["bg-1"], 0.10),
+            "entry on card": mix(fg, card, 0.10),
+            "selected popover row": mix(palette["accent"], popover, 0.38),
+        }
+        for selector in (".dim-label", "entry > text > placeholder"):
+            rule = re.search(rf"^{re.escape(selector)}[^{{]*{{ opacity: ([\d.]+); }}", css, re.M)
+            self.assertIsNotNone(rule, selector)
+            for name, surface in surfaces.items():
+                with self.subTest(selector=selector, surface=name):
+                    text = mix(fg, surface, float(rule[1]))
+                    self.assertGreaterEqual(contrast(text, surface), 4.5)
+
+    def test_check_marks_are_visible_on_the_accent_fill(self):
+        roles = {"accent_fg_color": "on-accent", "gold_color": "gold"}
+        for scheme, filename in (("light", "style.css"), ("dark", "style-dark.css")):
+            css = (REPO / "src/asusius/ui" / filename).read_text()
+            rule = re.search(r"^checkbutton check:checked[^{]*{[^}]*?[\s{;]color: @(\w+);",
+                             css, re.M)
+            with self.subTest(scheme=scheme):
+                self.assertIsNotNone(rule)
+                palette = HEX_PALETTES[scheme]
+                self.assertGreaterEqual(
+                    contrast(rgb(palette[roles[rule[1]]]), rgb(palette["accent"])), 3.0)
 
 
 class PaletteTests(unittest.TestCase):

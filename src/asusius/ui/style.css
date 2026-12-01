@@ -36,9 +36,10 @@ scale:focus-visible > trough {
   outline: 2px solid alpha(@gold_color, 0.85);
   outline-offset: 2px;
 }
+/* Light gold is too dark for a tick on the accent fill; style-dark.css keeps it gold. */
 checkbutton check:checked, checkbutton radio:checked {
   background-color: @accent_bg_color;
-  color: @gold_color;
+  color: @accent_fg_color;
 }
 switch:checked { background-color: @accent_bg_color; }
 .linked > button { border-color: alpha(@window_fg_color, 0.14); }
@@ -228,7 +229,7 @@ banner button {
 }
 
 /* Secondary text. Light: Adwaita's 55 % is only ~3.7:1 on white, below WCAG AA (4.5:1);
-   72 % is ~5:1. style-dark.css puts the original softer values back (they pass on dark). */
+   72 % is ~5:1. style-dark.css uses softer values that pass on its charcoal surfaces. */
 .dim-label, .subtitle, row.property > box.header > box.title > .title { opacity: 0.72; }
 entry > text > placeholder, searchentry > text > placeholder { opacity: 0.72; }
 

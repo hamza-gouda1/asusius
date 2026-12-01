@@ -11,6 +11,8 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 ### Fixed
 - The keyboard form now shows the same default colours as a running gradient effect that
   has no saved colours.
+- Dark secondary text and placeholders, and light-theme check marks, meet contrast targets
+  with the new palette.
 
 ## [0.3.1] - 2026-11-22
 
