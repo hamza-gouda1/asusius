@@ -8,16 +8,16 @@ This module is display-free and can also be used by keyboard effects.
 
 HEX_PALETTES = {
     "dark": {
-        "accent": "#8E2A44",
-        "accent-text": "#E09AAE",
-        "bg-1": "#151112",
-        "bg-2": "#1C1718",
-        "bg-3": "#262021",
-        "fg-0": "#EEE7E4",
-        "fg-1": "#C3B8B5",
-        "gold": "#C9AE86",
-        "on-accent": "#FFF3F1",
-        "sidebar": "#120E0F"
+        "accent": "#9E2A47",
+        "accent-text": "#F2A8BA",
+        "bg-1": "#242326",
+        "bg-2": "#302F33",
+        "bg-3": "#3B393F",
+        "fg-0": "#F2F0F0",
+        "fg-1": "#CECACA",
+        "gold": "#D2B88E",
+        "on-accent": "#FFF5F6",
+        "sidebar": "#2E2D31"
     },
     "light": {
         "accent": "#7A1C34",
@@ -27,14 +27,14 @@ HEX_PALETTES = {
         "bg-3": "#E6DDCF",
         "fg-0": "#2B1A1E",
         "fg-1": "#5A454A",
-        "gold": "#A8844C",
+        "gold": "#936E38",
         "on-accent": "#FFF7F2",
         "sidebar": "#EFE8DD"
     }
 }
 ACCENTS = {
-    "bordeaux": "#8E2A44",
-    "oxblood-noir": "#A3283A",
+    "bordeaux": "#9E2A47",
+    "oxblood-noir": "#A82A3E",
     "merlot-day": "#7A1C34"
 }
 

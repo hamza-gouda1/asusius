@@ -40,8 +40,8 @@ overrides the configured one while the rule is active, then the configured one r
 
 `follow_theme` reads, read-only: `~/.config/bordeaux-gnome/variant`, then
 `~/.local/state/bordeaux-gnome/variant` (written by the Bordeaux installer), then
-`gsettings get org.gnome.shell.extensions.user-theme name`. Bordeaux `#8E2A44`,
-Oxblood-Noir `#A3283A`, Merlot-Day `#7A1C34`; anything else falls back to `colour`.
+`gsettings get org.gnome.shell.extensions.user-theme name`. Bordeaux `#9E2A47`,
+Oxblood-Noir `#A82A3E`, Merlot-Day `#7A1C34`; anything else falls back to `colour`.
 
 ## Engine
 

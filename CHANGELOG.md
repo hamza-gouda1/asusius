@@ -4,6 +4,10 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+### Changed
+- Synced the shared palette with Bordeaux GNOME: charcoal dark surfaces, the `#9E2A47`
+  accent, and a darker light-theme gold.
+
 ## [0.3.1] - 2026-11-22
 
 ### Added

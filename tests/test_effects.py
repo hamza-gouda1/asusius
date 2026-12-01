@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from asusius.automation.config import CONFIG_DIR_ENV
 from asusius.backends.fake import FakeBackend, build_fake_tree
+from asusius.brand_palette import ACCENTS, HEX_PALETTES
 from asusius.controller import FAKE_ROOT_ENV, Controller
 from asusius.core import KbdEffect, AsusiusError, ValidationError
 from asusius.effects import audio as A
@@ -86,7 +87,8 @@ class PluginTests(unittest.TestCase):
         tel = SimpleNamespace(cpu_temp_c=45.0, gpu_temp_c=None)
         e = TemperatureEffect({"low": 40, "high": 90}, Inputs(telemetry=lambda: tel))
         cool = e.tick(0.1)
-        self.assertEqual(cool, gradient([hex_to_rgb("#2f6fdf"), hex_to_rgb("#c9ae86"),
+        self.assertEqual(cool, gradient([hex_to_rgb("#2f6fdf"),
+                                         hex_to_rgb(HEX_PALETTES["dark"]["gold"]),
                                          hex_to_rgb("#e0182d")], 0.1))
         tel.cpu_temp_c = 95.0
         for _ in range(60):
@@ -101,7 +103,7 @@ class PluginTests(unittest.TestCase):
         e = ProfileEffect({}, Inputs(profile=lambda: prof[0]))
         self.assertEqual(e.tick(0), hex_to_rgb("#2f6fdf"))
         prof[0] = "performance"
-        self.assertEqual(e.tick(0), hex_to_rgb("#8e2a44"))
+        self.assertEqual(e.tick(0), hex_to_rgb(ACCENTS["bordeaux"]))
         prof[0] = None
         self.assertIsNone(e.tick(0))
         a = AccentEffect({"follow_theme": True}, Inputs(theme_accent=lambda: (163, 40, 58)))
@@ -146,10 +148,11 @@ class PluginTests(unittest.TestCase):
             self.assertIsNone(theme_accent(home, lambda: "'Yaru'"))
             (home / ".local/state/bordeaux-gnome").mkdir(parents=True)
             (home / ".local/state/bordeaux-gnome/variant").write_text("oxblood-noir\n")
-            self.assertEqual(theme_accent(home, lambda: None), (0xA3, 0x28, 0x3A))
+            self.assertEqual(theme_accent(home, lambda: None),
+                             hex_to_rgb(ACCENTS["oxblood-noir"]))
             (home / ".config/bordeaux-gnome").mkdir(parents=True)
             (home / ".config/bordeaux-gnome/variant").write_text("bordeaux")
-            self.assertEqual(theme_accent(home, lambda: None), (0x8E, 0x2A, 0x44))
+            self.assertEqual(theme_accent(home, lambda: None), hex_to_rgb(ACCENTS["bordeaux"]))
 
 
 class AudioTests(unittest.TestCase):
