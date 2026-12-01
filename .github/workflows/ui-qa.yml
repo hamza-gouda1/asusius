@@ -37,7 +37,7 @@ jobs:
         run: timeout -k 10 4800 python3 tests/ui/qa_lint.py --report tests/ui/qa_report.md
       - name: Upload the complete QA report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: full-ui-qa-report
           path: tests/ui/qa_report.md
