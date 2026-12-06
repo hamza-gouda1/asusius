@@ -77,7 +77,8 @@ def connect_bus_sync(kind: str = "system", timeout_s: float = CONNECT_TIMEOUT_S)
         else:
             done, box, err, cancel, timed_out = flight
     if not done.wait(timeout_s):
-        timed_out[0] = True
+        with _BUS_LOCK:
+            timed_out[0] = True
         cancel.cancel()
         raise DBusUnavailable(f"{kind} bus connect exceeded {timeout_s:g}s") from None
     with _BUS_LOCK:

@@ -55,7 +55,9 @@ def read_power(root: str | Path = "/") -> tuple[bool | None, int | None]:
         return None, None
     for d in entries:
         kind = _read(d / "type")
-        if kind == "Mains" or (kind is None and d.name.startswith(("AC", "ADP", "ACAD"))):
+        is_usb_ac = bool(kind and kind.startswith("USB") and _read(d / "scope") != "Device")
+        if kind == "Mains" or is_usb_ac or (
+                kind is None and d.name.startswith(("AC", "ADP", "ACAD"))):
             online = _read(d / "online")
             if online in ("0", "1"):
                 on_ac = bool(on_ac) or online == "1"

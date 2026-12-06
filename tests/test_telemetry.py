@@ -724,5 +724,47 @@ class SensorsFanKeyTests(unittest.TestCase):
         self.assertEqual([k for k, _ in fans], ["cpu", "cpu_2"])
 
 
+class SafetyAndPowerEdgeTests(unittest.TestCase):
+    def test_amd_dgpu_allowlist_and_usbc_pd_power_supply(self):
+        from asusius.automation.sources import read_power
+        from asusius.telemetry.gpu_amd import AmdDiscreteGpu, find_amd_cards
+        from asusius.telemetry.power import Power
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            dev = root / "sys/class/drm/card1/device"
+            (dev / "power").mkdir(parents=True)
+            (dev / "hwmon/hwmon0").mkdir(parents=True)
+            (dev / "driver_name").write_text("amdgpu\n")
+            (dev / "address").write_text("0000:03:00.0\n")
+            (dev / "boot_vga").write_text("0\n")
+            (dev / "mem_info_vram_total").write_text("8589934592\n")
+            (dev / "gpu_busy_percent").write_text("50\n")
+            (dev / "power/runtime_status").write_text("error\n")
+            cards = find_amd_cards(str(root))
+            self.assertIsNone(cards[0]["vram_total"])
+            gpu = AmdDiscreteGpu(str(root), card_info=cards[0])
+            vals, info = {}, {}
+            gpu.sample(1.0, vals, info)
+            self.assertEqual(info["dgpu"]["state"], "lost")
+            self.assertNotIn("dgpu.util", vals)
+
+            (dev / "power/runtime_status").write_text("suspended\n")
+            vals2, info2 = {}, {}
+            gpu.sample(2.0, vals2, info2)
+            self.assertEqual(info2["dgpu"]["state"], "sleeping")
+
+            ac = root / "sys/class/power_supply/ucsi-source-psy-000"
+            ac.mkdir(parents=True)
+            (ac / "type").write_text("USB_PD\n")
+            (ac / "scope").write_text("System\n")
+            (ac / "online").write_text("1\n")
+            self.assertEqual(read_power(root), (True, None))
+            p = Power(str(root))
+            pv, pi = {}, {}
+            p.sample(1.0, pv, pi)
+            self.assertTrue(pi["battery"]["ac_online"])
+
+
 if __name__ == "__main__":
     unittest.main()

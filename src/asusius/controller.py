@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,24 +57,27 @@ class Controller:
         self._probed_at = 0.0
         self.backends = backends if backends is not None else default_backends()
         self._probes: dict[str, dict[Capability, CapStatus]] | None = None
+        self._probe_lock = threading.RLock()
 
     # -- capabilities -------------------------------------------------------
     def _probe_all(self) -> dict[str, dict[Capability, CapStatus]]:
-        now = self.clock()
-        if self._probes is None or now - self._probed_at >= PROBE_TTL_S:
-            # All consumers recover from services appearing after startup. Publish a
-            # complete snapshot so concurrent effect and automation reads stay valid.
-            probes = {}
-            for b in self.backends:
-                try:
-                    probes[b.name] = b.probe()
-                except Exception as exc:  # a broken backend must not break discovery
-                    probes[b.name] = all_unavailable(f"probe failed: {exc}")
-            self._probes, self._probed_at = probes, now
-        return self._probes
+        with self._probe_lock:
+            now = self.clock()
+            if self._probes is None or now - self._probed_at >= PROBE_TTL_S:
+                # All consumers recover from services appearing after startup. Publish a
+                # complete snapshot so concurrent effect and automation reads stay valid.
+                probes = {}
+                for b in self.backends:
+                    try:
+                        probes[b.name] = b.probe()
+                    except Exception as exc:  # a broken backend must not break discovery
+                        probes[b.name] = all_unavailable(f"probe failed: {exc}")
+                self._probes, self._probed_at = probes, now
+            return self._probes
 
     def invalidate(self) -> None:
-        self._probes = None
+        with self._probe_lock:
+            self._probes = None
 
     def providers(self, cap: Capability) -> list[Backend]:
         probes = self._probe_all()
@@ -115,7 +119,8 @@ class Controller:
     def _write(self, cap: Capability, *args, dry_run: bool = False, detail: str = "",
                method: str | None = None, backends: list[Backend] | None = None) -> WriteResult:
         method = method or OPERATIONS[cap][1]
-        assert method
+        if not method:
+            raise RuntimeError(f"no write method for capability {cap.value}")
         errors = []
         for b in (self.providers(cap) if backends is None else backends):
             if getattr(type(b), method, None) is getattr(Backend, method, None):

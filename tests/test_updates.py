@@ -731,6 +731,22 @@ class RebrandTests(unittest.TestCase):
                 self.assertIsNone(re.search(r"tuf", text, re.IGNORECASE),
                                   f"{path} still mentions the old brand")
 
+    def test_zypper_xml_rejects_doctype_and_verify_filters_bad_names(self):
+        from unittest.mock import patch
+        from asusius.updates import distro_pkgs, verify
+        from asusius.updates.model import UpdateItem
+        evil = '<!DOCTYPE foo [<!ENTITY x "y">]><stream><update name="a"/></stream>'
+        self.assertEqual(distro_pkgs.parse_zypper(evil), [])
+        bad_apt = UpdateItem(id="apt:--flag", source="apt", name="--flag")
+        bad_fp = UpdateItem(id="fp:bad", source="flatpak", name="bad",
+                            extra={"installation": "user", "ref": "../../evil"})
+        with patch("asusius.updates.verify.subprocess.run") as run_mock:
+            self.assertEqual(verify._apt([bad_apt]), {"apt:--flag": None})
+            run_mock.assert_not_called()
+            run_mock.return_value = type("R", (), {"returncode": 0, "stdout": ""})()
+            self.assertEqual(verify._flatpak([bad_fp]), {"fp:bad": None})
+            self.assertEqual(run_mock.call_count, 1)  # only flatpak list, never flatpak info
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -216,6 +216,14 @@ class CliTests(unittest.TestCase):
         code, out = self.run_cli("services", "show", "nope.service")
         self.assertEqual(code, 1)
 
+    def test_critical_units_include_firewall_sockets_and_alias_paths(self):
+        from asusius.services.units import Unit, is_critical, refusal
+        self.assertTrue(is_critical("firewalld.service"))
+        self.assertTrue(is_critical("dbus-broker.socket"))
+        aliased = Unit(name="custom-alias.service", load="loaded", active="active", sub="running",
+                       file_state="enabled", path="/usr/lib/systemd/system/polkit.service")
+        self.assertIsNotNone(refusal(aliased, "stop"))
+
 
 if __name__ == "__main__":
     unittest.main()

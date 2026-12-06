@@ -63,6 +63,84 @@ class DBusWrites(unittest.TestCase):
         DBusBackend(t).one_shot_full_charge()
         self.assertEqual(t.calls[0][:2], ("xyz.ljones.Platform", "OneShotFullCharge"))
 
+    def test_set_attribute_validates_armoury_bounds_and_enums(self):
+        from asusius.backends.dbus import ARMOURY_PATH
+        from asusius.core import ValidationError
+
+        class BoundedTransport(Rec):
+            def introspect(self, d, p):
+                if p == ARMOURY_PATH:
+                    return '<node><node name="ppt_pl1_spl"/><node name="panel_overdrive"/></node>'
+                return "<node/>"
+
+            def get_all(self, d, p, i):
+                if p.endswith("/ppt_pl1_spl"):
+                    return {"CurrentValue": 80, "MinValue": 5, "MaxValue": 115,
+                            "ScalarIncrement": 5}
+                return {"CurrentValue": 1, "PossibleValues": ["0", "1"]}
+
+        be = DBusBackend(BoundedTransport())
+        with self.assertRaises(ValidationError):
+            be.set_attribute("ppt_pl1_spl", 200)
+        with self.assertRaises(ValidationError):
+            be.validate_write("set_attribute", "ppt_pl1_spl", 7)
+        with self.assertRaises(ValidationError):
+            be.set_attribute("panel_overdrive", 2)
+        be.set_attribute("ppt_pl1_spl", 85)
+        be.set_attribute("panel_overdrive", 0)
+        self.assertEqual(len(be.t.sets), 2)
+
+    def test_asusd_disconnect_falls_back_to_upower_ppd_and_guards_gpu_enum(self):
+        from asusius.backends.dbus import (
+            ASUSD,
+            PPD_UPOWER,
+            PPD_UPOWER_PATH,
+            SUPERGFX,
+        )
+        from asusius.core import BackendError, BackendUnavailable, GpuMode
+
+        class SwitchTransport(Rec):
+            def __init__(self):
+                super().__init__()
+                self.asusd_up = True
+
+            def name_has_owner(self, n):
+                if n == ASUSD:
+                    return self.asusd_up
+                return n in (PPD_UPOWER, SUPERGFX)
+
+            def get_property(self, d, p, i, prop):
+                if d == ASUSD:
+                    self.asusd_up = False
+                    raise BackendUnavailable("asusd stopped")
+                if d == PPD_UPOWER:
+                    return "power-saver"
+                return super().get_property(d, p, i, prop)
+
+            def call(self, d, p, i, method, sig=None, args=()):
+                if d == SUPERGFX and method == "Mode":
+                    return (99,)
+                if d == SUPERGFX and method == "Supported":
+                    return ([0, 1],)
+                if d == SUPERGFX and method == "PendingMode":
+                    return (99,)
+                return (None,)
+
+        t = SwitchTransport()
+        be = DBusBackend(t)
+        self.assertIs(be.get_profile(), Profile.QUIET)
+        be.set_profile(Profile.PERFORMANCE)
+        self.assertEqual(t.sets[-1][:3], (PPD_UPOWER_PATH, PPD_UPOWER, "ActiveProfile"))
+        with self.assertRaises(BackendError):
+            be.get_gpu_mode()
+        t2 = SwitchTransport()
+        t2.call = lambda d, p, i, m, sig=None, args=(): (
+            (0,) if m == "Mode" else ([0, 1],) if m == "Supported" else
+            (99,) if m == "PendingMode" else (None,))
+        st = DBusBackend(t2).get_gpu_status()
+        self.assertIs(st.mode, GpuMode.HYBRID)
+        self.assertIsNone(st.pending_mode)
+
 
 if __name__ == "__main__":
     unittest.main()

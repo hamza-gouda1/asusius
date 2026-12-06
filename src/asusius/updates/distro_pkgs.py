@@ -126,6 +126,8 @@ def parse_zypper(text: str) -> list[UpdateItem]:
     out: list[UpdateItem] = []
     stripped = text.lstrip()
     if stripped.startswith("<"):
+        if len(stripped) > (1 << 20) or "<!DOCTYPE" in stripped or "<!ENTITY" in stripped:
+            return []
         try:
             root = ET.fromstring(stripped)
             for node in root.findall(".//update"):

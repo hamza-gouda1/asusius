@@ -27,9 +27,10 @@ class Power:
         self.batteries, self.adapters = [], []
         for n in listdir(base):
             t = read_str(os.path.join(base, n, "type"))
-            if t == "Battery" and read_str(os.path.join(base, n, "scope")) != "Device":
+            scope = read_str(os.path.join(base, n, "scope"))
+            if t == "Battery" and scope != "Device":
                 self.batteries.append(os.path.join(base, n))
-            elif t == "Mains":
+            elif t == "Mains" or (t and t.startswith("USB") and scope != "Device"):
                 self.adapters.append(os.path.join(base, n))
         # absolute sysfs battery dirs, for matching UPower devices (telemetry.upower)
         self.native_paths = list(self.batteries)

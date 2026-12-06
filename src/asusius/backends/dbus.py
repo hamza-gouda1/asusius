@@ -34,6 +34,8 @@ ARMOURY_PATH, ARMOURY_IFACE = "/xyz/ljones/asus_armoury", "xyz.ljones.AsusArmour
 AURA_ROOT, AURA_IFACE = "/xyz/ljones/aura", "xyz.ljones.Aura"
 SUPERGFX = "org.supergfxctl.Daemon"
 SUPERGFX_PATH = "/org/supergfxctl/Gfx"
+PPD_UPOWER = "org.freedesktop.UPower.PowerProfiles"
+PPD_UPOWER_PATH = "/org/freedesktop/UPower/PowerProfiles"
 PPD = "net.hadess.PowerProfiles"
 PPD_PATH = "/net/hadess/PowerProfiles"
 DEFAULT_TIMEOUT_MS = 2500
@@ -175,25 +177,35 @@ class DBusBackend(Backend):
         self.t: Transport = transport or GioTransport()
         self._owners: dict[str, bool] | None = None
         self._aura_path: str | None = None
+        self._lock = threading.RLock()
 
     def _owner(self, name: str) -> bool:
-        if self._owners is None:
-            self._owners = {}
-        if name not in self._owners:
-            try:
-                self._owners[name] = self.t.name_has_owner(name)
-            except (BackendError, BackendUnavailable):
-                self._owners[name] = False
-        return self._owners[name]
+        with self._lock:
+            if self._owners is None:
+                self._owners = {}
+            if name not in self._owners:
+                try:
+                    self._owners[name] = self.t.name_has_owner(name)
+                except (BackendError, BackendUnavailable):
+                    self._owners[name] = False
+            return self._owners[name]
 
     def _reset_cache(self, name: str | None = None) -> None:
-        if name is None or name == ASUSD:
-            self._aura_path = None
-        if self._owners is not None:
-            if name is None:
-                self._owners.clear()
-            else:
-                self._owners.pop(name, None)
+        with self._lock:
+            if name is None or name == ASUSD:
+                self._aura_path = None
+            if self._owners is not None:
+                if name is None:
+                    self._owners.clear()
+                else:
+                    self._owners.pop(name, None)
+
+    def _ppd_endpoint(self) -> tuple[str, str] | None:
+        if self._owner(PPD_UPOWER):
+            return PPD_UPOWER, PPD_UPOWER_PATH
+        if self._owner(PPD):
+            return PPD, PPD_PATH
+        return None
 
     def _need(self, name: str) -> None:
         if not self._owner(name):
@@ -222,7 +234,9 @@ class DBusBackend(Backend):
     def probe(self):
         self._reset_cache()
         res: dict[Capability, CapStatus] = {}
-        asusd, gfx, ppd = self._owner(ASUSD), self._owner(SUPERGFX), self._owner(PPD)
+        asusd = self._owner(ASUSD)
+        gfx = self._owner(SUPERGFX)
+        ppd = self._ppd_endpoint() is not None
         no_asusd = CapStatus(False, "asusd (xyz.ljones.Asusd) not on the system bus")
         for cap in (Capability.POWER_LIMITS,
                     Capability.BATTERY_THRESHOLD, Capability.KBD_BRIGHTNESS,
@@ -275,33 +289,63 @@ class DBusBackend(Backend):
     # -- profile ----------------------------------------------------------
     def get_profile(self) -> Profile:
         if self._owner(ASUSD):
-            ident = self.t.get_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE, "PlatformProfile")
-            return Profile.from_asusd_id(int(ident))
-        self._need(PPD)
-        return Profile.parse(self.t.get_property(PPD, PPD_PATH, PPD, "ActiveProfile"))
+            try:
+                ident = self.t.get_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE,
+                                            "PlatformProfile")
+                return Profile.from_asusd_id(int(ident))
+            except BackendUnavailable:
+                self._reset_cache(ASUSD)
+                if self._ppd_endpoint() is None:
+                    raise
+        ppd = self._ppd_endpoint()
+        if ppd is None:
+            raise BackendUnavailable("neither asusd nor power-profiles-daemon running on the bus")
+        dest, path = ppd
+        try:
+            return Profile.parse(self.t.get_property(dest, path, dest, "ActiveProfile"))
+        except BackendUnavailable:
+            self._reset_cache(dest)
+            raise
 
     def set_profile(self, profile: Profile) -> None:
         if self._owner(ASUSD):
-            self.t.set_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE, "PlatformProfile",
-                                "u", profile.asusd_id)
-            return
-        self._need(PPD)
-        self.t.set_property(PPD, PPD_PATH, PPD, "ActiveProfile", "s", profile.ppd_name)
+            try:
+                self.t.set_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE, "PlatformProfile",
+                                    "u", profile.asusd_id)
+                return
+            except BackendUnavailable:
+                self._reset_cache(ASUSD)
+                if self._ppd_endpoint() is None:
+                    raise
+        ppd = self._ppd_endpoint()
+        if ppd is None:
+            raise BackendUnavailable("neither asusd nor power-profiles-daemon running on the bus")
+        dest, path = ppd
+        try:
+            self.t.set_property(dest, path, dest, "ActiveProfile", "s", profile.ppd_name)
+        except BackendUnavailable:
+            self._reset_cache(dest)
+            raise
 
     # -- armoury ----------------------------------------------------------
     def get_limits(self) -> list[PowerLimit]:
         self._need(ASUSD)
         out = []
-        for child in self._children(ASUSD, ARMOURY_PATH):
-            props = self.t.get_all(ASUSD, f"{ARMOURY_PATH}/{child}", ARMOURY_IFACE)
-            avail = props.get("AvailableAttrs", [])
-            if "scalar_increment" not in avail and "min_value" not in avail:
-                continue
-            out.append(PowerLimit(
-                name=child, current=_opt(props.get("CurrentValue")),
-                min=_opt(props.get("MinValue")), max=_opt(props.get("MaxValue")),
-                default=_opt(props.get("DefaultValue")),
-                increment=max(1, props.get("ScalarIncrement", 1))))
+        try:
+            children = self._children(ASUSD, ARMOURY_PATH)
+            for child in children:
+                props = self.t.get_all(ASUSD, f"{ARMOURY_PATH}/{child}", ARMOURY_IFACE)
+                avail = props.get("AvailableAttrs", [])
+                if "scalar_increment" not in avail and "min_value" not in avail:
+                    continue
+                out.append(PowerLimit(
+                    name=child, current=_opt(props.get("CurrentValue")),
+                    min=_opt(props.get("MinValue")), max=_opt(props.get("MaxValue")),
+                    default=_opt(props.get("DefaultValue")),
+                    increment=max(1, props.get("ScalarIncrement", 1))))
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
         return out
 
     def set_limit(self, name: str, value: int) -> None:
@@ -311,8 +355,12 @@ class DBusBackend(Backend):
         if lim is None:
             raise ValidationError(f"unknown power limit {name!r}")
         lim.validate(value)
-        self.t.set_property(ASUSD, f"{ARMOURY_PATH}/{name}", ARMOURY_IFACE,
-                            "CurrentValue", "i", value)
+        try:
+            self.t.set_property(ASUSD, f"{ARMOURY_PATH}/{name}", ARMOURY_IFACE,
+                                "CurrentValue", "i", value)
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
 
     def get_attributes(self):
         self._no("firmware attributes (use sysfs for the full set)")
@@ -320,21 +368,36 @@ class DBusBackend(Backend):
     # -- battery ------------------------------------------------------------
     def get_battery_threshold(self) -> int:
         self._need(ASUSD)
-        return int(self.t.get_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE,
-                                       "ChargeControlEndThreshold"))
+        try:
+            return int(self.t.get_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE,
+                                           "ChargeControlEndThreshold"))
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
 
     def set_battery_threshold(self, value: int) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or not 20 <= value <= 100:
             raise ValidationError("battery threshold must be an integer in 20-100")
         self._need(ASUSD)
-        self.t.set_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE,
-                            "ChargeControlEndThreshold", "y", value)
+        try:
+            self.t.set_property(ASUSD, PLATFORM_PATH, PLATFORM_IFACE,
+                                "ChargeControlEndThreshold", "y", value)
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
 
     # -- gpu ----------------------------------------------------------------
     def get_gpu_mode(self) -> GpuMode:
         self._need(SUPERGFX)
-        res = self.t.call(SUPERGFX, SUPERGFX_PATH, SUPERGFX, "Mode")
-        return GpuMode(int(res[0]))
+        try:
+            res = self.t.call(SUPERGFX, SUPERGFX_PATH, SUPERGFX, "Mode")
+        except BackendUnavailable:
+            self._reset_cache(SUPERGFX)
+            raise
+        raw = int(res[0])
+        if raw not in GpuMode._value2member_map_:
+            raise BackendError(f"unknown supergfxd mode id {raw}")
+        return GpuMode(raw)
 
     def get_gpu_status(self) -> GpuStatus:
         self._need(SUPERGFX)
@@ -343,13 +406,17 @@ class DBusBackend(Backend):
         def ask(method):
             try:
                 return self.t.call(SUPERGFX, SUPERGFX_PATH, SUPERGFX, method)[0]
-            except (BackendError, BackendUnavailable):
+            except BackendUnavailable:
+                self._reset_cache(SUPERGFX)
+                return None
+            except BackendError:
                 return None
         supported = [GpuMode(int(m)) for m in (ask("Supported") or [])
                      if int(m) in GpuMode._value2member_map_]
         pend_mode, pend_action, power = ask("PendingMode"), ask("PendingUserAction"), ask("Power")
         powers = {0: "active", 1: "suspended", 2: "off", 3: "disabled", 4: "mux-discreet"}
-        pm = GpuMode(int(pend_mode)) if pend_mode is not None else None
+        pm = (GpuMode(int(pend_mode))
+              if pend_mode is not None and int(pend_mode) in GpuMode._value2member_map_ else None)
         if pm in (GpuMode.NONE, mode):
             pm = None
         pa = GpuAction(int(pend_action)) if pend_action is not None and \
@@ -362,8 +429,12 @@ class DBusBackend(Backend):
     def set_gpu_mode(self, mode: GpuMode) -> GpuAction:
         self._need(SUPERGFX)
         # supergfxd may unload drivers before answering: allow a long timeout
-        res = self.t.call(SUPERGFX, SUPERGFX_PATH, SUPERGFX, "SetMode", "(u)", (int(mode),),
-                          timeout_ms=30000)
+        try:
+            res = self.t.call(SUPERGFX, SUPERGFX_PATH, SUPERGFX, "SetMode", "(u)", (int(mode),),
+                              timeout_ms=30000)
+        except BackendUnavailable:
+            self._reset_cache(SUPERGFX)
+            raise
         try:
             return GpuAction(int(res[0]))
         except (TypeError, ValueError, IndexError):
@@ -448,13 +519,18 @@ class DBusBackend(Backend):
             raise
 
     # -- attributes / battery extras --------------------------------------------
-    def set_attribute(self, name: str, value: int | str) -> None:
+    def _prepare_attribute(self, name: str, value: int | str) -> tuple[str, str, int | str]:
         if not re.fullmatch(r"[a-z0-9_]+", name):
             raise ValidationError(f"bad attribute name {name!r}")
         if isinstance(value, bool):
             raise ValidationError(f"{name}: boolean is not a valid attribute value")
         self._need(ASUSD)
-        if name not in self._children(ASUSD, ARMOURY_PATH):
+        try:
+            children = self._children(ASUSD, ARMOURY_PATH)
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
+        if name not in children:
             raise BackendUnavailable(f"asusd does not expose {name}")
         path = f"{ARMOURY_PATH}/{name}"
         try:
@@ -475,11 +551,41 @@ class DBusBackend(Backend):
                     raise ValidationError(
                         f"{name}: expected integer value, got {value!r}") from None
                 sig, payload = "s", str(value)
-        self.t.set_property(ASUSD, path, ARMOURY_IFACE, "CurrentValue", sig, payload)
+        possible = props.get("PossibleValues")
+        if possible:
+            raw_choices = possible.split(";") if isinstance(possible, str) else possible
+            choices = [str(v) for v in raw_choices if str(v) != ""]
+            if choices and str(payload) not in choices:
+                raise ValidationError(f"{name}: {value!r} not one of {', '.join(choices)}")
+        elif sig == "i":
+            lo = _opt(props.get("MinValue"))
+            hi = _opt(props.get("MaxValue"))
+            if lo is not None or hi is not None:
+                PowerLimit(
+                    name=name,
+                    current=_opt(cur) if isinstance(cur, int) and not isinstance(cur, bool)
+                    else None,
+                    min=lo,
+                    max=hi,
+                    increment=max(1, props.get("ScalarIncrement", 1) or 1),
+                ).validate(payload)
+        return path, sig, payload
+
+    def set_attribute(self, name: str, value: int | str) -> None:
+        path, sig, payload = self._prepare_attribute(name, value)
+        try:
+            self.t.set_property(ASUSD, path, ARMOURY_IFACE, "CurrentValue", sig, payload)
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
 
     def one_shot_full_charge(self) -> None:
         self._need(ASUSD)
-        self.t.call(ASUSD, PLATFORM_PATH, PLATFORM_IFACE, "OneShotFullCharge")
+        try:
+            self.t.call(ASUSD, PLATFORM_PATH, PLATFORM_IFACE, "OneShotFullCharge")
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
 
     # -- fan curves -----------------------------------------------------------
     def set_fan_curve(self, profile: Profile, curve: FanCurve) -> None:
@@ -490,27 +596,40 @@ class DBusBackend(Backend):
             raise ValidationError("asusd fan curves need exactly 8 points")
         data = (curve.fan, tuple(p.pwm for p in curve.points),
                 tuple(p.temp for p in curve.points), curve.enabled)
-        self.t.call(ASUSD, PLATFORM_PATH, FANCURVES_IFACE, "SetFanCurve",
-                    "(u(s(yyyyyyyy)(yyyyyyyy)b))",
-                    (profile.asusd_id, data))
+        try:
+            self.t.call(ASUSD, PLATFORM_PATH, FANCURVES_IFACE, "SetFanCurve",
+                        "(u(s(yyyyyyyy)(yyyyyyyy)b))",
+                        (profile.asusd_id, data))
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
 
     def reset_fan_curves(self, profile: Profile) -> None:
         self._need(ASUSD)
-        self.t.call(ASUSD, PLATFORM_PATH, FANCURVES_IFACE, "SetCurvesToDefaults", "(u)",
-                    (profile.asusd_id,))
+        try:
+            self.t.call(ASUSD, PLATFORM_PATH, FANCURVES_IFACE, "SetCurvesToDefaults", "(u)",
+                        (profile.asusd_id,))
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
 
     def get_fan_curves(self, profile: Profile | None = None) -> dict[str, FanCurve]:
         prof = profile or self.get_profile()
-        res = self.t.call(ASUSD, PLATFORM_PATH, FANCURVES_IFACE, "FanCurveData", "(u)",
-                          (prof.asusd_id,))[0]
+        try:
+            res = self.t.call(ASUSD, PLATFORM_PATH, FANCURVES_IFACE, "FanCurveData", "(u)",
+                              (prof.asusd_id,))[0]
+        except BackendUnavailable:
+            self._reset_cache(ASUSD)
+            raise
         # asusd tuple order: (fan, pwm[8], temp[8], enabled)
         return {name: FanCurve.from_lists(name, list(temps), list(pwms), bool(en))
                 for name, pwms, temps, en in res}
 
     def validate_write(self, method: str, *args) -> None:
         if method == "set_profile":
-            if not self._owner(ASUSD):
-                self._need(PPD)
+            if not self._owner(ASUSD) and self._ppd_endpoint() is None:
+                raise BackendUnavailable(
+                    "neither asusd nor power-profiles-daemon running on the bus")
         elif method == "set_limit":
             name, value = args
             if not re.fullmatch(r"[a-z0-9_]+", name):
@@ -537,25 +656,7 @@ class DBusBackend(Backend):
             self._aura()
         elif method == "set_attribute":
             name, value = args
-            if not re.fullmatch(r"[a-z0-9_]+", name):
-                raise ValidationError(f"bad attribute name {name!r}")
-            if isinstance(value, bool):
-                raise ValidationError(f"{name}: boolean is not a valid attribute value")
-            self._need(ASUSD)
-            if name not in self._children(ASUSD, ARMOURY_PATH):
-                raise BackendUnavailable(f"asusd does not expose {name}")
-            try:
-                props = self.t.get_all(ASUSD, f"{ARMOURY_PATH}/{name}", ARMOURY_IFACE)
-            except (BackendError, BackendUnavailable):
-                props = {}
-            cur = props.get("CurrentValue")
-            if not isinstance(cur, str):
-                try:
-                    int(value)
-                except (TypeError, ValueError):
-                    if isinstance(value, str) and not props:
-                        raise ValidationError(
-                            f"{name}: expected integer value, got {value!r}") from None
+            self._prepare_attribute(name, value)
         elif method == "one_shot_full_charge":
             self._need(ASUSD)
         elif method == "set_fan_curve":

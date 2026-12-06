@@ -465,7 +465,11 @@ def _fetch_lvfs(url: str, watch: object | None = None) -> bytes:
                 raise ActionError("the LVFS tried to redirect the download; refused")
             if resp.status != 200:
                 raise ActionError(f"LVFS download failed (HTTP {resp.status})")
-            total = int(resp.headers.get("Content-Length") or 0)
+            raw_len = resp.headers.get("Content-Length")
+            try:
+                total = int(raw_len or 0)
+            except ValueError as exc:
+                raise ActionError("LVFS returned an invalid Content-Length header") from exc
             if total > MAX_FIRMWARE_BYTES:
                 raise ActionError("Firmware cabinet exceeds the 256 MiB download limit")
             while True:

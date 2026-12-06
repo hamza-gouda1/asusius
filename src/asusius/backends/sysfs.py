@@ -53,6 +53,8 @@ class SysfsBackend(Backend):
         # the counter wraps at this many µJ (absent/unreadable when the kernel hides it)
         self._rapl_range = _int(
             read_text(self._p("sys/class/powercap/intel-rapl:0/max_energy_range_uj")))
+        self._nv_idle = 0
+        self._nv_hold_until = 0.0
 
     # -- paths ------------------------------------------------------------
     def _p(self, rel: str) -> Path:
@@ -305,7 +307,13 @@ class SysfsBackend(Backend):
         if attr is None:
             raise ValidationError(f"unknown attribute {name!r}")
         if attr.type == "integer":
-            self.set_limit(name, int(value))
+            if isinstance(value, bool):
+                raise ValidationError(f"{name}: boolean is not a valid integer value")
+            try:
+                ival = int(value)
+            except (TypeError, ValueError):
+                raise ValidationError(f"{name}: expected integer value, got {value!r}") from None
+            self.set_limit(name, ival)
             return
         if attr.possible_values and str(value) not in attr.possible_values:
             raise ValidationError(f"{name}: {value} not one of {', '.join(attr.possible_values)}")
@@ -525,8 +533,10 @@ class SysfsBackend(Backend):
             prev[0], e, now - prev[1], self._rapl_range)
         return None if watts is None else round(watts, 1)
 
-    @staticmethod
-    def _fill_gpu(t: Telemetry) -> None:
+    def _fill_gpu(self, t: Telemetry) -> None:
+        now = time.monotonic()
+        if now < self._nv_hold_until:
+            return
         try:
             out = run_cmd(["nvidia-smi", f"--query-gpu={_NV_QUERY}",
                            "--format=csv,noheader,nounits"], timeout=2.0)
@@ -540,6 +550,13 @@ class SysfsBackend(Backend):
                 return None
         if len(parts) == 3:
             t.gpu_temp_c, t.gpu_power_w, t.gpu_util_pct = (num(p) for p in parts)
+            if t.gpu_util_pct is not None and t.gpu_util_pct < 1.0:
+                self._nv_idle += 1
+                if self._nv_idle >= 3:
+                    self._nv_idle = 0
+                    self._nv_hold_until = now + 30.0
+            else:
+                self._nv_idle = 0
 
 
 __all__ = ["SysfsBackend", "Unsupported"]

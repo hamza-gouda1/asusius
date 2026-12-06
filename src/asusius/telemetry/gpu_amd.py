@@ -47,7 +47,10 @@ def find_amd_cards(root: str) -> list[dict]:
         addr = (os.path.basename(os.path.realpath(dev))
                 if root == "/" else read_str(os.path.join(dev, "address"))) or ""
         boot_vga = read_str(os.path.join(dev, "boot_vga")) == "1"
-        vram_total = read_int(os.path.join(dev, "mem_info_vram_total"))
+        rs_init = runtime_state(dev)[0]
+        vram_total = (read_int(os.path.join(dev, "mem_info_vram_total"))
+                      if boot_vga or rs_init not in ("suspended", "suspending", "resuming", "error")
+                      else None)
         out.append({"card": cdir, "dev": dev, "pdev": addr, "boot_vga": boot_vga,
                     "vram_total": vram_total, "card_name": card})
     return out
@@ -74,6 +77,10 @@ class AmdGpu:
         self.reason = None if self.card else "no amdgpu DRM device"
         self.static: dict = {}
         self._link_max: dict | None = None  # cached PCIe max link, never in `static`
+        self._dgpu_idle = 0
+        self._dgpu_hold_until = 0.0
+        self._dgpu_last_q: dict | None = None
+        self._dgpu_last_t = 0.0
         self.name: str | None = self._resolve_label()
 
     def _resolve_label(self) -> str | None:
@@ -190,17 +197,34 @@ class AmdGpu:
             return
         rs, ps = runtime_state(self.dev_dir)
         out.update({"runtime": rs, "power_state": ps, "addr": self.pdev, "name": label})
-        if rs in ("suspended", "suspending", "resuming"):
+        if rs == "error":
+            self._dgpu_idle = 0
             self.procs = {}
-            out["state"] = "sleeping"
+            out["state"] = "lost"
+            out["reason"] = ("The AMD GPU driver reported a runtime error; "
+                             "monitoring is paused.")
             info["dgpu"] = out
             return
-        # the NVIDIA whitelist ("active"/"unsupported") also gates the new device-attr
-        # reads here: a suspended or unreadable device is never probed for its link
-        if rs in ("active", "unsupported"):
-            link, self._link_max = pcie_link(self.dev_dir, self._link_max)
-            if link:
-                out["link"] = link
+        if rs not in ("active", "unsupported"):
+            self._dgpu_idle = 0
+            self.procs = {}
+            out["state"] = "unavailable" if rs is None else "sleeping"
+            if rs is None:
+                out["reason"] = ("Runtime power-management state is unreadable; "
+                                 "monitoring is paused.")
+            info["dgpu"] = out
+            return
+        if now < self._dgpu_hold_until:
+            out["state"] = "idle-released"
+            out["next_check_s"] = self._dgpu_hold_until - now
+            out["last_q"] = self._dgpu_last_q
+            out["last_age_s"] = now - self._dgpu_last_t
+            out["static"] = self.static
+            info["dgpu"] = out
+            return
+        link, self._link_max = pcie_link(self.dev_dir, self._link_max)
+        if link:
+            out["link"] = link
         hw = self._hwmon_dir()
         gr_mhz, lo, hi = self._read_sclk(hw)
         mem_mhz = self._read_mclk(hw)
@@ -238,6 +262,13 @@ class AmdGpu:
         if mem_mhz is not None:
             vals["dgpu.mem_mhz"] = mem_mhz
         out["q"] = q
+        self._dgpu_last_q, self._dgpu_last_t = q, now
+        busy_dgpu = (util is None or util >= 1.0 or bool(self.procs))
+        self._dgpu_idle = 0 if busy_dgpu else self._dgpu_idle + 1
+        if self._dgpu_idle >= 3:
+            self._dgpu_idle = 0
+            self._dgpu_hold_until = now + 30.0
+            out["released"] = True
         out["state"] = "awake"
         out["static"] = self.static
         out["procs"] = self.procs

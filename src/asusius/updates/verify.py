@@ -14,6 +14,7 @@ success). Each item ends as one of:
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 
 from .model import Report, UpdateItem
@@ -65,6 +66,9 @@ def before_versions(items: list[UpdateItem]) -> dict[str, str | None]:
 def _apt(items):
     names = sorted({f"{i.name.split(':')[0]}:{i.extra.get('arch')}"
                     if i.extra.get("arch") else i.name for i in items})
+    names = [n for n in names if not n.startswith("-") and not any(c in n for c in "*?[]")]
+    if not names:
+        return {i.id: None for i in items}
     r = subprocess.run(["dpkg-query", "-W", "-f=${Package}\t${Architecture}\t${Version}\t"
                         "${db:Status-Abbrev}\n", "--", *names], capture_output=True, text=True,
                        timeout=30, stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
@@ -146,6 +150,10 @@ def _flatpak(items):
             out[i.id] = None
             continue
         ref = i.extra.get("ref") or i.name
+        if (not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ref)
+                or any(part in ("", ".", "..") for part in ref.split("/"))):
+            out[i.id] = None
+            continue
         commit = subprocess.run(["flatpak", "info", f"--{installation}", "--show-commit", "--",
                                  ref], capture_output=True, text=True, timeout=15,
                                 stdin=subprocess.DEVNULL)

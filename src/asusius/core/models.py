@@ -55,7 +55,7 @@ class Profile(StrEnum):
     @classmethod
     def from_asusd_id(cls, ident: int) -> Profile:
         try:
-            return {0: cls.BALANCED, 1: cls.PERFORMANCE, 2: cls.QUIET}[ident]
+            return {0: cls.BALANCED, 1: cls.PERFORMANCE, 2: cls.QUIET, 3: cls.QUIET}[ident]
         except KeyError:
             raise ValidationError(f"unknown asusd profile id {ident}") from None
 
@@ -110,9 +110,8 @@ class PowerLimit:
     def validate(self, value: int) -> int:
         if not _is_int(value):
             raise ValidationError(f"{self.name}: value must be an integer")
-        if not self.bounded:
+        if not self.bounded or self.min is None or self.max is None:
             raise ValidationError(f"{self.name}: firmware bounds unknown, refusing to write")
-        assert self.min is not None and self.max is not None
         if not self.min <= value <= self.max:
             raise ValidationError(f"{self.name}: {value} outside [{self.min}, {self.max}]")
         if self.increment > 1 and (value - self.min) % self.increment:

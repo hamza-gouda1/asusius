@@ -20,21 +20,20 @@ def pci_name(vendor: str, device: str) -> str | None:
     name = None
     for path in PCI_IDS:
         try:
-            fh = open(path, encoding="utf-8", errors="replace")
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                in_vendor = False
+                for line in fh:
+                    if not line or line[0] == "#":
+                        continue
+                    if line[0] != "\t":
+                        if in_vendor:
+                            break
+                        in_vendor = line.startswith(vendor + " ")
+                    elif in_vendor and line[1] != "\t" and line[1:5] == device:
+                        name = line[5:].strip()
+                        break
         except OSError:
             continue
-        with fh:
-            in_vendor = False
-            for line in fh:
-                if not line or line[0] == "#":
-                    continue
-                if line[0] != "\t":
-                    if in_vendor:
-                        break
-                    in_vendor = line.startswith(vendor + " ")
-                elif in_vendor and line[1] != "\t" and line[1:5] == device:
-                    name = line[5:].strip()
-                    break
         if name is not None:
             break
     _names[key] = name

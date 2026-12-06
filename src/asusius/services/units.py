@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -15,21 +16,25 @@ TOGGLE_STATES = ("enabled", "disabled")  # unit file states enable/disable may c
 # never stopped, restarted or disabled from here: the session, the bus, login, networking,
 # the display manager, polkit itself, and this app's own units
 CRITICAL = (
-    "dbus.service", "dbus.socket", "dbus-broker.service", "dbus-*.service",
+    "dbus.service", "dbus.socket", "dbus-broker.service", "dbus-broker.socket",
+    "dbus-*.service", "dbus-*.socket",
     "systemd-*", "polkit.service", "polkitd.service",
     "NetworkManager.service", "NetworkManager-*.service", "network-manager.service",
     "wpa_supplicant.service", "iwd.service", "ModemManager.service",
-    "thermald.service",
+    "thermald.service", "acpid.service", "auditd.service",
     "display-manager.service", "gdm.service", "gdm3.service", "gdm-*.service",
-    "lightdm.service", "sddm.service", "lxdm.service",
+    "greetd.service", "lightdm.service", "sddm.service", "lxdm.service",
     "user@*.service", "user-runtime-dir@*.service", "getty@*.service", "autovt@*.service",
     "accounts-daemon.service", "udisks2.service", "upower.service", "init.scope",
     "org.gnome.Shell*", "gnome-session*", "org.gnome.SettingsDaemon.*",
-    "xdg-desktop-portal*.service", "pipewire*.service", "pipewire*.socket",
+    "xdg-desktop-portal*.service", "xdg-desktop-portal*.socket",
+    "pipewire*.service", "pipewire*.socket",
     "wireplumber.service", "at-spi-dbus-bus.service", "gnome-keyring-daemon.*",
     "asusd.service", "supergfxd.service", "power-profiles-daemon.service",
+    "tlp.service", "tuned.service", "tuned-ppd.service",
     "asusius*", "asusiusd*", "app-io.github.hamzagouda.Asusius*",
-    "apparmor.service", "ufw.service",
+    "apparmor.service", "ufw.service", "firewalld.service", "nftables.service",
+    "iptables.service",
 )
 NAME_RE = re.compile(r"^[A-Za-z0-9:_.\\@-]{1,255}$")
 
@@ -91,9 +96,14 @@ def template_of(name: str) -> str:
     return f"{m[1]}@{m[2]}" if m else name
 
 
-def is_critical(name: str) -> bool:
-    return any(fnmatch.fnmatchcase(name, pat) or fnmatch.fnmatchcase(template_of(name), pat)
-               for pat in CRITICAL)
+def is_critical(name: str, path: str = "") -> bool:
+    candidates = [name]
+    if path:
+        base = os.path.basename(path)
+        if base and base != name:
+            candidates.append(base)
+    return any(fnmatch.fnmatchcase(c, pat) or fnmatch.fnmatchcase(template_of(c), pat)
+               for c in candidates for pat in CRITICAL)
 
 
 def refusal(unit: Unit, op: str) -> str | None:
@@ -106,7 +116,7 @@ def refusal(unit: Unit, op: str) -> str | None:
         return "only services, sockets, timers and paths can be changed here"
     if unit.load in ("masked", "not-found", "error", "bad-setting"):
         return f"the unit is {unit.load}"
-    if op in ("stop", "restart", "disable") and is_critical(unit.name):
+    if op in ("stop", "restart", "disable") and is_critical(unit.name, unit.path):
         return "a core part of the system or the desktop session; stopping it can log you " \
                "out or cut the network"
     if op in ("enable", "disable"):
