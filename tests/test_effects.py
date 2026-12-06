@@ -436,6 +436,43 @@ class RunnerTests(unittest.TestCase):
         r.shutdown()
         self.assertEqual(self.aura()["colour1"], [142, 42, 68])
 
+    def test_notification_flash_without_base_restores_hardware_mode(self):
+        from unittest.mock import MagicMock
+        original = KbdEffect(1, colour1=(20, 30, 40))
+        self.ctl.set_kbd_effect(original)
+        notif = MagicMock()
+        notif.drain.side_effect = [[{"app": "Mail"}], []]
+        r = EffectsRunner(self.ctl, clock=self.clock, sources={"notifications": notif})
+        r.configure({"active": None, "params": {}, "smoothing_s": 0,
+                     "notifications": {"enabled": True, "duration_ms": 1000, "flashes": 1,
+                                       "colour": "#00ff00"}})
+        r.step(0.2)
+        self.assertEqual(self.aura()["mode"], 0)
+        self.assertIsNotNone(r.writer.saved)
+        self.clock.t += 1.5
+        r.step(1.5)
+        self.assertIsNone(r.writer.saved)
+        self.assertEqual(self.aura()["mode"], original.mode)
+        self.assertEqual(self.aura()["colour1"], list(original.colour1))
+
+    def test_journal_syncs_once_on_save_and_skips_fsync_per_frame(self):
+        from unittest.mock import patch
+
+        from asusius.automation.config import write_json_atomic as real_write
+        calls = []
+
+        def spy(path, data, *, sync=True):
+            calls.append(sync)
+            return real_write(path, data, sync=sync)
+
+        w = KbdWriter(self.ctl, max_hz=100, min_delta=0, clock=self.clock,
+                      recovery_path=self.recovery)
+        with patch("asusius.effects.runner.write_json_atomic", side_effect=spy):
+            w.push((10, 20, 30))
+            self.clock.t += 0.1
+            w.push((40, 50, 60))
+        self.assertEqual(calls, [True, False, False])
+
 
 @unittest.skipUnless(
     shutil.which("dbus-run-session")

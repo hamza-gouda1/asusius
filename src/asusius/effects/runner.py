@@ -111,7 +111,7 @@ class KbdWriter:
             # The user picked another hardware mode after the daemon died.
             self._discard_recovery()
 
-    def _journal(self, frame: KbdEffect | None = None) -> None:
+    def _journal(self, frame: KbdEffect | None = None, *, sync: bool = True) -> None:
         if self.recovery_path is None:
             return
         frames = self._frames[-1:] + ([frame] if frame is not None else [])
@@ -121,13 +121,14 @@ class KbdWriter:
                 "saved_static": (dataclasses.asdict(self.saved_static)
                                  if self.saved_static else None),
                 "frames": [dataclasses.asdict(value) for value in frames],
-            })
+            }, sync=sync)
         except OSError as exc:
             raise AsusiusError(f"cannot save keyboard recovery state: {exc}") from exc
 
     def _write(self, frame: KbdEffect) -> None:
         # Write ahead: recovery accepts both sides of a crash during the D-Bus call.
-        self._journal(frame)
+        # Frame writes omit fsync so 10-30 Hz effects do not wear SSDs; save() fsyncs once.
+        self._journal(frame, sync=False)
         self.ctl.set_kbd_effect(frame)
         self._frames = [frame]
 
@@ -318,10 +319,18 @@ class EffectsRunner:
                 return self.sources[kind]
             return self._live.get(kind)
 
-    def _inputs(self, needs: set[str]) -> Inputs:
+    def _inputs(self, needs: set[str], *, cpu_only_telemetry: bool = False) -> Inputs:
         clock = self.clock
-        tel = self.sources.get("telemetry") or _Cached(
-            lambda: self.ctl.read(Capability.TELEMETRY)[0], 1.0, clock)
+        if "telemetry" in self.sources:
+            tel = self.sources["telemetry"]
+        elif cpu_only_telemetry:
+            from ..backends.sysfs import SysfsBackend
+            sysfs = next((b for b in self.ctl.backends if isinstance(b, SysfsBackend)), None)
+            reader = ((lambda: sysfs.get_telemetry(include_gpu=False))
+                      if sysfs is not None else (lambda: self.ctl.read(Capability.TELEMETRY)[0]))
+            tel = _Cached(reader, 1.0, clock)
+        else:
+            tel = _Cached(lambda: self.ctl.read(Capability.TELEMETRY)[0], 1.0, clock)
         prof = self.sources.get("profile") or _Cached(
             lambda: self.ctl.get_profile()[0].value, 1.0, clock)
         if "theme" in self.sources:
@@ -378,7 +387,12 @@ class EffectsRunner:
                 return
             layers = []
             if name or notif_on:
-                inputs = self._inputs(needs)
+                cpu_only = (name == "temperature" and params.get("source") == "cpu")
+                if name == "ambient":
+                    frames_src = self._live.get("frames") or self.sources.get("frames")
+                    if frames_src is not None and hasattr(frames_src, "boost"):
+                        frames_src.boost = max(0.5, min(3.0, float(params.get("boost", 1.3))))
+                inputs = self._inputs(needs, cpu_only_telemetry=cpu_only)
                 if name:
                     layers.append((0, EFFECTS[name](params, inputs)))
                 if notif_on:
@@ -430,10 +444,12 @@ class EffectsRunner:
                     self.colour = self.layer = None
                     self.smoother.value = None
                     need_flash_release = self.writer.saved is not None
-                return self.colour
-            out = self.smoother.step(rgb, dt)
-            self.colour, self.layer = out, who
-            should_push = self.clock() >= self._paused_until
+                if not need_flash_release:
+                    return self.colour
+            else:
+                out = self.smoother.step(rgb, dt)
+                self.colour, self.layer = out, who
+                should_push = self.clock() >= self._paused_until
         if need_flash_release:
             with self._io_lock:
                 self._flush_pending_hw_mode()

@@ -437,7 +437,7 @@ class SysfsBackend(Backend):
                 raise BackendUnavailable("asus_custom_fan_curve not present")
 
     # -- telemetry ------------------------------------------------------------
-    def get_telemetry(self) -> Telemetry:
+    def get_telemetry(self, *, include_gpu: bool = True) -> Telemetry:
         t = Telemetry()
         for hw_name in ("coretemp", "k10temp", "zenpower", "acpitz"):
             hw = self._hwmon(hw_name)
@@ -476,6 +476,8 @@ class SysfsBackend(Backend):
         except (BackendUnavailable, ValidationError):
             pass
         t.cpu_power_w = self._rapl_power()
+        if not include_gpu:
+            return t
         dgpu = self._dgpu_dir()
         t.gpu_runtime = read_text(dgpu / "power/runtime_status") if dgpu else None
         is_nvidia = dgpu is not None and read_text(dgpu / "vendor") == "0x10de"

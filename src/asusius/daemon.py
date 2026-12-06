@@ -142,7 +142,7 @@ class Daemon:
         data = self.status()
         data["running"] = running
         with contextlib.suppress(OSError):
-            write_json_atomic(self.status_file, data)
+            write_json_atomic(self.status_file, data, sync=False)
 
     # -- main loop --------------------------------------------------------------
     def run(self, stop: threading.Event) -> None:
@@ -194,20 +194,28 @@ class Daemon:
         self.write_status(running=False)
 
 
-def watch_upower(wake: threading.Event) -> None:  # pragma: no cover - needs the system bus
+def watch_upower(wake: threading.Event,
+                 stop: threading.Event | None = None) -> None:  # pragma: no cover - system bus
     """Wake the loop on UPower property changes (read-only signal subscription)."""
     def body():
         try:
             from gi.repository import Gio, GLib
+        except ImportError:
+            return
+        try:
             ctx = GLib.MainContext.new()
             ctx.push_thread_default()
             conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
             conn.signal_subscribe("org.freedesktop.UPower", "org.freedesktop.DBus.Properties",
                                   "PropertiesChanged", None, None, Gio.DBusSignalFlags.NONE,
                                   lambda *a: wake.set())
-            GLib.MainLoop(ctx).run()
-        except Exception:
-            pass
+            loop = GLib.MainLoop(ctx)
+            if stop is not None:
+                GLib.timeout_add_seconds(
+                    1, lambda: (loop.quit(), False)[1] if stop.is_set() else True)
+            loop.run()
+        except Exception as exc:
+            _err_log(f"asusiusd: UPower watcher stopped: {exc!r}")
     threading.Thread(target=body, name="asusius-upower", daemon=True).start()
 
 
@@ -256,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGHUP, lambda *_: (daemon._reload_req.set(), daemon.wake.set()))
     if not os.environ.get(FAKE_ROOT_ENV):
-        watch_upower(daemon.wake)
+        watch_upower(daemon.wake, stop)
     try:
         daemon.run(stop)
     finally:

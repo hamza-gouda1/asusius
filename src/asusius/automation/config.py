@@ -191,7 +191,7 @@ def open_private_lock(path: Path) -> int:
     return fd
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _atomic_write(path: Path, text: str, *, sync: bool = True) -> None:
     prepare_private_parent(path)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -199,22 +199,24 @@ def _atomic_write(path: Path, text: str) -> None:
             os.fchmod(f.fileno(), 0o600)
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            if sync:
+                os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    with contextlib.suppress(OSError):
-        dfd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+    if sync:
+        with contextlib.suppress(OSError):
+            dfd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
 
 
-def write_json_atomic(path: Path, data) -> None:
-    _atomic_write(path, json.dumps(data, indent=2, sort_keys=False) + "\n")
+def write_json_atomic(path: Path, data, *, sync: bool = True) -> None:
+    _atomic_write(path, json.dumps(data, indent=2, sort_keys=False) + "\n", sync=sync)
 
 
 @contextlib.contextmanager
