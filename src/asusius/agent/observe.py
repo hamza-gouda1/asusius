@@ -175,7 +175,9 @@ class Observer:
         d = info.get("disk") or {}
         disks = {}
         for name in d.get("disks") or {}:
-            safe, _ = untrusted(name, 32)
+            safe, w = untrusted(name, 32)
+            if w:
+                withheld.append(f"storage.disks.{safe}")
             disks[safe] = {"read_bytes_per_s": _r(v.get(f"disk.{name}.read"), 0),
                            "write_bytes_per_s": _r(v.get(f"disk.{name}.write"), 0),
                            "busy_pct": _r(v.get(f"disk.{name}.busy"))}
@@ -192,11 +194,13 @@ class Observer:
                 "write_bytes_per_s": _r(v.get("disk.write"), 0), "disks": disks,
                 "mounts": mounts}
 
-    def _s_network(self, v, info, _w) -> dict:
+    def _s_network(self, v, info, withheld) -> dict:
         n = (info.get("net") or {}).get("ifaces") or {}
         ifaces = {}
         for name, meta in list(n.items())[:16]:
-            safe, _ = untrusted(name, 32)
+            safe, w = untrusted(name, 32)
+            if w:
+                withheld.append(f"network.interfaces.{safe}")
             wifi = meta.get("wifi")
             ifaces[safe] = {"kind": meta.get("kind"), "state": meta.get("state"),
                             "virtual": meta.get("virtual"),

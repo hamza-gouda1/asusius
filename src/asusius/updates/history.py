@@ -151,7 +151,7 @@ def read(since_ts: float | None = None, source: str | None = None, path: Path | 
     return runs[:max(0, min(int(limit), 5000))]
 
 
-_SINCE = re.compile(r"^(\d+)\s*([mhdw])$")
+_SINCE = re.compile(r"^(\d{1,5})\s*([mhdw])$")
 
 
 def parse_since(text: str | None, now: float | None = None) -> float | None:

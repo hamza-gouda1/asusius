@@ -81,8 +81,6 @@ class DesktopNotifier:
                     "/org/freedesktop/DBus", BUS, Gio.DBusSignalFlags.NONE,
                     self._on_owner_changed))
                 owner = self._refresh_owner(conn, GLib, Gio)
-                with self._lock:
-                    self._owner = owner
                 subs.append(conn.signal_subscribe(
                     None, BUS, "ActionInvoked", PATH, None,
                     Gio.DBusSignalFlags.NONE, self._on_action))
@@ -91,7 +89,7 @@ class DesktopNotifier:
                     Gio.DBusSignalFlags.NONE, self._on_closed))
                 if not aborted.is_set():
                     loop = GLib.MainLoop.new(ctx, False)
-                    state.update(conn=conn, ctx=ctx, loop=loop, subs=subs)
+                    state.update(conn=conn, ctx=ctx, loop=loop, subs=subs, owner=owner)
             except Exception as exc:  # no notification server or bus failure
                 state["error"] = exc
             finally:
@@ -121,6 +119,7 @@ class DesktopNotifier:
         self._ctx = state["ctx"]
         self._loop = state["loop"]
         self._subs = state["subs"]
+        self._owner = state.get("owner")
         return True
 
     def notify(self, entry: dict) -> None:

@@ -250,11 +250,11 @@ class McpServer:
             if not isinstance(args, dict) or any(not isinstance(v, str) or len(v) > 500
                                                  for v in args.values()):
                 return self._err(mid, INVALID_PARAMS, "prompt arguments must be short strings")
-            self.svc.audit.write(client=self.svc.client, process=self.svc.process,
-                                 kind="prompt", name=name,
-                                 decision="ok", params=args)
-            return self._ok(mid, {"description": pr["description"], "messages": [
-                {"role": "user", "content": {"type": "text", "text": pr["build"](args)}}]})
+            from .tools import ToolError
+            try:
+                return self._ok(mid, self.svc.get_prompt(name, pr, args))
+            except ToolError as exc:
+                return self._err(mid, INVALID_REQUEST, clean(str(exc), 300), {"code": exc.code})
         return self._err(mid, METHOD_NOT_FOUND, f"Method not found: {clean(method, 64)}")
 
     def _initialize(self, mid, p: dict) -> dict:

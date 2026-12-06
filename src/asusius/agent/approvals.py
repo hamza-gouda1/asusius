@@ -69,10 +69,12 @@ class ApprovalQueue:
     def _expire(self, items: list[dict], now: float) -> bool:
         changed = False
         for x in items:
-            if x["status"] == "pending" and now >= x["expires_at"]:
+            if x["status"] == "pending" and (
+                    now >= x["expires_at"] or now < (x.get("created_at") or 0)):
                 x.update(status="expired", decided_at=now, decided_by="timeout")
                 changed = True
-            elif x["status"] == "approved" and now >= (x.get("use_by") or 0):
+            elif x["status"] == "approved" and (
+                    now >= (x.get("use_by") or 0) or now < (x.get("decided_at") or 0)):
                 x.update(status="expired")
                 changed = True
         return changed

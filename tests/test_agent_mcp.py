@@ -175,6 +175,17 @@ class Protocol(Env):
         self.assertEqual(self.srv.handle(req(4, "prompts/get", {"name": "nope"}))
                          ["error"]["code"], -32602)
 
+    def test_prompts_respect_none_access_and_since_overflow_guard(self):
+        from asusius.agent import policy
+        from asusius.updates.history import parse_since
+        self.init()
+        policy.update_access(lambda d: {**d, "level": "none"})
+        denied = self.srv.handle(req(5, "prompts/get", {"name": "diagnose-thermals"}))
+        self.assertEqual(denied["error"]["code"], -32600)
+        self.assertEqual(denied["error"]["data"]["code"], "access_denied")
+        with self.assertRaises(ValueError):
+            parse_since("9" * 20 + "d")
+
     def test_serve_over_buffers(self):
         lines = [json.dumps(INIT), json.dumps({"jsonrpc": "2.0",
                                                "method": "notifications/initialized"}),

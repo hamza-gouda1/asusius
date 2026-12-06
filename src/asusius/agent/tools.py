@@ -375,6 +375,26 @@ class AgentService:
                          "then repeat this exact call with approval_id"},
                 "pending", entry["id"])
 
+    def get_prompt(self, name: str, pr: dict, args: dict) -> dict:
+        """Gated and rate-limited prompt expansion matching resources/read."""
+        acc = self.access()
+        now = self.clock()
+        if not acc.allows("read", now):
+            fake_tool = Tool(f"prompt:{name}", name, "", "read", obj({}), lambda *_: {})
+            code, msg = self._denial(fake_tool, acc, now)
+            self.audit.write(client=self.client, process=self.process, kind="prompt",
+                             name=name, decision="denied", params=args)
+            raise ToolError(code, msg)
+        wait = self.limiter.check(f"prompt:{name}", 20)
+        if wait is not None:
+            self.audit.write(client=self.client, process=self.process, kind="prompt",
+                             name=name, decision="rate_limited", params=args)
+            raise ToolError("rate_limited", "prompt read rate limit", retry_after_s=wait)
+        self.audit.write(client=self.client, process=self.process, kind="prompt",
+                         name=name, decision="ok", params=args)
+        return {"description": pr["description"], "messages": [
+            {"role": "user", "content": {"type": "text", "text": pr["build"](args)}}]}
+
     # -- resources --------------------------------------------------------------------------
     def read_resource(self, uri: str) -> tuple[str, str]:
         """(mime type, text). Gated like a read tool and audited."""
@@ -386,6 +406,11 @@ class AgentService:
         now = self.clock()
         fake_tool = Tool(uri, uri, "", "read", obj({}), lambda *_: {})
         if uri == "asusius://docs/safety":
+            wait = self.limiter.check(uri, 20)
+            if wait is not None:
+                self.audit.write(client=self.client, process=self.process, kind="resource",
+                                 name=uri, decision="rate_limited")
+                raise ToolError("rate_limited", "resource read rate limit", retry_after_s=wait)
             self.audit.write(client=self.client, process=self.process, kind="resource",
                              name=uri, decision="ok")
             return "text/markdown", SAFETY_DOC
@@ -476,12 +501,20 @@ def t_get_status(svc: AgentService, _a: dict) -> dict:
     out["keyboard_brightness"] = None if kb is None else {"level": kb[0], "max": kb[1]}
     t = _safe(errors, "telemetry", lambda: ctl.read(Capability.TELEMETRY)[0])
     if t is not None:
+        fans_rpm = {}
+        fans_withheld = False
+        for k, v in t.fan_rpm.items():
+            fk, fw = untrusted(k, 24)
+            fans_rpm[fk] = v
+            fans_withheld = fans_withheld or fw
         out["sensors"] = {
             "cpu_temp_c": None if t.cpu_temp_c is None else round(t.cpu_temp_c, 1),
             "gpu_temp_c": t.gpu_temp_c, "cpu_power_w": t.cpu_power_w,
-            "fans_rpm": {untrusted(k, 24)[0]: v for k, v in t.fan_rpm.items()},
+            "fans_rpm": fans_rpm,
             "battery_percent": t.battery_percent, "battery_status": t.battery_status,
             "battery_power_w": t.battery_power_w, "dgpu_runtime_pm": t.gpu_runtime}
+        if fans_withheld:
+            out["withheld_fields"] = ["sensors.fans_rpm"]
     out["agent_access"] = svc.access().public(svc.clock())
     if errors:
         out["unavailable"] = errors
@@ -583,17 +616,32 @@ def t_get_automation_rules(svc: AgentService, _a: dict) -> dict:
     from ..automation.service import DaemonClient
     cfg = load_config()["automation"]
     rules = []
-    for i, r in enumerate(cfg["rules"][:100]):
+    withheld = False
+    for r in cfg["rules"][:100]:
         rule = Rule.from_dict(r)
-        rules.append({"id": rule.id, "name": untrusted(rule.name, 80)[0],
+        name, w_name = untrusted(rule.name, 80)
+        desc, w_desc = untrusted(rule.describe(), 200)
+        withheld = withheld or w_name or w_desc
+        trigger = dict(r["trigger"])
+        if trigger.get("type") == "app" and isinstance(trigger.get("names"), list):
+            cleaned = []
+            for app_name in trigger["names"]:
+                cn, w_app = untrusted(app_name, 128)
+                withheld = withheld or w_app
+                cleaned.append(cn)
+            trigger["names"] = cleaned
+        rules.append({"id": rule.id, "name": name,
                       "enabled": rule.enabled, "priority": rule.priority,
-                      "description": untrusted(rule.describe(), 200)[0],
-                      "trigger": r["trigger"], "actions": r["actions"]})
+                      "description": desc,
+                      "trigger": trigger, "actions": r["actions"]})
     st = DaemonClient().status()
-    return {"enabled": cfg["enabled"], "dry_run": cfg["dry_run"], "rules": rules,
-            "daemon": {"running": bool(st.get("running")),
-                       "active_rules": list(st.get("active_rules") or [])[:100]},
-            "untrusted_fields": ["rules[].name", "rules[].description"]}
+    out = {"enabled": cfg["enabled"], "dry_run": cfg["dry_run"], "rules": rules,
+           "daemon": {"running": bool(st.get("running")),
+                      "active_rules": list(st.get("active_rules") or [])[:100]},
+           "untrusted_fields": ["rules[].name", "rules[].description", "rules[].trigger.names[]"]}
+    if withheld:
+        out["withheld_fields"] = ["rules"]
+    return out
 
 
 def t_get_keyboard_state(svc: AgentService, _a: dict) -> dict:
