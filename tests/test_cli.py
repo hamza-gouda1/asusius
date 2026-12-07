@@ -85,3 +85,28 @@ class CliTests(unittest.TestCase):
         home = os.environ.get("HOME") or "/home/alice"
         self.assertNotIn("/home/alice", redact_text("err in /home/alice/.config/foo\x1b[31m"))
         self.assertEqual(redact_text(f"{home}/test\nnext"), "~/test next")
+
+        from types import SimpleNamespace
+        from unittest import mock
+        from asusius.core.diagnostics import _cmd_version
+
+        with (
+            mock.patch("asusius.core.diagnostics.shutil.which", return_value="/usr/bin/asusctl"),
+            mock.patch(
+                "asusius.core.diagnostics.subprocess.run",
+                side_effect=[
+                    SimpleNamespace(
+                        returncode=2,
+                        stdout="Unrecognized argument: --version",
+                        stderr="",
+                    ),
+                    SimpleNamespace(
+                        returncode=0,
+                        stdout="asusctl v6.3.5\nProduct family: TUF",
+                        stderr="",
+                    ),
+                ],
+            ),
+        ):
+            self.assertIsNone(_cmd_version(["asusctl", "--version"]))
+            self.assertEqual(_cmd_version(["asusctl", "info"]), "asusctl v6.3.5")

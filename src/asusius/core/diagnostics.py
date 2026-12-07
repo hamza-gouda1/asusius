@@ -66,6 +66,8 @@ def _cmd_version(cmd: list[str]) -> str | None:
                              timeout=2.0, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
+    if res.returncode != 0:
+        return None
     out = (res.stdout or res.stderr or "").strip().splitlines()
     return redact_text(out[0], max_len=100) if out else None
 
@@ -130,7 +132,10 @@ def collect_diagnostics(ctl, *, fake: bool = False) -> dict:
 
     tools: dict[str, object] = {}
     if not is_fake:
-        tools["asusctl"] = _cmd_version(["asusctl", "--version"])
+        tools["asusctl"] = (
+            _cmd_version(["asusctl", "info"])
+            or _cmd_version(["asusctl", "--version"])
+        )
         tools["supergfxctl"] = _cmd_version(["supergfxctl", "--version"])
         tools["gnome_shell"] = _cmd_version(["gnome-shell", "--version"])
         tools["polkit_helper"] = _helper_present()
