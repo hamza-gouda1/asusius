@@ -10,7 +10,7 @@ from asusius.core import KbdEffect
 from asusius.effects.plugins import GradientBreatheEffect
 from asusius.ui import viewmodels as vm
 
-WINE, GOLD, BLUE = (142, 42, 68), (201, 174, 134), (0, 0, 255)
+WINE, GOLD, BLUE = (158, 42, 71), (210, 184, 142), (0, 0, 255)
 
 
 def tuf_info(mode_data=None, builtins=None, device_type=2):
@@ -88,7 +88,7 @@ class Form(unittest.TestCase):
         plan = f.plan()
         self.assertEqual(plan.hardware, KbdEffect(1, 0, WINE, GOLD, 2, 0))
         self.assertEqual(plan.software, {"active": "gradient", "params": {
-            "colour1": "#8e2a44", "colour2": "#c9ae86", "period": 2.5, "dip": 0.3}})
+            "colour1": "#9e2a47", "colour2": "#d2b88e", "period": 2.5, "dip": 0.3}})
         f.applied(plan)
         self.assertFalse(f.dirty)
 

@@ -482,7 +482,9 @@ class Auditor:
             if ratio < need - 0.05:
                 sev = "fail" if ratio < need - 0.5 else "warn"
                 if os.environ.get("ASUSIUS_QA_DEBUG_CONTRAST"):
-                    with open("/tmp/m3-contrast-dbg.txt", "a") as dbg:
+                    import tempfile
+                    dbg_path = os.path.join(tempfile.gettempdir(), "asusius-qa-contrast.txt")
+                    with open(dbg_path, "a", encoding="utf-8") as dbg:
                         dbg.write(f"{lab.get_text()[:24]!r} rect={r} vp={vp} "
                                   f"fg={fg} bg={bg} ratio={ratio:.2f}\n")
                 self.f("contrast", sev, scope, lab,

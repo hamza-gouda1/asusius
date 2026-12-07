@@ -68,7 +68,8 @@ def parse_display_state(state) -> list[Monitor]:
         for mid, w, h, r, _ps, _scales, mp in modes:
             if mp.get("refresh-rate-mode") == "variable":
                 vrr = True  # GNOME 46+ lists VRR as separate modes
-                continue
+                if not mp.get("is-current"):
+                    continue
             ms.append(
                 DisplayMode(
                     mid,

@@ -269,6 +269,19 @@ class DisplayConfigTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             vm.build_apply_config(mutter_state(), "DP-9", "x")
 
+    def test_vrr_active_mode_preserves_current_selection(self):
+        serial, mons, logical, props = mutter_state()
+        spec, _modes, mprops = mons[0]
+        vrr_modes = [
+            ("1920x1080@144.0", 1920, 1080, 144.0, 1.0, [1.0], {}),
+            ("1920x1080@144.0+vrr", 1920, 1080, 144.0, 1.0, [1.0],
+             {"is-current": True, "refresh-rate-mode": "variable"}),
+        ]
+        parsed = vm.parse_display_state((serial, [(spec, vrr_modes, mprops)], logical, props))
+        self.assertIsNotNone(parsed[0].current)
+        self.assertEqual(parsed[0].current.id, "1920x1080@144.0+vrr")
+        self.assertEqual([m.label for m in parsed[0].refresh_options()], ["144 Hz"])
+
 
 class ControllerUiOperations(unittest.TestCase):
     """The controller calls the UI uses, against the fake tree only."""

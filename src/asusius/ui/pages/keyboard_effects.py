@@ -91,10 +91,18 @@ class EffectsSection(Adw.PreferencesGroup):
         self._soft_shown = False
         self._last_error: str | None = None
         self.telemetry = None
+        accent_cache: list[tuple[float, object]] = [(-100.0, None)]
+
+        def cached_theme_accent():
+            now = time.monotonic()
+            if now - accent_cache[0][0] >= 10.0:
+                accent_cache[0] = (now, theme_accent())
+            return accent_cache[0][1]
+
         self.preview = EffectPreview(telemetry=lambda: self.telemetry,
                                      profile=lambda: self.win.profile.value
                                      if self.win.profile else None,
-                                     theme=theme_accent)
+                                     theme=cached_theme_accent)
 
         self.apply_btn = button("Apply", "suggested-action", on_click=self.apply)
         self.apply_btn.set_sensitive(False)

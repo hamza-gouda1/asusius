@@ -154,10 +154,10 @@ class KeyboardPage(Page):
     def on_telemetry(self, t) -> None:
         self.soft.on_telemetry(t)
 
-    def _show(self) -> None:
+    def _show(self, *, preview_hw: bool = False) -> None:
         breathe = self.form.controls.breathe
         self.swatch.set_effect(self.effect, self.brightness, breathe)
-        if not self.soft.active:  # a software effect owns the preview while selected
+        if preview_hw or not self.soft.active:  # software owns preview until hardware edits
             self.preview.set_effect(self.effect, self.brightness, breathe)
 
     def _got_bri(self, val) -> None:
@@ -218,7 +218,7 @@ class KeyboardPage(Page):
         self._quiet = False
         self._sync_widgets()
 
-    def _sync_widgets(self) -> None:
+    def _sync_widgets(self, *, preview_hw: bool = False) -> None:
         """Put the form's current effect into the widgets and show the rows it uses."""
         eff, ctl = self.effect, self.form.controls
         self._quiet = True
@@ -238,7 +238,7 @@ class KeyboardPage(Page):
         self.dir_row.set_visible(ctl.direction)
         self.apply_btn.set_sensitive(self.form.dirty)
         self.describe()
-        self._show()
+        self._show(preview_hw=preview_hw)
 
     def describe(self) -> None:
         note = self.hw_note
@@ -257,7 +257,7 @@ class KeyboardPage(Page):
         sel = self.mode_row.get_selected()
         if 0 <= sel < len(self.form.modes):
             self.form.select(self.form.modes[sel])
-        self._sync_widgets()
+        self._sync_widgets(preview_hw=True)
 
     def _edit(self, *_):
         if self._quiet:
@@ -265,17 +265,17 @@ class KeyboardPage(Page):
         self.form.edit(colour1=_rgb(self.c1.get_rgba()), colour2=_rgb(self.c2.get_rgba()),
                        speed_idx=self.speed_row.get_selected(),
                        direction=DIRECTIONS[self.dir_row.get_selected()][1])
-        self._sync_widgets()
+        self._sync_widgets(preview_hw=True)
 
     def _blend(self, *_):
         if self._quiet:
             return
         self.form.set_blend(self.blend_row.get_active())
-        self._sync_widgets()
+        self._sync_widgets(preview_hw=True)
 
     def _palette(self, index: int) -> None:
         self.form.palette(index)
-        self._sync_widgets()
+        self._sync_widgets(preview_hw=True)
 
     def _apply(self):
         plan = self.form.plan()

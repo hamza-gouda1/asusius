@@ -40,7 +40,7 @@ checkbutton check:checked, checkbutton radio:checked { color: @gold_color; }
   color: @window_fg_color;
 }
 .pill.accent { background-color: alpha(@accent_bg_color, 0.4); color: @window_fg_color; }
-.linked > button { border-color: alpha(#EEE7E4, 0.15); }
+.linked > button { border-color: alpha(@window_fg_color, 0.15); }
 button.suggested-action:disabled {
   background-color: alpha(@accent_bg_color, 0.38);
   color: alpha(@window_fg_color, 0.74);

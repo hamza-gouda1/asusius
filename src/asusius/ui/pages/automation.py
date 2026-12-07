@@ -302,26 +302,35 @@ class AutomationPage(Page):
 
     def _toggle_service(self) -> None:
         running = self.status.get("running")
-        self.svc_btn.set_sensitive(False)
 
-        def done(msg):
-            self.svc_btn.set_sensitive(True)
-            self.win.toast("Service stopped" if running else "Service started")
-            prev = getattr(self, "_after_timer", 0)
-            if prev:
-                GLib.source_remove(prev)
+        def go():
+            self.svc_btn.set_sensitive(False)
 
-            def fire() -> bool:
-                self._after_timer = 0
-                self.poll_status()
-                return False
+            def done(_msg):
+                self.svc_btn.set_sensitive(True)
+                self.win.toast("Service stopped" if running else "Service started")
+                prev = getattr(self, "_after_timer", 0)
+                if prev:
+                    GLib.source_remove(prev)
 
-            self._after_timer = GLib.timeout_add(700, fire)
+                def fire() -> bool:
+                    self._after_timer = 0
+                    self.poll_status()
+                    return False
 
-        def fail(exc):
-            self.svc_btn.set_sensitive(True)
-            self.win.toast_error(exc)
-        run_bg(self.client.stop if running else self.client.start, done=done, error=fail)
+                self._after_timer = GLib.timeout_add(700, fire)
+
+            def fail(exc):
+                self.svc_btn.set_sensitive(True)
+                self.win.toast_error(exc)
+            run_bg(self.client.stop if running else self.client.start, done=done, error=fail)
+
+        if running:
+            self.win.confirm("Stop background service?",
+                             "Stopping the service pauses automation rules, keyboard effects "
+                             "and background update checks.", "Stop", go, destructive=True)
+        else:
+            go()
 
     def on_hidden(self) -> None:
         tid = getattr(self, "_after_timer", 0)

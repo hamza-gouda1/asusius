@@ -53,13 +53,17 @@ class FanMonitorPage(MonitorPage):
         self.session_peak = {"cpu": 0.0, "gpu": 0.0}
         self.missing = note("")
         self.body.append(self.missing)
-        tp = self.panel("Temperatures", suffix=legend([("CPU package", "rose"),
-                                                       ("GPU", "gold"), ("NVMe", "slate"),
-                                                       ("Memory", "sage")]))
+        tp = self.panel("Temperatures", suffix=legend([("CPU package", "rose", ()),
+                                                       ("GPU", "gold", (6, 3)),
+                                                       ("NVMe", "slate", (2, 2)),
+                                                       ("Memory", "sage", (6, 2, 2, 2))]))
         self.temp_lines = [Line("temp.cpu", "CPU", "rose", fill=False),
-                           Line("dgpu.temp", "GPU", "gold", fill=False),
-                           Line("temp.disk.nvme0n1.0", "NVMe", "slate", fill=False),
-                           Line("temp.dimm0", "Memory", "sage", fill=False)]
+                           Line("dgpu.temp", "GPU", "gold", fill=False,
+                                dash=True, pattern=(6, 3)),
+                           Line("temp.disk.nvme0n1.0", "NVMe", "slate", fill=False,
+                                dash=True, pattern=(2, 2)),
+                           Line("temp.dimm0", "Memory", "sage", fill=False,
+                                dash=True, pattern=(6, 2, 2, 2))]
         self.temp_chart = self.chart(self.temp_lines, y_fixed=(20, 100),
                                      fmt=lambda v: f"{temp_value(v)}{temp_unit_label()}",
                                      height=170)

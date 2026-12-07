@@ -76,7 +76,7 @@ def effect_from_rgb_data(data: dict | None) -> KbdEffect:
     return KbdEffect(
         int(data.get("mode", 0)),
         int(data.get("zone", 0)),
-        tuple(data.get("colour1", (142, 42, 68))),
+        tuple(data.get("colour1", (158, 42, 71))),
         tuple(data.get("colour2", (0, 0, 0))),
         int(data.get("speed", 1)),
         int(data.get("direction", 0)),
@@ -91,12 +91,12 @@ def hardware_two_colour(device_type) -> bool:
 # The software Gradient breathing cycle (A -> B -> A) for each hardware speed.
 BREATHE_PERIODS = (6.0, 4.0, 2.5)
 GRADIENT_DIP = 0.3  # default darkening at the crossing (matches the effect's default)
-DEFAULT_COLOUR2 = (201, 174, 134)  # gold: Breathe never starts as "Colour 1 <-> black"
+DEFAULT_COLOUR2 = (210, 184, 142)  # gold: Breathe never starts as "Colour 1 <-> black"
 
 # quick two-colour palettes: (name, colour 1, colour 2)
 PALETTES: list[tuple[str, tuple[int, int, int], tuple[int, int, int]]] = [
-    ("Wine & Gold", (142, 42, 68), (201, 174, 134)),
-    ("Wine & Ivory", (142, 42, 68), (242, 232, 218)),
+    ("Wine & Gold", (158, 42, 71), (210, 184, 142)),
+    ("Wine & Ivory", (158, 42, 71), (242, 232, 218)),
     ("Ice", (47, 111, 223), (191, 230, 255)),
     ("Sunset", (255, 94, 58), (122, 28, 52)),
     ("Ocean", (11, 79, 138), (34, 193, 195)),

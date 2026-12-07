@@ -605,6 +605,7 @@ class MainWindow(Adw.ApplicationWindow):
         tv = Adw.ToolbarView()
         tv.add_top_bar(hdr)
         search = Gtk.SearchEntry(placeholder_text="Filter pages…")
+        a11y_name(search, "Filter pages")
         box.append(search)
         lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         lb.add_css_class("quick-jump-list")

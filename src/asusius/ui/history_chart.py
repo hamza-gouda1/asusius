@@ -422,6 +422,6 @@ class HistoryChart(Gtk.DrawingArea):
         layout.set_text(self._empty_text or "No data", -1)
         tw, th = layout.get_pixel_size()
         dim = pal["dim"]
-        cr.set_source_rgba(*dim[:3], dim[3] * 0.9)
+        cr.set_source_rgba(*dim[:3], 0.85 if not theme.is_dark() else dim[3] * 0.9)
         cr.move_to((w - tw) / 2, (h - th) / 2)
         PangoCairo.show_layout(cr, layout)

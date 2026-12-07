@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import cairo
 from gi.repository import Gtk, Pango, PangoCairo
 
+from ..brand_palette import HEX_PALETTES, rgb as hex_rgb
 from . import theme
 from .chartmath import axis_span, bezier_controls, segments, window_points
 from .viewmodels import temp_value
@@ -239,7 +240,8 @@ class Chart(Gtk.DrawingArea):
         # grid + y labels
         cr.set_line_width(1)
         dim = pal["dim"]
-        label_rgba = (*dim[:3], dim[3] * (0.85 if self.compact else 1.0))
+        label_alpha = 0.85 if not theme.is_dark() else (0.80 if self.compact else dim[3])
+        label_rgba = (*dim[:3], label_alpha)
         if self.dense_grid and not self.compact and ph >= 140:
             # dense_grid's only regular-mode effect: half-step minor lines, tall plots
             cr.set_source_rgba(*pal["grid"][:3], pal["grid"][3] * 0.6)
@@ -420,8 +422,8 @@ class Chart(Gtk.DrawingArea):
         bx = max(2.0, min(bx, w - (tw + 12) - 2.0))
         by = gt + 4
         _round_rect(cr, bx, by, tw + 12, th + 8, 6)
-        cr.set_source_rgba(*((0.12, 0.08, 0.09, 0.92) if theme.is_dark() else
-                             (1, 1, 1, 0.95)))
+        dark_bg = (*hex_rgb(HEX_PALETTES["dark"]["bg-3"]), 0.94)
+        cr.set_source_rgba(*(dark_bg if theme.is_dark() else (1, 1, 1, 0.95)))
         cr.fill_preserve()
         cr.set_source_rgba(*pal["grid"][:3], 0.4)
         cr.stroke()
@@ -549,7 +551,8 @@ class CoreGrid(Gtk.DrawingArea):
                 _text(cr, lay, tag, x0 + cw - 9, y0 + 7, (*rgb, 0.9), "right")
             u = store.last(f"cpu.{cpu}")
             lay.set_font_description(big)
-            fg = (0.95, 0.91, 0.89, 1) if dark else (0.16, 0.10, 0.12, 1)
+            fg = ((*hex_rgb(HEX_PALETTES["dark"]["fg-0"]), 1.0)
+                  if dark else (*hex_rgb(HEX_PALETTES["light"]["fg-0"]), 1.0))
             _text(cr, lay, f"{u:.0f}%" if u is not None else "–", x0 + 10, y0 + 20, fg)
             f = store.last(f"cpu.freq.{cpu}")
             core = t.get("core_id")
@@ -587,18 +590,29 @@ class Meter(Gtk.DrawingArea):
             cr.fill()
 
 
-def legend(items: list[tuple[str, str]]) -> Gtk.Box:
-    """A row of colour swatches with labels."""
+def legend(items: list[tuple[str, str] | tuple[str, str, tuple[float, ...]]]) -> Gtk.Box:
+    """A row of colour swatches (solid or dashed) with labels."""
     box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=14, row_spacing=2,
                       max_children_per_line=len(items) or 1, homogeneous=False,
                       valign=Gtk.Align.CENTER)  # wraps onto a second line when narrow
     box.add_css_class("chart-legend")
-    for text, name in items:
-        sw = Gtk.DrawingArea(content_width=10, content_height=10, valign=Gtk.Align.CENTER)
+    for entry in items:
+        text, name = entry[0], entry[1]
+        pattern = entry[2] if len(entry) > 2 else None
+        sw = Gtk.DrawingArea(content_width=16 if pattern is not None else 10,
+                             content_height=10, valign=Gtk.Align.CENTER)
 
-        def draw(_a, cr, w, h, name=name):
-            _round_rect(cr, 0, 0, w, h, 3)
+        def draw(_a, cr, w, h, name=name, pattern=pattern):
             cr.set_source_rgb(*colour(name))
+            if pattern is not None:
+                cr.set_line_width(2.0)
+                if pattern:
+                    cr.set_dash(pattern)
+                cr.move_to(0, h / 2)
+                cr.line_to(w, h / 2)
+                cr.stroke()
+                return
+            _round_rect(cr, 0, 0, w, h, 3)
             cr.fill()
         sw.set_draw_func(draw)
         item = Gtk.Box(spacing=6)

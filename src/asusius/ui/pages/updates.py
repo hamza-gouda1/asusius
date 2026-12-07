@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 
-from gi.repository import Adw, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
 from ...updates import actions
 from ...updates.model import SOURCE_ORDER, SOURCE_TITLES, Report, UpdateItem, age_text, \
@@ -22,7 +22,7 @@ from ...updates.verify import RESULT_TITLES
 from ...automation.config import update_config
 from ..tasks import run_bg
 from ..widgets import label
-from .base import Page, button, info_row, pill, prefs_page, wrap_group_title
+from .base import Page, a11y_name, button, info_row, pill, prefs_page, wrap_group_title
 
 esc = GLib.markup_escape_text
 MAX_ROWS = 60          # per source; the rest is summarised
@@ -145,8 +145,13 @@ class UpdatesPage(Page):
         sw = Adw.ActionRow(title="Open in Software",
                            subtitle="GNOME Software shows the same updates with its own "
                                     "installer, including offline updates")
-        sw.add_prefix(Gtk.Image.new_from_icon_name("org.gnome.Software-symbolic"))
-        sw.add_suffix(button("Open", "flat", icon="external-link-symbolic",
+        disp = Gdk.Display.get_default()
+        sw_icon = ("org.gnome.Software-symbolic"
+                   if disp is not None and Gtk.IconTheme.get_for_display(disp).has_icon(
+                       "org.gnome.Software-symbolic")
+                   else "system-software-install-symbolic")
+        sw.add_prefix(Gtk.Image.new_from_icon_name(sw_icon))
+        sw.add_suffix(button("Open", "flat", icon="adw-external-link-symbolic",
                              on_click=self._open_software))
         sw.set_sensitive(actions.software_available() or self.win.fake)
         self.sw_row = sw
@@ -748,6 +753,7 @@ class UpdatesPage(Page):
             cmd.add_css_class("property")
             copy = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
             copy.set_tooltip_text("Copy the command")
+            a11y_name(copy, "Copy update command")
             copy.connect("clicked", lambda _b, t=bl["command"]: self._copy_command(t))
             cmd.add_suffix(copy)
             row.add_row(cmd)
@@ -876,4 +882,4 @@ class UpdatesPage(Page):
                 self.win.toast_error(exc)
         self.win.confirm("Restart now?", "GNOME asks to close your apps first; save your "
                          "work. Pending kernel, driver and firmware updates finish during "
-                         "the restart.", "Restart…", go)
+                         "the restart.", "Restart…", go, destructive=True)

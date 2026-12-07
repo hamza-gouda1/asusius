@@ -21,6 +21,7 @@ from ..viewmodels import (
     temp_value,
 )
 from ..widgets import label
+from .base import a11y_name
 from .monitor_base import WINDOW_S, MonitorPage, set_text
 
 GIB = 1 << 30
@@ -144,6 +145,7 @@ class DashboardPage(MonitorPage):
         self.setup_card.append(self.setup_btn)
         dismiss = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.START,
                              tooltip_text="Dismiss setup hint")
+        a11y_name(dismiss, "Dismiss setup hint")
         dismiss.add_css_class("flat")
         dismiss.add_css_class("circular")
         dismiss.connect("clicked", lambda *_: self._dismiss_setup())
@@ -228,7 +230,7 @@ class DashboardPage(MonitorPage):
                 except Exception:  # each summary item is optional
                     out[key] = None
             try:
-                from ...daemon.client import DaemonClient
+                from ...automation.service import DaemonClient
                 out["svc"] = DaemonClient().status()
             except Exception:
                 out["svc"] = None
@@ -274,7 +276,7 @@ class DashboardPage(MonitorPage):
         elif act == "open_about":
             self.win.show_page("about")
         elif act == "start_daemon":
-            from ...daemon.client import DaemonClient
+            from ...automation.service import DaemonClient
             self.setup_btn.set_sensitive(False)
 
             def start():

@@ -83,6 +83,7 @@ class AgentAccessPage(Page):
         self.st_row.add_prefix(Gtk.Image.new_from_icon_name("alarm-symbolic"))
         self.st_dur = Gtk.DropDown(model=Gtk.StringList.new([d for d, _ in present.DURATIONS]),
                                    valign=Gtk.Align.CENTER, selected=1)
+        self.st_dur.set_focusable(True)
         a11y_name(self.st_dur, "Standing approval duration")
         self.st_btn = button("Allow", on_click=self._toggle_standing)
         self.st_row.add_suffix(self.st_dur)

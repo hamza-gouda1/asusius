@@ -63,6 +63,7 @@ class ProcessesPage(MonitorPage):
         self.search = Gtk.SearchEntry(placeholder_text="Filter by name, command or PID",
                                       hexpand=True,
                                       tooltip_text="Filter by name, command or PID")
+        a11y_name(self.search, "Filter processes")
         self.search.connect("search-changed", lambda *_: self._rebuild(force=True))
         bar.append(self.search)
         self.details_btn = Gtk.Button(label="Details", sensitive=False,

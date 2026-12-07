@@ -81,6 +81,7 @@ class ServicesPage(Page):
         # the search box on its own line: seg + both filters together are wider than the
         # 360 px minimum window
         self.search = Gtk.SearchEntry(placeholder_text="Filter by name, description or PID")
+        a11y_name(self.search, "Filter units")
         self.search.set_hexpand(True)
         self.search.connect("search-changed", lambda *_: self._rebuild())
         outer.append(self.search)

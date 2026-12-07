@@ -255,9 +255,10 @@ class NvidiaGpuPage(MonitorPage):
         cp.append(legend([("Graphics MHz", "primary")]))
         cp.append(self.chart([Line("dgpu.gr_mhz", "Graphics")], floor=0, min_span=3000,
                              fmt=lambda v: f"{v:.0f}", height=110))
-        cp.append(legend([("°C", "rose"), ("W", "gold")]))
+        cp.append(legend([("°C", "rose", ()), ("W", "gold", (5, 3))]))
         cp.append(self.chart([Line("dgpu.temp", "°C", "rose", fill=False),
-                              Line("dgpu.power", "W", "gold", fill=False)], y_fixed=(0, 100),
+                              Line("dgpu.power", "W", "gold", fill=False,
+                                   dash=True, pattern=(5, 3))], y_fixed=(0, 100),
                              fmt=lambda v: f"{v:.0f}", height=110))
         pp = self.panel("Processes using the dGPU")
         self.procs = ProcTable(self.hub.root, ["type", "VRAM", "SM"])

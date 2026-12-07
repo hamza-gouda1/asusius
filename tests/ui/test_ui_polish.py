@@ -686,6 +686,14 @@ class Batch3WidgetTests(unittest.TestCase):
         hc.set_empty_text("None")
         self.assertFalse(hc.get_focusable())
 
+    def test_dashboard_imports_automation_daemon_client(self):
+        src = (UI_DIR / "pages/dashboard.py").read_text(encoding="utf-8")
+        self.assertNotIn("daemon.client", src)
+        self.assertIn("from ...automation.service import DaemonClient", src)
+        updates_src = (UI_DIR / "pages/updates.py").read_text(encoding="utf-8")
+        self.assertIn("adw-external-link-symbolic", updates_src)
+        self.assertNotIn('"external-link-symbolic"', updates_src)
+
 
 if __name__ == "__main__":
     unittest.main()
