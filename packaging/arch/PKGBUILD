@@ -17,8 +17,7 @@ optdepends=('asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd'
 makedepends=('glib2' 'python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-# The release asset checksum is pinned after the immutable tag is published.
-sha256sums=('SKIP')
+sha256sums=('396886daf434594a530881469d04c634c6df4c56f15354ee98bf7428d577bcb7')
 
 build() {
   cd "$pkgname-$pkgver"
