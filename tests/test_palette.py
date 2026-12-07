@@ -132,7 +132,9 @@ class PaletteTests(unittest.TestCase):
         self.tokens.write_text(self.tokens.read_text().replace('gold = "', 'gold = "invalid', 1))
         before = (self.target / "src/asusius/ui/style.css").read_text()
         with self.assertRaises(ValueError):
-            self.run_tool()
+            sync.generated_files(self.source, self.target)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_tool(), 1)
         self.assertEqual((self.target / "src/asusius/ui/style.css").read_text(), before)
         self.assertFalse((self.target / "src/asusius/brand_palette.py").exists())
 

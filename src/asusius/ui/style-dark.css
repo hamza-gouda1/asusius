@@ -8,25 +8,25 @@
 @define-color accent_fg_color #FFF5F6;
 @define-color accent_color #F2A8BA;
 @define-color gold_color #D2B88E;
-@define-color window_bg_color #242326;
-@define-color window_fg_color #F2F0F0;
-@define-color view_bg_color #302F33;
-@define-color view_fg_color #F2F0F0;
-@define-color headerbar_bg_color #242326;
-@define-color headerbar_fg_color #F2F0F0;
-@define-color headerbar_backdrop_color #242326;
-@define-color sidebar_bg_color #2E2D31;
-@define-color sidebar_fg_color #CECACA;
-@define-color sidebar_backdrop_color #2E2D31;
-@define-color card_bg_color #302F33;
-@define-color card_fg_color #F2F0F0;
-@define-color popover_bg_color #3B393F;
-@define-color popover_fg_color #F2F0F0;
-@define-color dialog_bg_color #302F33;
-@define-color dialog_fg_color #F2F0F0;
-@define-color thumbnail_bg_color #3B393F;
+@define-color window_bg_color #201A1D;
+@define-color window_fg_color #F3ECEE;
+@define-color view_bg_color #2B2327;
+@define-color view_fg_color #F3ECEE;
+@define-color headerbar_bg_color #201A1D;
+@define-color headerbar_fg_color #F3ECEE;
+@define-color headerbar_backdrop_color #201A1D;
+@define-color sidebar_bg_color #292125;
+@define-color sidebar_fg_color #CFC3C6;
+@define-color sidebar_backdrop_color #292125;
+@define-color card_bg_color #2B2327;
+@define-color card_fg_color #F3ECEE;
+@define-color popover_bg_color #362C31;
+@define-color popover_fg_color #F3ECEE;
+@define-color dialog_bg_color #2B2327;
+@define-color dialog_fg_color #F3ECEE;
+@define-color thumbnail_bg_color #362C31;
 @define-color banner_bg_color alpha(@accent_bg_color, 0.12);
-@define-color tile_border alpha(#F2F0F0, 0.06);
+@define-color tile_border alpha(#F3ECEE, 0.06);
 /* END GENERATED BORDEAUX PALETTE */
 
 checkbutton check:checked, checkbutton radio:checked { color: @gold_color; }

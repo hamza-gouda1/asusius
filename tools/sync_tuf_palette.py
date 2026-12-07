@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -86,6 +87,8 @@ def css_palette(original: str, palette: dict, scheme: str) -> str:
     block = "\n".join(lines)
     if BEGIN in original:
         start = original.index(BEGIN)
+        if END not in original[start:]:
+            raise ValueError("target stylesheet has BEGIN marker without matching END marker")
         stop = original.index(END, start) + len(END)
     else:
         definitions = list(re.finditer(r"^@define-color .+;$", original, re.M))
@@ -95,31 +98,57 @@ def css_palette(original: str, palette: dict, scheme: str) -> str:
     return original[:start] + block + original[stop:]
 
 
+def has_tuf_hardware() -> bool:
+    """Return True if ASUS TUF keyboard backlight or platform WMI sysfs nodes exist."""
+    return (
+        Path("/sys/class/leds/asus::kbd_backlight").exists()
+        or Path("/sys/devices/platform/asus-nb-wmi").exists()
+    )
+
+
 def generated_files(source: Path, target: Path) -> dict[Path, str]:
-    palettes, accents = source_palettes(source)
+    tokens_path = source / "tokens/tokens.toml"
+    if not tokens_path.is_file():
+        raise FileNotFoundError(f"missing Bordeaux tokens file: {tokens_path}")
     ui = target / "src/asusius/ui"
+    if not target.is_dir() or not ui.is_dir():
+        raise FileNotFoundError(f"Asusius UI directory not found at {ui}")
+    palettes, accents = source_palettes(source)
     outputs = {target / "src/asusius/brand_palette.py": python_palette(palettes, accents)}
     for scheme, filename in (("light", "style.css"), ("dark", "style-dark.css")):
         path = ui / filename
-        outputs[path] = css_palette(path.read_text(), palettes[scheme], scheme)
+        if not path.is_file():
+            raise FileNotFoundError(f"missing target stylesheet: {path}")
+        outputs[path] = css_palette(path.read_text(encoding="utf-8"), palettes[scheme], scheme)
     return outputs
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--source", required=True, type=Path, help="Bordeaux repository")
+    ap.add_argument("--source", default=Path(__file__).resolve().parent.parent, type=Path,
+                    help="Bordeaux repository (default: current repository)")
     ap.add_argument("--target", required=True, type=Path, help="Asusius repository")
     ap.add_argument("--check", action="store_true", help="report stale files without writing")
+    ap.add_argument("--require-device", action="store_true",
+                    help="fail cleanly if ASUS TUF keyboard/WMI hardware is not present")
     args = ap.parse_args(argv)
+    if args.require_device and not has_tuf_hardware():
+        print("error: ASUS TUF keyboard/WMI hardware not detected", file=sys.stderr)
+        return 1
     stale = []
-    for path, text in generated_files(args.source, args.target).items():
-        if path.exists() and path.read_text() == text:
-            continue
-        stale.append(path)
-        if args.check:
-            print(f"stale shared palette: {path}")
-        else:
-            path.write_text(text)
+    try:
+        files = generated_files(args.source, args.target)
+        for path, text in files.items():
+            if path.exists() and path.read_text(encoding="utf-8") == text:
+                continue
+            stale.append(path)
+            if args.check:
+                print(f"stale shared palette: {path}")
+            else:
+                path.write_text(text, encoding="utf-8")
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 1 if args.check and stale else 0
 
 

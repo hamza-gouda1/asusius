@@ -10,14 +10,14 @@ HEX_PALETTES = {
     "dark": {
         "accent": "#9E2A47",
         "accent-text": "#F2A8BA",
-        "bg-1": "#242326",
-        "bg-2": "#302F33",
-        "bg-3": "#3B393F",
-        "fg-0": "#F2F0F0",
-        "fg-1": "#CECACA",
+        "bg-1": "#201A1D",
+        "bg-2": "#2B2327",
+        "bg-3": "#362C31",
+        "fg-0": "#F3ECEE",
+        "fg-1": "#CFC3C6",
         "gold": "#D2B88E",
         "on-accent": "#FFF5F6",
-        "sidebar": "#2E2D31"
+        "sidebar": "#292125"
     },
     "light": {
         "accent": "#7A1C34",
