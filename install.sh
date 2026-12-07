@@ -112,7 +112,7 @@ say() { printf '%s\n' "$*"; }
 act() {
     if [ "$DRY" = 1 ]; then say "+ $*"; else "$@"; fi
 }
-is_ours() { [ -f "$1" ] && grep -q "$MARK" "$1" 2>/dev/null; }
+is_ours() { [ -f "$1" ] && grep -Fq "$MARK" "$1" 2>/dev/null; }
 
 # Keep the first copy of a file that is not ours before replacing it.
 backup() {
@@ -205,9 +205,17 @@ refresh_caches() {
 }
 
 is_gnome_desktop() {
-    local d=${XDG_CURRENT_DESKTOP:-}
+    local d=${XDG_CURRENT_DESKTOP:-} tok
     [ -z "$d" ] && return 0
-    case ${d,,} in *gnome*) return 0 ;; esac
+    local IFS=:
+    for tok in ${d,,}; do
+        [ "$tok" = budgie ] && return 1
+    done
+    for tok in ${d,,}; do
+        case $tok in
+            gnome | gnome-*) return 0 ;;
+        esac
+    done
     return 1
 }
 
@@ -878,6 +886,9 @@ do_uninstall() {
     restore_asset icon_symbolic "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID-symbolic.svg"
     restore_asset metainfo "$DATA_HOME/metainfo/$APP_ID.metainfo.xml"
     restore_asset package "$APP_DIR"
+    if [ "$DRY" = 0 ] && [ -e "$BACKUP_DIR/assets/extension/managed" ] && command -v gnome-extensions >/dev/null 2>&1; then
+        gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1 || true
+    fi
     restore_asset extension "$EXT_DIR"
     restore_daemon_state
     refresh_caches

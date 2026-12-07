@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 post_install() {
   echo ":: Asusius user setup:"
   echo "   Enable background automation & keyboard effects:"
@@ -12,4 +13,10 @@ post_install() {
 post_upgrade() {
   echo ":: Asusius upgraded. Restart the user daemon and GNOME session if needed:"
   echo "     systemctl --user try-restart asusiusd.service"
+}
+
+post_remove() {
+  echo ":: Asusius removed. Disable user services/extensions if you enabled them:"
+  echo "     systemctl --user disable --now asusiusd.service"
+  echo "     gnome-extensions disable asusius-quick@hamza-gouda"
 }

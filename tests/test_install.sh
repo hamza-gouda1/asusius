@@ -363,3 +363,22 @@ export XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state XDG_CO
 "$HOME/.local/bin/asusius" --help >/dev/null || fail "literal-path CLI launcher failed"
 "$ROOT/uninstall.sh" >/dev/null
 echo "literal installation path test passed"
+
+# Desktop token filtering (Budgie:GNOME excluded, ubuntu:GNOME included) & gnome-extensions disable on uninstall.
+XDG_CURRENT_DESKTOP="Budgie:GNOME" "$ROOT/install.sh" --no-hotkey --no-daemon >/dev/null
+[ ! -e "$XDG_DATA_HOME/gnome-shell/extensions/asusius-quick@hamza-gouda/extension.js" ] \
+    || fail "Budgie:GNOME incorrectly installed GNOME extension"
+mkdir -p "$T/ext-bin"
+cat >"$T/ext-bin/gnome-extensions" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$ASUSIUS_TEST_EXT_LOG"
+STUB
+chmod +x "$T/ext-bin/gnome-extensions"
+export ASUSIUS_TEST_EXT_LOG=$T/ext.log
+XDG_CURRENT_DESKTOP="ubuntu:GNOME" "$ROOT/install.sh" --no-hotkey --no-daemon >/dev/null
+[ -f "$XDG_DATA_HOME/gnome-shell/extensions/asusius-quick@hamza-gouda/extension.js" ] \
+    || fail "ubuntu:GNOME did not install GNOME extension"
+PATH="$T/ext-bin:$PATH" "$ROOT/uninstall.sh" >/dev/null
+grep -qx -- 'disable asusius-quick@hamza-gouda' "$ASUSIUS_TEST_EXT_LOG" \
+    || fail "uninstall did not disable managed GNOME extension"
+echo "desktop token and extension disable tests passed"
