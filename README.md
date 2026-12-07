@@ -129,7 +129,7 @@ so this table can be filled in with real results.
 
 Try the released GUI with simulated data first: [two-minute hardware-free quickstart](docs/QUICKSTART.md).
 
-    git clone --branch v0.3.2 --depth 1 https://github.com/hamza-gouda1/asusius.git
+    git clone --branch v0.3.3 --depth 1 https://github.com/hamza-gouda1/asusius.git
     cd asusius
     ./install.sh --dry-run
     ./install.sh
@@ -235,3 +235,5 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
 Written by Hamza Gouda. Built on the work of the asus-linux project (asusd, supergfxd) and the
 kernel's asus-wmi and asus-armoury drivers; this project is not affiliated with ASUS.
 Version 3 or, at your option, any later version (SPDX: GPL-3.0-or-later). See [LICENSE](LICENSE).
+
+<!-- mcp-name: io.github.hamza-gouda1/asusius -->

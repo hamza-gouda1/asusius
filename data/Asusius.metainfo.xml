@@ -47,6 +47,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.3" date="2026-12-07">
+      <description>
+        <p>Added Official MCP Registry ownership verification metadata to README.md
+        for PyPI distribution alongside synchronized 0.3.3 release metadata.</p>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-07">
       <description>
         <p>Synced obsidian charcoal and Bordeaux contrast tokens, hardened D-Bus attribute

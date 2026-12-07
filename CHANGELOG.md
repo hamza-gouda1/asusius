@@ -4,6 +4,11 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07
+
+### Added
+- Added Official MCP Registry (`registry.modelcontextprotocol.io`) PyPI ownership verification metadata (`mcp-name`) in `README.md`.
+
 ## [0.3.2] - 2026-12-07
 
 ### Added
