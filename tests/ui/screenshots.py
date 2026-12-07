@@ -3,7 +3,7 @@
 # Copyright (C) Hamza Gouda
 """Headless screenshots of every page against a fake hardware tree.
 
-    python3 tests/ui/screenshots.py [--out docs/screenshots] [--schemes dark,light]
+    python3 tests/ui/screenshots.py [--out build/screenshots] [--schemes dark,light]
                                     [--size 1180x800] [--user-theme]
 
 How: a private D-Bus session runs `mutter --headless` with a virtual monitor; the app
@@ -458,6 +458,7 @@ def inner(args) -> int:
         try:
             tex = renderer.render_texture(node, Graphene.Rect().init(0, 0, ww, hh))
             tex.save_to_png(str(path))
+            optimize_png(path)
         finally:
             renderer.unrealize()
         print(f"wrote {path} ({ww}x{hh})")
@@ -490,6 +491,7 @@ def inner(args) -> int:
             tex = renderer.render_texture(
                 snap.to_node(), Graphene.Rect().init(0, 0, width, height))
             tex.save_to_png(str(path))
+            optimize_png(path)
         finally:
             renderer.unrealize()
         print(f"wrote {path} (popover at {x:.0f},{y:.0f} {pop.get_width()}x{pop.get_height()})")
@@ -612,9 +614,25 @@ def inner(args) -> int:
     return 1 if state["failed"] else 0
 
 
+def optimize_png(path: Path) -> None:
+    """Losslessly drop opaque alpha channels and recompress PNG files when Pillow is available."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    with Image.open(path) as im:
+        im.load()
+        if im.mode == "RGBA":
+            amin, amax = im.getchannel("A").getextrema()
+            out_im = im.convert("RGB") if (amin == 255 and amax == 255) else im.copy()
+        else:
+            out_im = im.copy()
+    out_im.save(path, format="PNG", optimize=True, compress_level=9)
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--out", default=str(REPO / "docs" / "screenshots"))
+    p.add_argument("--out", default=str(REPO / "build" / "screenshots"))
     p.add_argument("--schemes", default="dark,light")
     p.add_argument("--size", default="1180x800")
     p.add_argument("--pages", default="", help="comma list; default all")

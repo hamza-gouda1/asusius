@@ -3,7 +3,7 @@
 # Copyright (C) Hamza Gouda
 """Headless screenshots and a drive-through of the Updates and Services pages, fake data only.
 
-    python3 tests/ui/screenshots_system.py [--out docs/screenshots] [--schemes dark,light]
+    python3 tests/ui/screenshots_system.py [--out build/screenshots] [--schemes dark,light]
 
 Same machinery as screenshots.py (private D-Bus session, `mutter --headless`, off-screen
 rendering); ASUSIUS_FAKE_ROOT is always set, so the update sources are the fixed fake
@@ -86,7 +86,6 @@ def inner(args) -> int:
     import time
 
     from asusius.updates import check, history
-    from asusius.updates.model import Report
     rep = check.collect(now=time.time() - 20 * 60)
 
     def put(d):
@@ -112,6 +111,7 @@ def inner(args) -> int:
         try:
             renderer.render_texture(snap.to_node(), Graphene.Rect().init(0, 0, ww, hh)) \
                 .save_to_png(str(path))
+            base.optimize_png(path)
         finally:
             renderer.unrealize()
         print(f"wrote {path} ({ww}x{hh})")
@@ -267,13 +267,12 @@ def inner(args) -> int:
     app.connect_after("activate", on_activate)
     app.run([])
     shutil.rmtree(tmp, ignore_errors=True)
-    _ = Report
     return 1 if state["failed"] else 0
 
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--out", default=str(base.REPO / "docs" / "screenshots"))
+    p.add_argument("--out", default=str(base.REPO / "build" / "screenshots"))
     p.add_argument("--schemes", default="dark,light")
     p.add_argument("--size", default="1180x800")
     p.add_argument("--user-theme", action="store_true")
