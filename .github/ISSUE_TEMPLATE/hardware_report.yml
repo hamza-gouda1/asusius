@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) Hamza Gouda
 name: Hardware report
 description: Tell us how Asusius behaves on your laptop model
 labels: [hardware]
@@ -6,12 +8,12 @@ body:
     id: model
     attributes:
       label: Laptop model and vendor
-      description: "`cat /sys/class/dmi/id/{sys_vendor,product_name,bios_version}`"
+      description: "Included automatically in `asusius doctor`, or run `cat /sys/class/dmi/id/{sys_vendor,product_name,bios_version}`"
     validations: {required: true}
   - type: textarea
     id: caps
     attributes:
-      label: Output of `asusius capabilities --json`
+      label: Output of `asusius doctor --json` (or `asusius capabilities --json`)
       render: json
     validations: {required: true}
   - type: textarea

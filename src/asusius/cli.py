@@ -7,18 +7,22 @@ import argparse
 import json
 import sys
 
+from . import __version__
 from .controller import Controller
 from .core import Capability, Profile, AsusiusError, jsonable
+from .core.diagnostics import collect_diagnostics, format_diagnostics
 
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="asusius", description="ASUS TUF/ROG control")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="summary of everything readable")
     sub.add_parser("telemetry", help="temperatures, fans, GPU, battery power")
     sub.add_parser("limits", help="power limits with firmware bounds")
     sub.add_parser("capabilities", help="what each backend can do and why not")
+    sub.add_parser("doctor", help="sanitized diagnostic bundle for bug and hardware reports")
 
     prof = sub.add_parser("profile", help="platform profile")
     ps = prof.add_subparsers(dest="sub", required=True)
@@ -100,6 +104,9 @@ def run(args, ctl: Controller) -> int:
             for b, why in v["unavailable"].items():
                 lines.append(f"    {b}: {why}")
         _emit(args, caps, "\n".join(lines))
+    elif cmd == "doctor":
+        rep = collect_diagnostics(ctl)
+        _emit(args, rep, format_diagnostics(rep))
     elif cmd == "status":
         reads = {
             "profile": ctl.get_profile,

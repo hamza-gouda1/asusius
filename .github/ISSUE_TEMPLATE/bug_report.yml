@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) Hamza Gouda
 name: Bug report
 description: Something in Asusius does not work or shows wrong data
 labels: [bug]
@@ -6,13 +8,13 @@ body:
     id: model
     attributes:
       label: Laptop model and BIOS
-      description: "`cat /sys/class/dmi/id/{product_name,bios_version}`"
+      description: "Included automatically in `asusius doctor`, or run `cat /sys/class/dmi/id/{product_name,bios_version}`"
     validations: {required: true}
   - type: input
     id: stack
     attributes:
       label: Software
-      description: "Distribution, kernel, desktop/session (`echo $XDG_CURRENT_DESKTOP $XDG_SESSION_TYPE`), GNOME Shell version, asusd version (`asusctl --version`), Asusius version / install method"
+      description: "Distribution, kernel, desktop/session, GNOME Shell version, asusd version (`asusctl --version`), Asusius version (`asusius --version`)"
     validations: {required: true}
   - type: textarea
     id: what
@@ -22,7 +24,7 @@ body:
   - type: textarea
     id: status
     attributes:
-      label: Output of `asusius status` and `asusius capabilities`
+      label: Output of `asusius doctor` (or `asusius status` and `asusius capabilities`)
       render: text
   - type: textarea
     id: logs

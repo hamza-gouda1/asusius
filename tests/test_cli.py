@@ -61,3 +61,27 @@ class CliTests(unittest.TestCase):
         self.assertEqual((self.root / "sys/firmware/acpi/platform_profile").read_text(), before)
         bat = self.root / "sys/class/power_supply/BAT0/charge_control_end_threshold"
         self.assertEqual(bat.read_text().strip(), "90")
+
+    def test_version_and_doctor_redaction(self):
+        from asusius import __version__
+        from asusius.core.diagnostics import redact_text
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit) as ex:
+                cli.main(["--version"])
+        self.assertEqual(ex.exception.code, 0)
+        self.assertIn(__version__, out.getvalue())
+
+        code, doc_txt, _ = self.run_cli("doctor")
+        self.assertEqual(code, 0)
+        self.assertIn(f"Asusius {__version__}", doc_txt)
+        code, doc_json, _ = self.run_cli("doctor", "--json")
+        self.assertEqual(code, 0)
+        parsed = json.loads(doc_json)
+        self.assertEqual(parsed["asusius_version"], __version__)
+        self.assertEqual(parsed["mode"], "fake")
+        self.assertIn("profile", parsed["capabilities"])
+
+        home = os.environ.get("HOME") or "/home/alice"
+        self.assertNotIn("/home/alice", redact_text("err in /home/alice/.config/foo\x1b[31m"))
+        self.assertEqual(redact_text(f"{home}/test\nnext"), "~/test next")

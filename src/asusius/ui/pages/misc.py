@@ -8,6 +8,7 @@ import platform
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from ... import __version__
+from ...core.diagnostics import redact_text
 from ..widgets import label
 from .base import Page, button, pill, prefs_page, wrap_group_title
 
@@ -89,7 +90,7 @@ class AboutPage(Page):
             f"{self.win.profile.value if self.win.profile else 'unknown'}",
         ]
         if self.win.caps_error:
-            lines.append(f"Capability probe error: {self.win.caps_error}")
+            lines.append(f"Capability probe error: {redact_text(self.win.caps_error)}")
         caps = self.win.caps or {}
         for key, title in CAP_TITLES.items():
             info = caps.get(key)
@@ -98,7 +99,10 @@ class AboutPage(Page):
             if info.get("available"):
                 lines.append(f"  [ok] {title}: {info.get('backend')}")
             else:
-                reasons = "; ".join(str(v) for v in (info.get("unavailable") or {}).values() if v)
+                reasons = "; ".join(
+                    redact_text(v, max_len=200)
+                    for v in (info.get("unavailable") or {}).values() if v
+                )
                 lines.append(f"  [--] {title}: {reasons or 'unsupported'}")
         text = "\n".join(lines)
         try:
@@ -113,6 +117,12 @@ class AboutPage(Page):
         for r in self.rows:
             self.support.remove(r)
         self.rows = []
+        if self.win.caps is None:
+            row = Adw.ActionRow(title="Checking hardware support…",
+                                subtitle="Reading firmware, D-Bus, and sensor capabilities.")
+            self.support.add(row)
+            self.rows.append(row)
+            return
         caps = self.win.caps or {}
         ordered = sorted(
             CAP_TITLES.items(),
