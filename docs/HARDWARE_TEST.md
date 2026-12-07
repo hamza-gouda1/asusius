@@ -1,10 +1,10 @@
 # A 15-minute hardware report
 
-Use this checklist on an ASUS laptop with Asusius 0.3.1 already installed from
-[the release](https://github.com/hamza-gouda1/asusius/releases/tag/v0.3.1).
+Use this checklist on an ASUS laptop with Asusius 0.3.2 already installed from
+[the release](https://github.com/hamza-gouda1/asusius/releases/tag/v0.3.2).
 Installation time is separate. Run the commands as your desktop user in a terminal.
 Close the simulated demo and open the installed app for these checks. Confirm the
-version in **About** is 0.3.1. In the collection terminal,
+version in **About** (or `asusius --version`) is 0.3.2. In the collection terminal,
 `echo "${ASUSIUS_FAKE_ROOT:-}"` should print a blank line. If it prints a path, open
 a terminal outside the demo environment before collecting readings.
 Confirm the installed app itself does not show **Fake hardware (safe)** in its sidebar;
@@ -33,7 +33,7 @@ export report_dir
     gnome-shell --version
     python3 -c 'from asusius import __version__; print(__version__)'
 } > "$report_dir/environment.txt" 2>&1
-for command in capabilities status limits; do
+for command in capabilities status limits doctor; do
     asusius "$command" --json > "$report_dir/$command.json" 2> "$report_dir/$command.stderr"
     printf '%s exit=%s\n' "$command" "$?" >> "$report_dir/command-results.txt"
 done

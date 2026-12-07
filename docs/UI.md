@@ -49,7 +49,7 @@ otherwise the system preference is followed.
 - Confirmation dialogs guard the risky writes: power limits, fan curves (apply and factory
   reset), GPU mode (with a restart warning for MUX changes), update installation
   (including firmware warnings), restart requests and high-risk agent approvals.
-  Rule deletion and stopping the shared service from Keyboard also ask for confirmation.
+  Rule deletion and stopping `asusiusd` from Automation or Keyboard also ask for confirmation.
   Profile, charge limit, keyboard and refresh rate apply directly with a toast
   (refresh rate has Undo).
 - Every write ends in a toast with the result or the real error (`humanize_error`).
@@ -139,7 +139,7 @@ tested against a recording transport.
 ## Tests, QA lint and screenshots
 
     PYTHONPATH=src python3 -m unittest discover -s tests      # includes tests/ui (no display)
-    python3 tests/ui/screenshots.py                           # docs/screenshots/*-{dark,light}.png
+    python3 tests/ui/screenshots.py                           # build/screenshots/*-{dark,light}.png
     python3 tests/ui/screenshots.py --exercise --dialog       # + drives the writes, checks the tree
     python3 tests/ui/screenshots.py --size 380x820 --tag narrow --schemes dark
     python3 tests/ui/screenshots.py --ppt --pages performance --tag ppt

@@ -28,6 +28,10 @@
     <control>pointing</control>
     <control>keyboard</control>
   </supports>
+  <branding>
+    <color type="primary" scheme_preference="light">#9E2A47</color>
+    <color type="primary" scheme_preference="dark">#7C1D35</color>
+  </branding>
   <screenshots>
     <screenshot type="default">
       <caption>Dashboard with live processor, graphics and battery readings</caption>
@@ -43,6 +47,14 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.2" date="2026-12-07">
+      <description>
+        <p>Synced obsidian charcoal and Bordeaux contrast tokens, hardened D-Bus attribute
+        validation and dGPU sleep safety, fixed keyboard flash restoration and agent notifier
+        startup, improved GNOME extension workspace/drag lifecycle, added CLI diagnostics
+        and --version, aligned Arch/polkit/installer packaging, and pruned screenshot bloat.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-11-22">
       <description>
         <p>Stabilized telemetry unit formatting, fan-key mapping, per-core temperature units,

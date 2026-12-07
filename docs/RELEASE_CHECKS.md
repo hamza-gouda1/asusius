@@ -1,9 +1,9 @@
 # Release checks
 
-Reviewed on 2026-11-22. The check uses fake hardware and recorded system-service
+Reviewed on 2026-12-07. The check uses fake hardware and recorded system-service
 transactions; no package updates, firmware flashes or hardware writes were performed.
 
-- Unit suite: 1099 discovered tests run (2 intentional skips), plus 45 standalone tests in
+- Unit suite: 1116 discovered tests run (2 skips), plus 46 standalone tests in
   `tests/test_updates.py`.
 - Full UI matrix: `tests/ui/qa_lint.py` covers all 21 pages, dialogs and transient states across
   58 combinations (five sizes, three themes, and 17 stress modes; 4 combinations in `--quick`).
@@ -11,18 +11,16 @@ transactions; no package updates, firmware flashes or hardware writes were perfo
   GitHub Actions runs `--quick` on push/PR and the full matrix on manual dispatch or schedule.
 - Installer: temporary-home round trips, original asset/service restoration, and
   literal paths containing shell-special characters pass (`tests/test_install.sh`).
-- Extension logic: 43 profile assertions (`tests/test_quick_profiles.js`), 363 gesture
-  assertions across `tests/test_gestures.js` (42 desktop drag, 23 app drag, 32 gesture session,
-  266 gesture logic), 23 standalone assertions in `tests/test_app_drag.js`, and ES module syntax
-  checks across all 10 extension files pass.
+- Extension logic: 43 profile assertions (`tests/test_quick_profiles.js`), 365 gesture
+  assertions across `tests/test_gestures.js` (42 desktop drag, 25 app drag, 32 gesture session,
+  266 gesture logic), 25 standalone assertions in `tests/test_app_drag.js`, and ES module syntax
+  checks across all extension files pass.
 - Focused Shell QA covers reversible desktop travel, app switching, overview handoff,
   reduced motion and media dispatch, using existing window actors.
-- Extension schemas validate (`glib-compile-schemas --strict --dry-run`); packaging metadata and
-  version-sync unit tests pass locally, while `desktop-file-validate` and `appstreamcli` run in
-  the CI `packaging` job.
-- Python AST/tokenize parity checks for Ruff `select = ["E", "F"]` (`src`, `tests`, `tools`) pass
-  locally with zero issues; `ruff` and `shellcheck` were not installed in the audit sandbox and are
-  enforced on GitHub Actions alongside Python 3.13 pure-Python tests and release build provenance
+- Extension schemas validate (`glib-compile-schemas --strict --dry-run`); packaging metadata,
+  version-sync unit tests, `desktop-file-validate`, `appstreamcli validate --no-net`,
+  `ruff check src tests tools` (`select = ["E", "F", "UP"]`), and `shellcheck` all pass
+  locally alongside Python 3.13 pure-Python CI verification and release build provenance
   attestation.
 - Tracked-text scan found no real home paths or obvious credential patterns.
 
@@ -63,6 +61,21 @@ immutable.
 - **`v0.2.0` GitHub Release (`7b0caa3`)**: superseded by **`v0.2.1`**, with `v0.2.0`
   release notes updated to reference `asusius-0.2.0.tar.gz` and its matching SHA-256.
 - **GitHub Issue `#3`**: updated to instruct testers to run `asusius capabilities --json`.
+
+### Audit & release polish notes (`v0.3.2`, 2026-12-07)
+
+- Fixed per-frame `fsync()` storms in `KbdWriter`/`status.json`, notification flash restoration
+  without a base effect, `agent-notify` startup lock deadlock, backward clock jump approvals,
+  and MCP `prompts/get` / trigger sanitization / `since` bounds.
+- Enforced D-Bus `asusd` profile `3 -> Quiet` mapping, `MinValue`/`MaxValue`/`ScalarIncrement`
+  validation, PPD/UPower fallback, dGPU sleep guards and idle backoff, USB-C PD detection,
+  zypper XML entity hardening, and expanded critical systemd unit protection.
+- Fixed Dashboard `asusiusd` onboarding import, chart contrast and multi-series dash patterns,
+  GNOME Shell extension horizontal workspace drags / GNOME 45 compatibility / `disable()`
+  cleanup, Arch `/usr/lib/asusius/asusius-helper` polkit path, and added `asusius --version`
+  and redacted `asusius doctor`.
+- Consolidated CI workflow updates manually, enabled Ruff `UP` rules, pruned 74 unreferenced
+  screenshots (`9.23 MiB` -> `1.33 MiB`), and added `docs/brand/social-preview.png`.
 
 ### Audit & CI hardening notes (`v0.3.1`, 2026-11-22)
 

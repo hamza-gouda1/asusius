@@ -4,15 +4,23 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-07
+
+### Added
+- `asusius --version` (`-V`) flag and read-only, home/user/serial-redacted `asusius doctor [--json]` diagnostic report for bug and hardware reports.
+- Custom `1280x640` Open Graph social preview card (`docs/brand/social-preview.png`) and `<branding>` primary palette metadata in AppStream metainfo.
+
 ### Changed
-- Synced the shared palette with Bordeaux GNOME: charcoal dark surfaces, the `#9E2A47`
-  accent, and a darker light-theme gold.
+- Synced the shared palette with Bordeaux GNOME: obsidian charcoal dark surfaces, crisp light-theme contrast, WCAG AA chart axis/empty-state contrast, dashed multi-series strokes, and high-contrast palette tokens.
+- Consolidated workflow updates manually (removing `.github/dependabot.yml`), split release verification from publish permissions, expanded Ruff linting to `["E", "F", "UP"]`, and tightened wheel/packaging CI gates.
+- Pruned 74 unreferenced PNGs in `docs/screenshots/`, losslessly stripped opaque alpha channels on kept PNGs (`9.23 MiB` -> `1.33 MiB`), and defaulted headless screenshot generators to `build/screenshots/`.
 
 ### Fixed
-- The keyboard form now shows the same default colours as a running gradient effect that
-  has no saved colours.
-- Dark secondary text and placeholders, and light-theme check marks, meet contrast targets
-  with the new palette.
+- **Effects & Daemon**: Avoided per-frame `fsync()` storms in `KbdWriter` and `status.json`, restored keyboard mode properly after notification flashes even without a base effect, wired `AmbientEffect` `boost` into `ScreenColourSource`, skipped GPU telemetry for CPU-only temperature effects, and exited `watch_upower` `GLib.MainLoop` cleanly on stop.
+- **Agent & MCP**: Fixed `agent-notify` startup deadlock (`_lock` held across `ready.set()`), fail-closed backward clock jumps in approvals, gated and rate-limited `prompts/get` and `asusius://docs/safety`, sanitized `rules[].trigger.names[]`, propagated `withheld_fields`, and bounded `since` digits.
+- **Backends, Telemetry & Updates**: Mapped `asusd` profile `3 -> Quiet`, added thread locks and PPD/UPower `PowerProfiles` fallback, validated `MinValue`/`MaxValue`/`ScalarIncrement`/`PossibleValues` and sysfs bool/int inputs, hardened `dGPU` sleep guards and 30s idle backoff, added USB-C PD detection, guarded zypper XML entity expansion / `Content-Length` / apt globs / Flatpak refs, and expanded critical systemd unit protection.
+- **UI & Extension**: Fixed broken `DaemonClient` import in `DashboardPage` onboarding, cached `theme_accent` off per-frame preview ticks, wired live keyboard hardware preview updates, fixed VRR mode matching and missing symbolic icons, added destructive confirmation when stopping `asusiusd`, fixed horizontal workspace drags, GNOME 45 `actor-added` fallback, inverted drag settle duration, and `Extension.disable()` cleanup.
+- **Packaging & Installer**: Aligned Arch `PKGBUILD` helper path to `/usr/lib/asusius/asusius-helper` with matching polkit policy rewrite, added `post_remove` and accurate `optdepends`, refined `is_gnome_desktop` token parsing (excluding Budgie), switched `is_ours` to `grep -Fq`, and disabled managed extension on uninstall.
 
 ## [0.3.1] - 2026-11-22
 

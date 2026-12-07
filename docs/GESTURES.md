@@ -75,7 +75,7 @@ fast, so nothing goes through the background worker.
 
 `install.sh` copies the extension to `~/.local/share/gnome-shell/extensions/` and compiles
 its schema in place (`glib-compile-schemas`), so install.sh is what makes the bindings
-reachable; then `gnome-extensions enable asusius-quick@hamza-gouda` (GNOME Shell 46,
+reachable; then `gnome-extensions enable asusius-quick@hamza-gouda` (GNOME Shell 45–49,
 Wayland). The page chains the extension's schema directory onto the default schema source,
 so it can tell you which state you are in: the **Shell extension** row reads Installed or
 Not installed, and without the extension the gesture rows are replaced by a note to run
@@ -109,5 +109,5 @@ the page is never instantiated.
 - Bindings apply live only while the extension is enabled — it is the extension that reads
   them per gesture. With the extension off or not installed nothing listens, and after
   installing it on Wayland a log-out and log-in is needed before it can be enabled.
-- Wayland only, GNOME Shell 46 only; X11 sessions and other shell versions are untested.
+- Wayland only; hardware-tested on GNOME Shell 46 with runtime feature detection targeting GNOME Shell 45–49; X11 sessions are untested.
 - Tested on one machine only (ASUS TUF F16 FX608JHR, Ubuntu 24.04).

@@ -8,6 +8,8 @@
 
 <p align="center">
   <a href="https://github.com/hamza-gouda1/asusius/actions/workflows/ci.yml"><img src="https://github.com/hamza-gouda1/asusius/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
+  <a href="https://github.com/hamza-gouda1/asusius/actions/workflows/codeql.yml"><img src="https://github.com/hamza-gouda1/asusius/actions/workflows/codeql.yml/badge.svg" alt="CodeQL"></a>
+  <a href="https://github.com/hamza-gouda1/asusius/releases/latest"><img src="https://img.shields.io/github/v/release/hamza-gouda1/asusius" alt="Release"></a>
   <img src="https://img.shields.io/badge/python-3.12+-3776ab" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/GTK%204-Libadwaita-4a86cf" alt="GTK 4 + Libadwaita">
   <img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License">
@@ -41,9 +43,9 @@ in a GTK 4 / Libadwaita interface, a CLI, and a GNOME Quick Settings toggle.
   not a controlled comparison. Telemetry is checked against `top`, `free`, `sensors`,
   `nvidia-smi` and `upower` ([PERFORMANCE.md](docs/PERFORMANCE.md)). The dGPU is never woken
   to read sensors.
-- **Updates**: checks apt, snap, Flatpak and firmware (plus a pending kernel, reboot-required and
-  NVIDIA module match), applies them and verifies each item by comparing installed versions before
-  and after.
+- **Updates**: checks apt (plus read-only dnf/dnf5, pacman, and zypper inspection), snap, Flatpak
+  and firmware (plus a pending kernel, reboot-required and NVIDIA module match), applies supported
+  updates and verifies each item by comparing installed versions before and after.
 - **Services**: start/stop/restart and enable/disable user and system services, with core units
   protected and systemd's own polkit prompt for system ones.
 - **CLI**: `asusius status | profile | limit | battery ...`, `--json`, `--dry-run` on every write.
@@ -58,7 +60,7 @@ in a GTK 4 / Libadwaita interface, a CLI, and a GNOME Quick Settings toggle.
   <img src="docs/screenshots/battery-dark.png" alt="Battery" width="32%">
 </p>
 
-Light theme and narrow layouts are in [docs/screenshots](docs/screenshots/).
+Additional page captures, light theme variants, and narrow layout renders can be generated locally into `build/screenshots/` using `tests/ui/screenshots.py`.
 
 ## Comparison
 
@@ -127,7 +129,7 @@ so this table can be filled in with real results.
 
 Try the released GUI with simulated data first: [two-minute hardware-free quickstart](docs/QUICKSTART.md).
 
-    git clone --branch v0.3.1 --depth 1 https://github.com/hamza-gouda1/asusius.git
+    git clone --branch v0.3.2 --depth 1 https://github.com/hamza-gouda1/asusius.git
     cd asusius
     ./install.sh --dry-run
     ./install.sh
@@ -156,6 +158,8 @@ extension also shows the new profile in an OSD when Fn+F5 changes it. Details in
 ## Usage
 
     asusius status
+    asusius doctor
+    asusius --version
     asusius profile set quiet --dry-run
     asusius battery limit 80
     asusius-gui
@@ -217,10 +221,14 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
 ## Development
 
     PYTHONPATH=src python3 -m unittest discover -s tests -v
+    ruff check src tests tools
     shellcheck -S warning install.sh uninstall.sh tests/test_install.sh && bash tests/test_install.sh
     desktop-file-validate data/Asusius.desktop && appstreamcli validate --no-net data/Asusius.metainfo.xml
     gjs -m tests/test_quick_profiles.js
     gjs -m tests/test_gestures.js
+    gjs -m tests/test_desktop_drag.js
+    gjs -m tests/test_app_drag.js
+    gjs -m tests/test_gesture_session.js
 
 ## Credits and license
 

@@ -7,7 +7,7 @@ the laptop that needs an update, grouped by source:
 
 | Source | How it is read (no root, changes nothing) | How it is applied |
 |---|---|---|
-| System packages (apt: kernel, NVIDIA driver, everything else) | python-apt over the local package cache, like `apt list --upgradable`; fallback `apt-get -s -o Debug::NoLocking=1 dist-upgrade`, then `apt list --upgradable`. Shows when the package lists were last refreshed and marks packages apt holds back (phased). | PackageKit `UpdatePackages` (polkit) |
+| System packages (`apt` on Debian/Ubuntu; read-only `dnf`/`dnf5`, `pacman`, `zypper` detection on Fedora/Arch/openSUSE) | python-apt or distro package queries (read-only) | PackageKit `UpdatePackages` (polkit) where supported |
 | Snaps | snapd REST on `/run/snapd.socket`: `/v2/snaps` + `/v2/find?select=refresh` | snapd `POST /v2/snaps` with `X-Allow-Interaction` (polkit) |
 | Flatpak (system and per-user) | `flatpak remote-ls --updates --cached` (offline-safe) + `flatpak list` | `flatpak update --user` (no prompt) / `--system` (flatpak's helper, polkit) |
 | Firmware (BIOS/UEFI, EC, Thunderbolt, webcam, Secure Boot dbx…) | fwupd D-Bus `GetDevices`, `GetUpgrades` per updatable device, `GetRemotes` for the LVFS metadata age | download the cabinet from the LVFS (https, checksum from the metadata), fwupd `Install` (fwupd verifies the signature; polkit) |
@@ -158,7 +158,7 @@ The confirmation lists every newly installed/upgraded package. PackageKit then s
 InstallPackages; unexpected changes and unsupported/empty simulations are refused before
 installation. No action removes a hold or applies package removals.
 
-Installed versions come from dpkg-query, snapd's installed snap list (including revision),
+Installed versions come from `dpkg-query`, RPM (`dnf`/`zypper`), `pacman`, snapd's installed snap list (including revision),
 Flatpak list/info (including commit), and fwupd. A changed display version alone is not
 required for snap or Flatpak: a new revision/commit proves the update. If either before or
 after cannot be read, the item remains unverified/pending. Firmware is shown as awaiting a

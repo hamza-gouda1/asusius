@@ -1,8 +1,8 @@
 # Contributing
 
 Open an issue describing the problem and the relevant laptop model, distribution,
-kernel and asusd/supergfxd versions. Remove usernames, serials and other private data
-from logs. Report security issues privately as described in [SECURITY.md](SECURITY.md).
+kernel and asusd/supergfxd versions, or include redacted diagnostics from `asusius doctor`.
+Always verify usernames, serials and other private data are removed from logs. Report security issues privately as described in [SECURITY.md](SECURITY.md).
 
 Keep changes focused. Use Python 3.12+, existing style and GPL-3.0-or-later headers with
 Copyright (C) Hamza Gouda. Install the system GTK dependencies from
@@ -23,8 +23,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 python3 -m ruff check src tests tools
 bash tests/test_install.sh
 shellcheck -S warning install.sh uninstall.sh tests/*.sh
+desktop-file-validate data/Asusius.desktop
+appstreamcli validate --no-net data/Asusius.metainfo.xml
 gjs -m tests/test_quick_profiles.js
 gjs -m tests/test_gestures.js
+gjs -m tests/test_desktop_drag.js
+gjs -m tests/test_app_drag.js
+gjs -m tests/test_gesture_session.js
 ```
 
 Use fake hardware (`ASUSIUS_FAKE_ROOT`) for development. Tests must not change
