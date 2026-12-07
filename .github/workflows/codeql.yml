@@ -1,3 +1,5 @@
+# Copyright (C) Hamza Gouda
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: CodeQL
 
 on:

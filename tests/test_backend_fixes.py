@@ -6,10 +6,12 @@ from __future__ import annotations
 import ast
 import concurrent.futures
 import contextlib
+import importlib.util
 import io
 import os
 import signal
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +24,10 @@ class LayeringAndVersionTests(unittest.TestCase):
         from asusius.core import AURA_MODES as CORE_MODES
         from asusius.core.models import AURA_MODES as MODEL_MODES
 
-        self.assertEqual(asusius.__version__, "0.3.1")
+        expected = tomllib.loads(
+            (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        )["project"]["version"]
+        self.assertEqual(asusius.__version__, expected)
         self.assertEqual(CORE_MODES, MODEL_MODES)
         self.assertIn(10, MODEL_MODES)
         self.assertNotIn(9, MODEL_MODES)
@@ -627,6 +632,7 @@ class UpdatesFixTests(unittest.TestCase):
                 apt._run(["apt-get", "upgrade"])
             self.assertEqual(ctx.exception.args[0], "E: broken lock")
 
+    @unittest.skipUnless(importlib.util.find_spec("gi") is not None, "requires PyGObject (gi)")
     def test_actions_arch_split_errors_flatpak_and_software_fallback(self):
         from asusius.updates import actions, apt
 

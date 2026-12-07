@@ -60,12 +60,13 @@ def run(argv, timeout=10):
 def stat_busy():
     """Independent minimal /proc/stat reader: {cpu name: (busy, total)}."""
     out = {}
-    for line in open("/proc/stat"):
-        if line.startswith("cpu"):
-            p = line.split()
-            v = [int(x) for x in p[1:9]]
-            idle = v[3] + v[4]
-            out[p[0]] = (sum(v) - idle, sum(v))
+    with open("/proc/stat", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("cpu"):
+                p = line.split()
+                v = [int(x) for x in p[1:9]]
+                idle = v[3] + v[4]
+                out[p[0]] = (sum(v) - idle, sum(v))
     return out
 
 
@@ -75,20 +76,28 @@ def pct(a, b):
 
 
 def sys_disk(name):
-    f = open(f"/sys/block/{name}/stat").read().split()
+    with open(f"/sys/block/{name}/stat", encoding="utf-8") as fh:
+        f = fh.read().split()
     return int(f[2]) * 512, int(f[6]) * 512
 
 
 def sys_net(name):
     d = f"/sys/class/net/{name}/statistics"
-    return int(open(f"{d}/rx_bytes").read()), int(open(f"{d}/tx_bytes").read())
+    with (
+        open(f"{d}/rx_bytes", encoding="utf-8") as rx,
+        open(f"{d}/tx_bytes", encoding="utf-8") as tx,
+    ):
+        return int(rx.read()), int(tx.read())
 
 
 LOAD_READ = """
 import os, sys, glob
-files = sorted((f for f in glob.glob('/usr/lib/x86_64-linux-gnu/*.so*') if os.path.isfile(f)),
+candidates = (glob.glob('/usr/lib/x86_64-linux-gnu/*.so*')
+              or glob.glob('/usr/lib64/*.so*')
+              or glob.glob('/usr/lib/*.so*'))
+files = sorted((f for f in candidates if os.path.isfile(f)),
                key=os.path.getsize, reverse=True)[:40]
-while True:
+while files:
     for f in files:
         fd = os.open(f, os.O_RDONLY)
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)  # drop clean cache: real reads
@@ -124,41 +133,49 @@ def main() -> int:
     ref_disk = {d: sys_disk(d) for d in disks}
     ref_net = {i: sys_net(i) for i in nets}
     cpu_diffs, core_max, disk_err, net_err, freq_pairs = [], 0.0, {}, {}, []
-    for _ in range(n):
-        time.sleep(1.0)
-        t1 = time.monotonic()
-        st = stat_busy()
-        vals = s.sample(t1)
-        mhz = [float(m) for m in re.findall(r"cpu MHz\s*:\s*([\d.]+)",
-                                            open("/proc/cpuinfo").read())]
-        if mhz and vals.get("cpu.freq.avg"):
-            freq_pairs.append((vals["cpu.freq.avg"], sum(mhz) / len(mhz)))
-        dk = {d: sys_disk(d) for d in disks}
-        nt = {i: sys_net(i) for i in nets}
-        dt = t1 - t
-        ref = pct(ref_stat["cpu"], st["cpu"])
-        if vals.get("cpu.total") is not None and ref is not None:
-            cpu_diffs.append(abs(vals["cpu.total"] - ref))
-        for k in st:
-            if k != "cpu" and vals.get(f"cpu.{k[3:]}") is not None:
-                core_max = max(core_max, abs(vals[f"cpu.{k[3:]}"] - pct(ref_stat[k], st[k])))
-        for d in disks:
-            for j, key in ((0, "read"), (1, "write")):
-                r = (dk[d][j] - ref_disk[d][j]) / dt
-                o = vals.get(f"disk.{d}.{key}")
-                if o is not None:
-                    e = abs(o - r) / max(r, 64 * 1024)
-                    disk_err[(d, key)] = max(disk_err.get((d, key), 0), e)
-        for i in nets:
-            for j, key in ((0, "rx"), (1, "tx")):
-                r = (nt[i][j] - ref_net[i][j]) / dt
-                o = vals.get(f"net.{i}.{key}")
-                if o is not None:
-                    e = abs(o - r) / max(r, 16 * 1024)
-                    net_err[(i, key)] = max(net_err.get((i, key), 0), e)
-        ref_stat, ref_disk, ref_net, t = st, dk, nt, t1
-    for proc in load:
-        proc.kill()
+    try:
+        for _ in range(n):
+            time.sleep(1.0)
+            t1 = time.monotonic()
+            st = stat_busy()
+            vals = s.sample(t1)
+            with open("/proc/cpuinfo", encoding="utf-8") as fh:
+                mhz = [float(m) for m in re.findall(r"cpu MHz\s*:\s*([\d.]+)", fh.read())]
+            if mhz and vals.get("cpu.freq.avg"):
+                freq_pairs.append((vals["cpu.freq.avg"], sum(mhz) / len(mhz)))
+            dk = {d: sys_disk(d) for d in disks}
+            nt = {i: sys_net(i) for i in nets}
+            dt = t1 - t
+            ref = pct(ref_stat["cpu"], st["cpu"])
+            if vals.get("cpu.total") is not None and ref is not None:
+                cpu_diffs.append(abs(vals["cpu.total"] - ref))
+            for k in st:
+                if k != "cpu" and vals.get(f"cpu.{k[3:]}") is not None:
+                    core_max = max(core_max, abs(vals[f"cpu.{k[3:]}"] - pct(ref_stat[k], st[k])))
+            for d in disks:
+                for j, key in ((0, "read"), (1, "write")):
+                    r = (dk[d][j] - ref_disk[d][j]) / dt
+                    o = vals.get(f"disk.{d}.{key}")
+                    if o is not None:
+                        e = abs(o - r) / max(r, 64 * 1024)
+                        disk_err[(d, key)] = max(disk_err.get((d, key), 0), e)
+            for i in nets:
+                for j, key in ((0, "rx"), (1, "tx")):
+                    r = (nt[i][j] - ref_net[i][j]) / dt
+                    o = vals.get(f"net.{i}.{key}")
+                    if o is not None:
+                        e = abs(o - r) / max(r, 16 * 1024)
+                        net_err[(i, key)] = max(net_err.get((i, key), 0), e)
+            ref_stat, ref_disk, ref_net, t = st, dk, nt, t1
+    finally:
+        for proc in load:
+            proc.terminate()
+        for proc in load:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
     check("CPU", f"total % vs same-window /proc/stat (max of {n})",
           max(cpu_diffs) if cpu_diffs else None, 0.0, 0.5, "pt")
     check("CPU", "per-core % vs same-window /proc/stat (max)", core_max, 0.0, 1.0, "pt",
@@ -198,7 +215,8 @@ def main() -> int:
 
     # --- memory vs free -b -------------------------------------------------------------
     out = run(["free", "-b"])
-    mi = derive(parse_meminfo(open("/proc/meminfo", "rb").read()))
+    with open("/proc/meminfo", "rb") as fh:
+        mi = derive(parse_meminfo(fh.read()))
     if out:
         mem = out.splitlines()[1].split()
         swp = out.splitlines()[2].split()
@@ -290,7 +308,10 @@ def main() -> int:
     if ig.card:
         def rd(name):
             path = os.path.join(ig.card, name)
-            return int(open(path).read()) if os.path.exists(path) else None
+            if not os.path.exists(path):
+                return None
+            with open(path, encoding="utf-8") as fh:
+                return int(fh.read())
         check("iGPU", "requested MHz vs sysfs re-read", vals.get("igpu.freq_req"),
               rd("gt_cur_freq_mhz"), 100, "MHz", "the governor may move it between reads")
         rp0 = rd("gt_RP0_freq_mhz")

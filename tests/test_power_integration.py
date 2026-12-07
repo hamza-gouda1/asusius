@@ -126,7 +126,7 @@ class FakeFixtureTests(unittest.TestCase):
         charge = rows["charge"]
         gaps = [b[0] - a[0] for a, b in zip(charge, charge[1:]) if b[0] - a[0] > 600]
         self.assertEqual(len(gaps), 1, "expected exactly one gap")
-        self.assertEqual(charge[-1][0], int(1_810_000_000))  # newest point = base_t
+        self.assertEqual(charge[-1][0], 1_810_000_000)  # newest point = base_t
 
     def test_short_history(self):
         rows = upower_battery_history(max_points=5)

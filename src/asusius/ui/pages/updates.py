@@ -678,7 +678,7 @@ class UpdatesPage(Page):
             row.add_suffix(pill("Restart", "warn"))
         for it in results:
             ver = f"{it.get('old') or '?'} → {it.get('new') or '?'}"
-            text = ver + ((f"\n{it['reason']}" if it.get("reason") else ""))
+            text = ver + (f"\n{it['reason']}" if it.get("reason") else "")
             ir = Adw.ActionRow(title=esc(str(it.get("name") or "?")), subtitle=esc(text))
             ir.set_subtitle_lines(0)
             res = it.get("result")

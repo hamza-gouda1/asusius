@@ -474,7 +474,7 @@ def child(job: dict) -> int:
     state = {"failed": False}
 
     # -- rendering ------------------------------------------------------------------------
-    def render_png(widget, path: Path) -> "Image.Image":
+    def render_png(widget, path: Path) -> Image.Image:
         # Size probes and asynchronous row updates can queue a new allocation.
         # Wait for its paint phase before asking the parent to snapshot its child.
         clock = widget.get_frame_clock()
@@ -538,7 +538,7 @@ def child(job: dict) -> int:
                              "rounded list"))
                 return
 
-    def frame(widget=None) -> "Image.Image":
+    def frame(widget=None) -> Image.Image:
         return render_png(widget or app.window, scratch)
 
     def save_shot(img, fname: str) -> None:

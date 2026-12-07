@@ -20,7 +20,7 @@ TICK_MS = 250               # the page snapshots at about 4 fps
 class SourceWatch:
     """What one backend reports while it runs, forwarded into the RunState."""
 
-    def __init__(self, state: "RunState", source: str) -> None:
+    def __init__(self, state: RunState, source: str) -> None:
         self.state, self.source = state, source
 
     def phase(self, text: str = "", *, percent=_UNSET, package=_UNSET,

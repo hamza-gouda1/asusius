@@ -3,6 +3,7 @@
 """Services: safety rules, filters, the systemd backend against recorded D-Bus replies, the
 cgroup reader, the fake backend and the CLI. No unit on the machine is started or stopped."""
 import contextlib
+import importlib.util
 import io
 import os
 import tempfile
@@ -158,6 +159,7 @@ class SystemdBackendTests(unittest.TestCase):
         be.list_units()  # the unit file list is not re-read every time
         self.assertEqual([c[0] for c in self.calls][2:], ["ListUnits"])
 
+    @unittest.skipUnless(importlib.util.find_spec("gi") is not None, "requires PyGObject (gi)")
     def test_actions_ask_polkit_on_the_system_bus_only(self):
         be = self.make("system")
         by = {u.name: u for u in be.list_units()}

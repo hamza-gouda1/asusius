@@ -36,20 +36,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Install pure-Python test dependency
-        run: python -m pip install pyyaml
+        run: python -m pip install "pyyaml>=6.0,<7"
       - name: Pure-Python unit tests on Python 3.13
         run: |
           PYTHONPATH=src python - <<'PY'
           import pathlib, re, sys, unittest
 
           skip = {
-              "tests/test_backend_fixes.py",
               "tests/test_page_option.py",
-              "tests/test_services.py",
               "tests/ui/test_stat_grid.py",
           }
           loader = unittest.TestLoader()
@@ -82,8 +80,19 @@ jobs:
           appstreamcli validate --no-net data/Asusius.metainfo.xml
       - name: Version sync check
         run: PYTHONPATH=src python3 -m unittest tests/test_version_sync.py -v
-      - name: Package build check
-        run: python3 -m build --no-isolation --outdir /tmp/dist
+      - name: Package build and wheel smoke check
+        run: |
+          python3 -m build --no-isolation --outdir /tmp/dist
+          python3 -m venv --without-pip /tmp/smoke
+          python3 -m pip --python /tmp/smoke/bin/python install --no-deps --no-index /tmp/dist/*.whl
+          /tmp/smoke/bin/asusius --version
+          /tmp/smoke/bin/python - <<'PY'
+          from pathlib import Path
+          import asusius.ui as ui
+          root = Path(ui.__file__).parent
+          assert (root / "style.css").is_file(), "style.css missing from wheel"
+          assert (root / "icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg").is_file(), "app icon missing from wheel"
+          PY
 
   brand-palette:
     runs-on: ubuntu-24.04
