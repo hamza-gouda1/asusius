@@ -66,9 +66,15 @@ export function shellActions(main, meta, settings, motion = null) {
         windows[(at + 1) % windows.length].activate(global.get_current_time());
     };
 
-    const switchWorkspace = step => manager.get_active_workspace()
-        .get_neighbor(step > 0 ? meta.MotionDirection.DOWN : meta.MotionDirection.UP)
-        .activate(global.get_current_time());
+    const switchWorkspace = step => {
+        const horizontal = manager.layout_rows === 1 || manager.layout_rows === undefined;
+        const dir = horizontal
+            ? (step > 0 ? meta.MotionDirection.RIGHT : meta.MotionDirection.LEFT)
+            : (step > 0 ? meta.MotionDirection.DOWN : meta.MotionDirection.UP);
+        manager.get_active_workspace()
+            .get_neighbor(dir)
+            .activate(global.get_current_time());
+    };
 
     const actor = w => w.get_compositor_private?.();
     const desktop = motion?.desktop ?? new DesktopToggle({
@@ -141,7 +147,7 @@ export class GestureWatcher {
         this._clutter = clutter;
         this._tracker = tracker ?? new GestureTracker();
         this._session = input ? new GestureSession(settings, actions, input) : null;
-        this._log = log ?? (msg => console.log(`[${LOG_TAG}] ${msg}`));
+        this._log = log ?? (msg => console.debug(`[${LOG_TAG}] ${msg}`));
         this._debug = debug ?? (msg => console.debug(`[${LOG_TAG}] ${msg}`));
         this._handler = 0;
         this._usingFilter = false;

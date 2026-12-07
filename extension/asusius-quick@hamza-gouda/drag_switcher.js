@@ -81,13 +81,13 @@ export class AppDrag {
         return true;
     }
 
-    end(commit) {
+    end(commit, animate = true) {
         const s = this._session;
         if (!s || s.ending)
             return false;
 
         const finish = () => this._finish(s, !!commit);
-        if (s.reducedMotion || !this._d.animationsEnabled()) {
+        if (!animate || s.reducedMotion || !this._d.animationsEnabled()) {
             finish();
             return true;
         }
@@ -98,7 +98,8 @@ export class AppDrag {
         const direction = s.step === 1 ? -1 : 1;
         const fraction = Math.max(0, Math.min(1,
             Math.abs((s.sourceActor.translation_x - s.sourceState.x) / (s.width || 1))));
-        const duration = 90 + 70 * fraction;
+        const remainingFrac = commit ? (1 - fraction) : fraction;
+        const duration = 90 + 70 * remainingFrac;
         const remaining = {count: 2};
         const done = () => {
             if (this._session !== s || s.endSerial !== endSerial)

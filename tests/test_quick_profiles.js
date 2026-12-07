@@ -205,10 +205,11 @@ class Clock {
         now: () => clock.now, show: p => shown.push(p),
     });
     osd.suppress('performance', 2000);
+    src.emit(); // unrelated property emit before target profile changes
     src.profile = 'performance';
     src.emit();
     clock.advance(400);
-    eq(shown, [], 'suppressed Quick Settings click does not emit OSD');
+    eq(shown, [], 'suppressed Quick Settings click survives unrelated property emit');
     src.profile = 'quiet';
     src.emit();
     clock.advance(300);

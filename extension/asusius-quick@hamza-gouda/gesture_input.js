@@ -95,9 +95,9 @@ export function createGestureInput(main) {
         });
         return goneActor => {
             for (const {winActor, hadClip, rect, sig} of tracked) {
-                winActor.disconnect(sig);
                 if (winActor === goneActor)
                     continue;
+                winActor.disconnect(sig);
                 if (hadClip && rect)
                     winActor.set_clip(...rect);
                 else
@@ -107,7 +107,7 @@ export function createGestureInput(main) {
     };
     const apps = new AppDrag({...shared,
         windows: appWindows,
-        width: () => monitor()?.width ?? global.screen_width,
+        width: () => monitor()?.width ?? global.stage?.width ?? global.screen_width,
         stack: () => group.get_children(),
         raise: windowActor => group.set_child_above_sibling(windowActor, null),
         clipActors,

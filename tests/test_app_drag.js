@@ -187,6 +187,23 @@ function fixture({reduced = false, minimized = false, queued = false, clipActors
     eq(unclipped, [f.b], 'unmanaged target passes target actor to unclip');
 }
 
+// Commit settle duration shrinks with remaining distance; end(false, false) snaps without ease.
+{
+    const f = fixture({queued: true});
+    f.drag.begin(1);
+    f.drag.update(0.8);
+    f.drag.end(true);
+    ok(f.settlements[0].props.duration < 110,
+        `commit duration scales with remaining distance (${f.settlements[0].props.duration})`);
+    for (const s of f.settlements) s.done();
+
+    const f2 = fixture({queued: true});
+    f2.drag.begin(1);
+    f2.drag.update(0.5);
+    f2.drag.end(false, false);
+    eq([f2.drag.active, f2.settlements.length], [false, 0], 'non-animated end skips settle');
+}
+
 print(`${passed} passed, ${failed} failed`);
 if (failed)
     System.exit(1);

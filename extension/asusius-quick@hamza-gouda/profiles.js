@@ -208,6 +208,8 @@ export class ProfileAnnouncer {
             this._suppressed = null;
             return;
         }
+        if (profile === this._last && this._pending === null)
+            return; // unrelated property or secondary source emit before target flips
         if (this._suppressed) {
             const matches = this._suppressed.profile === profile && this._now() <= this._suppressed.until;
             this._suppressed = null;
@@ -217,8 +219,6 @@ export class ProfileAnnouncer {
                 return;
             }
         }
-        if (profile === this._last && this._pending === null)
-            return; // something else changed (choices, charge limit)
         this._last = profile;
         this._stop();
         this._pending = this._schedule(this._delay, () => {

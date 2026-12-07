@@ -29,7 +29,7 @@ export class GestureSession {
         this._swipe = null;
         if (!swipe)
             return;
-        swipe.drag?.end(false);
+        swipe.drag?.end(false, false);
     }
 
     _actionAllowed(action) {

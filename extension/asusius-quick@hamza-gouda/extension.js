@@ -63,8 +63,12 @@ class QuickTileHider {
         if (this._destroyed || this._toggle || this._indicatorAddedId)
             return;
         const indicators = this._quickSettings?._indicators;
-        if (indicators)
-            this._indicatorAddedId = indicators.connect('child-added', () => this.sync());
+        if (indicators) {
+            const sig = GObject.signal_lookup('child-added', indicators.constructor.$gtype)
+                ? 'child-added'
+                : 'actor-added';
+            this._indicatorAddedId = indicators.connect(sig, () => this.sync());
+        }
     }
 
     _unwatchIndicators() {
@@ -274,7 +278,6 @@ class AsusiusProfileToggle extends QuickMenuToggle {
         this._ids = [];
         this._announcer = null;
         this.menu?.close(false);
-        this.menu?.destroy();
         super.destroy();
     }
 });
@@ -415,7 +418,9 @@ export default class AsusiusQuickExtension extends Extension {
         this._model = null;
         this._gpu?.destroy();
         this._gpu = null;
+        this._asusd?.destroy();
         this._asusd = null;
+        this._ppd?.destroy();
         this._ppd = null;
     }
 }
