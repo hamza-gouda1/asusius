@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use asusius_core::config::FAKE_ROOT_ENV;
+use asusius_core::models::{
+    validate_charge_limit, BatteryHealth, CapStatus, Capability, FanCurve, FanPoint,
+    FirmwareAttribute, PowerLimit, Profile,
+};
+use asusius_core::quirks::DmiInfo;
+use asusius_core::{AsusiusError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciDisplayDevice {
+    pub addr: String,
+    pub dir: PathBuf,
+    pub vendor: String,
+    pub device: String,
+    pub driver: Option<String>,
+    pub boot_vga: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SysfsBackend {
+    root: PathBuf,
+}
+
+impl SysfsBackend {
+    pub fn from_env() -> Self {
+        let root = env::var_os(FAKE_ROOT_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Self { root }
+    }
+
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn is_fake(&self) -> bool {
+        self.root != Path::new("/")
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel.trim_start_matches('/'))
+    }
+
+    fn read_str(&self, rel: &str) -> Option<String> {
+        read_trimmed(&self.p(rel))
+    }
+
+    fn write_sysfs(&self, rel: &str, value: &str) -> Result<()> {
+        let path = self.p(rel);
+        match fs::write(&path, value) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(AsusiusError::PrivilegeRequired(format!(
+                    "no permission to write {}",
+                    path.display()
+                )))
+            }
+            Err(e) => Err(AsusiusError::Backend(format!(
+                "write to {} failed: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    pub fn profile_path(&self) -> PathBuf {
+        self.p("sys/firmware/acpi/platform_profile")
+    }
+
+    pub fn armoury_dir(&self) -> PathBuf {
+        self.p("sys/class/firmware-attributes/asus-armoury/attributes")
+    }
+
+    pub fn nb_wmi_dir(&self) -> PathBuf {
+        self.p("sys/devices/platform/asus-nb-wmi")
+    }
+
+    pub fn battery_dir(&self) -> Option<PathBuf> {
+        let base = self.p("sys/class/power_supply");
+        let mut entries: Vec<PathBuf> = fs::read_dir(&base)
+            .ok()?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("BAT"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        entries.sort();
+        for d in &entries {
+            let typ = read_trimmed(&d.join("type"));
+            if typ.as_deref().map(|t| t == "Battery").unwrap_or(true)
+                && ["energy_full", "charge_full", "capacity"]
+                    .iter()
+                    .any(|k| d.join(k).exists())
+            {
+                return Some(d.clone());
+            }
+        }
+        entries.into_iter().next()
+    }
+
+    pub fn on_ac(&self) -> Option<bool> {
+        let base = self.p("sys/class/power_supply");
+        let mut entries: Vec<PathBuf> = fs::read_dir(&base)
+            .ok()?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .collect();
+        entries.sort();
+        for d in entries {
+            let typ = read_trimmed(&d.join("type"));
+            if matches!(typ.as_deref(), Some("Mains" | "USB")) {
+                if let Some(online) =
+                    read_trimmed(&d.join("online")).and_then(|s| s.parse::<u8>().ok())
+                {
+                    if online == 1 {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        if let Some(bat) = self.battery_dir() {
+            if let Some(st) = read_trimmed(&bat.join("status")) {
+                return Some(!st.eq_ignore_ascii_case("Discharging"));
+            }
+        }
+        None
+    }
+
+    pub fn kbd_dir(&self) -> PathBuf {
+        let leds = self.p("sys/class/leds");
+        let pref = leds.join("asus::kbd_backlight");
+        if pref.join("brightness").exists() {
+            return pref;
+        }
+        if let Ok(rd) = fs::read_dir(&leds) {
+            let mut dirs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+            dirs.sort();
+            for d in dirs {
+                if d.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.contains("kbd_backlight"))
+                    .unwrap_or(false)
+                    && d.join("brightness").exists()
+                {
+                    return d;
+                }
+            }
+        }
+        pref
+    }
+
+    pub fn hwmon_by_name(&self, want: &str) -> Option<PathBuf> {
+        let base = self.p("sys/class/hwmon");
+        let mut dirs: Vec<PathBuf> = fs::read_dir(base)
+            .ok()?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .collect();
+        dirs.sort();
+        dirs.into_iter()
+            .find(|d| read_trimmed(&d.join("name")).as_deref() == Some(want))
+    }
+
+    pub fn read_dmi_safe(&self) -> DmiInfo {
+        DmiInfo {
+            sys_vendor: self
+                .read_str("sys/class/dmi/id/sys_vendor")
+                .unwrap_or_default(),
+            product_name: self
+                .read_str("sys/class/dmi/id/product_name")
+                .unwrap_or_default(),
+            product_family: self
+                .read_str("sys/class/dmi/id/product_family")
+                .unwrap_or_default(),
+            board_name: self
+                .read_str("sys/class/dmi/id/board_name")
+                .unwrap_or_default(),
+            bios_version: self
+                .read_str("sys/class/dmi/id/bios_version")
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn display_devices(&self) -> Vec<PciDisplayDevice> {
+        let base = self.p("sys/bus/pci/devices");
+        let mut addrs: Vec<String> = fs::read_dir(&base)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        addrs.sort();
+        let mut out = Vec::new();
+        for addr in addrs {
+            let d = base.join(&addr);
+            let cls = read_trimmed(&d.join("class")).unwrap_or_default();
+            if !cls.starts_with("0x03") {
+                continue;
+            }
+            let driver = fs::read_link(d.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            out.push(PciDisplayDevice {
+                addr,
+                vendor: read_trimmed(&d.join("vendor")).unwrap_or_default(),
+                device: read_trimmed(&d.join("device")).unwrap_or_default(),
+                driver,
+                boot_vga: read_trimmed(&d.join("boot_vga")),
+                dir: d,
+            });
+        }
+        out
+    }
+
+    /// Read PCI runtime PM state without waking the device.
+    pub fn runtime_state(pci_dir: &Path) -> (Option<String>, Option<String>) {
+        (
+            read_trimmed(&pci_dir.join("power/runtime_status")),
+            read_trimmed(&pci_dir.join("power_state")),
+        )
+    }
+
+    pub fn probe(&self) -> BTreeMap<Capability, CapStatus> {
+        let mut st = BTreeMap::new();
+        st.insert(
+            Capability::Profile,
+            if self.profile_path().exists() {
+                CapStatus::ok()
+            } else {
+                CapStatus::unavailable("platform_profile not present")
+            },
+        );
+        if !self.armoury_dir().is_dir() {
+            let why = "asus-armoury firmware attributes not present (kernel/driver)";
+            st.insert(Capability::PowerLimits, CapStatus::unavailable(why));
+            st.insert(Capability::FirmwareAttributes, CapStatus::unavailable(why));
+        } else {
+            st.insert(Capability::FirmwareAttributes, CapStatus::ok());
+            let limits = self.get_limits().unwrap_or_default();
+            if limits.is_empty() {
+                st.insert(
+                    Capability::PowerLimits,
+                    CapStatus::unavailable("no integer attributes exposed"),
+                );
+            } else if !limits.iter().any(|l| l.bounded()) {
+                st.insert(
+                    Capability::PowerLimits,
+                    CapStatus::unavailable(
+                        "attributes present but firmware exposes no readable values",
+                    ),
+                );
+            } else {
+                st.insert(Capability::PowerLimits, CapStatus::ok());
+            }
+        }
+        let bat = self.battery_dir();
+        let thr = bat
+            .as_ref()
+            .map(|b| b.join("charge_control_end_threshold").exists())
+            .unwrap_or(false);
+        st.insert(
+            Capability::BatteryThreshold,
+            if thr {
+                CapStatus::ok()
+            } else {
+                CapStatus::unavailable("charge_control_end_threshold not present")
+            },
+        );
+        let full = bat
+            .as_ref()
+            .map(|b| b.join("energy_full_design").exists() || b.join("charge_full_design").exists())
+            .unwrap_or(false);
+        st.insert(
+            Capability::BatteryHealth,
+            if full {
+                CapStatus::ok()
+            } else {
+                CapStatus::unavailable("battery energy not present")
+            },
+        );
+        let has_gpu_attr = self.armoury_dir().join("gpu_mux_mode").exists()
+            || self.armoury_dir().join("dgpu_disable").exists();
+        st.insert(
+            Capability::GpuMode,
+            if has_gpu_attr {
+                CapStatus {
+                    available: true,
+                    reason: "inferred from mux/dgpu attributes".into(),
+                }
+            } else {
+                CapStatus::unavailable("no gpu_mux_mode/dgpu_disable attribute")
+            },
+        );
+        st.insert(
+            Capability::KbdBrightness,
+            if self.kbd_dir().join("brightness").exists() {
+                CapStatus::ok()
+            } else {
+                CapStatus::unavailable("keyboard backlight not present")
+            },
+        );
+        st.insert(
+            Capability::KbdRgb,
+            CapStatus::unavailable("kbd_rgb_* files are write-only and root-only; use D-Bus"),
+        );
+        st.insert(
+            Capability::FanCurves,
+            if self.hwmon_by_name("asus_custom_fan_curve").is_some() {
+                CapStatus::ok()
+            } else {
+                CapStatus::unavailable("asus_custom_fan_curve hwmon not present")
+            },
+        );
+        st.insert(Capability::Telemetry, CapStatus::ok());
+        st
+    }
+
+    pub fn profile_choices(&self) -> Vec<(Profile, String)> {
+        let raw =
+            read_trimmed(&self.p("sys/firmware/acpi/platform_profile_choices")).unwrap_or_default();
+        let mut out = Vec::new();
+        for tok in raw.split_whitespace() {
+            if let Ok(p) = Profile::parse(tok) {
+                if !out.iter().any(|(existing, _)| *existing == p) {
+                    out.push((p, tok.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_profile(&self) -> Result<Profile> {
+        let raw = read_trimmed(&self.profile_path()).ok_or_else(|| {
+            AsusiusError::BackendUnavailable("platform_profile unreadable".into())
+        })?;
+        Profile::parse(&raw)
+    }
+
+    pub fn set_profile(&self, profile: Profile) -> Result<()> {
+        let choices = self.profile_choices();
+        let raw = if choices.is_empty() {
+            profile.as_str().to_string()
+        } else if let Some((_, tok)) = choices.iter().find(|(p, _)| *p == profile) {
+            tok.clone()
+        } else {
+            return Err(AsusiusError::Validation(format!(
+                "profile {} not offered by firmware",
+                profile.as_str()
+            )));
+        };
+        self.write_sysfs("sys/firmware/acpi/platform_profile", &raw)
+    }
+
+    pub fn get_attributes(&self) -> Result<Vec<FirmwareAttribute>> {
+        let dir = self.armoury_dir();
+        if !dir.is_dir() {
+            return Err(AsusiusError::BackendUnavailable(
+                "asus-armoury not present".into(),
+            ));
+        }
+        let mut subdirs: Vec<PathBuf> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        let mut out = Vec::new();
+        for d in subdirs {
+            let Some(typ) = read_trimmed(&d.join("type")) else {
+                continue;
+            };
+            let cur_raw = read_trimmed(&d.join("current_value"));
+            let current = match (typ.as_str(), cur_raw) {
+                ("integer", Some(s)) => s.parse::<i64>().ok().map(serde_json::Value::from),
+                (_, Some(s)) => Some(serde_json::Value::from(s)),
+                _ => None,
+            };
+            let poss = read_trimmed(&d.join("possible_values"))
+                .unwrap_or_default()
+                .split(';')
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            out.push(FirmwareAttribute {
+                name: d
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                attr_type: typ,
+                current,
+                possible_values: poss,
+                display_name: read_trimmed(&d.join("display_name")).unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_limits(&self) -> Result<Vec<PowerLimit>> {
+        let dir = self.armoury_dir();
+        if !dir.is_dir() {
+            return Err(AsusiusError::BackendUnavailable(
+                "asus-armoury not present".into(),
+            ));
+        }
+        let mut subdirs: Vec<PathBuf> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        let mut out = Vec::new();
+        for d in subdirs {
+            if read_trimmed(&d.join("type")).as_deref() != Some("integer")
+                || !d.join("min_value").exists()
+            {
+                continue;
+            }
+            out.push(PowerLimit {
+                name: d
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                current: read_i64(&d.join("current_value")),
+                min: read_i64(&d.join("min_value")),
+                max: read_i64(&d.join("max_value")),
+                default: read_i64(&d.join("default_value")),
+                increment: read_i64(&d.join("scalar_increment"))
+                    .filter(|&v| v > 0)
+                    .unwrap_or(1),
+                display_name: read_trimmed(&d.join("display_name")).unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn set_limit(&self, name: &str, value: i64) -> Result<()> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(AsusiusError::Validation(format!(
+                "bad attribute name {name:?}"
+            )));
+        }
+        let lim = self
+            .get_limits()?
+            .into_iter()
+            .find(|l| l.name == name)
+            .ok_or_else(|| AsusiusError::Validation(format!("unknown power limit {name:?}")))?;
+        lim.validate(value)?;
+        let rel =
+            format!("sys/class/firmware-attributes/asus-armoury/attributes/{name}/current_value");
+        self.write_sysfs(&rel, &value.to_string())
+    }
+
+    pub fn get_battery_threshold(&self) -> Result<i64> {
+        let bat = self
+            .battery_dir()
+            .ok_or_else(|| AsusiusError::BackendUnavailable("no battery".into()))?;
+        read_i64(&bat.join("charge_control_end_threshold")).ok_or_else(|| {
+            AsusiusError::BackendUnavailable("charge_control_end_threshold unreadable".into())
+        })
+    }
+
+    pub fn set_battery_threshold(&self, percent: i64) -> Result<()> {
+        validate_charge_limit(percent)?;
+        let bat = self
+            .battery_dir()
+            .ok_or_else(|| AsusiusError::BackendUnavailable("no battery".into()))?;
+        let name = bat.file_name().unwrap_or_default().to_string_lossy();
+        let rel = format!("sys/class/power_supply/{name}/charge_control_end_threshold");
+        self.write_sysfs(&rel, &percent.to_string())
+    }
+
+    pub fn get_battery_health(&self) -> Result<BatteryHealth> {
+        let bat = self
+            .battery_dir()
+            .ok_or_else(|| AsusiusError::BackendUnavailable("battery energy unreadable".into()))?;
+        let full =
+            read_i64(&bat.join("energy_full")).or_else(|| read_i64(&bat.join("charge_full")));
+        let design = read_i64(&bat.join("energy_full_design"))
+            .or_else(|| read_i64(&bat.join("charge_full_design")));
+        match (full, design) {
+            (Some(f), Some(d)) => Ok(BatteryHealth {
+                energy_full_uwh: f,
+                energy_full_design_uwh: d,
+                cycle_count: read_i64(&bat.join("cycle_count")),
+            }),
+            _ => Err(AsusiusError::BackendUnavailable(
+                "battery energy values unreadable".into(),
+            )),
+        }
+    }
+
+    pub fn read_battery_snapshot(&self) -> (Option<u8>, Option<String>, Option<f64>) {
+        let Some(bat) = self.battery_dir() else {
+            return (None, None, None);
+        };
+        let pct = read_i64(&bat.join("capacity"))
+            .filter(|&v| (0..=100).contains(&v))
+            .map(|v| v as u8);
+        let status = read_trimmed(&bat.join("status"));
+        let power_uw = read_i64(&bat.join("power_now"));
+        let watts = if let Some(pw) = power_uw {
+            Some((pw.abs() as f64) / 1_000_000.0)
+        } else if let (Some(c_ua), Some(v_uv)) = (
+            read_i64(&bat.join("current_now")),
+            read_i64(&bat.join("voltage_now")),
+        ) {
+            Some(((c_ua.abs() as f64) * (v_uv.abs() as f64)) / 1e12)
+        } else {
+            None
+        };
+        (pct, status, watts)
+    }
+
+    pub fn get_kbd_brightness(&self) -> Result<(u32, u32)> {
+        let dir = self.kbd_dir();
+        let cur = read_i64(&dir.join("brightness")).ok_or_else(|| {
+            AsusiusError::BackendUnavailable("keyboard brightness unreadable".into())
+        })?;
+        let max = read_i64(&dir.join("max_brightness")).unwrap_or(3).max(1);
+        Ok((cur.max(0) as u32, max as u32))
+    }
+
+    pub fn set_kbd_brightness(&self, level: u32) -> Result<()> {
+        let dir = self.kbd_dir();
+        let max = read_i64(&dir.join("max_brightness")).unwrap_or(3).max(1) as u32;
+        if level > max {
+            return Err(AsusiusError::Validation(format!(
+                "keyboard brightness {level} exceeds max {max}"
+            )));
+        }
+        let led_name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let rel = format!("sys/class/leds/{led_name}/brightness");
+        self.write_sysfs(&rel, &level.to_string())
+    }
+
+    pub fn get_cpu_epp(&self) -> Option<String> {
+        read_trimmed(
+            &self.p("sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference"),
+        )
+    }
+
+    pub fn set_cpu_epp(&self, epp: &str) -> Result<()> {
+        let base = self.p("sys/devices/system/cpu/cpufreq");
+        let mut policies: Vec<PathBuf> = fs::read_dir(&base)
+            .map_err(|e| AsusiusError::BackendUnavailable(format!("cpufreq unavailable: {e}")))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("policy"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        policies.sort();
+        if policies.is_empty() {
+            return Err(AsusiusError::BackendUnavailable(
+                "no cpufreq policy directories".into(),
+            ));
+        }
+        for pol in policies {
+            let name = pol.file_name().unwrap_or_default().to_string_lossy();
+            let rel =
+                format!("sys/devices/system/cpu/cpufreq/{name}/energy_performance_preference");
+            if self.p(&rel).exists() {
+                self.write_sysfs(&rel, epp)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_turbo_boost(&self) -> Option<bool> {
+        if let Some(no_turbo) = read_i64(&self.p("sys/devices/system/cpu/intel_pstate/no_turbo")) {
+            return Some(no_turbo == 0);
+        }
+        if let Some(boost) = read_i64(&self.p("sys/devices/system/cpu/cpufreq/boost")) {
+            return Some(boost != 0);
+        }
+        None
+    }
+
+    pub fn set_turbo_boost(&self, enable: bool) -> Result<()> {
+        let intel = "sys/devices/system/cpu/intel_pstate/no_turbo";
+        if self.p(intel).exists() {
+            return self.write_sysfs(intel, if enable { "0" } else { "1" });
+        }
+        let amd = "sys/devices/system/cpu/cpufreq/boost";
+        if self.p(amd).exists() {
+            return self.write_sysfs(amd, if enable { "1" } else { "0" });
+        }
+        Err(AsusiusError::BackendUnavailable(
+            "turbo/boost control not exposed by kernel".into(),
+        ))
+    }
+
+    pub fn get_fan_curves(&self) -> Result<Vec<FanCurve>> {
+        let hw = self
+            .hwmon_by_name("asus_custom_fan_curve")
+            .ok_or_else(|| AsusiusError::BackendUnavailable("fan curves hwmon absent".into()))?;
+        let mut out = Vec::new();
+        for (ch, fan_name) in [(1, "cpu"), (2, "gpu"), (3, "mid")] {
+            let enable_p = hw.join(format!("pwm{ch}_enable"));
+            if !enable_p.exists() {
+                continue;
+            }
+            let enabled = read_i64(&enable_p).unwrap_or(2) == 1;
+            let mut pts = Vec::with_capacity(FanCurve::N_POINTS);
+            for pt in 1..=FanCurve::N_POINTS {
+                let t = read_i64(&hw.join(format!("pwm{ch}_auto_point{pt}_temp")));
+                let p = read_i64(&hw.join(format!("pwm{ch}_auto_point{pt}_pwm")));
+                if let (Some(temp), Some(pwm)) = (t, p) {
+                    pts.push(FanPoint { temp, pwm });
+                }
+            }
+            if pts.len() == FanCurve::N_POINTS {
+                out.push(FanCurve {
+                    fan: fan_name.into(),
+                    points: pts,
+                    enabled,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn read_cpu_temp_c(&self) -> Option<f64> {
+        for name in ["coretemp", "k10temp", "zenpower", "asus"] {
+            if let Some(hw) = self.hwmon_by_name(name) {
+                if let Some(millideg) = read_i64(&hw.join("temp1_input")) {
+                    return Some(millideg as f64 / 1000.0);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn read_fan_rpms(&self) -> BTreeMap<String, u32> {
+        let mut out = BTreeMap::new();
+        let Some(hw) = self.hwmon_by_name("asus") else {
+            return out;
+        };
+        for idx in 1..=3 {
+            if let Some(rpm) = read_i64(&hw.join(format!("fan{idx}_input"))) {
+                let label = read_trimmed(&hw.join(format!("fan{idx}_label")))
+                    .unwrap_or_else(|| format!("fan{idx}"));
+                out.insert(label, rpm.max(0) as u32);
+            }
+        }
+        out
+    }
+}
+
+pub fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+pub fn read_i64(path: &Path) -> Option<i64> {
+    read_trimmed(path)?.parse::<i64>().ok()
+}

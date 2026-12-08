@@ -257,7 +257,7 @@ fn default_increment() -> i64 {
 
 impl PowerLimit {
     pub fn bounded(&self) -> bool {
-        matches!((self.min, self.max), (Some(lo), Some(hi)) if lo <= hi)
+        matches!((self.min, self.max), (Some(lo), Some(hi)) if lo >= 0 && lo <= hi)
     }
 
     pub fn clamp(&self, value: i64) -> Result<i64> {
@@ -283,7 +283,7 @@ impl PowerLimit {
                 self.name
             )));
         };
-        if lo > hi {
+        if lo < 0 || lo > hi {
             return Err(AsusiusError::Validation(format!(
                 "{}: firmware bounds unknown, refusing to write",
                 self.name
