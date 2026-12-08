@@ -521,3 +521,79 @@ proptest! {
         prop_assert!(matches!(res, Err(HelperError::Rejected(_))));
     }
 }
+
+#[test]
+fn symlinked_class_leds_to_platform_driver_and_canonical_paths_both_work() {
+    let dir = tempdir().unwrap();
+    let r = dir.path();
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/brightness",
+        "1\n",
+    );
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/max_brightness",
+        "3\n",
+    );
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/kbd_rgb_mode",
+        "0\n",
+    );
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/kbd_rgb_state",
+        "0\n",
+    );
+    fs::create_dir_all(r.join("sys/class/leds")).unwrap();
+    symlink(
+        "../../devices/platform/asus-nb-wmi/leds/asus::kbd_backlight",
+        r.join("sys/class/leds/asus::kbd_backlight"),
+    )
+    .unwrap();
+
+    write_batch_at(
+        r,
+        &[
+            ("/sys/class/leds/asus::kbd_backlight/brightness", "2"),
+            (
+                "/sys/class/leds/asus::kbd_backlight/kbd_rgb_mode",
+                "1 0 158 42 71 0",
+            ),
+            (
+                "/sys/class/leds/asus::kbd_backlight/kbd_rgb_state",
+                "1 1 1 1 1",
+            ),
+            (
+                "/sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/brightness",
+                "3",
+            ),
+            (
+                "/sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/kbd_rgb_mode",
+                "0 0 255 255 255 1",
+            ),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(
+            r.join("sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/brightness")
+        )
+        .unwrap(),
+        "3\n"
+    );
+
+    // Traversal or evil driver name rejected even under platform leds.
+    assert!(matches!(
+        write_batch_at(
+            r,
+            &[(
+                "/sys/devices/platform/asus-nb-wmi/leds/evil_dir/brightness",
+                "1"
+            )]
+        ),
+        Err(HelperError::Rejected(_))
+    ));
+}

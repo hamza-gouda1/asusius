@@ -129,6 +129,14 @@ fn is_led_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
 }
 
+fn is_platform_drv(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn is_hwmon_dir(s: &str) -> bool {
     s.starts_with("hwmon") && s.len() > 5 && s[5..].bytes().all(|b| b.is_ascii_digit())
 }
@@ -181,6 +189,21 @@ fn match_rule(rel: &str) -> Option<RuleKind> {
             Some(RuleKind::KbdRgbMode)
         }
         ["sys", "class", "leds", led, "kbd_rgb_state"] if is_led_name(led) => {
+            Some(RuleKind::KbdRgbState)
+        }
+        ["sys", "devices", "platform", drv, "leds", led, "brightness"]
+            if is_platform_drv(drv) && is_led_name(led) =>
+        {
+            Some(RuleKind::KbdBrightness)
+        }
+        ["sys", "devices", "platform", drv, "leds", led, "kbd_rgb_mode"]
+            if is_platform_drv(drv) && is_led_name(led) =>
+        {
+            Some(RuleKind::KbdRgbMode)
+        }
+        ["sys", "devices", "platform", drv, "leds", led, "kbd_rgb_state"]
+            if is_platform_drv(drv) && is_led_name(led) =>
+        {
             Some(RuleKind::KbdRgbState)
         }
         ["sys", "devices", "virtual", "hwmon", hwmon, leaf]

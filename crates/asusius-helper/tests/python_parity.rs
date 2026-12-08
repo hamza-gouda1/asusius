@@ -53,10 +53,34 @@ fn rust_and_python_helper_have_100_percent_validation_parity() {
         "sys/class/power_supply/BAT0/charge_control_end_threshold",
         "100",
     );
-    mk(r, "sys/class/leds/asus::kbd_backlight/brightness", "1");
-    mk(r, "sys/class/leds/asus::kbd_backlight/max_brightness", "3");
-    mk(r, "sys/class/leds/asus::kbd_backlight/kbd_rgb_mode", "0");
-    mk(r, "sys/class/leds/asus::kbd_backlight/kbd_rgb_state", "0");
+    fs::create_dir_all(r.join("sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight"))
+        .unwrap();
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/brightness",
+        "1",
+    );
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/max_brightness",
+        "3",
+    );
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/kbd_rgb_mode",
+        "0",
+    );
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/kbd_rgb_state",
+        "0",
+    );
+    fs::create_dir_all(r.join("sys/class/leds")).unwrap();
+    symlink(
+        "../../devices/platform/asus-nb-wmi/leds/asus::kbd_backlight",
+        r.join("sys/class/leds/asus::kbd_backlight"),
+    )
+    .unwrap();
     mk(r, "sys/class/hwmon/hwmon3/name", "asus_custom_fan_curve");
     mk(r, "sys/class/hwmon/hwmon3/pwm1_enable", "2");
     mk(r, "sys/class/hwmon/hwmon3/pwm1_auto_point1_temp", "40");
@@ -119,6 +143,22 @@ fn rust_and_python_helper_have_100_percent_validation_parity() {
         ("/sys/class/hwmon/hwmon3/pwm1_enable", "4"),
         ("/sys/class/hwmon/hwmon3/pwm1_auto_point1_temp", "125"),
         ("/sys/class/hwmon/hwmon3/pwm1_auto_point1_pwm", "255"),
+        (
+            "/sys/class/leds/asus::kbd_backlight/kbd_rgb_mode",
+            "1 0 158 42 71 0",
+        ),
+        (
+            "/sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/brightness",
+            "2",
+        ),
+        (
+            "/sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/kbd_rgb_mode",
+            "0 0 255 255 255 1",
+        ),
+        (
+            "/sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/kbd_rgb_state",
+            "1 1 1 1 1",
+        ),
         // Invalid cases
         ("/sys/firmware/acpi/platform_profile", "cool"),
         ("/sys/firmware/acpi/platform_profile", "turbo"),
@@ -182,6 +222,14 @@ fn rust_and_python_helper_have_100_percent_validation_parity() {
         ),
         (
             "/sys/class/firmware-attributes/asus-armoury/attributes/missing/current_value",
+            "1",
+        ),
+        (
+            "/sys/devices/platform/asus-nb-wmi/leds/evil_not_kbd/brightness",
+            "1",
+        ),
+        (
+            "/sys/devices/platform/bad;drv/leds/asus::kbd_backlight/brightness",
             "1",
         ),
     ];

@@ -109,6 +109,7 @@ def _v_fan(real: Path, value: str) -> None:
 
 
 _LED_NAME = r"[A-Za-z0-9_:-]*kbd_backlight[A-Za-z0-9_:-]*"
+_PLATFORM_DRV = r"[A-Za-z0-9_.-]+"
 _MAX_BATCH = 64
 
 # (relative-to-root regex of the *resolved* path, validator)
@@ -122,6 +123,12 @@ RULES: list[tuple[re.Pattern[str], Callable[[Path, str], None]]] = [
     # kbd_rgb_*: write-only; formats per asus-wmi docs, not verifiable by reading back
     (re.compile(rf"sys/class/leds/{_LED_NAME}/kbd_rgb_mode"), _v_ints(6, 255)),
     (re.compile(rf"sys/class/leds/{_LED_NAME}/kbd_rgb_state"), _v_ints(5, 1)),
+    (re.compile(rf"sys/devices/platform/{_PLATFORM_DRV}/leds/{_LED_NAME}/brightness"),
+     _v_kbd_brightness),
+    (re.compile(rf"sys/devices/platform/{_PLATFORM_DRV}/leds/{_LED_NAME}/kbd_rgb_mode"),
+     _v_ints(6, 255)),
+    (re.compile(rf"sys/devices/platform/{_PLATFORM_DRV}/leds/{_LED_NAME}/kbd_rgb_state"),
+     _v_ints(5, 1)),
     (re.compile(r"sys/devices/virtual/hwmon/hwmon[0-9]+/pwm[123]_(?:enable|"
                 r"auto_point[1-8]_(?:temp|pwm))"), _v_fan),
     (re.compile(r"sys/class/hwmon/hwmon[0-9]+/pwm[123]_(?:enable|"
