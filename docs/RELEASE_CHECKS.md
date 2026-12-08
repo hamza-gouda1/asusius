@@ -1,9 +1,9 @@
 # Release checks
 
-Reviewed on 2026-12-07. The check uses fake hardware and recorded system-service
+Reviewed on 2026-12-08. The check uses fake hardware and recorded system-service
 transactions; no package updates, firmware flashes or hardware writes were performed.
 
-- Unit suite: 1116 discovered tests run (2 skips), plus 46 standalone tests in
+- Unit suite: 1121 discovered tests run (2 skips), plus 46 standalone tests in
   `tests/test_updates.py`.
 - Full UI matrix: `tests/ui/qa_lint.py` covers all 21 pages, dialogs and transient states across
   58 combinations (five sizes, three themes, and 17 stress modes; 4 combinations in `--quick`).
@@ -61,6 +61,14 @@ immutable.
 - **`v0.2.0` GitHub Release (`7b0caa3`)**: superseded by **`v0.2.1`**, with `v0.2.0`
   release notes updated to reference `asusius-0.2.0.tar.gz` and its matching SHA-256.
 - **GitHub Issue `#3`**: updated to instruct testers to run `asusius capabilities --json`.
+
+### Audit & release polish notes (`v0.3.4`, 2026-12-08)
+
+- Isolated unreachable third-party APT downloads in `pk_update` (bounded retry excluding
+  failed packages and multi-arch siblings, skipping non-retryable PackageKit error codes
+  and cancellation) and attributed errors per package in `actions.apply` and `verify.verify`.
+- Retained third-party APT `origin`/`label`/`site` metadata in `apt.check_python_apt()`
+  when `archive` is empty.
 
 ### Audit & release polish notes (`v0.3.2`, 2026-12-07)
 

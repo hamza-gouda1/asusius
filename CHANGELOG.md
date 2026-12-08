@@ -4,6 +4,12 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-08
+
+### Fixed
+- **Updates**: Parsed per-package APT/PackageKit download failures (`is not (yet) available` and `Failed to fetch`), excluded unreachable packages (and multi-arch siblings) for bounded retry so healthy updates still install, and attributed errors per package instead of stamping one repository failure across every item in the batch.
+- **APT Metadata**: Retained third-party APT repository origins (`origin`/`label`/`site`) in `check_python_apt()` when `Release` metadata omits `Suite`/`Codename` (`pf.archive == ""`).
+
 ## [0.3.3] - 2026-12-07
 
 ### Added

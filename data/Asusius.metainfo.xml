@@ -47,6 +47,14 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.4" date="2026-12-08">
+      <description>
+        <p>Isolated unreachable third-party APT downloads in PackageKit update batches so
+        remaining system and security updates still install, attributed download failures per
+        package, and preserved third-party APT origin metadata when repositories omit a Suite
+        or Codename.</p>
+      </description>
+    </release>
     <release version="0.3.3" date="2026-12-07">
       <description>
         <p>Added Official MCP Registry ownership verification metadata to README.md
