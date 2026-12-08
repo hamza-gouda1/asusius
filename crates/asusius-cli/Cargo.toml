@@ -18,7 +18,6 @@ path = "src/main.rs"
 [dependencies]
 asusius-core.workspace = true
 asusius-sys.workspace = true
-chrono.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

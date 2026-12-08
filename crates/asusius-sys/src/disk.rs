@@ -158,12 +158,7 @@ pub fn scan_disk(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<Di
         .sort(true)
         .process_read_dir(move |_depth, _path, _state, children| {
             children.retain(|res| match res {
-                Ok(entry) => {
-                    if entry.file_type().is_symlink() {
-                        return false;
-                    }
-                    true
-                }
+                Ok(entry) => !entry.file_type().is_symlink(),
                 Err(_) => false,
             });
         })
