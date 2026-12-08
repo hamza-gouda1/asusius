@@ -38,14 +38,24 @@ jobs:
           import sys, tomllib
           from pathlib import Path
           tag = sys.argv[1]
-          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          if tag != f"v{version}":
-              raise SystemExit(f"Tag {tag!r} does not match pyproject.toml version {version!r}")
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if tag != f"v{py_ver}" or py_ver != cargo_ver:
+              raise SystemExit(f"Tag {tag!r} does not match pyproject {py_ver!r} / Cargo {cargo_ver!r}")
           PY
       - name: Install GTK, GLib, validation, and extension tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends python3-apt python3-gi python3-gi-cairo python3-pil python3-yaml gir1.2-gtk-4.0 gir1.2-adw-1 libglib2.0-bin gsettings-desktop-schemas xvfb xauth desktop-file-utils appstream gjs shellcheck
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust verification
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
       - name: Ruff
         uses: astral-sh/ruff-action@v3
         with:
@@ -56,10 +66,14 @@ jobs:
           GSETTINGS_BACKEND=memory GTK_A11Y=none PYTHONPATH=src xvfb-run -a python3 -m unittest discover -s tests -v
           desktop-file-validate data/Asusius.desktop
           appstreamcli validate --no-net data/Asusius.metainfo.xml
-          shellcheck -S warning install.sh uninstall.sh tests/test_install.sh
+          shellcheck -S warning install.sh uninstall.sh tests/test_install.sh packaging/deb/build-deb.sh packaging/deb/postinst
           bash tests/test_install.sh
           gjs -m tests/test_quick_profiles.js
           gjs -m tests/test_gestures.js
+          gjs -m tests/test_app_drag.js
+          gjs -m tests/test_desktop_drag.js
+          gjs -m tests/test_gesture_session.js
+          gjs -m tests/test_ipc_client.js
 
   publish:
     needs: verify

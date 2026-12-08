@@ -89,6 +89,7 @@ def _max_pattern_score(patterns: list[str], candidates: list[str]) -> int:
 def find_quirks_json() -> Path | None:
     candidates = [
         Path(__file__).resolve().parents[3] / "data/quirks/models.json",
+        Path(__file__).with_name("quirks_models.json"),
         Path("/usr/share/asusius/quirks/models.json"),
         Path("/usr/local/share/asusius/quirks/models.json"),
     ]

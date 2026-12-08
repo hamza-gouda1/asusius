@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) Hamza Gouda
+set -e
+
+if [ "$1" = "configure" ]; then
+    if command -v glib-compile-schemas >/dev/null 2>&1 && \
+       [ -d /usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas ]; then
+        glib-compile-schemas /usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+fi
+
+exit 0

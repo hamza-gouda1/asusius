@@ -30,6 +30,21 @@ jobs:
         with:
           args: "check src tests tools"
 
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
   python-313:
     runs-on: ubuntu-24.04
     steps:
@@ -121,7 +136,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: ShellCheck
-        run: shellcheck -S warning install.sh uninstall.sh tests/test_install.sh
+        run: shellcheck -S warning install.sh uninstall.sh tests/test_install.sh packaging/deb/build-deb.sh packaging/deb/postinst
       - name: Installer test (temporary HOME)
         run: bash tests/test_install.sh
 
@@ -140,6 +155,10 @@ jobs:
         run: |
           gjs -m tests/test_quick_profiles.js
           gjs -m tests/test_gestures.js
+          gjs -m tests/test_app_drag.js
+          gjs -m tests/test_desktop_drag.js
+          gjs -m tests/test_gesture_session.js
+          gjs -m tests/test_ipc_client.js
       - name: Validate settings schema
         run: glib-compile-schemas --strict --dry-run extension/asusius-quick@hamza-gouda/schemas
       - name: metadata.json

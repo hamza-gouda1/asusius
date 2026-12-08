@@ -28,6 +28,19 @@ class VersionSyncTests(unittest.TestCase):
         self.assertIsNotNone(pkgbuild_match, "pkgver not found in packaging/arch/PKGBUILD")
         pkgbuild_version = pkgbuild_match[1]
 
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        cargo_version = cargo["workspace"]["package"]["version"]
+
+        deb_text = (ROOT / "packaging/deb/control").read_text(encoding="utf-8")
+        deb_match = re.search(r"(?m)^Version:\s*(\S+)", deb_text)
+        self.assertIsNotNone(deb_match, "Version missing in packaging/deb/control")
+        deb_version = deb_match[1]
+
+        rpm_text = (ROOT / "packaging/rpm/asusius.spec").read_text(encoding="utf-8")
+        rpm_match = re.search(r"(?m)^Version:\s*(\S+)", rpm_text)
+        self.assertIsNotNone(rpm_match, "Version missing in packaging/rpm/asusius.spec")
+        rpm_version = rpm_match[1]
+
         meta_root = ET.parse(ROOT / "data/Asusius.metainfo.xml").getroot()
         releases = meta_root.find("releases")
         self.assertIsNotNone(releases, "<releases> missing in data/Asusius.metainfo.xml")
@@ -50,8 +63,11 @@ class VersionSyncTests(unittest.TestCase):
 
         found = {
             "pyproject.toml": pyproject_version,
+            "Cargo.toml": cargo_version,
             "src/asusius/__init__.py": package_version,
             "packaging/arch/PKGBUILD": pkgbuild_version,
+            "packaging/deb/control": deb_version,
+            "packaging/rpm/asusius.spec": rpm_version,
             "data/Asusius.metainfo.xml": metainfo_version,
             "CHANGELOG.md": changelog_version,
         }
@@ -61,6 +77,12 @@ class VersionSyncTests(unittest.TestCase):
             f"Version mismatch across files: {found}",
         )
         self.assertEqual(metainfo_date, changelog_date)
+
+    def test_bundled_quirks_matches_canonical_data(self):
+        self.assertEqual(
+            (ROOT / "data/quirks/models.json").read_text(encoding="utf-8"),
+            (ROOT / "src/asusius/core/quirks_models.json").read_text(encoding="utf-8"),
+        )
 
 
 if __name__ == "__main__":

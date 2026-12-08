@@ -10,7 +10,7 @@ trap 'rm -rf "$T"' EXIT
 export HOME=$T/home XDG_DATA_HOME=$T/home/.local/share XDG_STATE_HOME=$T/home/.local/state
 unset ASUSIUS_BIN_DIR DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 # never talk to the real systemd user manager from the tests
-export ASUSIUS_NO_SYSTEMD=1 ASUSIUS_SKIP_DEP_CHECK=1
+export ASUSIUS_NO_SYSTEMD=1 ASUSIUS_SKIP_DEP_CHECK=1 ASUSIUS_SKIP_RUST_BUILD=1
 mkdir -p "$HOME/.local/bin"
 # GNOME shortcuts go to a keyfile settings backend inside the temp HOME, never the real dconf
 export GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME=$T/home/.config
@@ -382,3 +382,10 @@ PATH="$T/ext-bin:$PATH" "$ROOT/uninstall.sh" >/dev/null
 grep -qx -- 'disable asusius-quick@hamza-gouda' "$ASUSIUS_TEST_EXT_LOG" \
     || fail "uninstall did not disable managed GNOME extension"
 echo "desktop token and extension disable tests passed"
+
+# --python-only installs launchers without requiring or copying Rust binaries.
+ASUSIUS_SKIP_RUST_BUILD='' "$ROOT/install.sh" --python-only --no-extension --no-hotkey --no-daemon >/dev/null
+[ ! -e "$XDG_DATA_HOME/asusius/bin/asusius" ] || fail "--python-only should not install Rust binaries"
+"$HOME/.local/bin/asusius" --version >/dev/null || fail "--python-only CLI launcher failed"
+"$ROOT/uninstall.sh" >/dev/null
+echo "--python-only mode tests passed"

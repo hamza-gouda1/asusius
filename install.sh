@@ -39,7 +39,7 @@ FOCUS_SCHEMAS=$DATA_HOME/gnome-shell/extensions/$FOCUS_UUID/schemas
 CLAUDE_ID=com.anthropic.Claude
 
 DRY=0 UNINSTALL=0 SYSTEM=0 WITH_EXT=1 WITH_HOTKEY=1 WITH_COPILOT=0 WITH_MIC=0 WITH_FOCUS=1 \
-WITH_DAEMON=1 EXT_ENABLED=0
+WITH_DAEMON=1 EXT_ENABLED=0 PYTHON_ONLY=0
 
 usage() {
     cat <<USAGE
@@ -77,6 +77,7 @@ Usage: ./install.sh [--dry-run] [--uninstall] [--system] [--no-extension]
                   keyboard-effects service). Without it, software keyboard effects and
                   rules run only while you start the daemon yourself, and they do not
                   come back after a restart
+  --python-only   install pure-Python launchers only (skip building/copying Rust binaries)
 USAGE
 }
 
@@ -96,6 +97,7 @@ for arg in "$@"; do
         --mic-key=*) MIC_KEY=${arg#--mic-key=} ;;
         --no-focus-keys) WITH_FOCUS=0 ;;
         --no-daemon) WITH_DAEMON=0 ;;
+        --python-only) PYTHON_ONLY=1 ;;
         -h | --help) usage; exit 0 ;;
         *) echo "unknown option: $arg" >&2; usage >&2; exit 2 ;;
     esac
@@ -701,13 +703,17 @@ uninstall_hotkey() {
 }
 
 print_system() {
+    local helper_src=$ROOT/src/asusius/helper.py
+    if [ "$PYTHON_ONLY" = 0 ] && [ -x "$ROOT/target/release/asusius-helper" ]; then
+        helper_src=$ROOT/target/release/asusius-helper
+    fi
     cat <<SYS
 
 Optional, root-only part (NOT executed by this script). It lets the app write
 root-only sysfs attributes through pkexec when a direct write is refused. The helper
 only accepts an allow-list of exact sysfs paths and validated values. Run:
 
-  sudo install -Dm0755 "$ROOT/src/asusius/helper.py" /usr/libexec/asusius-helper
+  sudo install -Dm0755 "$helper_src" /usr/libexec/asusius-helper
   sudo install -Dm0644 "$ROOT/packaging/polkit/io.github.hamzagouda.asusius.policy" /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
 
 Remove again with:
@@ -797,22 +803,59 @@ shutil.copytree(
 PYTHON
 }
 
+install_rust_binaries() {
+    local b
+    if [ "$PYTHON_ONLY" = 1 ] || [ -n "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
+        return 0
+    fi
+    [ -f "$ROOT/Cargo.toml" ] || return 0
+    if [ ! -x "$ROOT/target/release/asusius" ] || [ ! -x "$ROOT/target/release/asusiusd" ] \
+        || [ ! -x "$ROOT/target/release/asusius-helper" ]; then
+        if command -v cargo >/dev/null 2>&1; then
+            say "building Rust release binaries"
+            if [ "$DRY" = 0 ]; then
+                cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --offline >/dev/null 2>&1 \
+                    || cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace
+            else
+                say "+ cargo build --release --workspace"
+            fi
+        else
+            return 0
+        fi
+    fi
+    if [ "$DRY" = 0 ]; then
+        mkdir -p "$APP_DIR/bin"
+        for b in asusius asusiusd asusius-helper; do
+            if [ -x "$ROOT/target/release/$b" ]; then
+                install -Dm0755 "$ROOT/target/release/$b" "$APP_DIR/bin/$b"
+            fi
+        done
+    else
+        say "+ install Rust binaries -> $APP_DIR/bin/"
+    fi
+}
+
 do_install() {
-    local app_literal sym_icon helper_found=0 helper
+    local app_literal bin_literal sym_icon helper_found=0 helper
     check_deps
     say "installing asusius for $USER ($([ "$DRY" = 1 ] && echo dry run || echo for real))"
     snapshot_asset package "$APP_DIR"
-    act rm -rf "$APP_DIR/asusius"
+    act rm -rf "$APP_DIR/asusius" "$APP_DIR/bin"
     copy_package
+    install_rust_binaries
     app_literal=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$APP_DIR")
+    bin_literal=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$APP_DIR/bin")
     write_launcher "$BIN_DIR/asusius" \
-        "PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius \"\$@\""
+        "if [ -x $bin_literal/asusius ]; then exec $bin_literal/asusius \"\$@\"; fi
+PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius \"\$@\""
     write_launcher "$BIN_DIR/asusius-mcp" \
-        "PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius mcp \"\$@\""
+        "if [ -x $bin_literal/asusius ]; then exec $bin_literal/asusius mcp \"\$@\"; fi
+PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius mcp \"\$@\""
     write_launcher "$BIN_DIR/asusius-gui" \
         "PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius.ui \"\$@\""
     write_launcher "$BIN_DIR/asusiusd" \
-        "PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius.daemon \"\$@\""
+        "if [ -x $bin_literal/asusiusd ]; then exec $bin_literal/asusiusd \"\$@\"; fi
+PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius.daemon \"\$@\""
     write_desktop
     snapshot_asset icon "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID.svg"
     snapshot_asset metainfo "$DATA_HOME/metainfo/$APP_ID.metainfo.xml"

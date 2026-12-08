@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "asusius"
-version = "0.3.4"
+version = "0.4.0"
 description = "Control core for ASUS TUF/ROG laptops on Linux"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -51,6 +51,7 @@ asusius-gui = "asusius.ui.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"asusius.core" = ["quirks_models.json"]
 "asusius.ui" = ["*.css", "icons/hicolor/scalable/apps/*.svg"]
 
 [tool.pytest.ini_options]

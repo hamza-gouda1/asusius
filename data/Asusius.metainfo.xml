@@ -47,6 +47,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.4.0" date="2026-12-08">
+      <description>
+        <p>Introduced the Rust workspace core, static zero-unsafe polkit helper,
+        low-latency CLI and MCP server, and asusiusd with versioned Unix socket IPC;
+        added per-package update selection, concurrent APT pre-flight probing,
+        180s snapd auth timeouts, CVE/changelog inspection, dGPU wake-culprit detection,
+        power scenarios, battery analytics, hardware quirks matching, and multi-distro packaging.</p>
+      </description>
+    </release>
     <release version="0.3.4" date="2026-12-08">
       <description>
         <p>Isolated unreachable third-party APT downloads in PackageKit update batches so

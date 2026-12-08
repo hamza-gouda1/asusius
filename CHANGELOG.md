@@ -4,6 +4,16 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+### Added
+- **Rust Workspace & Core Crates**: Added Cargo workspace (`asusius-core`, `asusius-sys`, `asusius-helper`, `asusius-cli`, `asusiusd`) preserving full Python fallback parity and exact 24-tool MCP schema parity (`io.github.hamza-gouda1/asusius`).
+- **Zero-Unsafe Root Helper**: Implemented `crates/asusius-helper` (`#![forbid(unsafe_code)]`) with `openat`/`O_NOFOLLOW`, `/sys` containment, leaf-name validation, and sibling firmware bounds checks matching `helper.py`.
+- **Daemon & Versioned Unix IPC**: Added `asusiusd` with `flock`-locked `daemon.lock`, atomic `0600` `ipc.sock` (`SO_PEERCRED` UID check, v1 NDJSON request/event stream, bounded 64-event client channels), Smart Game Mode with atomic state restore, 60 Hz RGB effects, `PrepareForSleep` handling, and `status.json` fallback clients in Python and GNOME Shell GJS.
+- **Diagnostics, Quirks, Scenarios & Culprits**: Added `data/quirks/models.json` DMI matching, `PowerScenario` switching with atomic restore (`asusius scenarios`), `PowerAnalytics` JSONL tracking (`asusius analytics`), dGPU wake-culprit scanner (`asusius culprits`), redacted hardware reports (`asusius doctor --hardware-report`), and 3 matching read-only MCP tools.
+- **Updates & Maintenance**: Added per-item and per-repo update selection, concurrent APT repository HEAD/TLS pre-flight probing, 180s interactive `snapd` auth timeout handling, sanitized CVE/changelog inspection, and post-update run diffs.
+- **Renderer & Multi-Distro Packaging**: Added Intel-only Vulkan/NGL renderer isolation (`ASUSIUS_RENDERER=intel-vulkan|intel-ngl`) alongside Debian `.deb`, RPM `.spec`, Arch `PKGBUILD`/`.SRCINFO`, Nix `flake.nix`, and Flatpak packaging definitions.
+
 ## [0.3.4] - 2026-12-08
 
 ### Fixed

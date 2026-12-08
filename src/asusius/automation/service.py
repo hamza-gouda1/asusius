@@ -109,6 +109,19 @@ class DaemonClient:
 
     def status(self) -> dict:
         _prune_children()
+        sock_path = self.runtime / "ipc.sock"
+        if sock_path.exists():
+            try:
+                from ..ipc_client import IpcClient, IpcError
+                data = IpcClient(sock_path=sock_path, runtime=self.runtime, timeout_s=0.5).status()
+                if isinstance(data, dict):
+                    data.setdefault("source", "ipc")
+                    pid = data.get("pid")
+                    if isinstance(pid, int):
+                        data["running"] = bool(data.get("running", True) and self.alive(pid))
+                    return data
+            except (OSError, IpcError, ValueError):
+                pass
         try:
             data = json.loads(self.status_file.read_text())
         except (OSError, ValueError):

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Maintainer: Hamza Gouda <hraafat357@gmail.com>
 # NOT yet built or tested on Arch. Build it in a clean chroot (extra-x86_64-build) before
-# submitting to the AUR. Publish the deterministic release asset and set sha256sums before uploading.
+# submitting to the AUR. Replace sha256sums=('SKIP') with the release tarball sha256sum upon tagging.
 pkgname=asusius
-pkgver=0.3.4
+pkgver=0.4.0
 pkgrel=1
-pkgdesc='Control app for ASUS TUF/ROG laptops: profiles, fans, keyboard lighting, GPU mode, telemetry'
-arch=('any')
+pkgdesc='Control app, daemon, CLI, and MCP server for ASUS TUF/ROG laptops'
+arch=('x86_64' 'aarch64')
 url='https://github.com/hamza-gouda1/asusius'
 license=('GPL-3.0-or-later')
 depends=('python' 'python-gobject' 'python-cairo' 'gtk4' 'libadwaita' 'hicolor-icon-theme' 'polkit')
@@ -14,13 +14,21 @@ optdepends=('asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd'
             'supergfxctl: GPU mode switching through supergfxd'
             'gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures'
             'power-profiles-daemon: fallback power profile switching when asusd is unavailable')
-makedepends=('glib2' 'python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+makedepends=('cargo' 'glib2' 'python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('82d3c95a6b08d2104acad1d3a47280c6f78ea3845d146ebc58ce93fef83349af')
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
 
 build() {
   cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --frozen --release --workspace
   python -m build --wheel --no-isolation
 }
 
@@ -28,7 +36,9 @@ package() {
   cd "$pkgname-$pkgver"
   python -m installer --destdir="$pkgdir" dist/*.whl
 
-  install -Dm0755 src/asusius/helper.py "$pkgdir/usr/lib/asusius/asusius-helper"
+  install -Dm0755 target/release/asusius "$pkgdir/usr/bin/asusius"
+  install -Dm0755 target/release/asusiusd "$pkgdir/usr/bin/asusiusd"
+  install -Dm0755 target/release/asusius-helper "$pkgdir/usr/lib/asusius/asusius-helper"
   install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
     "$pkgdir/usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy"
   sed -i 's|/usr/libexec/asusius-helper|/usr/lib/asusius/asusius-helper|' \
@@ -45,6 +55,8 @@ package() {
   fi
   install -Dm0644 data/systemd/asusiusd.service \
     "$pkgdir/usr/lib/systemd/user/asusiusd.service"
+  install -Dm0644 data/quirks/models.json \
+    "$pkgdir/usr/share/asusius/quirks/models.json"
 
   local ext=asusius-quick@hamza-gouda
   install -d "$pkgdir/usr/share/gnome-shell/extensions/$ext"

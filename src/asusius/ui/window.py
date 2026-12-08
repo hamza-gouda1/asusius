@@ -10,6 +10,7 @@ from gi.repository import Adw, Gio, GLib, Gtk
 
 from ..controller import FAKE_ROOT_ENV
 from ..core import Capability, Profile, Telemetry
+from ..ipc_client import IpcSubscriber
 from .live import LiveHub
 from .pages.base import Page, a11y_name
 from .tasks import run_bg
@@ -106,6 +107,12 @@ class MainWindow(Adw.ApplicationWindow):
         self._hw_sig: tuple | None = None
         self.hub = LiveHub(os.environ.get(FAKE_ROOT_ENV) or None)
         self.hub.listeners.append(self._on_sample)
+        self.ipc_sub: IpcSubscriber | None = None
+        if not self.fake and not os.environ.get("ASUSIUS_NO_IPC"):
+            self.ipc_sub = IpcSubscriber(
+                on_event=lambda ev: GLib.idle_add(self._on_ipc_event, ev)
+            )
+            self.ipc_sub.start()
         _load_monitor_css()
 
         self.toasts = Adw.ToastOverlay()
@@ -510,6 +517,20 @@ class MainWindow(Adw.ApplicationWindow):
                 self.title.set_tooltip_text(hdr_title)
                 self.content_page.set_title(hdr_title)
 
+    def _on_ipc_event(self, ev: dict) -> bool:
+        if self.hub._closed:
+            return GLib.SOURCE_REMOVE
+        kind = ev.get("event")
+        if kind == "profile_changed" and self.caps is not None:
+            self._read_profile()
+        elif kind == "updates_changed":
+            self._poll_updates_badge()
+        elif kind in ("scenario_changed", "culprits_changed") and self.current:
+            page = self.pages.get_built(self.current)
+            if page is not None:
+                page.refresh()
+        return GLib.SOURCE_REMOVE
+
     def _on_sample(self, hub) -> None:
         self._sync_sidebar_hardware(hub.info)
         self._updates_ticks += 1
@@ -813,6 +834,9 @@ class MainWindow(Adw.ApplicationWindow):
         for page in list(self.pages.built.values()):
             if hasattr(page, "on_hidden"):
                 page.on_hidden()
+        if self.ipc_sub is not None:
+            self.ipc_sub.close(timeout_s=0.5)
+            self.ipc_sub = None
         self.hub.close()
         return False
 

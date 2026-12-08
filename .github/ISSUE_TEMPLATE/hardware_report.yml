@@ -13,7 +13,7 @@ body:
   - type: textarea
     id: caps
     attributes:
-      label: Output of `asusius doctor --json` (or `asusius capabilities --json`)
+      label: Output of `asusius doctor --hardware-report --format json` (or `--format md`)
       render: json
     validations: {required: true}
   - type: textarea
