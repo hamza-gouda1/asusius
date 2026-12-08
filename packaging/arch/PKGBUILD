@@ -17,7 +17,7 @@ optdepends=('asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd'
 makedepends=('glib2' 'python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('82d3c95a6b08d2104acad1d3a47280c6f78ea3845d146ebc58ce93fef83349af')
 
 build() {
   cd "$pkgname-$pkgver"
