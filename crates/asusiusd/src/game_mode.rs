@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use asusius_core::config::write_json_atomic;
+use asusius_core::models::Profile;
+use asusius_core::scenarios::{GameModeConfig, PowerScenario, ScenarioSnapshot};
+use asusius_sys::dbus::DbusTransport;
+use asusius_sys::procs::ProcEntry;
+use asusius_sys::sysfs::SysfsBackend;
+
+const DEFAULT_GAME_MARKERS: [&str; 12] = [
+    "gamescope",
+    "wine64-preloader",
+    "wine-preloader",
+    "proton",
+    "lutris",
+    "heroic",
+    "retroarch",
+    "yuzu",
+    "ryujinx",
+    "rpcs3",
+    "dolphin-emu",
+    "pcsx2-qt",
+];
+
+/// Parse `NoNewPrivs:\t1` from `/proc/self/status` so systemd-sandboxed daemons skip pkexec cleanly.
+pub fn has_no_new_privs_from_text(proc_status: &str) -> bool {
+    for line in proc_status.lines() {
+        if let Some(rest) = line.strip_prefix("NoNewPrivs:") {
+            return rest.trim() == "1";
+        }
+    }
+    false
+}
+
+pub fn current_no_new_privs() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .map(|t| has_no_new_privs_from_text(&t))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameMatch {
+    pub pid: u32,
+    pub process: String,
+}
+
+pub fn find_running_game(procs: &[ProcEntry], cfg: &GameModeConfig) -> Option<GameMatch> {
+    let mut custom: BTreeSet<String> = cfg
+        .custom_process_names
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for m in DEFAULT_GAME_MARKERS {
+        custom.insert(m.to_string());
+    }
+
+    for p in procs {
+        if p.kthread {
+            continue;
+        }
+        let name_l = p.name.trim().to_ascii_lowercase();
+        let cmd_l = p.cmdline.to_ascii_lowercase();
+        if custom.contains(&name_l) {
+            return Some(GameMatch {
+                pid: p.pid,
+                process: p.name.clone(),
+            });
+        }
+        if cmd_l.contains("steamapps/common/") || cmd_l.contains("/reaper ") {
+            return Some(GameMatch {
+                pid: p.pid,
+                process: p.name.clone(),
+            });
+        }
+        for pat in &cfg.custom_process_names {
+            let pl = pat.trim().to_ascii_lowercase();
+            if !pl.is_empty() && (name_l == pl || cmd_l.contains(&pl)) {
+                return Some(GameMatch {
+                    pid: p.pid,
+                    process: p.name.clone(),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameModeTransition {
+    Unchanged,
+    Activated(String),
+    Restored(String),
+    RecoveredCrash(String),
+}
+
+pub struct GameModeController {
+    snapshot_path: PathBuf,
+    first_seen_game_ts: Option<f64>,
+    last_seen_game_ts: Option<f64>,
+    active: Option<ScenarioSnapshot>,
+    pub no_new_privs: bool,
+    pub last_degraded_reason: Option<String>,
+}
+
+impl GameModeController {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            snapshot_path: state_dir.join("active-scenario.json"),
+            first_seen_game_ts: None,
+            last_seen_game_ts: None,
+            active: None,
+            no_new_privs: current_no_new_privs(),
+            last_degraded_reason: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn active_scenario_id(&self) -> Option<&str> {
+        self.active.as_ref().map(|s| s.scenario_id.as_str())
+    }
+
+    pub fn snapshot_path(&self) -> &Path {
+        &self.snapshot_path
+    }
+
+    /// Recover any un-restored scenario snapshot left behind after SIGKILL / power loss.
+    pub async fn recover_on_startup(
+        &mut self,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) -> GameModeTransition {
+        let Ok(raw) = fs::read_to_string(&self.snapshot_path) else {
+            return GameModeTransition::Unchanged;
+        };
+        let Ok(snap) = serde_json::from_str::<ScenarioSnapshot>(&raw) else {
+            let _ = fs::remove_file(&self.snapshot_path);
+            return GameModeTransition::Unchanged;
+        };
+        self.apply_restore(&snap, sysfs, dbus).await;
+        let _ = fs::remove_file(&self.snapshot_path);
+        GameModeTransition::RecoveredCrash(snap.scenario_id)
+    }
+
+    pub async fn step(
+        &mut self,
+        cfg: &GameModeConfig,
+        scenarios: &[PowerScenario],
+        procs: &[ProcEntry],
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+        now_s: f64,
+    ) -> GameModeTransition {
+        let on_ac = sysfs.on_ac();
+        let disallowed_battery = cfg.require_ac && on_ac == Some(false);
+        let gm = if cfg.enabled && !disallowed_battery {
+            find_running_game(procs, cfg)
+        } else {
+            None
+        };
+
+        if let Some(m) = gm {
+            self.last_seen_game_ts = Some(now_s);
+            let first = *self.first_seen_game_ts.get_or_insert(now_s);
+            if self.active.is_none() && (now_s - first) >= cfg.enter_debounce_s as f64 {
+                if let Some(sc) = scenarios.iter().find(|s| s.id == cfg.scenario_id) {
+                    let snap = self.capture_snapshot(sc, "game_mode", Some(m.pid), now_s, sysfs);
+                    if write_json_atomic(&self.snapshot_path, &snap, true).is_ok() {
+                        self.apply_scenario(sc, sysfs, dbus).await;
+                        self.active = Some(snap);
+                        return GameModeTransition::Activated(sc.id.clone());
+                    }
+                }
+            }
+            return GameModeTransition::Unchanged;
+        }
+
+        self.first_seen_game_ts = None;
+        if let Some(snap) = self.active.clone() {
+            let last = self.last_seen_game_ts.unwrap_or(now_s);
+            let immediate = !cfg.enabled || disallowed_battery;
+            if immediate || (now_s - last) >= cfg.exit_debounce_s as f64 {
+                self.apply_restore(&snap, sysfs, dbus).await;
+                let _ = fs::remove_file(&self.snapshot_path);
+                self.active = None;
+                return GameModeTransition::Restored(snap.scenario_id);
+            }
+        }
+        GameModeTransition::Unchanged
+    }
+
+    pub async fn handle_prepare_for_sleep(
+        &mut self,
+        going_to_sleep: bool,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) -> GameModeTransition {
+        if going_to_sleep {
+            self.restore_on_shutdown(sysfs, dbus).await
+        } else {
+            GameModeTransition::Unchanged
+        }
+    }
+
+    pub async fn restore_on_shutdown(
+        &mut self,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) -> GameModeTransition {
+        if let Some(snap) = self.active.take() {
+            self.apply_restore(&snap, sysfs, dbus).await;
+            let _ = fs::remove_file(&self.snapshot_path);
+            self.first_seen_game_ts = None;
+            return GameModeTransition::Restored(snap.scenario_id);
+        }
+        GameModeTransition::Unchanged
+    }
+
+    fn capture_snapshot(
+        &self,
+        sc: &PowerScenario,
+        source: &str,
+        pid: Option<u32>,
+        now_s: f64,
+        sysfs: &SysfsBackend,
+    ) -> ScenarioSnapshot {
+        let prev_profile = sysfs.get_profile().ok();
+        let prev_kbd_brightness = sysfs.get_kbd_brightness().ok().map(|(l, _)| l);
+        let prev_charge_limit = sysfs.get_battery_threshold().ok();
+        let mut prev_ppt_limits = BTreeMap::new();
+        if let Ok(lims) = sysfs.get_limits() {
+            for k in sc.ppt_limits.keys() {
+                if let Some(found) = lims.iter().find(|l| &l.name == k) {
+                    if let Some(cur) = found.current {
+                        prev_ppt_limits.insert(k.clone(), cur);
+                    }
+                }
+            }
+        }
+        ScenarioSnapshot {
+            version: ScenarioSnapshot::VERSION,
+            scenario_id: sc.id.clone(),
+            source: source.to_string(),
+            activated_ts: now_s.max(0.0) as u64,
+            pid,
+            prev_profile,
+            prev_cpu_epp: None,
+            prev_turbo_boost: None,
+            prev_ppt_limits,
+            prev_kbd_brightness,
+            prev_charge_limit,
+        }
+    }
+
+    async fn write_profile_safe(
+        &mut self,
+        profile: Profile,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) {
+        if dbus.set_profile(profile).await.is_ok() {
+            return;
+        }
+        if let Err(e) = sysfs.set_profile(profile) {
+            if self.no_new_privs {
+                self.last_degraded_reason = Some(format!(
+                    "NoNewPrivileges=yes prevents pkexec fallback ({e})"
+                ));
+            }
+        }
+    }
+
+    async fn apply_scenario(
+        &mut self,
+        sc: &PowerScenario,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) {
+        self.write_profile_safe(sc.profile, sysfs, dbus).await;
+        if let Some(bri) = sc.kbd_brightness {
+            let _ = sysfs.set_kbd_brightness(bri);
+        }
+        if let Some(lim) = sc.charge_limit {
+            if dbus.set_battery_threshold(lim).await.is_err() {
+                let _ = sysfs.set_battery_threshold(lim);
+            }
+        }
+        for (name, &val) in &sc.ppt_limits {
+            let _ = sysfs.set_limit(name, val);
+        }
+    }
+
+    async fn apply_restore(
+        &mut self,
+        snap: &ScenarioSnapshot,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) {
+        if let Some(p) = snap.prev_profile {
+            self.write_profile_safe(p, sysfs, dbus).await;
+        }
+        if let Some(bri) = snap.prev_kbd_brightness {
+            let _ = sysfs.set_kbd_brightness(bri);
+        }
+        if let Some(lim) = snap.prev_charge_limit {
+            if dbus.set_battery_threshold(lim).await.is_err() {
+                let _ = sysfs.set_battery_threshold(lim);
+            }
+        }
+        for (name, &val) in &snap.prev_ppt_limits {
+            let _ = sysfs.set_limit(name, val);
+        }
+    }
+}

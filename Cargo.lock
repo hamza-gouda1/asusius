@@ -147,6 +147,7 @@ dependencies = [
  "asusius-sys",
  "chrono",
  "clap",
+ "futures-util",
  "proptest",
  "rustix",
  "serde",

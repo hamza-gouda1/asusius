@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener as StdUnixListener;
+use std::path::Path;
+use std::sync::Arc;
+
+use asusius_core::config::{acquire_private_lock, prepare_private_dir};
+use asusius_core::ipc::{
+    IpcEvent, IpcOp, IpcRequest, IpcResponse, CLIENT_CHANNEL_CAP, MAX_CLIENT_LINE,
+};
+use asusius_core::{AsusiusError, Result};
+use rustix::net::sockopt::socket_peercred;
+use rustix::process::getuid;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, Mutex};
+
+/// Acquire exclusive lock FIRST before unlinking stale socket, then create socket atomically 0600.
+pub fn bind_locked_ipc_socket(
+    runtime_dir: &Path,
+    lock_path: &Path,
+    sock_path: &Path,
+) -> Result<(File, UnixListener)> {
+    prepare_private_dir(runtime_dir)?;
+    let Some(lock_file) = acquire_private_lock(lock_path)? else {
+        return Err(AsusiusError::Io(format!(
+            "another asusiusd instance holds {}",
+            lock_path.display()
+        )));
+    };
+
+    if sock_path.exists() {
+        fs::remove_file(sock_path)?;
+    }
+
+    // Bind in an atomic 0700 staging directory, set 0600 BEFORE moving to sock_path,
+    // avoiding both world-readable race windows and process-global umask mutations.
+    let parent = sock_path
+        .parent()
+        .ok_or_else(|| AsusiusError::Io("ipc.sock path has no parent".into()))?;
+    let staging_dir = parent.join(format!(".ipc-stage.{}", std::process::id()));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    prepare_private_dir(&staging_dir)?;
+    let stage_sock = staging_dir.join("s");
+    let std_listener = StdUnixListener::bind(&stage_sock).map_err(|e| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        AsusiusError::Io(format!("bind {} failed: {e}", sock_path.display()))
+    })?;
+    if let Err(e) = fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&stage_sock, sock_path) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e.into());
+    }
+    let _ = fs::remove_dir(&staging_dir);
+
+    let meta = fs::symlink_metadata(sock_path)?;
+    if (meta.permissions().mode() & 0o777) != 0o600 {
+        return Err(AsusiusError::Io(
+            "failed to enforce 0600 permissions on ipc.sock".into(),
+        ));
+    }
+
+    std_listener.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(std_listener)?;
+    Ok((lock_file, listener))
+}
+
+/// Verify caller UID via kernel SO_PEERCRED equals this process's real UID.
+pub fn verify_peer_uid(stream: &UnixStream) -> bool {
+    let Ok(cred) = socket_peercred(stream) else {
+        return false;
+    };
+    cred.uid == getuid()
+}
+
+/// Read a single NDJSON line bounded strictly by `max_bytes` so clients cannot force OOM.
+pub async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let s = String::from_utf8(buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 frame"))?;
+            return Ok(Some(s));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "IPC line exceeds limit",
+                ));
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            let s = String::from_utf8(buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 frame"))?;
+            return Ok(Some(s));
+        }
+        if buf.len() + avail.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC line exceeds limit",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        let n = avail.len();
+        reader.consume(n);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SubscriberHub {
+    subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
+}
+
+impl SubscriberHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn subscribe(&self) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel(CLIENT_CHANNEL_CAP);
+        self.subscribers.lock().await.push(tx);
+        rx
+    }
+
+    pub async fn active_count(&self) -> usize {
+        let mut guard = self.subscribers.lock().await;
+        guard.retain(|tx| !tx.is_closed());
+        guard.len()
+    }
+
+    /// Fan out an event; slow readers whose 64-event queue overflows are evicted cleanly.
+    pub async fn broadcast(&self, ev: &IpcEvent) {
+        let Ok(line) = ev.to_ndjson() else { return };
+        let mut guard = self.subscribers.lock().await;
+        guard.retain(|tx| match tx.try_send(line.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        });
+    }
+}
+
+pub trait IpcCommandHandler: Send + Sync {
+    fn handle_request<'a>(
+        &'a self,
+        req: IpcRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send + 'a>>;
+}
+
+pub async fn serve_client(
+    stream: UnixStream,
+    hub: SubscriberHub,
+    handler: Arc<dyn IpcCommandHandler>,
+) {
+    if !verify_peer_uid(&stream) {
+        return;
+    }
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut sub_rx: Option<mpsc::Receiver<String>> = None;
+
+    loop {
+        tokio::select! {
+            line_res = read_bounded_line(&mut reader, MAX_CLIENT_LINE) => {
+                let Ok(Some(line)) = line_res else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let resp = match IpcRequest::parse_line(&line) {
+                    Ok(req) => {
+                        if req.op == IpcOp::Subscribe && sub_rx.is_none() {
+                            sub_rx = Some(hub.subscribe().await);
+                            IpcResponse::ok(req.id, serde_json::json!({"subscribed": true}))
+                        } else {
+                            handler.handle_request(req).await
+                        }
+                    }
+                    Err(e) => IpcResponse::err("0", "invalid_request", e.to_string()),
+                };
+                if let Ok(nd) = resp.to_ndjson() {
+                    if write_half.write_all(nd.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Some(ev_line) = async {
+                match &mut sub_rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending::<Option<String>>().await,
+                }
+            } => {
+                if write_half.write_all(ev_line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
