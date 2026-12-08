@@ -109,13 +109,30 @@ class PerformancePage(Page):
             subtitle="Quiet Study, Balanced daily driver, or Docked Max performance.",
         )
         scen_row.set_subtitle_lines(0)
-        scen_box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        scen_flow = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE,
+            homogeneous=False,
+            min_children_per_line=1,
+            max_children_per_line=4,
+            column_spacing=6,
+            row_spacing=6,
+            margin_top=6,
+            margin_bottom=10,
+            margin_start=12,
+            margin_end=12,
+        )
         for sid, lbl in (("quiet-study", "Quiet Study"), ("balanced", "Balanced"),
                          ("docked-max", "Docked Max")):
-            scen_box.append(button(lbl, "flat", on_click=lambda s=sid: self._apply_scenario(s)))
-        scen_box.append(button("Restore", "flat", on_click=self._restore_scenario))
-        scen_row.add_suffix(scen_box)
+            btn = button(lbl, "flat", on_click=lambda s=sid: self._apply_scenario(s))
+            scen_flow.append(btn)
+        rbtn = button("Restore", "flat", on_click=self._restore_scenario)
+        scen_flow.append(rbtn)
+        child = scen_flow.get_first_child()
+        while child is not None:
+            child.set_focusable(False)
+            child = child.get_next_sibling()
         self.scenario_group.add(scen_row)
+        self.scenario_group.add(scen_flow)
         self.limits = Adw.PreferencesGroup(title="Power limits")
         self.limit_rows: list = []
         self.scales: dict[str, tuple] = {}

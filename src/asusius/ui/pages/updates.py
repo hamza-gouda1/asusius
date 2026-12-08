@@ -791,11 +791,13 @@ class UpdatesPage(Page):
             body.add_suffix(button("Update", on_click=lambda it=i: self._update_items([it])))
         elif i.apply_method == "reboot":
             body.add_suffix(button("Restart…", on_click=self._restart))
-        if i.source == "apt" and i.apply_method == "packagekit":
-            body.add_suffix(
-                button("Changelog & CVEs", "flat", on_click=lambda it=i: self._show_changelog(it))
-            )
         row.add_row(body)
+        if i.source == "apt" and i.apply_method == "packagekit":
+            cl = Adw.ActionRow(title="Changelog &amp; CVEs",
+                               subtitle="Inspect recent package changelog and advisory IDs")
+            cl.set_subtitle_lines(0)
+            cl.add_suffix(button("View", "flat", on_click=lambda it=i: self._show_changelog(it)))
+            row.add_row(cl)
         if bl and bl.get("command"):
             cmd = Adw.ActionRow(title="In a terminal, this is what would take it:",
                                 subtitle=esc(bl["command"]))
