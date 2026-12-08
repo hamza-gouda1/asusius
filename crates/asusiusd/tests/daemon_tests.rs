@@ -232,6 +232,7 @@ fn status_tracker_writes_on_transition_skips_unchanged_until_heartbeat() {
         battery_threshold: Some(80),
         dgpu_active: false,
         no_new_privs: false,
+        effects: Default::default(),
         updated_ts: 100.0,
     };
     assert!(tracker.maybe_write(&st, false));

@@ -451,13 +451,24 @@ class EffectsSection(Adw.PreferencesGroup):
         run_bg(work, done=done, error=self.win.toast_error)
 
     def write_config(self, edit, start: bool) -> tuple[dict, object]:
-        """Worker thread. Edit the effects config; start asusiusd when an effect is on."""
+        """Worker thread. Edit the effects config; start or reload asusiusd when running."""
         cfg = update_config(edit)
         started = None
         if start and not self.client.status()["running"]:
             started = self.client.start()
             self.client.wait_running()  # raises with the daemon's own error output
+        else:
+            self._notify_daemon_reload()
         return cfg, started
+
+    def _notify_daemon_reload(self) -> None:
+        try:
+            from ...ipc_client import IpcClient, IpcError
+            client = IpcClient(runtime=self.client.runtime, timeout_s=0.3)
+            if client.sock_path.exists():
+                client.reload()
+        except (OSError, IpcError, ValueError):
+            pass
 
     def enable(self, name: str, params: dict) -> tuple[dict, object]:
         """Worker thread. Turn the software effect `name` on with `params` merged over its
@@ -478,6 +489,7 @@ class EffectsSection(Adw.PreferencesGroup):
             return False
         if cfg_active:
             update_config(lambda c: c["effects"].__setitem__("active", None))
+            self._notify_daemon_reload()
         if not st.get("running"):
             return bool(cfg_active)
         deadline = time.monotonic() + timeout_s

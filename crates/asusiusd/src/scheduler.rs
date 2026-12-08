@@ -39,15 +39,19 @@ impl UpdateScheduler {
         &self.state
     }
 
-    pub fn is_due(&self, cfg: &UpdatesConfig, now_s: f64, metered: bool) -> bool {
+    pub fn is_due_time_only(&self, cfg: &UpdatesConfig, now_s: f64) -> bool {
         if !cfg.enabled {
-            return false;
-        }
-        if cfg.respect_metered && metered {
             return false;
         }
         let interval_s = cfg.interval_h.clamp(6.0, 720.0) * 3600.0;
         self.state.last_check_ts <= 0.0 || (now_s - self.state.last_check_ts) >= interval_s
+    }
+
+    pub fn is_due(&self, cfg: &UpdatesConfig, now_s: f64, metered: bool) -> bool {
+        if !self.is_due_time_only(cfg, now_s) {
+            return false;
+        }
+        !(cfg.respect_metered && metered)
     }
 
     pub fn record_run(&mut self, now_s: f64, metered_skipped: bool) {

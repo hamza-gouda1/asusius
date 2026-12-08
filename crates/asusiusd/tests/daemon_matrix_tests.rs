@@ -281,6 +281,7 @@ fn make_router(root: &Path, st_dir: &Path) -> Arc<DaemonRouter> {
         hub: SubscriberHub::new(),
         status,
         cfg: Arc::new(tokio::sync::Mutex::new(Default::default())),
+        wake_notify: Arc::new(tokio::sync::Notify::new()),
     })
 }
 
@@ -481,6 +482,7 @@ macro_rules! status_transition_case {
                 battery_threshold: Some(80),
                 dgpu_active: false,
                 no_new_privs: false,
+                effects: Default::default(),
                 updated_ts: 100.0,
             };
             assert!(tr.maybe_write(&st, false));
@@ -901,9 +903,38 @@ async fn gm_no_new_privs_degrades_gracefully_without_panicking_on_epm() {
                 ))
             })
         }
+        fn get_kbd_rgb<'a>(
+            &'a self,
+        ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<asusius_core::models::KbdRgbState>>
+        {
+            Box::pin(async {
+                Err(asusius_core::AsusiusError::BackendUnavailable(
+                    "no dbus".into(),
+                ))
+            })
+        }
         fn set_kbd_effect<'a>(
             &'a self,
             _: &'a asusius_core::models::KbdEffect,
+        ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+            Box::pin(async {
+                Err(asusius_core::AsusiusError::BackendUnavailable(
+                    "no dbus".into(),
+                ))
+            })
+        }
+        fn get_kbd_brightness<'a>(
+            &'a self,
+        ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<(u32, u32)>> {
+            Box::pin(async {
+                Err(asusius_core::AsusiusError::BackendUnavailable(
+                    "no dbus".into(),
+                ))
+            })
+        }
+        fn set_kbd_brightness<'a>(
+            &'a self,
+            _: u32,
         ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
             Box::pin(async {
                 Err(asusius_core::AsusiusError::BackendUnavailable(
@@ -1167,6 +1198,7 @@ macro_rules! st_force_case {
                 battery_threshold: Some(80),
                 dgpu_active: false,
                 no_new_privs: false,
+                effects: Default::default(),
                 updated_ts: 100.0,
             };
             assert!(tr.maybe_write(&st, false));
@@ -1312,7 +1344,7 @@ gm_custom_pattern_case!(
 );
 
 macro_rules! router_config_reload_case {
-    ($fn_name:ident, $cfg_body:literal) => {
+    ($fn_name:ident, $cfg_body:literal, $expect_ok:expr) => {
         #[tokio::test]
         async fn $fn_name() {
             let td = tempdir().unwrap();
@@ -1329,6 +1361,7 @@ macro_rules! router_config_reload_case {
                 hub: SubscriberHub::new(),
                 status,
                 cfg: Arc::new(tokio::sync::Mutex::new(Default::default())),
+                wake_notify: Arc::new(tokio::sync::Notify::new()),
             };
             let resp = router
                 .handle_request(IpcRequest {
@@ -1338,17 +1371,23 @@ macro_rules! router_config_reload_case {
                     params: json!({}),
                 })
                 .await;
-            assert!(resp.ok);
+            assert_eq!(resp.ok, $expect_ok);
         }
     };
 }
 
-router_config_reload_case!(rt_reload_empty_obj, "{}");
-router_config_reload_case!(
+macro_rules! router_config_reload_case_ok {
+    ($fn_name:ident, $cfg_body:expr) => {
+        router_config_reload_case!($fn_name, $cfg_body, true);
+    };
+}
+
+router_config_reload_case_ok!(rt_reload_empty_obj, "{}");
+router_config_reload_case_ok!(
     rt_reload_gamemode_on,
     r#"{"game_mode":{"enabled":true,"enter_debounce_s":2}}"#
 );
-router_config_reload_case!(rt_reload_corrupt_falls_back, "{not valid json");
+router_config_reload_case!(rt_reload_corrupt_rejected, "{not valid json", false);
 
 #[tokio::test]
 async fn game_mode_prepare_for_sleep_false_is_noop() {

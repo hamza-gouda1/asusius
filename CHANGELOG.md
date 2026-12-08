@@ -4,6 +4,11 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+### Fixed
+- **Aura D-Bus Discovery & Readback (`asusius-sys`)**: Fixed `parse_introspect_nodes()` so root `<node>` and `<interface>` attributes no longer shadow `/xyz/ljones/aura/tuf`, cached the resolved object path with `CacheProperties::No`, added `get_kbd_rgb()` (`AllModeData` readback), `get_kbd_brightness()`, `set_kbd_brightness()`, and safe `audio`/`ambient` subprocess monitors (`kill_on_drop`, `PR_SET_PDEATHSIG`, process-group teardown).
+- **Daemon RGB Parity, Reload & Idle CPU (`asusiusd`)**: Restored full 10-effect parity (`profile`, `accent`, `gradient`, `rainbow`, `temperature`, `cpu`, `night`, `audio`, `spectrum`, `ambient`) with nested `effects.params.<name>` lookup, notification flash overlay, `DaemonStatus.effects`, `AllModeData[0]` static-color preservation/restore, `SIGHUP` (`systemctl --user reload asusiusd`) + config watch + `IpcOp::Reload` instant wakeup, `brightness == 0` pause, and dynamic RGB loop throttling.
+- **Root Helper Canonical LED Paths (`asusius-helper`, `helper.py`)**: Permitted canonical `sys/devices/platform/<drv>/leds/<led>/{brightness,kbd_rgb_mode,kbd_rgb_state}` sysfs paths alongside `sys/class/leds/...`.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added
