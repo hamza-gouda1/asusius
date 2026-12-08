@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+
+pub mod mcp_server;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use asusius_core::analytics::{summarize_samples, AnalyticsStore};
+use asusius_core::config::{config_dir, runtime_dir, state_dir, AppConfig};
+use asusius_core::ipc::{IpcOp, IpcRequest};
+use asusius_core::models::{Capability, Profile};
+use asusius_core::quirks::QuirkRegistry;
+use asusius_core::sanitize::{redact_hardware_report, RedactContext};
+use asusius_sys::apt_preflight::{discover_apt_origins, probe_origins, ProxyConfig};
+use asusius_sys::culprits::detect_dgpu_culprits;
+use asusius_sys::sysfs::SysfsBackend;
+use clap::{Args, Parser, Subcommand};
+use serde_json::{json, Value};
+
+use crate::mcp_server::McpServer;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Parser, Debug)]
+#[command(name = "asusius", version = VERSION, about = "ASUS TUF/ROG control")]
+pub struct Cli {
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Summary of everything readable
+    Status,
+    /// Temperatures, fans, GPU, battery power
+    Telemetry,
+    /// Power limits with firmware bounds
+    Limits,
+    /// What each backend can do and why not
+    Capabilities,
+    /// Sanitized diagnostic bundle and hardware quirk reports
+    Doctor(DoctorArgs),
+    /// Platform profile (get / set)
+    Profile(ProfileArgs),
+    /// Battery charge limit
+    Battery(BatteryArgs),
+    /// Processes keeping the NVIDIA dGPU awake
+    Culprits,
+    /// Unified Power Scenarios
+    Scenarios(ScenarioArgs),
+    /// Battery health & power analytics
+    Analytics(AnalyticsArgs),
+    /// Watch live daemon IPC events
+    Watch,
+    /// Update preflight & changelog utilities
+    Updates(UpdatesArgs),
+    /// MCP JSON-RPC 2.0 server over stdio
+    Mcp(McpArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DoctorArgs {
+    #[arg(long)]
+    pub hardware_report: bool,
+    #[arg(long, default_value = "markdown")]
+    pub format: String,
+    #[arg(long)]
+    pub reset_quirks: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ProfileArgs {
+    #[command(subcommand)]
+    pub sub: ProfileSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileSub {
+    Get,
+    Set {
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct BatteryArgs {
+    #[command(subcommand)]
+    pub sub: BatterySub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BatterySub {
+    Limit {
+        percent: i64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct ScenarioArgs {
+    #[command(subcommand)]
+    pub sub: ScenarioSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ScenarioSub {
+    List,
+    Show {
+        id: String,
+    },
+    Apply {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Restore {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct AnalyticsArgs {
+    #[arg(long, default_value = "7d")]
+    pub since: String,
+}
+
+#[derive(Args, Debug)]
+pub struct UpdatesArgs {
+    #[command(subcommand)]
+    pub sub: UpdatesSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum UpdatesSub {
+    Preflight {
+        #[arg(long, default_value_t = 3)]
+        timeout: u64,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct McpArgs {
+    #[arg(long)]
+    pub print_config: bool,
+}
+
+pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
+    let as_json = cli.json;
+    match cli.command {
+        Command::Status => {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "profile",
+                match sysfs.get_profile() {
+                    Ok(p) => json!({"value": p.as_str(), "backend": "sysfs"}),
+                    Err(e) => json!({"error": e.to_string()}),
+                },
+            );
+            map.insert(
+                "battery_threshold",
+                match sysfs.get_battery_threshold() {
+                    Ok(v) => json!({"value": v, "backend": "sysfs"}),
+                    Err(e) => json!({"error": e.to_string()}),
+                },
+            );
+            map.insert(
+                "battery_health",
+                match sysfs.get_battery_health() {
+                    Ok(bh) => json!({
+                        "value": {
+                            "energy_full_uwh": bh.energy_full_uwh,
+                            "energy_full_design_uwh": bh.energy_full_design_uwh,
+                            "cycle_count": bh.cycle_count,
+                            "wear_percent": bh.wear_percent().ok(),
+                            "health_percent": bh.health_percent().ok(),
+                        },
+                        "backend": "sysfs"
+                    }),
+                    Err(e) => json!({"error": e.to_string()}),
+                },
+            );
+            map.insert(
+                "kbd_brightness",
+                match sysfs.get_kbd_brightness() {
+                    Ok((v, max)) => json!({"value": {"level": v, "max": max}, "backend": "sysfs"}),
+                    Err(e) => json!({"error": e.to_string()}),
+                },
+            );
+            map.insert(
+                "power_limits",
+                match sysfs.get_limits() {
+                    Ok(lims) => json!({"value": lims, "backend": "sysfs"}),
+                    Err(e) => json!({"error": e.to_string()}),
+                },
+            );
+            map.insert(
+                "fan_curves",
+                match sysfs.get_fan_curves() {
+                    Ok(c) => json!({"value": c, "backend": "sysfs"}),
+                    Err(e) => json!({"error": e.to_string()}),
+                },
+            );
+            let out = if as_json {
+                serde_json::to_string_pretty(&map).unwrap_or_default()
+            } else {
+                map.iter()
+                    .map(|(k, v)| {
+                        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                            format!("{k:<18} unavailable ({err})")
+                        } else {
+                            format!("{k:<18} [sysfs] {}", v.get("value").unwrap_or(&Value::Null))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            (0, out)
+        }
+        Command::Telemetry => {
+            let (pct, st, w) = sysfs.read_battery_snapshot();
+            let culprits = detect_dgpu_culprits(&sysfs);
+            let data = json!({
+                "backend": "sysfs",
+                "cpu_temp_c": sysfs.read_cpu_temp_c(),
+                "fan_rpm": sysfs.read_fan_rpms(),
+                "battery_percent": pct,
+                "battery_status": st,
+                "battery_power_w": w,
+                "gpu_runtime": culprits.runtime_status,
+                "gpu_power_w": culprits.power_w,
+            });
+            let out = if as_json {
+                serde_json::to_string_pretty(&data).unwrap_or_default()
+            } else {
+                format!(
+                    "cpu_temp_c: {:?}\nfan_rpm: {:?}\nbattery_percent: {:?}\nbattery_power_w: {:?}\ngpu_runtime: {:?}",
+                    data["cpu_temp_c"], data["fan_rpm"], data["battery_percent"], data["battery_power_w"], data["gpu_runtime"]
+                )
+            };
+            (0, out)
+        }
+        Command::Limits => {
+            let lims = sysfs.get_limits().unwrap_or_default();
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({"backend": "sysfs", "limits": lims}))
+                    .unwrap_or_default()
+            } else if lims.is_empty() {
+                "no power limits".into()
+            } else {
+                lims.iter()
+                    .map(|x| {
+                        format!(
+                            "{:<20} current={:?} default={:?} [{:?}..{:?}]",
+                            x.name, x.current, x.default, x.min, x.max
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            (0, out)
+        }
+        Command::Capabilities => {
+            let caps = sysfs.probe();
+            let out = if as_json {
+                let mut m = serde_json::Map::new();
+                for (k, v) in caps {
+                    m.insert(
+                        k.as_str().into(),
+                        json!({
+                            "available": v.available,
+                            "backend": if v.available { Value::String("sysfs".into()) } else { Value::Null },
+                            "fallbacks": [],
+                            "unavailable": if v.available { json!({}) } else { json!({"sysfs": v.reason}) },
+                        }),
+                    );
+                }
+                serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default()
+            } else {
+                Capability::ALL
+                    .iter()
+                    .map(|c| {
+                        let st = &caps[c];
+                        if st.available {
+                            format!("{:<20} sysfs", c.as_str())
+                        } else {
+                            format!("{:<20} UNAVAILABLE ({})", c.as_str(), st.reason)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            (0, out)
+        }
+        Command::Doctor(dargs) => run_doctor(dargs, &sysfs, as_json),
+        Command::Profile(pargs) => match pargs.sub {
+            ProfileSub::Get => match sysfs.get_profile() {
+                Ok(p) => {
+                    let out = if as_json {
+                        serde_json::to_string_pretty(
+                            &json!({"profile": p.as_str(), "backend": "sysfs"}),
+                        )
+                        .unwrap_or_default()
+                    } else {
+                        format!("{} (sysfs)", p.as_str())
+                    };
+                    (0, out)
+                }
+                Err(e) => (1, format!("error: {e}")),
+            },
+            ProfileSub::Set { name, dry_run } => match Profile::parse(&name) {
+                Ok(p) => {
+                    if !dry_run {
+                        if let Err(e) = sysfs.set_profile(p) {
+                            return (1, format!("error: {e}"));
+                        }
+                    }
+                    let res = json!({
+                        "ok": true,
+                        "dry_run": dry_run,
+                        "backend": "sysfs",
+                        "detail": format!("profile -> {}", p.as_str())
+                    });
+                    let out = if as_json {
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    } else {
+                        format!(
+                            "profile -> {} via sysfs{}",
+                            p.as_str(),
+                            if dry_run { " (dry run)" } else { "" }
+                        )
+                    };
+                    (0, out)
+                }
+                Err(e) => (1, format!("error: {e}")),
+            },
+        },
+        Command::Battery(bargs) => match bargs.sub {
+            BatterySub::Limit { percent, dry_run } => {
+                if let Err(e) = asusius_core::validate_charge_limit(percent) {
+                    return (1, format!("error: {e}"));
+                }
+                if !dry_run {
+                    if let Err(e) = sysfs.set_battery_threshold(percent) {
+                        return (1, format!("error: {e}"));
+                    }
+                }
+                let res = json!({
+                    "ok": true,
+                    "dry_run": dry_run,
+                    "backend": "sysfs",
+                    "detail": format!("charge limit -> {percent}%")
+                });
+                let out = if as_json {
+                    serde_json::to_string_pretty(&res).unwrap_or_default()
+                } else {
+                    format!(
+                        "charge limit -> {percent}% via sysfs{}",
+                        if dry_run { " (dry run)" } else { "" }
+                    )
+                };
+                (0, out)
+            }
+        },
+        Command::Culprits => {
+            let rep = detect_dgpu_culprits(&sysfs);
+            let out = if as_json {
+                serde_json::to_string_pretty(&rep).unwrap_or_default()
+            } else if !rep.present {
+                rep.note
+            } else if !rep.dgpu_active {
+                format!(
+                    "dGPU ({}) is {} ({})",
+                    rep.pci_addr.as_deref().unwrap_or("?"),
+                    rep.runtime_status.as_deref().unwrap_or("unknown"),
+                    rep.note
+                )
+            } else if rep.culprits.is_empty() {
+                rep.note
+            } else {
+                let mut lines = vec![format!(
+                    "dGPU ({}) active ({:?} W):",
+                    rep.pci_addr.as_deref().unwrap_or("?"),
+                    rep.power_w
+                )];
+                for c in rep.culprits {
+                    lines.push(format!(
+                        "  PID {:<6} {:<20} ~{:.1}W  {}",
+                        c.pid, c.name, c.estimated_penalty_w, c.reason
+                    ));
+                }
+                lines.join("\n")
+            };
+            (0, out)
+        }
+        Command::Scenarios(sargs) => {
+            let cfg = AppConfig::load(None).unwrap_or_default();
+            let list = cfg.all_scenarios();
+            match sargs.sub {
+                ScenarioSub::List => {
+                    let out = if as_json {
+                        serde_json::to_string_pretty(&list).unwrap_or_default()
+                    } else {
+                        list.iter()
+                            .map(|s| format!("{:<15} {} ({})", s.id, s.name, s.profile.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    (0, out)
+                }
+                ScenarioSub::Show { id } => match list.into_iter().find(|s| s.id == id) {
+                    Some(s) => (0, serde_json::to_string_pretty(&s).unwrap_or_default()),
+                    None => (1, format!("error: unknown scenario {id:?}")),
+                },
+                ScenarioSub::Apply { id, dry_run } => match list.into_iter().find(|s| s.id == id) {
+                    Some(s) => {
+                        if !dry_run {
+                            if let Err(e) = sysfs.set_profile(s.profile) {
+                                return (1, format!("error: {e}"));
+                            }
+                        }
+                        let out = serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "dry_run": dry_run,
+                            "scenario": s.id,
+                            "profile": s.profile.as_str(),
+                        }))
+                        .unwrap_or_default();
+                        (0, out)
+                    }
+                    None => (1, format!("error: unknown scenario {id:?}")),
+                },
+                ScenarioSub::Restore { dry_run } => {
+                    let snap_path = state_dir().join("active-scenario.json");
+                    if !snap_path.exists() {
+                        return (0, "no active scenario snapshot to restore".into());
+                    }
+                    if !dry_run {
+                        if let Ok(text) = fs::read_to_string(&snap_path) {
+                            if let Ok(snap) =
+                                serde_json::from_str::<asusius_core::ScenarioSnapshot>(&text)
+                            {
+                                if let Some(p) = snap.prev_profile {
+                                    let _ = sysfs.set_profile(p);
+                                }
+                            }
+                        }
+                        let _ = fs::remove_file(&snap_path);
+                    }
+                    (
+                        0,
+                        json!({"ok": true, "dry_run": dry_run, "restored": true}).to_string(),
+                    )
+                }
+            }
+        }
+        Command::Analytics(aargs) => {
+            let store = AnalyticsStore::new(state_dir().join("power_analytics.jsonl"));
+            let since_s = parse_since_days(&aargs.since);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let cutoff = since_s.map(|secs| now - secs);
+            let samples = store.read_since(cutoff, 5000).unwrap_or_default();
+            let summary = summarize_samples(&samples, None, None);
+            let out = if as_json {
+                serde_json::to_string_pretty(&summary).unwrap_or_default()
+            } else {
+                format!(
+                    "Samples: {} (discharging: {})\nAvg discharge: {:?} W\ndGPU active avg: {:?} W | sleeping avg: {:?} W",
+                    summary.total_samples,
+                    summary.discharging_samples,
+                    summary.avg_discharge_watts,
+                    summary.dgpu_active_avg_watts,
+                    summary.dgpu_sleeping_avg_watts
+                )
+            };
+            (0, out)
+        }
+        Command::Watch => {
+            let sock = runtime_dir().join("ipc.sock");
+            let Ok(mut stream) = UnixStream::connect(&sock) else {
+                return (1, format!("error: cannot connect to {}", sock.display()));
+            };
+            let req = json!({"v": 1, "id": "cli-watch", "op": IpcOp::Subscribe, "params": {}});
+            let _ = writeln!(stream, "{req}");
+            let reader = BufReader::new(stream);
+            for line in reader.lines().map_while(Result::ok) {
+                println!("{line}");
+            }
+            let _ = IpcRequest {
+                v: 1,
+                id: "cli-watch".into(),
+                op: IpcOp::Subscribe,
+                params: Value::Null,
+            };
+            (0, String::new())
+        }
+        Command::Updates(uargs) => match uargs.sub {
+            UpdatesSub::Preflight { timeout } => {
+                let origins = discover_apt_origins(sysfs.root());
+                let proxy = ProxyConfig::from_root_and_env(sysfs.root());
+                let dur = Duration::from_secs(timeout.clamp(1, 30));
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let results = match rt {
+                    Ok(rt) => rt.block_on(probe_origins(&origins, &proxy, dur)),
+                    Err(e) => return (1, format!("error: runtime failed: {e}")),
+                };
+                let out = if as_json {
+                    serde_json::to_string_pretty(&results).unwrap_or_default()
+                } else if results.is_empty() {
+                    "No HTTP/HTTPS APT repositories found.".into()
+                } else {
+                    results
+                        .iter()
+                        .map(|r| {
+                            let status = if r.reachable { "OK" } else { "UNREACHABLE" };
+                            format!(
+                                "[{status:<11}] {:>4}ms  {}  {}",
+                                r.latency_ms,
+                                r.origin_url,
+                                r.error.as_deref().unwrap_or("")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                (0, out)
+            }
+        },
+        Command::Mcp(margs) => {
+            if margs.print_config {
+                let snippet = json!({
+                    "mcpServers": {
+                        "asusius": {
+                            "command": "asusius",
+                            "args": ["mcp"]
+                        }
+                    }
+                });
+                return (
+                    0,
+                    serde_json::to_string_pretty(&snippet).unwrap_or_default(),
+                );
+            }
+            let mut srv = McpServer::with_dirs(sysfs, &config_dir(), &state_dir());
+            (srv.serve_stdio(), String::new())
+        }
+    }
+}
+
+pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value {
+    let dmi = sysfs.read_dmi_safe();
+    let reg = QuirkRegistry::embedded().expect("embedded quirks valid");
+    let quirk = reg.match_dmi(&dmi);
+    let caps = sysfs.probe();
+    let mut cap_map = serde_json::Map::new();
+    for (k, v) in caps {
+        cap_map.insert(
+            k.as_str().into(),
+            json!({
+                "available": v.available,
+                "reason": redact_hardware_report(&v.reason, ctx),
+            }),
+        );
+    }
+    let gpus: Vec<Value> = sysfs
+        .display_devices()
+        .into_iter()
+        .map(|d| {
+            json!({
+                "vendor": d.vendor,
+                "device": d.device,
+                "driver": d.driver,
+            })
+        })
+        .collect();
+
+    let raw = json!({
+        "asusius_version": VERSION,
+        "mode": if sysfs.is_fake() { "fake" } else { "hardware" },
+        "os": read_os_pretty(sysfs.root()),
+        "kernel": read_kernel_release(),
+        "dmi": {
+            "sys_vendor": redact_hardware_report(&dmi.sys_vendor, ctx),
+            "product_name": redact_hardware_report(&dmi.product_name, ctx),
+            "product_family": redact_hardware_report(&dmi.product_family, ctx),
+            "board_name": redact_hardware_report(&dmi.board_name, ctx),
+            "bios_version": redact_hardware_report(&dmi.bios_version, ctx),
+        },
+        "matched_quirk": {
+            "id": quirk.id,
+            "family": quirk.family,
+            "cpu_platform": quirk.cpu_platform,
+            "firmware_driver": quirk.firmware_driver,
+            "rgb_topology": quirk.rgb_topology,
+        },
+        "gpus": gpus,
+        "capabilities": cap_map,
+    });
+    let serialized = serde_json::to_string(&raw).unwrap_or_default();
+    let scrubbed = redact_hardware_report(&serialized, ctx);
+    serde_json::from_str(&scrubbed).unwrap_or(raw)
+}
+
+fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
+    if dargs.reset_quirks {
+        let plan = json!({
+            "action": "reset_quirks",
+            "dry_run": dargs.dry_run,
+            "profile": "balanced",
+            "clear_scenario_snapshot": true,
+        });
+        if !dargs.dry_run {
+            let _ = sysfs.set_profile(Profile::Balanced);
+            let _ = fs::remove_file(state_dir().join("active-scenario.json"));
+        }
+        return (0, serde_json::to_string_pretty(&plan).unwrap_or_default());
+    }
+
+    let ctx = RedactContext {
+        home: env::var("HOME").ok(),
+        user: env::var("USER").or_else(|_| env::var("LOGNAME")).ok(),
+        hostname: fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string()),
+        serial_tokens: Vec::new(),
+    };
+    let report = build_hardware_report(sysfs, &ctx);
+
+    if as_json || (dargs.hardware_report && dargs.format == "json") {
+        return (0, serde_json::to_string_pretty(&report).unwrap_or_default());
+    }
+    if dargs.hardware_report {
+        let md = format!(
+            "### Anonymized Asusius Hardware Report (`v{}`)\n\
+             - **Vendor / Model:** {} {} (`{}`)\n\
+             - **BIOS:** {}\n\
+             - **Matched Quirk:** `{}` ({})\n\
+             - **OS / Kernel:** {} / {}\n\n\
+             ```json\n{}\n```",
+            VERSION,
+            report["dmi"]["sys_vendor"].as_str().unwrap_or("?"),
+            report["dmi"]["product_name"].as_str().unwrap_or("?"),
+            report["dmi"]["board_name"].as_str().unwrap_or("?"),
+            report["dmi"]["bios_version"].as_str().unwrap_or("?"),
+            report["matched_quirk"]["id"].as_str().unwrap_or("?"),
+            report["matched_quirk"]["family"].as_str().unwrap_or("?"),
+            report["os"].as_str().unwrap_or("?"),
+            report["kernel"].as_str().unwrap_or("?"),
+            serde_json::to_string_pretty(&report).unwrap_or_default(),
+        );
+        return (0, md);
+    }
+
+    let summary = format!(
+        "Asusius {VERSION} ({})\nOS: {} | Kernel: {}\nHardware: {} {} (BIOS {})\nMatched quirk: {}",
+        report["mode"].as_str().unwrap_or("?"),
+        report["os"].as_str().unwrap_or("?"),
+        report["kernel"].as_str().unwrap_or("?"),
+        report["dmi"]["sys_vendor"].as_str().unwrap_or("?"),
+        report["dmi"]["product_name"].as_str().unwrap_or("?"),
+        report["dmi"]["bios_version"].as_str().unwrap_or("?"),
+        report["matched_quirk"]["id"].as_str().unwrap_or("?"),
+    );
+    (0, summary)
+}
+
+fn read_os_pretty(root: &Path) -> String {
+    let candidates = [
+        root.join("etc/os-release"),
+        Path::new("/etc/os-release").to_path_buf(),
+    ];
+    for p in candidates {
+        if let Ok(content) = fs::read_to_string(p) {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+                    return rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                }
+            }
+        }
+    }
+    "Linux".into()
+}
+
+fn read_kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+fn parse_since_days(text: &str) -> Option<f64> {
+    if text == "all" {
+        return None;
+    }
+    if let Some(d) = text.strip_suffix('d').and_then(|n| n.parse::<f64>().ok()) {
+        return Some(d * 86400.0);
+    }
+    if let Some(h) = text.strip_suffix('h').and_then(|n| n.parse::<f64>().ok()) {
+        return Some(h * 3600.0);
+    }
+    None
+}
