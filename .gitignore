@@ -10,6 +10,7 @@ build/
 dist/
 schemas/gschemas.compiled
 tests/ui/qa_report.md
+/target/
 
 # Local tool configuration and credentials
 .aws/

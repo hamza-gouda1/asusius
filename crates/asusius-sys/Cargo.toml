@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) Hamza Gouda
+
+[package]
+name = "asusius-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Hardware sysfs, zbus D-Bus, D3cold-safe NVML, wake-culprit, /proc, disk, snapd, and APT preflight backends"
+
+[dependencies]
+asusius-core.workspace = true
+futures-util.workspace = true
+jwalk.workspace = true
+libloading.workspace = true
+rayon.workspace = true
+regex.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

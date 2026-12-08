@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{flock, FlockOperation};
+use rustix::process::getuid;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AsusiusError, Result};
+use crate::scenarios::{builtin_scenarios, GameModeConfig, PowerScenario};
+
+pub const CONFIG_VERSION: u32 = 1;
+pub const FAKE_ROOT_ENV: &str = "ASUSIUS_FAKE_ROOT";
+pub const CONFIG_DIR_ENV: &str = "ASUSIUS_CONFIG_DIR";
+pub const RUNTIME_DIR_ENV: &str = "ASUSIUS_RUNTIME_DIR";
+pub const STATE_DIR_ENV: &str = "ASUSIUS_STATE_DIR";
+pub const CACHE_DIR_ENV: &str = "ASUSIUS_CACHE_DIR";
+
+fn fake_root() -> Option<PathBuf> {
+    env::var_os(FAKE_ROOT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(p) = env::var_os(CONFIG_DIR_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(fake) = fake_root() {
+        return fake.join("fake-config");
+    }
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"));
+    base.join("asusius")
+}
+
+pub fn runtime_dir() -> PathBuf {
+    if let Some(p) = env::var_os(RUNTIME_DIR_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(fake) = fake_root() {
+        return fake.join("fake-runtime");
+    }
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join(format!("asusius-{}", getuid().as_raw())));
+    base.join("asusius")
+}
+
+pub fn state_dir() -> PathBuf {
+    if let Some(p) = env::var_os(STATE_DIR_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(fake) = fake_root() {
+        return fake.join("fake-cache");
+    }
+    let base = env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local").join("state"));
+    base.join("asusius")
+}
+
+pub fn cache_dir() -> PathBuf {
+    if let Some(p) = env::var_os(CACHE_DIR_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(fake) = fake_root() {
+        return fake.join("fake-cache");
+    }
+    let base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"));
+    base.join("asusius")
+}
+
+fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutomationConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_poll_s")]
+    pub poll_s: f64,
+    #[serde(default)]
+    pub sync_ppd: bool,
+    #[serde(default)]
+    pub rules: Vec<serde_json::Value>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_poll_s() -> f64 {
+    2.0
+}
+
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dry_run: false,
+            poll_s: 2.0,
+            sync_ppd: false,
+            rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectsNotificationsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_colour")]
+    pub colour: String,
+    #[serde(default = "default_flashes")]
+    pub flashes: u32,
+    #[serde(default = "default_duration_ms")]
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+fn default_colour() -> String {
+    "#ffffff".to_string()
+}
+
+fn default_flashes() -> u32 {
+    2
+}
+
+fn default_duration_ms() -> u32 {
+    900
+}
+
+impl Default for EffectsNotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            colour: default_colour(),
+            flashes: 2,
+            duration_ms: 900,
+            apps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectsConfig {
+    #[serde(default)]
+    pub active: Option<String>,
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_max_write_hz")]
+    pub max_write_hz: f64,
+    #[serde(default = "default_smoothing_s")]
+    pub smoothing_s: f64,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub notifications: EffectsNotificationsConfig,
+}
+
+fn default_fps() -> u32 {
+    30
+}
+
+fn default_max_write_hz() -> f64 {
+    10.0
+}
+
+fn default_smoothing_s() -> f64 {
+    0.25
+}
+
+impl Default for EffectsConfig {
+    fn default() -> Self {
+        Self {
+            active: None,
+            fps: 30,
+            max_write_hz: 10.0,
+            smoothing_s: 0.25,
+            params: BTreeMap::new(),
+            notifications: EffectsNotificationsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_interval_h")]
+    pub interval_h: f64,
+    #[serde(default = "default_true")]
+    pub respect_metered: bool,
+    #[serde(default = "default_true")]
+    pub notify: bool,
+    #[serde(default = "default_sources")]
+    pub sources: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub check_repos: bool,
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+fn default_interval_h() -> f64 {
+    6.0
+}
+
+fn default_sources() -> BTreeMap<String, bool> {
+    ["apt", "snap", "flatpak", "firmware", "system"]
+        .into_iter()
+        .map(|s| (s.to_string(), true))
+        .collect()
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_h: 6.0,
+            respect_metered: true,
+            notify: true,
+            sources: default_sources(),
+            check_repos: false,
+            repos: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub automation: AutomationConfig,
+    #[serde(default)]
+    pub effects: EffectsConfig,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+    #[serde(default)]
+    pub scenarios: Vec<PowerScenario>,
+    #[serde(default)]
+    pub game_mode: GameModeConfig,
+}
+
+fn default_version() -> u32 {
+    CONFIG_VERSION
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            automation: AutomationConfig::default(),
+            effects: EffectsConfig::default(),
+            updates: UpdatesConfig::default(),
+            scenarios: Vec::new(),
+            game_mode: GameModeConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != CONFIG_VERSION {
+            return Err(AsusiusError::Config(format!(
+                "version: unsupported {} (expected {CONFIG_VERSION})",
+                self.version
+            )));
+        }
+        if !self.automation.poll_s.is_finite() || !(0.5..=60.0).contains(&self.automation.poll_s) {
+            return Err(AsusiusError::Config(format!(
+                "automation.poll_s: {} outside 0.5-60",
+                self.automation.poll_s
+            )));
+        }
+        if !(1..=60).contains(&self.effects.fps) {
+            return Err(AsusiusError::Config("effects.fps: expected 1-60".into()));
+        }
+        if !self.effects.max_write_hz.is_finite()
+            || !(0.5..=30.0).contains(&self.effects.max_write_hz)
+        {
+            return Err(AsusiusError::Config(
+                "effects.max_write_hz: expected 0.5-30".into(),
+            ));
+        }
+        if !self.effects.smoothing_s.is_finite() || !(0.0..=5.0).contains(&self.effects.smoothing_s)
+        {
+            return Err(AsusiusError::Config(
+                "effects.smoothing_s: expected 0-5".into(),
+            ));
+        }
+        if !self.updates.interval_h.is_finite() || !(6.0..=720.0).contains(&self.updates.interval_h)
+        {
+            return Err(AsusiusError::Config(
+                "updates.interval_h: a number of hours from 6 to 720".into(),
+            ));
+        }
+        if self.updates.repos.len() > 10 {
+            return Err(AsusiusError::Config(
+                "updates.repos: at most 10 entries".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for s in &self.scenarios {
+            s.validate()?;
+            if !seen.insert(s.id.clone()) {
+                return Err(AsusiusError::Config(format!(
+                    "scenarios: duplicate id {:?}",
+                    s.id
+                )));
+            }
+        }
+        self.game_mode.validate()?;
+        Ok(())
+    }
+
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let p = path.map(PathBuf::from).unwrap_or_else(config_path);
+        let text = match fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(AsusiusError::Config(format!("{}: {e}", p.display()))),
+        };
+        let cfg: Self = serde_json::from_str(&text)
+            .map_err(|e| AsusiusError::Config(format!("{}: invalid JSON ({e})", p.display())))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn all_scenarios(&self) -> Vec<PowerScenario> {
+        let mut by_id: BTreeMap<String, PowerScenario> = builtin_scenarios()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        for custom in &self.scenarios {
+            by_id.insert(custom.id.clone(), custom.clone());
+        }
+        by_id.into_values().collect()
+    }
+}
+
+pub fn prepare_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+/// Atomically write JSON with 0600 mode and optional directory fsync.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T, sync: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AsusiusError::Io("path has no parent directory".into()))?;
+    prepare_private_dir(parent)?;
+    let body = serde_json::to_string_pretty(value)
+        .map_err(|e| AsusiusError::Validation(format!("JSON encode failed: {e}")))?
+        + "\n";
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asusius"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(0o400000)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.flush()?;
+        if sync {
+            let _ = f.sync_all();
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+pub fn acquire_private_lock(path: &Path) -> Result<Option<File>> {
+    if let Some(parent) = path.parent() {
+        prepare_private_dir(parent)?;
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(0o400000)
+        .mode(0o600)
+        .open(path)?;
+    match flock(&f, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(f)),
+        Err(err) if err == rustix::io::Errno::WOULDBLOCK => Ok(None),
+        Err(err) => Err(AsusiusError::Io(format!("flock failed: {err}"))),
+    }
+}
