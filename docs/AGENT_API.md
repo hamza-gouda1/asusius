@@ -48,6 +48,9 @@ are a closed object (`additionalProperties: false`) with ranges, enums and patte
 | `get_keyboard_state` | read | brightness and maximum, hardware effect, supported modes, software effect | read-only |
 | `get_updates` | read | the cached update check: what needs an update per source, what is held back and why; never checks or installs | read-only |
 | `get_update_history` | read | past update runs from the persistent history (installed, pending with the reason, failed, installed outside the app); `since` like `7d` | read-only |
+| `get_dgpu_culprits` | read | dGPU PCI power state and processes holding `/dev/nvidia*` or NVML contexts (no NVML calls while sleeping in `D3cold`) | read-only |
+| `get_power_analytics` | read | aggregated battery charge/discharge efficiency, temperature, and scenario power statistics over `since` | read-only |
+| `list_scenarios` | read | built-in and configured unified power scenarios (`gaming`, `quiet-night`, etc.) plus currently active override | read-only |
 | `explain_unavailable` | read | `feature`: a capability or a tool; why it is missing or refused, what would change it | read-only |
 | `get_approval_status` | read | `approval_id` from this session: pending, approved, used, denied, expired or cancelled | read-only |
 | `set_platform_profile` | control-basic | `profile`: quiet / balanced / performance | write, idempotent |
@@ -89,7 +92,9 @@ fd 1 at stderr, so nothing else can reach the stream.
 
 ## Safety model
 
-All of this is enforced in `src/asusius/agent/tools.py` (`AgentService.call`), not
+All 24 MCP tool schemas and annotations maintain 100% contract parity between the Rust
+`asusius mcp` binary (`crates/asusius-cli`) and the Python fallback (`src/asusius/agent/tools.py`).
+All access controls and dry-run enforcement run inside the server (`AgentService.call`), not
 by the client and not by this document.
 
 1. **Read-only by default.** `~/.config/asusius/agent.json` (absent = enabled, `read`).

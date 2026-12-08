@@ -64,3 +64,35 @@ remove this daemon boundary.
 
 D-Bus calls use `call_sync` with an explicit timeout; `backends.pool.run_async` runs any
 blocking call on a thread pool and returns a `concurrent.futures.Future`.
+
+## Rust workspace and Unix IPC (v0.4.0)
+
+Alongside the full Python fallback (`pip install`, `asusius.ui`), v0.4.0 introduces a
+five-crate Cargo workspace:
+
+1. `crates/asusius-core`: domain models (`Profile`, `PowerLimit`, `FanCurve`, `PowerScenario`,
+   `AnalyticsStore`, `DmiQuirks` loaded from `data/quirks/models.json`), validation,
+   sanitization, v1 IPC frames, and the 24-tool MCP schema catalog.
+2. `crates/asusius-sys`: `zbus` system D-Bus client, `/sys`/`ASUSIUS_FAKE_ROOT` sysfs backend,
+   D3cold-safe `libloading` NVML sampler + dGPU wake-culprit detector, parallel `/proc`
+   `ProcessWalker`, `jwalk`/`rayon` disk scanner, and `snapd`/APT pre-flight readers.
+3. `crates/asusius-helper`: zero-`unsafe` (`#![forbid(unsafe_code)]`) static polkit root
+   helper using `openat`/`O_NOFOLLOW`, leaf-name equality, parent-dirfd sibling limit checks,
+   and strict ASCII digit parsing matching `src/asusius/helper.py`.
+4. `crates/asusius-cli`: fast CLI + `doctor --hardware-report` + JSON-RPC stdio MCP server
+   with 100% schema/contract parity against the Python server.
+5. `crates/asusiusd`: async Tokio daemon running Smart Game Mode (atomic persistent snapshot
+   and restore on exit/`SIGTERM`/`PrepareForSleep`), 60 Hz keyboard software RGB effects,
+   power analytics logging, and a local Unix socket server (`ipc.sock`).
+
+### Unix socket IPC (`ipc.sock`, `v: 1`)
+
+- Directory `$XDG_RUNTIME_DIR/asusius/` is mode `0700`. The daemon acquires an exclusive
+  `flock` on `daemon.lock` **before** unlinking any stale `ipc.sock`, then binds inside an
+  atomic `0700` staging directory, sets `0600` permissions, and `rename`s into place.
+- Peer credentials are verified on every connection via kernel `SO_PEERCRED` (caller UID must
+  match daemon real UID). Request lines are bounded at `64 KiB`, responses/events at `1 MiB`,
+  and subscriber channels at `64` buffered frames with slow-reader eviction.
+- Clients (`asusius watch`, `src/asusius/ipc_client.py`, and
+  `extension/asusius-quick@hamza-gouda/ipc.js`) use exponential-backoff reconnection and fall
+  back cleanly to `status.json` when the socket is unavailable.

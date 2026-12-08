@@ -153,3 +153,46 @@ Known limits, stated in the UI where they apply:
   ASUS `gpu_fan` reading is shown instead.
 - Per-process disk I/O is only readable for your own processes; per-process network use
   would need root (eBPF) and is not shown.
+
+## v0.4.0 Rust workspace and Intel-only renderer measurements (2026-12-08)
+
+Measured on the same FX608JHR laptop (Ubuntu 24.04, Python 3.12, release binaries built
+with `cargo build --release --workspace --offline`):
+
+### Binary footprint & idle daemon memory
+
+| Component | Artifact size | Idle RSS (3 s) | Idle PSS (3 s) | Threads / 3 s CPU |
+|---|---|---|---|---|
+| Rust `asusius` CLI & MCP server | 4,430,224 B (4.22 MiB) | — | — | — |
+| Rust `asusiusd` daemon (temp XDG) | 2,456,184 B (2.34 MiB) | **4.46 MiB** | **2.31 MiB** | 3 / 0.0 ms |
+| Rust `asusius-helper` (static, 0-`unsafe`) | 347,168 B (339 KiB) | — | — | — |
+| Python `asusius.daemon --dry-run` (temp XDG) | — | 21.41 MiB | 11.77 MiB | 2 / 0.0 ms |
+
+### CLI startup, host `/proc`, disk scan & APT pre-flight latencies
+
+| Workload (host FX608JHR) | Rust (`--release`) | Python 3.12 | Notes |
+|---|---|---|---|
+| `asusius --version` (5-run median) | **0.78 ms** (0.66–1.10) | 52.16 ms (51.14–53.53) | 66.9× faster |
+| `asusius status --json` (5-run median) | **8.58 ms** (8.40–9.18) | 152.17 ms (148.96–161.47) | 17.7× faster |
+| `asusius capabilities --json` (5-run median) | **7.00 ms** (6.74–7.50) | 144.64 ms (140.22–209.13) | 20.7× faster |
+| `asusius culprits --json` (5-run median) | **47.47 ms** (45.99–49.07) | 123.84 ms (107.18–128.88) | 2.6× faster |
+| Host `/proc` walk (555 procs, 5-run median) | **1.30 ms** | 5.91 ms | 4.5× faster |
+| Disk scan (`~/.local/share`, 27,200 files, 3.19 GB, 3-run median) | **42.30 ms** (`jwalk` + `rayon`) | 89.81 ms | 2.1× faster |
+| Live APT pre-flight probe (14 repos, 3 s timeout) | **3003.6 ms** | 3322.4 ms | Caught `repo.protonvpn.com` timeout in 3.0 s |
+
+### GTK 4 Intel-only renderer gate (`ui/lean.py`)
+
+To avoid GLVND loading `10_nvidia.json` when using hardware acceleration, `ASUSIUS_RENDERER=intel-ngl`
+and `ASUSIUS_RENDERER=intel-vulkan` pin `VK_DRIVER_FILES`/`VK_ICD_FILENAMES`, `MESA_VK_DEVICE_SELECT`,
+and `__EGL_VENDOR_LIBRARY_FILENAMES` to Intel/Mesa across distro paths (`/usr/share/vulkan/icd.d/intel_icd*.json`,
+`/usr/share/glvnd/egl_vendor.d/*mesa*.json`). Empirically tested on FX608JHR (`2.5–3.5 s` window open):
+
+| Mode | Fake root RSS / PSS (`nvidia_so` in maps) | Real FX608JHR RSS / PSS | 3.5 s CPU |
+|---|---|---|---|
+| `cairo` (**kept default**) | 110.10 / **64.53 MiB** (`[]`) | 130.76 / **85.02 MiB** | 1090.0 ms |
+| `intel-vulkan` (opt-in) | 140.12 / 96.18 MiB (`[]`, `libvulkan_intel.so`) | 169.07 / 124.96 MiB (+39.94 MiB PSS) | 1950.0 ms |
+| `intel-ngl` (opt-in) | 185.86 / 128.86 MiB (`[]`, `libEGL_mesa.so.0.0.0`) | 206.27 / 149.25 MiB (+64.23 MiB PSS) | 980.0 ms |
+
+Both hardware modes completely eliminated NVIDIA GL/EGL graphics mappings (`[]` under fake root),
+while adding +39.94 to +64.23 MiB PSS over Cairo on real hardware (above the +35 MiB default gate),
+so `cairo` stays the default and `intel-vulkan` / `intel-ngl` remain explicit opt-ins.

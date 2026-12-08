@@ -37,15 +37,17 @@ in a GTK 4 / Libadwaita interface, a CLI, and a GNOME Quick Settings toggle.
 - **Display**: refresh rate (with Undo), panel overdrive.
 - **Touchpad & gestures**: touchpad switches, speed and click method; swipe and pinch
   bindings that run through the Quick Settings extension ([GESTURES.md](docs/GESTURES.md)).
-- **Monitor**: a dashboard of live cards and detail pages for processes/apps (with End task),
-  per-core CPU, memory, both GPUs, both fans and temperatures, storage and network. An earlier single-machine run measured
-  107 MB RSS on the dashboard; the ~210 MB Mission Center figure is an approximate reference,
-  not a controlled comparison. Telemetry is checked against `top`, `free`, `sensors`,
-  `nvidia-smi` and `upower` ([PERFORMANCE.md](docs/PERFORMANCE.md)). The dGPU is never woken
-  to read sensors.
-- **Updates**: checks apt (plus read-only dnf/dnf5, pacman, and zypper inspection), snap, Flatpak
-  and firmware (plus a pending kernel, reboot-required and NVIDIA module match), applies supported
-  updates and verifies each item by comparing installed versions before and after.
+- **Monitor & Power Analytics**: a dashboard of live cards and detail pages for processes/apps
+  (with End task), per-core CPU, memory, both GPUs, dGPU wake-culprit detection (`asusius culprits`),
+  power scenarios (`asusius scenarios`), battery power analytics (`asusius analytics`), storage
+  and network. Telemetry is checked against `top`, `free`, `sensors`, `nvidia-smi` and `upower`
+  ([PERFORMANCE.md](docs/PERFORMANCE.md)). The dGPU is never woken to read sensors.
+  Measured release Rust footprint on FX608JHR: `0.78 ms` CLI `--version`, `8.58 ms` `status --json`,
+  and `2.31 MiB` PSS / `4.46 MiB` RSS for idle `asusiusd`.
+- **Updates**: checks apt (with ~3 s concurrent HEAD/TLS repository pre-flight and per-package
+  selection), dnf/dnf5, pacman, zypper inspection, snap (180 s interactive polkit auth timeout),
+  Flatpak and firmware, CVE/changelog inspection, applies supported updates and verifies each item
+  by comparing installed versions before and after.
 - **Services**: start/stop/restart and enable/disable user and system services, with core units
   protected and systemd's own polkit prompt for system ones.
 - **CLI**: `asusius status | profile | limit | battery ...`, `--json`, `--dry-run` on every write.
@@ -129,18 +131,19 @@ so this table can be filled in with real results.
 
 Try the released GUI with simulated data first: [two-minute hardware-free quickstart](docs/QUICKSTART.md).
 
-    git clone --branch v0.3.4 --depth 1 https://github.com/hamza-gouda1/asusius.git
+    git clone --branch main --depth 1 https://github.com/hamza-gouda1/asusius.git
     cd asusius
     ./install.sh --dry-run
-    ./install.sh
+    ./install.sh      # builds Rust release binaries when cargo is present (--python-only skips)
     # On Wayland, log out and back in first if GNOME Shell does not list the new extension yet:
     gnome-extensions enable asusius-quick@hamza-gouda
 
 Install instructions pin the tested release tag. Contributors can clone `main` with
 `git clone --branch main https://github.com/hamza-gouda1/asusius.git`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-See [docs/INSTALL.md](docs/INSTALL.md) for prerequisite packages across Ubuntu/Debian, Fedora,
-Arch Linux and openSUSE. `./install.sh` checks required Python 3.12 / GTK 4 / Libadwaita
+Distro packaging definitions live under `packaging/deb/`, `packaging/rpm/asusius.spec`,
+`packaging/arch/PKGBUILD`, `flake.nix`, and `packaging/flatpak/`. See [docs/INSTALL.md](docs/INSTALL.md)
+for prerequisite packages across Ubuntu/Debian, Fedora, Arch Linux and openSUSE. `./install.sh` checks required Python 3.12 / GTK 4 / Libadwaita
 dependencies upfront, installs at user level under `~/.local` with no root and no downloads,
 and prints the optional root-only polkit helper commands with `./install.sh --system`.
 
@@ -196,15 +199,17 @@ Tools, safety model, threat model and an example session: [docs/AGENT_API.md](do
 ## Architecture
 
 ```
- GTK app  |  CLI  |  GNOME Quick Settings extension (talks to the bus itself)
-    \        |
-     Controller  -- picks a backend per capability, reports why something is unavailable
-        |
-   +----+-----------+-----------+
- D-Bus (asusd,     sysfs        asusctl CLI
- supergfxd, PPD)   (+ writer)   (allow-listed args)
-                      |
-              direct write -> EACCES -> pkexec asusius-helper (allow-listed)
+ GTK app (Python/Cairo)  |  Rust CLI/MCP (asusius)  |  GNOME Quick Settings extension
+          |                        |                        | (ipc.sock v1 NDJSON + D-Bus)
+          +------------------------+------------------------+
+                                   |
+                        Controller / asusiusd
+                                   |
+     +-----------------------------+-----------------------------+
+ D-Bus (asusd,                sysfs / proc / jwalk         asusctl CLI
+ supergfxd, PPD)              (+ writer)                   (allow-listed args)
+                                   |
+              direct write -> EACCES -> pkexec asusius-helper (0-unsafe Rust or Python)
 ```
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
@@ -220,15 +225,19 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
 
 ## Development
 
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
     PYTHONPATH=src python3 -m unittest discover -s tests -v
     ruff check src tests tools
-    shellcheck -S warning install.sh uninstall.sh tests/test_install.sh && bash tests/test_install.sh
+    shellcheck -S warning install.sh uninstall.sh tests/test_install.sh packaging/deb/build-deb.sh packaging/deb/postinst && bash tests/test_install.sh
     desktop-file-validate data/Asusius.desktop && appstreamcli validate --no-net data/Asusius.metainfo.xml
     gjs -m tests/test_quick_profiles.js
     gjs -m tests/test_gestures.js
     gjs -m tests/test_desktop_drag.js
     gjs -m tests/test_app_drag.js
     gjs -m tests/test_gesture_session.js
+    gjs -m tests/test_ipc_client.js
 
 ## Credits and license
 

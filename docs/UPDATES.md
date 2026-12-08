@@ -173,3 +173,17 @@ Real PackageKit/fwupd installs remain untested on this machine in this audit. Ba
 signals, error cases, cancellation and verification are exercised using fake transactions
 and local fixtures. Authentication delivery and real installations require an owner's
 live-session test.
+
+## v0.4.0 update resilience and inspection
+
+- **Per-item selection and repo pre-flight (`preflight.py`)**: checkboxes select individual
+  packages or whole third-party origins; before calling PackageKit, `probe_origins()`
+  performs a concurrent ~3 s HEAD/TLS check across configured `.list` and Deb822 `.sources`
+  origins (respecting `Acquire::{http,https}::Proxy` and `DIRECT`) so timed-out repositories
+  can be skipped upfront instead of stalling an update batch (`asusius updates preflight --json`).
+- **Interactive `snapd` authentication timeout (`snap.py`)**: read operations keep a 30 s
+  socket timeout while `POST /v2/snaps` refresh calls with `X-Allow-Interaction` allow 180 s
+  for polkit password entry and abort cleanly on timeout.
+- **Changelog, CVE extraction, and post-update diffs (`changelog.py`, `history.py`)**:
+  package changelogs strip ANSI/bidi control characters, extract CVE/USN/GHSA identifiers
+  with advisory links, and summarize per-package version deltas after each run.
