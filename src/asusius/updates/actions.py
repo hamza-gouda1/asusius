@@ -45,7 +45,20 @@ PK_TX_FLAG_ONLY_TRUSTED = 1 << 1    # pk_bitfield_value(PK_TRANSACTION_FLAG_ENUM
 PK_EXIT_SUCCESS = 1
 PK_EXIT_CANCELLED = 3
 PK_INFO_SECURITY = 8
-# PackageKit Status enum -> the phase shown; values verified against PackageKitGlib
+# PackageKit ErrorEnum values that must never trigger a partial-batch retry:
+# dep-resolution (13), cancelled (17), cannot-get-lock (26), not-authorized (48),
+# failed-to-configure (56), failed-to-install (58), lock-required (67).
+PK_NON_RETRYABLE_ERRORS = frozenset({13, 17, 26, 48, 56, 58, 67})
+_PK_NOT_AVAIL_RE = re.compile(
+    r"(?:^|\bE:\s*)(https?://\S+)\s+.+?\s+([a-z0-9][a-z0-9+.-]*)\s+([a-z0-9-]+)"
+    r"\s+\S+\s+is not \(yet\) available(?:\s*\((.+)\))?\s*$",
+    re.I,
+)
+_PK_FAILED_FETCH_RE = re.compile(
+    r"(?:^|\bE:\s*)Failed to fetch\s+(https?://\S+/([a-z0-9][a-z0-9+.-]*)_[^/\s]+_"
+    r"([a-z0-9-]+)\.deb)(?:\s+(.+))?\s*$",
+    re.I,
+)
 PK_STATUS = {7: "Refreshing", 8: "Downloading", 13: "Resolving dependencies", 14: "Checking",
              9: "Installing", 10: "Installing", 11: "Cleaning up", 15: "Preparing",
              16: "Committing", 20: "Downloading", 21: "Downloading", 22: "Downloading",
@@ -72,7 +85,19 @@ METHOD_TITLES = {"packagekit": "System packages", "snapd": "Snaps",
 
 
 class ActionError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class PartialActionError(ActionError):
+    """Some packages failed to download; optional remaining packages may have installed."""
+
+    def __init__(self, message: str, *, item_errors: dict[str, str],
+                 succeeded: int = 0, code: int | None = None) -> None:
+        super().__init__(message, code=code)
+        self.item_errors = dict(item_errors)
+        self.succeeded = int(succeeded)
 
 
 def _fake() -> bool:
@@ -114,6 +139,7 @@ class PkTransaction:
             self.ctx.pop_thread_default()
         self.packages: list[tuple[int, str, str]] = []
         self.error: str | None = None
+        self.error_code: int | None = None
         self.exit: int | None = None
         self._percent: float | None = None
         self._speed: float | None = None
@@ -158,7 +184,11 @@ class PkTransaction:
             if self.watch and len(v) > 1:
                 self.watch.phase(package=v[1].split(";")[0])
         elif name == "ErrorCode":
+            self.error_code = int(v[0])
             self.error = v[1]
+            if self.watch and v[1]:
+                first = str(v[1]).strip().splitlines()[0][:200]
+                self.watch.line(first)
         elif name == "Finished":
             self.exit = v[0]
         elif name == "Status":
@@ -228,7 +258,8 @@ class PkTransaction:
         if self.exit == PK_EXIT_CANCELLED:
             raise _Cancelled(f"PackageKit {method} was cancelled")
         if self.exit != PK_EXIT_SUCCESS:
-            raise ActionError(self.error or f"PackageKit {method} failed (exit {self.exit})")
+            raise ActionError(self.error or f"PackageKit {method} failed (exit {self.exit})",
+                              code=getattr(self, "error_code", None))
         return self.packages
 
 
@@ -250,18 +281,97 @@ def _split_pkg_arch(spec: str) -> tuple[str, str | None]:
     return spec, None
 
 
-def _pid_matches_specs(pid: str, specs: set[tuple[str, str | None]]) -> bool:
+def _pid_name_arch(pid: str) -> tuple[str, str | None]:
     parts = pid.split(";")
     pname, narch = _split_pkg_arch(parts[0])
     parch = narch or (parts[2] if len(parts) > 2 and parts[2] else None)
+    return pname, parch
+
+
+def _pid_matches_specs(pid: str, specs: set[tuple[str, str | None]]) -> bool:
+    pname, parch = _pid_name_arch(pid)
     return any(
         pname == req_name and (req_arch is None or parch is None or parch == req_arch)
         for req_name, req_arch in specs
     )
 
 
+def parse_pk_download_errors(error_text: str) -> dict[str, str]:
+    """Extract per-package download errors from PackageKit/aptcc failure text."""
+    out: dict[str, str] = {}
+    for raw in str(error_text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _PK_NOT_AVAIL_RE.match(line) or _PK_FAILED_FETCH_RE.match(line)
+        if not m:
+            continue
+        uri, pkg, arch, detail = m.groups()
+        host = urllib.parse.urlparse(uri).hostname or ""
+        clean_detail = (detail or "").strip()
+        if host and clean_detail:
+            reason = f"Download failed from {host}: {clean_detail}"
+        elif host:
+            reason = f"Download failed from {host}"
+        elif clean_detail:
+            reason = f"Download failed: {clean_detail}"
+        else:
+            reason = "Download failed"
+        key = f"{pkg}:{arch}" if arch else pkg
+        out.setdefault(key, reason)
+    return out
+
+
+def lookup_pkg_error(err_map: dict[str, str], name: str, arch: str | None = None) -> str | None:
+    """Look up a package error by exact name:arch, bare name, or single base-name match."""
+    if not err_map:
+        return None
+    base, narch = _split_pkg_arch(name)
+    eff_arch = arch or narch
+    if eff_arch:
+        hit = err_map.get(f"{base}:{eff_arch}")
+        if hit is not None:
+            return hit
+    hit = err_map.get(base)
+    if hit is not None:
+        return hit
+    if eff_arch is None:
+        for key, val in err_map.items():
+            if key.split(":", 1)[0] == base:
+                return val
+    return None
+
+
+def _format_download_summary(item_errors: dict[str, str], succeeded: int = 0) -> str:
+    n = len({k.split(":", 1)[0] for k in item_errors}) or len(item_errors)
+    hosts: list[str] = []
+    details: list[str] = []
+    for msg in item_errors.values():
+        m = re.match(r"^Download failed from ([^:]+)(?::\s*(.+))?$", msg)
+        if m:
+            host = m.group(1).strip()
+            if host and host not in hosts:
+                hosts.append(host)
+            det = (m.group(2) or "").strip()
+            if det and det not in details:
+                details.append(det)
+    head = f"{n} package{'s' if n != 1 else ''} failed to download"
+    if hosts:
+        host_str = ", ".join(hosts[:2]) + (f" (+{len(hosts) - 2})" if len(hosts) > 2 else "")
+        head += f" from {host_str}"
+    if len(details) == 1:
+        det = details[0]
+        if len(det) > 120:
+            det = det[:117] + "..."
+        head += f" ({det})"
+    if succeeded > 0:
+        head += f"; {succeeded} other package{'s' if succeeded != 1 else ''} updated"
+    return head
+
+
 def pk_update(names: list[str] | None, progress: Progress | None = None,
-              watch: object | None = None, cancel: threading.Event | None = None) -> str:
+              watch: object | None = None, cancel: threading.Event | None = None,
+              *, max_retries: int = 2) -> str:
     """Update the named packages (all offered updates when None) via PackageKit."""
     from gi.repository import GLib
     from .apt import dpkg_holds
@@ -276,10 +386,77 @@ def pk_update(names: list[str] | None, progress: Progress | None = None,
            and (wanted is None or _pid_matches_specs(pid, wanted))]
     if not ids:
         return "nothing to update"
-    _check_cancelled(cancel)
-    PkTransaction(progress, watch=watch, cancel=cancel).run(
-        "UpdatePackages", GLib.Variant("(tas)", (PK_TX_FLAG_ONLY_TRUSTED, ids)))
-    return f"updated {len(ids)} package{'s' if len(ids) != 1 else ''}"
+    current_ids = list(ids)
+    skipped_errors: dict[str, str] = {}
+    attempt = 0
+    while True:
+        _check_cancelled(cancel)
+        try:
+            PkTransaction(progress, watch=watch, cancel=cancel).run(
+                "UpdatePackages", GLib.Variant("(tas)", (PK_TX_FLAG_ONLY_TRUSTED, current_ids)))
+            break
+        except _Cancelled:
+            raise
+        except ActionError as exc:
+            if getattr(exc, "code", None) in PK_NON_RETRYABLE_ERRORS:
+                if skipped_errors:
+                    raise PartialActionError(
+                        f"{_format_download_summary(skipped_errors)}; retry failed: {exc}",
+                        item_errors=skipped_errors, succeeded=0, code=exc.code) from exc
+                raise
+            parsed = parse_pk_download_errors(str(exc))
+            direct_failed: list[tuple[str, tuple[str, str | None], str]] = []
+            for pid in current_ids:
+                base, arch = _pid_name_arch(pid)
+                reason = lookup_pkg_error(parsed, base, arch)
+                if reason:
+                    direct_failed.append((pid, (base, arch), reason))
+            if not direct_failed:
+                if skipped_errors:
+                    raise PartialActionError(
+                        f"{_format_download_summary(skipped_errors)}; "
+                        f"remaining packages failed: {exc}",
+                        item_errors=skipped_errors, succeeded=0, code=exc.code) from exc
+                raise
+            failed_bases: set[str] = set()
+            for _pid, (base, arch), reason in direct_failed:
+                key = f"{base}:{arch}" if arch else base
+                skipped_errors.setdefault(key, reason)
+                failed_bases.add(base)
+            excluded_pids: set[str] = set()
+            for pid in current_ids:
+                base, arch = _pid_name_arch(pid)
+                if base in failed_bases:
+                    excluded_pids.add(pid)
+                    key = f"{base}:{arch}" if arch else base
+                    skipped_errors.setdefault(
+                        key,
+                        "Skipped because another architecture of this package failed to download",
+                    )
+            remaining = [pid for pid in current_ids if pid not in excluded_pids]
+            if not remaining or attempt >= max_retries or (
+                    cancel is not None and cancel.is_set()):
+                raise PartialActionError(
+                    _format_download_summary(skipped_errors, succeeded=0),
+                    item_errors=skipped_errors, succeeded=0, code=exc.code) from exc
+            failed_names = sorted(failed_bases)
+            note = (f"Skipping {len(excluded_pids)} package"
+                    f"{'s' if len(excluded_pids) != 1 else ''} that failed to download "
+                    f"({', '.join(failed_names[:4])}"
+                    f"{', ...' if len(failed_names) > 4 else ''}); "
+                    f"installing the remaining {len(remaining)}")
+            if watch:
+                watch.phase("Retrying", percent=None, package="", speed=None, remaining_s=None)
+                watch.line(note)
+            if progress:
+                progress(note)
+            current_ids = remaining
+            attempt += 1
+    if skipped_errors:
+        raise PartialActionError(
+            _format_download_summary(skipped_errors, succeeded=len(current_ids)),
+            item_errors=skipped_errors, succeeded=len(current_ids))
+    return f"updated {len(current_ids)} package{'s' if len(current_ids) != 1 else ''}"
 
 
 def pk_install(names: list[str], progress: Progress | None = None,
@@ -769,7 +946,8 @@ def _fake_apply(method: str, its: list[UpdateItem], watch: object | None,
 
 def apply(items: list[UpdateItem], progress: Progress | None = None,
           cancel: threading.Event | None = None,
-          watch: Watch | None = None) -> dict[str, str]:
+          watch: Watch | None = None,
+          *, item_errors: dict[str, str] | None = None) -> dict[str, str]:
     """Apply the given items, one system service at a time. Returns method -> outcome.
     `watch` maps an apply method to a live handle (progress.SourceWatch); `cancel` is a
     request each backend honours when it can."""
@@ -806,6 +984,18 @@ def apply(items: list[UpdateItem], progress: Progress | None = None,
             out[method] = f"error: {exc}"
             if w:
                 w.phase("Cancelled", done=True)
+        except PartialActionError as exc:
+            from .. import dbusutil
+            if item_errors is not None:
+                for it in its:
+                    msg = lookup_pkg_error(exc.item_errors, it.name, it.extra.get("arch"))
+                    if msg:
+                        item_errors[it.id] = msg
+            err_text = dbusutil.error_text(exc)
+            out[method] = f"error: {err_text}"
+            if w:
+                w.phase("Partial" if exc.succeeded else "Failed",
+                        percent=100 if exc.succeeded else None, done=True, error=err_text)
         except Exception as exc:
             from .. import dbusutil
             out[method] = f"error: {dbusutil.error_text(exc)}"

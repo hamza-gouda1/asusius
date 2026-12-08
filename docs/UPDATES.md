@@ -32,7 +32,9 @@ and each item is reported honestly: **Installed** (the version actually changed)
 on restart** (fwupd staged firmware), **Still pending** — with the reason — or **Failed** —
 with the backend's error. A backend returning success is not taken as proof: the toast and
 the history say "6 of 7 installed, 1 still pending", never "Updates installed" when versions
-did not move.
+did not move. If a third-party APT repository fails to download during a PackageKit batch,
+Asusius isolates the unreachable package(s), retries the remaining updates, and attributes
+download failures only to the affected packages rather than the whole batch.
 
 ### Why a package is kept back
 

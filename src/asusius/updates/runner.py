@@ -40,11 +40,13 @@ def apply_run(items: list[UpdateItem], state: RunState | None = None,
     for m in methods:
         state.update(m, phase="Waiting", percent=None, package="", done=False)
     before = verify.before_versions(items)
-    outcomes = actions.apply(items, watch=watch, cancel=state.cancel)
+    item_errors: dict[str, str] = {}
+    outcomes = actions.apply(items, watch=watch, cancel=state.cancel, item_errors=item_errors)
     rep = _recheck(check_fn)
     after = verify.installed_versions(items)
     results = verify.verify(items, before, after, outcomes, rep,
-                            cancelled=state.cancel.is_set(), staged=verify.staged_firmware(items))
+                            cancelled=state.cancel.is_set(), staged=verify.staged_firmware(items),
+                            item_errors=item_errors)
     summary = verify.summary(results)
     run = _run_dict(items, results, t0, trigger, summary, rep, state.cancel.is_set())
     history_error = _save_history(history, run, state)

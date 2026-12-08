@@ -3,6 +3,7 @@
 """Blocker classification, post-apply verification, the run-state/progress plumbing, the
 history file and the end-to-end runner (fake mode: nothing real is installed)."""
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from asusius import cli
 from asusius.controller import FAKE_ROOT_ENV
@@ -431,6 +433,274 @@ class AgentHistoryTests(FakeEnv):
         res, err = svc.call("get_update_history", {"since": "bogus"})
         self.assertTrue(err)
         self.assertEqual(res["error"]["code"], "invalid_arguments")
+
+
+class PackageKitDownloadIsolationTests(unittest.TestCase):
+    PROTON_ERR = (
+        "E: https://repo.protonvpn.com/debian stable/main amd64 "
+        "python3-proton-vpn-api-core amd64 6.3.0 is not (yet) available "
+        "(Could not handshake: The TLS connection was non-properly terminated. "
+        "[IP: 172.67.70.114 443])\n"
+        "E: https://repo.protonvpn.com/debian stable/main all "
+        "proton-vpn-cli all 1.1.3 is not (yet) available "
+        "(Could not handshake: The TLS connection was non-properly terminated. "
+        "[IP: 172.67.70.114 443])\n"
+        "E: https://repo.protonvpn.com/debian stable/main all "
+        "proton-vpn-gtk-app all 4.21.0 is not (yet) available "
+        "(Could not handshake: The TLS connection was non-properly terminated. "
+        "[IP: 172.67.70.114 443])"
+    )
+
+    def test_parse_pk_download_errors(self):
+        parsed = actions.parse_pk_download_errors(self.PROTON_ERR)
+        self.assertEqual(set(parsed), {
+            "python3-proton-vpn-api-core:amd64",
+            "proton-vpn-cli:all",
+            "proton-vpn-gtk-app:all",
+        })
+        self.assertIn("Download failed from repo.protonvpn.com:",
+                      parsed["proton-vpn-cli:all"])
+        self.assertIn("TLS connection", parsed["proton-vpn-cli:all"])
+
+        classic = (
+            "E: Failed to fetch https://repo.protonvpn.com/debian/pool/main/p/"
+            "proton-vpn-cli_1.1.3_all.deb  Could not handshake: TLS error"
+        )
+        parsed_classic = actions.parse_pk_download_errors(classic)
+        self.assertEqual(
+            parsed_classic,
+            {"proton-vpn-cli:all": "Download failed from repo.protonvpn.com: "
+                                   "Could not handshake: TLS error"},
+        )
+        self.assertEqual(
+            actions.parse_pk_download_errors("E: Could not get lock /var/lib/dpkg/lock-frontend"),
+            {},
+        )
+        self.assertEqual(actions.lookup_pkg_error(parsed, "proton-vpn-cli", "all"),
+                         parsed["proton-vpn-cli:all"])
+        self.assertEqual(actions.lookup_pkg_error(parsed, "proton-vpn-cli"),
+                         parsed["proton-vpn-cli:all"])
+        self.assertIsNone(actions.lookup_pkg_error(parsed, "libexpat1", "amd64"))
+
+    @unittest.skipUnless(importlib.util.find_spec("gi") is not None, "requires PyGObject (gi)")
+    def test_pk_update_isolates_failed_downloads_and_retries_remaining(self):
+        from asusius.updates import apt
+        offered = [
+            (8, "libexpat1;2.6.1-2ubuntu0.9;amd64;ubuntu-noble-security", "expat"),
+            (8, "libpq5;16.16-0ubuntu0.24.04.1;amd64;ubuntu-noble-security", "pq"),
+            (1, "python3-proton-vpn-api-core;6.3.0;amd64;proton", "core"),
+            (1, "proton-vpn-cli;1.1.3;all;proton", "cli"),
+            (1, "proton-vpn-gtk-app;4.21.0;all;proton", "gtk"),
+        ]
+        calls = []
+
+        class Tx:
+            def __init__(self, *a, **kw):
+                pass
+
+            def run(self, method, args):
+                if method == "GetUpdates":
+                    return offered
+                ids = list(args.unpack()[1])
+                calls.append(ids)
+                if len(calls) == 1:
+                    raise actions.ActionError(self.PROTON_ERR, code=10)
+                return []
+
+        Tx.PROTON_ERR = self.PROTON_ERR
+        watch = progress.RunState().watcher("packagekit")
+        notes = []
+        with mock.patch.object(actions, "PkTransaction", Tx), \
+                mock.patch.object(apt, "dpkg_holds", return_value=set()):
+            with self.assertRaises(actions.PartialActionError) as ctx:
+                actions.pk_update(None, progress=notes.append, watch=watch)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[0]), 5)
+        self.assertEqual(calls[1], [
+            "libexpat1;2.6.1-2ubuntu0.9;amd64;ubuntu-noble-security",
+            "libpq5;16.16-0ubuntu0.24.04.1;amd64;ubuntu-noble-security",
+        ])
+        err = ctx.exception
+        self.assertEqual(err.succeeded, 2)
+        self.assertEqual(set(err.item_errors), {
+            "python3-proton-vpn-api-core:amd64",
+            "proton-vpn-cli:all",
+            "proton-vpn-gtk-app:all",
+        })
+        self.assertIn("2 other packages updated", str(err))
+        self.assertTrue(any("Skipping 3 packages" in n for n in notes))
+        self.assertTrue(any("Skipping 3 packages" in ln for ln in watch.state.snapshot()["log"]))
+
+    @unittest.skipUnless(importlib.util.find_spec("gi") is not None, "requires PyGObject (gi)")
+    def test_pk_update_excludes_sibling_arch_and_stops_on_non_retryable_or_all_failed(self):
+        from asusius.updates import apt
+        offered = [
+            (8, "libfoo;2.0;amd64;ubuntu", "foo64"),
+            (8, "libfoo;2.0;i386;ubuntu", "foo32"),
+            (8, "openssl;3.0;amd64;ubuntu", "ssl"),
+        ]
+        calls = []
+
+        class SiblingTx:
+            def __init__(self, *a, **kw):
+                pass
+
+            def run(self, method, args):
+                if method == "GetUpdates":
+                    return offered
+                ids = list(args.unpack()[1])
+                calls.append(ids)
+                if len(calls) == 1:
+                    raise actions.ActionError(
+                        "E: https://bad.example/ubuntu noble main libfoo i386 2.0 "
+                        "is not (yet) available (Connection failed)", code=10)
+                return []
+
+        with mock.patch.object(actions, "PkTransaction", SiblingTx), \
+                mock.patch.object(apt, "dpkg_holds", return_value=set()):
+            with self.assertRaises(actions.PartialActionError) as ctx:
+                actions.pk_update(None)
+        self.assertEqual(calls[1], ["openssl;3.0;amd64;ubuntu"])
+        self.assertEqual(ctx.exception.succeeded, 1)
+        self.assertIn("another architecture", ctx.exception.item_errors["libfoo:amd64"])
+
+        # Retry failing on already-excluded package terminates without extra loop
+        loop_calls = []
+
+        class ExcludedErrTx:
+            def __init__(self, *a, **kw):
+                pass
+
+            def run(self, method, args):
+                if method == "GetUpdates":
+                    return offered
+                ids = list(args.unpack()[1])
+                loop_calls.append(ids)
+                raise actions.ActionError(
+                    "E: https://bad.example/ubuntu noble main libfoo i386 2.0 "
+                    "is not (yet) available (Connection failed)", code=10)
+
+        with mock.patch.object(actions, "PkTransaction", ExcludedErrTx), \
+                mock.patch.object(apt, "dpkg_holds", return_value=set()):
+            with self.assertRaises(actions.PartialActionError) as ctx2:
+                actions.pk_update(None)
+        self.assertEqual(len(loop_calls), 2)
+        self.assertEqual(ctx2.exception.succeeded, 0)
+
+        # Non-retryable error codes (e.g. lock 26) and _Cancelled never retry
+        for err_exc in (actions.ActionError("locked", code=26), actions._Cancelled("cancelled")):
+            nr_calls = []
+
+            class NonRetryTx:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def run(self, method, _args):
+                    if method == "GetUpdates":
+                        return offered
+                    nr_calls.append(method)
+                    raise err_exc
+
+            with mock.patch.object(actions, "PkTransaction", NonRetryTx), \
+                    mock.patch.object(apt, "dpkg_holds", return_value=set()):
+                with self.assertRaises(type(err_exc)):
+                    actions.pk_update(None)
+            self.assertEqual(nr_calls, ["UpdatePackages"])
+
+        # All packages failed download: no second UpdatePackages attempt
+        all_calls = []
+
+        class AllFailedTx:
+            def __init__(self, *a, **kw):
+                pass
+
+            def run(self, method, _args):
+                if method == "GetUpdates":
+                    return [(1, "proton-vpn-cli;1.1.3;all;proton", "cli")]
+                all_calls.append(method)
+                raise actions.ActionError(self.PROTON_ERR, code=10)
+
+        AllFailedTx.PROTON_ERR = self.PROTON_ERR
+        with mock.patch.object(actions, "PkTransaction", AllFailedTx), \
+                mock.patch.object(apt, "dpkg_holds", return_value=set()):
+            with self.assertRaises(actions.PartialActionError) as ctx3:
+                actions.pk_update(None)
+        self.assertEqual(all_calls, ["UpdatePackages"])
+        self.assertEqual(ctx3.exception.succeeded, 0)
+
+    def test_apply_runner_and_verify_attribute_per_package_failures(self):
+        its = [
+            item("libexpat1", cur="2.6.1-2ubuntu0.8", new="2.6.1-2ubuntu0.9", arch="amd64"),
+            item("libpq5", cur="16.15", new="16.16", arch="amd64"),
+            item("proton-vpn-cli", cur="1.1.2", new="1.1.3", arch="all"),
+            item("proton-vpn-gtk-app", cur="4.20.0", new="4.21.0", arch="all"),
+        ]
+
+        def fake_pk_update(*_a, **_kw):
+            raise actions.PartialActionError(
+                "2 packages failed to download from repo.protonvpn.com; 2 other packages updated",
+                item_errors={
+                    "proton-vpn-cli:all": "Download failed from repo.protonvpn.com: TLS error",
+                    "proton-vpn-gtk-app:all": "Download failed from repo.protonvpn.com: TLS error",
+                },
+                succeeded=2,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ[history.STATE_DIR_ENV] = str(Path(tmp) / "state")
+            self.addCleanup(os.environ.pop, history.STATE_DIR_ENV, None)
+            item_errs: dict[str, str] = {}
+            with mock.patch.object(actions, "_fake", return_value=False), \
+                    mock.patch.object(actions, "pk_update", side_effect=fake_pk_update):
+                out = actions.apply(its, item_errors=item_errs)
+            self.assertEqual(set(out), {"packagekit"})
+            self.assertEqual(set(item_errs), {"apt:proton-vpn-cli", "apt:proton-vpn-gtk-app"})
+
+            with mock.patch.object(actions, "_fake", return_value=False), \
+                    mock.patch.object(actions, "pk_update", side_effect=fake_pk_update), \
+                    mock.patch("asusius.updates.verify.before_versions",
+                               return_value={i.id: i.current for i in its}), \
+                    mock.patch("asusius.updates.verify.installed_versions", return_value={
+                        "apt:libexpat1": "2.6.1-2ubuntu0.9",
+                        "apt:libpq5": "16.16",
+                        "apt:proton-vpn-cli": "1.1.2",
+                        "apt:proton-vpn-gtk-app": "4.20.0",
+                    }):
+                res = runner.apply_run(its, progress.RunState(), check_fn=lambda: Report())
+            self.assertEqual(res["summary"], "2 of 4 installed, 2 failed")
+            by = {r["name"]: r for r in res["results"]}
+            self.assertEqual(by["libexpat1"]["result"], "installed")
+            self.assertEqual(by["libpq5"]["result"], "installed")
+            self.assertEqual(by["proton-vpn-cli"]["result"], "failed")
+            self.assertIn("Download failed from repo.protonvpn.com",
+                          by["proton-vpn-cli"]["reason"])
+
+        # Raw unretried PackageKit download error distinguishes culprits from innocent bystanders
+        raw_res = verify.verify(
+            its,
+            {i.id: i.current for i in its},
+            {i.id: i.current for i in its},
+            {"packagekit": "error: " + self.PROTON_ERR},
+            None,
+        )
+        raw_by = {r["name"]: r for r in raw_res}
+        self.assertEqual(raw_by["libexpat1"]["result"], "pending")
+        self.assertIn("other packages in this batch failed to download",
+                      raw_by["libexpat1"]["reason"])
+        self.assertIn("proton-vpn-cli", raw_by["libexpat1"]["reason"])
+        self.assertEqual(raw_by["proton-vpn-cli"]["result"], "failed")
+        self.assertIn("Download failed from repo.protonvpn.com",
+                      raw_by["proton-vpn-cli"]["reason"])
+
+        # Generic non-download error still marks all items failed
+        lock_res = verify.verify(
+            its,
+            {i.id: i.current for i in its},
+            {i.id: i.current for i in its},
+            {"packagekit": "error: E: Could not get lock /var/lib/dpkg/lock-frontend"},
+            None,
+        )
+        self.assertTrue(all(r["result"] == "failed" for r in lock_res))
 
 
 if __name__ == "__main__":

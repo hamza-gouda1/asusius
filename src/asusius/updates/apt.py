@@ -89,9 +89,14 @@ def check_python_apt() -> list[UpdateItem]:
             continue
         archives, origins = [], []
         for pf, _idx in cand.file_list:
-            archives.append(pf.archive or "")
-            if pf.archive and pf.archive != "now":
-                origins.append(f"{pf.origin or pf.label or ''}/{pf.archive}".strip("/"))
+            archive = pf.archive or ""
+            archives.append(archive)
+            if archive == "now":
+                continue
+            label = pf.origin or pf.label or getattr(pf, "site", "") or ""
+            entry = f"{label}/{archive}".strip("/") if archive else label
+            if entry and entry not in origins:
+                origins.append(entry)
         desc, phased = "", None
         if cand.file_list and records.lookup(cand.file_list[0]):
             desc = records.short_desc or ""

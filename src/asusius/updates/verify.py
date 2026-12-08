@@ -196,11 +196,22 @@ def staged_firmware(items: list[UpdateItem]) -> dict[str, str]:
 
 def verify(items: list[UpdateItem], before: dict, after: dict, outcomes: dict,
            report: Report | None, cancelled: bool = False,
-           staged: dict | None = None) -> list[dict]:
+           staged: dict | None = None,
+           item_errors: dict[str, str] | None = None) -> list[dict]:
     """Per-item verified result. `outcomes`: apply method -> backend message ('error: ...'
     for a failure). `report`: the check made after applying (for blocker reasons).
     `cancelled`: the owner stopped the run; items that never started say so."""
+    from .actions import lookup_pkg_error, parse_pk_download_errors
+
     pending = {i.id: i for i in (report.items() if report else [])}
+    pk_outcome = str(outcomes.get("packagekit") or "")
+    pk_parsed = parse_pk_download_errors(pk_outcome[7:]) if pk_outcome.startswith("error: ") else {}
+    culprit_names: set[str] = {k.split(":", 1)[0] for k in pk_parsed}
+    if item_errors:
+        for i in items:
+            if i.apply_method == "packagekit" and i.id in item_errors:
+                culprit_names.add(i.name.split(":", 1)[0])
+    pk_culprits = sorted(culprit_names)
     out = []
     for i in items:
         old, new = before.get(i.id), after.get(i.id)
@@ -218,8 +229,30 @@ def verify(items: list[UpdateItem], before: dict, after: dict, outcomes: dict,
             res["result"] = "restart"
             res["reason"] = "fwupd confirms this release is staged for the next restart"
         elif err:
-            res["result"] = "failed" if "cancel" not in err.lower() else "pending"
-            res["reason"] = err
+            if "cancel" in err.lower():
+                res["result"] = "pending"
+                res["reason"] = err
+            elif item_errors and i.id in item_errors:
+                res["result"] = "failed"
+                res["reason"] = item_errors[i.id]
+            elif i.apply_method == "packagekit":
+                specific = lookup_pkg_error(pk_parsed, i.name, i.extra.get("arch"))
+                if specific:
+                    res["result"] = "failed"
+                    res["reason"] = specific
+                elif pk_culprits:
+                    res["result"] = "pending"
+                    names_str = (", ".join(pk_culprits[:4]) +
+                                 (f" and {len(pk_culprits) - 4} more"
+                                  if len(pk_culprits) > 4 else ""))
+                    res["reason"] = ("Not installed because other packages in this batch "
+                                     f"failed to download ({names_str})")
+                else:
+                    res["result"] = "failed"
+                    res["reason"] = err
+            else:
+                res["result"] = "failed"
+                res["reason"] = err
         else:
             res["result"] = "pending"
             still = pending.get(i.id)

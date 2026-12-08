@@ -176,6 +176,49 @@ class PythonAptTests(unittest.TestCase):
         self.assertEqual(result.info["method"], "python-apt")
         self.assertEqual(len(result.items), 5)
 
+    def test_third_party_repo_origin_without_archive_and_site_fallback(self):
+        pkgs = [
+            SimpleNamespace(name="proton-vpn-gtk-app",
+                            current_ver=SimpleNamespace(ver_str="1"), selected_state=0),
+            SimpleNamespace(name="custom-site-pkg",
+                            current_ver=SimpleNamespace(ver_str="1"), selected_state=0),
+        ]
+        cands = {
+            "proton-vpn-gtk-app": SimpleNamespace(
+                ver_str="2", arch="all", size=1200,
+                file_list=[
+                    (SimpleNamespace(archive="", origin="proton-gitlab", label="",
+                                     site="repo.protonvpn.com"), 0),
+                    (SimpleNamespace(archive="", origin="proton-gitlab", label="",
+                                     site="repo.protonvpn.com"), 0),
+                    (SimpleNamespace(archive="now", origin="", label="", site=""), 0),
+                ]),
+            "custom-site-pkg": SimpleNamespace(
+                ver_str="2", arch="amd64", size=800,
+                file_list=[
+                    (SimpleNamespace(archive="", origin="", label="",
+                                     site="packages.example.org"), 1),
+                ]),
+        }
+        cache = SimpleNamespace(packages=pkgs)
+        records = SimpleNamespace(short_desc="", record="", lookup=mock.Mock(return_value=False))
+        dep = mock.Mock()
+        dep.get_candidate_ver.side_effect = lambda p: cands[p.name]
+        dep.marked_upgrade.return_value = True
+        dep.marked_install.return_value = False
+        mod = SimpleNamespace(
+            SELSTATE_HOLD=2, init_config=mock.Mock(), init_system=mock.Mock(),
+            config=SimpleNamespace(set=mock.Mock()), Cache=mock.Mock(return_value=cache),
+            DepCache=mock.Mock(return_value=dep),
+            PackageRecords=mock.Mock(return_value=records),
+            version_compare=mock.Mock(side_effect=lambda a, b: (int(a) > int(b)) -
+                                      (int(a) < int(b))),
+        )
+        with mock.patch.dict("sys.modules", {"apt_pkg": mod}):
+            by = {item.name: item for item in apt.check_python_apt()}
+        self.assertEqual(by["proton-vpn-gtk-app"].extra["origin"], "proton-gitlab")
+        self.assertEqual(by["custom-site-pkg"].extra["origin"], "packages.example.org")
+
 
 if __name__ == "__main__":
     unittest.main()
