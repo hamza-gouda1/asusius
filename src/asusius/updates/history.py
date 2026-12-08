@@ -187,3 +187,25 @@ def run_title(r: dict) -> str:
     if r.get("trigger") == "detected":
         return f"{ok} updated outside Asusius"
     return f"{ok} of {n} installed" if n else "Nothing to install"
+
+
+def diff_run(run: dict) -> list[dict]:
+    """Return structured post-update version diffs with CVE/USN/GHSA links for one run."""
+    from .changelog import extract_security_advisories
+    diffs: list[dict] = []
+    for it in run.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        old = it.get("old")
+        new = it.get("new")
+        text = " ".join(str(x) for x in (it.get("reason") or "", it.get("description") or "") if x)
+        diffs.append({
+            "id": it.get("id") or it.get("name") or "",
+            "name": it.get("name") or "?",
+            "source": it.get("source") or "",
+            "from_version": old,
+            "to_version": new,
+            "result": it.get("result") or "",
+            "advisories": extract_security_advisories(text),
+        })
+    return diffs

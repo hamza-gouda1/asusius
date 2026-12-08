@@ -8,6 +8,7 @@ is POST /v2/snaps with X-Allow-Interaction, so snapd itself asks polkit.
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import socket
@@ -19,6 +20,7 @@ from .model import SourceResult, UpdateItem
 
 SOCKET = Path("/run/snapd.socket")
 TIMEOUT_S = 30
+INTERACTIVE_TIMEOUT_S = 180
 FIND_TRIES = 3        # /v2/find?select=refresh asks the store: one dropped reply must not
 FIND_BACKOFF_S = 2.0  # fail the source; try again after 2s, then 4s, before the CLI fallback
 
@@ -40,7 +42,9 @@ class _UnixHTTP(http.client.HTTPConnection):
 
 
 def snapd(method: str, path: str, body: dict | None = None, *, sock: Path = SOCKET,
-          timeout: float = TIMEOUT_S, interactive: bool = False) -> dict:
+          timeout: float | None = None, interactive: bool = False) -> dict:
+    if timeout is None:
+        timeout = INTERACTIVE_TIMEOUT_S if interactive else TIMEOUT_S
     conn = _UnixHTTP(str(sock), timeout)
     headers = {"Host": "localhost"}
     data = None
@@ -168,7 +172,12 @@ def refresh(names: list[str] | None, *, sock: Path = SOCKET, timeout_s: float = 
     body = {"action": "refresh"}
     if names:
         body["snaps"] = list(names)
-    doc = snapd("POST", "/v2/snaps", body, sock=sock, interactive=True)
+    try:
+        doc = snapd("POST", "/v2/snaps", body, sock=sock, interactive=True)
+    except TimeoutError as exc:
+        raise RuntimeError(
+            f"snapd interactive authorization timed out after {INTERACTIVE_TIMEOUT_S}s"
+        ) from exc
     if _err(doc):
         raise RuntimeError(_err(doc))
     change = doc.get("change")
@@ -179,7 +188,11 @@ def refresh(names: list[str] | None, *, sock: Path = SOCKET, timeout_s: float = 
     last_task = ""
     deadline = time.monotonic() + timeout_s
     aborted = False
-    while change and time.monotonic() < deadline:
+    while change:
+        if time.monotonic() >= deadline:
+            with contextlib.suppress(Exception):
+                snapd("POST", f"/v2/changes/{change}", {"action": "abort"}, sock=sock)
+            raise TimeoutError("snapd did not finish before the timeout; aborted change")
         if cancel is not None and cancel.is_set() and not aborted:
             snapd("POST", f"/v2/changes/{change}", {"action": "abort"}, sock=sock)
             aborted = True

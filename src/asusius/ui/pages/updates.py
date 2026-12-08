@@ -106,6 +106,9 @@ class UpdatesPage(Page):
         self._history_runs: list[dict] | None = None
         self._history_busy = False
         self._auto_settings: dict | None = None
+        self._excluded_ids: set[str] = set()
+        self._skip_unreachable = False
+        self._repo_probes: list[dict] = []
 
         # summary header
         self.hero_g = Adw.PreferencesGroup()
@@ -167,6 +170,27 @@ class UpdatesPage(Page):
         self.auto_row.set_activatable_widget(self.auto_switch)
         self.auto_switch.connect("notify::active", self._background_checks_changed)
         self.tools_g.add(self.auto_row)
+
+        self.skip_row = Adw.ActionRow(
+            title="Skip unreachable repos",
+            subtitle=(
+                "Probe configured APT repositories (~3 s) before refresh and skip stalled mirrors"
+            ),
+        )
+        self.skip_row.set_subtitle_lines(0)
+        self.skip_row.add_prefix(Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic"))
+        self.skip_switch = Gtk.Switch(
+            valign=Gtk.Align.CENTER,
+            tooltip_text="Run concurrent pre-flight repo probe before APT refresh",
+        )
+        self.skip_switch.update_property([Gtk.AccessibleProperty.LABEL], ["Skip unreachable repos"])
+        self.skip_switch.connect(
+            "notify::active",
+            lambda sw, _p: setattr(self, "_skip_unreachable", bool(sw.get_active())),
+        )
+        self.skip_row.add_suffix(self.skip_switch)
+        self.skip_row.set_activatable_widget(self.skip_switch)
+        self.tools_g.add(self.skip_row)
 
         self.progress_g = Adw.PreferencesGroup(visible=False)
         self.progress_g.add(self._build_progress_panel())
@@ -574,8 +598,15 @@ class UpdatesPage(Page):
             head.append(pill(f"{sec} security", "err"))
         if actions.plan(items):
             btn = button("Update", "flat", on_click=lambda s=src: self._update_source(s))
-            btn.set_tooltip_text(f"Install updates from {src.title}")
+            btn.set_tooltip_text(f"Install selected updates from {src.title}")
             head.append(btn)
+        probes = src.info.get("repo_probes") or []
+        if probes:
+            bad_n = sum(1 for p in probes if not p.get("reachable"))
+            if bad_n:
+                head.append(pill(f"{bad_n} repo unreachable", "warn"))
+            else:
+                head.append(pill(f"{len(probes)} repos OK", "ok"))
         g.set_header_suffix(head)
         wrap_group_title(g)
         if src.error:
@@ -676,9 +707,12 @@ class UpdatesPage(Page):
             row.add_suffix(pill("OK", "ok"))
         if r.get("reboot"):
             row.add_suffix(pill("Restart", "warn"))
+        diffs = {d.get("id"): d for d in history.diff_run(r) if d.get("id")}
         for it in results:
             ver = f"{it.get('old') or '?'} → {it.get('new') or '?'}"
-            text = ver + (f"\n{it['reason']}" if it.get("reason") else "")
+            advs = (diffs.get(it.get("id")) or {}).get("advisories") or []
+            adv_line = (" · " + ", ".join(a["id"] for a in advs[:4])) if advs else ""
+            text = ver + adv_line + (f"\n{it['reason']}" if it.get("reason") else "")
             ir = Adw.ActionRow(title=esc(str(it.get("name") or "?")), subtitle=esc(text))
             ir.set_subtitle_lines(0)
             res = it.get("result")
@@ -696,6 +730,18 @@ class UpdatesPage(Page):
         row = Adw.ExpanderRow(title=esc(i.name), subtitle=esc(sub))
         row.set_subtitle_lines(0)
         row.set_tooltip_text(sub)
+        if i.counts and i.apply_method not in ("reboot", "git", "none"):
+            cb = Gtk.CheckButton(active=i.id not in self._excluded_ids, valign=Gtk.Align.CENTER)
+            cb.set_tooltip_text(f"Include {i.name} in Update")
+            cb.connect(
+                "toggled",
+                lambda b, iid=i.id: (
+                    self._excluded_ids.discard(iid)
+                    if b.get_active()
+                    else self._excluded_ids.add(iid)
+                ),
+            )
+            row.add_prefix(cb)
         level = getattr(self, "_level", 0)
         narrow = level >= 2
         compact = level >= 3
@@ -745,6 +791,10 @@ class UpdatesPage(Page):
             body.add_suffix(button("Update", on_click=lambda it=i: self._update_items([it])))
         elif i.apply_method == "reboot":
             body.add_suffix(button("Restart…", on_click=self._restart))
+        if i.source == "apt" and i.apply_method == "packagekit":
+            body.add_suffix(
+                button("Changelog & CVEs", "flat", on_click=lambda it=i: self._show_changelog(it))
+            )
         row.add_row(body)
         if bl and bl.get("command"):
             cmd = Adw.ActionRow(title="In a terminal, this is what would take it:",
@@ -775,12 +825,40 @@ class UpdatesPage(Page):
         except Exception as exc:
             self.win.toast_error(exc)
 
+    def _show_changelog(self, item: UpdateItem) -> None:
+        from ...updates import changelog
+
+        def load():
+            return changelog.fetch_apt_changelog(item.name)
+
+        def done(entry: dict) -> None:
+            advs = entry.get("advisories") or []
+            lines = [f"{item.name}: {item.current or '?'} → {item.available or '?'}"]
+            if advs:
+                lines.append("")
+                lines.append("Security advisories:")
+                for a in advs[:10]:
+                    lines.append(f"• {a['id']} ({a['url']})")
+            summary = (entry.get("summary") or "").strip()
+            if summary:
+                lines.append("")
+                lines.append(summary[:2000])
+            self._notice(f"{item.name} — Changelog & CVEs", "\n".join(lines))
+
+        run_bg(load, done=done, error=self.win.toast_error)
+
     def _update_all(self) -> None:
         if self.report:
-            self._update_items(self.report.updates())
+            sel = actions.filter_selected_items(
+                self.report.updates(), excluded_ids=self._excluded_ids
+            )
+            self._update_items(sel)
 
     def _update_source(self, src) -> None:
-        self._update_items([i for i in src.items if i.counts])
+        sel = actions.filter_selected_items(
+            [i for i in src.items if i.counts], excluded_ids=self._excluded_ids
+        )
+        self._update_items(sel)
 
     def _battery_block(self) -> str | None:
         t = self.win.telemetry()

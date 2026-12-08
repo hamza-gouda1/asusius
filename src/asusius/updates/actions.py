@@ -767,6 +767,7 @@ def flatpak_update(installation: str, refs: list[str] | None, progress=None,
             if cancelled_at is not None and now - cancelled_at > 5 and proc.poll() is None:
                 proc.kill()
             if now > deadline:
+                proc.kill()
                 raise ActionError("Flatpak update timed out")
             for key, _events in selector.select(0.2):
                 data = os.read(key.fileobj.fileno(), 8192)
@@ -803,8 +804,11 @@ def flatpak_update(installation: str, refs: list[str] | None, progress=None,
         selector.close()
         if proc.poll() is None:
             proc.kill()
-        proc.wait(timeout=5)
-        proc.stdout.close()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
 
 
 def flatpak_refresh() -> str:
@@ -1084,6 +1088,26 @@ def apply_deps(item: UpdateItem, progress: Progress | None = None,
         if w:
             w.phase("Done", percent=100, done=True)
     return {"packagekit-deps": out}
+
+
+def filter_selected_items(
+    items: list[UpdateItem],
+    *,
+    excluded_ids: set[str] | None = None,
+    excluded_origins: set[str] | None = None,
+) -> list[UpdateItem]:
+    """Filter pending updates by unchecked item IDs or repo origins."""
+    ex_ids = excluded_ids or set()
+    ex_orig = excluded_origins or set()
+    out: list[UpdateItem] = []
+    for it in items:
+        if it.id in ex_ids:
+            continue
+        orig = str(it.extra.get("origin") or "")
+        if ex_orig and orig and any(o.strip() in ex_orig for o in orig.split(",")):
+            continue
+        out.append(it)
+    return out
 
 
 def restart() -> str:

@@ -301,12 +301,20 @@ def available(root: Path = Path("/")) -> tuple[bool, str]:
     return True, ""
 
 
-def check(root: Path = Path("/"), *, use_python_apt: bool = True) -> SourceResult:
+def check(root: Path = Path("/"), *, use_python_apt: bool = True,
+          preflight: bool = False, preflight_timeout_s: float = 3.0) -> SourceResult:
     ok, why = available(root)
     res = SourceResult("apt", available=ok, reason=why)
     if not ok:
         return res
     res.info["lists_refreshed_ts"] = lists_refreshed_ts(root)
+    if preflight:
+        from .preflight import discover_apt_origins, probe_origins, read_apt_proxy_config
+        origins = discover_apt_origins(root)
+        proxy = read_apt_proxy_config(root)
+        probes = probe_origins(origins, timeout_s=preflight_timeout_s, proxy=proxy)
+        res.info["repo_probes"] = [p.to_dict() for p in probes]
+        res.info["unreachable_repos"] = [p.origin for p in probes if not p.reachable]
     errors = []
     if use_python_apt:
         try:
