@@ -478,6 +478,8 @@ pub struct Telemetry {
     pub gpu_runtime: Option<String>,
 }
 
+pub const TUF_DEVICE_TYPE: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KbdEffect {
     pub mode: u32,
@@ -491,6 +493,68 @@ pub struct KbdEffect {
     pub speed: u32,
     #[serde(default)]
     pub direction: u32,
+}
+
+impl Default for KbdEffect {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            zone: 0,
+            colour1: default_colour1(),
+            colour2: [0, 0, 0],
+            speed: default_speed(),
+            direction: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbdRgbState {
+    pub mode: u32,
+    pub mode_data: KbdEffect,
+    #[serde(default)]
+    pub supported_modes: Vec<u32>,
+    #[serde(default)]
+    pub device_type: u32,
+    #[serde(default)]
+    pub brightness: u32,
+    #[serde(default)]
+    pub supported_brightness: Vec<u32>,
+    #[serde(default)]
+    pub builtins: BTreeMap<u32, KbdEffect>,
+}
+
+impl Default for KbdRgbState {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            mode_data: KbdEffect::default(),
+            supported_modes: vec![0, 1, 2, 10],
+            device_type: TUF_DEVICE_TYPE,
+            brightness: 3,
+            supported_brightness: vec![0, 1, 2, 3],
+            builtins: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn aura_speed_from_name(name: &str) -> u32 {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "low" => 0,
+        "med" | "medium" => 1,
+        "high" => 2,
+        _ => 1,
+    }
+}
+
+pub fn aura_direction_from_name(name: &str) -> u32 {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "right" => 0,
+        "left" => 1,
+        "up" => 2,
+        "down" => 3,
+        _ => 0,
+    }
 }
 
 fn default_colour1() -> [u8; 3] {

@@ -3,13 +3,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-use asusius_core::models::{GpuAction, GpuMode, GpuStatus, KbdEffect, Profile};
+use asusius_core::models::{
+    aura_direction_from_name, aura_speed_from_name, GpuAction, GpuMode, GpuStatus, KbdEffect,
+    KbdRgbState, Profile,
+};
 use asusius_core::{AsusiusError, Result};
+use zbus::OwnedVariant;
 
 pub const ASUSD_BUS: &str = "xyz.ljones.Asusd";
 pub const PLATFORM_PATH: &str = "/xyz/ljones";
@@ -69,7 +73,9 @@ pub fn aura_mode_from_dbus(v: u32) -> u32 {
     }
 }
 
-/// Extract child node names from D-Bus XML introspection while rejecting DOCTYPE/ENTITY attacks.
+/// Extract direct child `<node name="...">` elements from D-Bus XML introspection
+/// while skipping the root `<node>` tag, ignoring `<interface name="...">` elements,
+/// and rejecting DOCTYPE/ENTITY expansion attacks.
 pub fn parse_introspect_nodes(xml: &str) -> Result<Vec<String>> {
     if xml.len() > (1 << 20) {
         return Err(AsusiusError::BackendUnavailable(
@@ -82,21 +88,61 @@ pub fn parse_introspect_nodes(xml: &str) -> Result<Vec<String>> {
             "unusable introspection DTD/ENTITY reply".into(),
         ));
     }
+    let Some(root_start) = stripped.find("<node") else {
+        return Ok(Vec::new());
+    };
+    let Some(root_end_rel) = stripped[root_start..].find('>') else {
+        return Ok(Vec::new());
+    };
+    let interior = &stripped[root_start + root_end_rel + 1..];
+
     let mut nodes = Vec::new();
-    for chunk in stripped.split("<node ") {
-        if let Some(idx) = chunk.find("name=\"") {
-            let rest = &chunk[idx + 6..];
-            if let Some(end) = rest.find('"') {
-                let name = &rest[..end];
-                if !name.is_empty() {
-                    nodes.push(name.to_string());
-                }
+    for chunk in interior.split("<node").skip(1) {
+        if !chunk
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let Some(tag_end) = chunk.find('>') else {
+            continue;
+        };
+        let attrs = &chunk[..tag_end];
+        if let Some(name) = extract_xml_name_attr(attrs) {
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                nodes.push(name.to_string());
             }
         }
     }
     nodes.sort();
     nodes.dedup();
     Ok(nodes)
+}
+
+fn extract_xml_name_attr(attrs: &str) -> Option<&str> {
+    for (pat, quote) in [("name=\"", '"'), ("name='", '\'')] {
+        let mut rest = attrs;
+        while let Some(idx) = rest.find(pat) {
+            let before_ok = idx == 0
+                || rest[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_whitespace());
+            let after = &rest[idx + pat.len()..];
+            if before_ok {
+                if let Some(end) = after.find(quote) {
+                    return Some(&after[..end]);
+                }
+            }
+            rest = after;
+        }
+    }
+    None
 }
 
 fn strip_single_doctype(xml: &str) -> String {
@@ -123,12 +169,16 @@ pub trait DbusTransport: Send + Sync {
     fn set_battery_threshold<'a>(&'a self, percent: i64) -> BoxFuture<'a, Result<()>>;
     fn get_gpu_status<'a>(&'a self) -> BoxFuture<'a, Result<GpuStatus>>;
     fn set_gpu_mode<'a>(&'a self, mode: GpuMode) -> BoxFuture<'a, Result<GpuAction>>;
+    fn get_kbd_rgb<'a>(&'a self) -> BoxFuture<'a, Result<KbdRgbState>>;
     fn set_kbd_effect<'a>(&'a self, effect: &'a KbdEffect) -> BoxFuture<'a, Result<()>>;
+    fn get_kbd_brightness<'a>(&'a self) -> BoxFuture<'a, Result<(u32, u32)>>;
+    fn set_kbd_brightness<'a>(&'a self, level: u32) -> BoxFuture<'a, Result<()>>;
     fn is_metered<'a>(&'a self) -> BoxFuture<'a, Result<bool>>;
 }
 
 pub struct ZbusTransport {
     conn: zbus::Connection,
+    aura_path_cache: tokio::sync::RwLock<Option<String>>,
 }
 
 impl ZbusTransport {
@@ -136,7 +186,10 @@ impl ZbusTransport {
         let conn = zbus::Connection::system().await.map_err(|e| {
             AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}"))
         })?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            aura_path_cache: tokio::sync::RwLock::new(None),
+        })
     }
 
     pub fn connection(&self) -> &zbus::Connection {
@@ -151,6 +204,70 @@ impl ZbusTransport {
             return Some((PPD_HADESS_BUS, PPD_HADESS_PATH));
         }
         None
+    }
+
+    async fn nocache_proxy<'a>(
+        &self,
+        dest: &'a str,
+        path: &'a str,
+        iface: &'a str,
+    ) -> Result<zbus::Proxy<'a>> {
+        zbus::proxy::Builder::new(&self.conn)
+            .destination(dest)
+            .path(path)
+            .interface(iface)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))
+    }
+
+    async fn resolve_aura_path(&self) -> Result<String> {
+        if let Some(cached) = self.aura_path_cache.read().await.clone() {
+            return Ok(cached);
+        }
+        if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+        }
+        let intro = self
+            .conn
+            .call_method(
+                Some(ASUSD_BUS),
+                AURA_ROOT,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let xml: String = intro
+            .body()
+            .deserialize()
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let nodes = parse_introspect_nodes(&xml)?;
+        let first = nodes.first().ok_or_else(|| {
+            AsusiusError::BackendUnavailable("no aura device node under /xyz/ljones/aura".into())
+        })?;
+        let path = format!("{AURA_ROOT}/{first}");
+        *self.aura_path_cache.write().await = Some(path.clone());
+        Ok(path)
+    }
+
+    async fn clear_aura_cache(&self) {
+        *self.aura_path_cache.write().await = None;
+    }
+}
+
+type RawModeTuple = (u32, u32, (u8, u8, u8), (u8, u8, u8), String, String);
+
+fn tuple_to_kbd_effect(raw: RawModeTuple) -> KbdEffect {
+    KbdEffect {
+        mode: aura_mode_from_dbus(raw.0),
+        zone: raw.1,
+        colour1: [raw.2 .0, raw.2 .1, raw.2 .2],
+        colour2: [raw.3 .0, raw.3 .1, raw.3 .2],
+        speed: aura_speed_from_name(&raw.4),
+        direction: aura_direction_from_name(&raw.5),
     }
 }
 
@@ -320,37 +437,82 @@ impl DbusTransport for ZbusTransport {
         })
     }
 
+    fn get_kbd_rgb<'a>(&'a self) -> BoxFuture<'a, Result<KbdRgbState>> {
+        Box::pin(async move {
+            let aura_path = self.resolve_aura_path().await?;
+            let prop_proxy = self
+                .nocache_proxy(ASUSD_BUS, &aura_path, "org.freedesktop.DBus.Properties")
+                .await?;
+            let reply: Result<HashMap<String, OwnedVariant>> = prop_proxy
+                .call("GetAll", &(AURA_IFACE,))
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()));
+            let props = match reply {
+                Ok(m) => m,
+                Err(e) => {
+                    self.clear_aura_cache().await;
+                    return Err(e);
+                }
+            };
+            let mode = props
+                .get("LedMode")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .map(aura_mode_from_dbus)
+                .unwrap_or(0);
+            let mode_data = props
+                .get("LedModeData")
+                .and_then(|v| RawModeTuple::try_from(v.clone()).ok())
+                .map(tuple_to_kbd_effect)
+                .unwrap_or_default();
+            let supported_modes = props
+                .get("SupportedBasicModes")
+                .and_then(|v| Vec::<u32>::try_from(v.clone()).ok())
+                .map(|vs| vs.into_iter().map(aura_mode_from_dbus).collect())
+                .unwrap_or_default();
+            let device_type = props
+                .get("DeviceType")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .unwrap_or(0);
+            let brightness = props
+                .get("Brightness")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .unwrap_or(0);
+            let supported_brightness = props
+                .get("SupportedBrightness")
+                .and_then(|v| Vec::<u32>::try_from(v.clone()).ok())
+                .unwrap_or_else(|| vec![0, 1, 2, 3]);
+
+            let aura_proxy = self
+                .nocache_proxy(ASUSD_BUS, &aura_path, AURA_IFACE)
+                .await?;
+            let raw_all: HashMap<u32, RawModeTuple> = aura_proxy
+                .call("AllModeData", &())
+                .await
+                .unwrap_or_default();
+            let builtins = raw_all
+                .into_iter()
+                .map(|(k, v)| (aura_mode_from_dbus(k), tuple_to_kbd_effect(v)))
+                .collect();
+
+            Ok(KbdRgbState {
+                mode,
+                mode_data,
+                supported_modes,
+                device_type,
+                brightness,
+                supported_brightness,
+                builtins,
+            })
+        })
+    }
+
     fn set_kbd_effect<'a>(&'a self, effect: &'a KbdEffect) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             effect.validate()?;
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
-                return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
-            }
-            let intro = self
-                .conn
-                .call_method(
-                    Some(ASUSD_BUS),
-                    AURA_ROOT,
-                    Some("org.freedesktop.DBus.Introspectable"),
-                    "Introspect",
-                    &(),
-                )
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-            let xml: String = intro
-                .body()
-                .deserialize()
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-            let nodes = parse_introspect_nodes(&xml)?;
-            let first = nodes.first().ok_or_else(|| {
-                AsusiusError::BackendUnavailable(
-                    "no aura device node under /xyz/ljones/aura".into(),
-                )
-            })?;
-            let aura_path = format!("{AURA_ROOT}/{first}");
-            let proxy = zbus::Proxy::new(&self.conn, ASUSD_BUS, aura_path, AURA_IFACE)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let aura_path = self.resolve_aura_path().await?;
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, &aura_path, AURA_IFACE)
+                .await?;
             let payload = (
                 effect.mode,
                 effect.zone,
@@ -359,19 +521,53 @@ impl DbusTransport for ZbusTransport {
                 speed_to_name(effect.speed),
                 direction_to_name(effect.direction),
             );
-            proxy
-                .set_property("LedModeData", payload)
+            if let Err(e) = proxy.set_property("LedModeData", payload).await {
+                self.clear_aura_cache().await;
+                return Err(AsusiusError::Backend(e.to_string()));
+            }
+            Ok(())
+        })
+    }
+
+    fn get_kbd_brightness<'a>(&'a self) -> BoxFuture<'a, Result<(u32, u32)>> {
+        Box::pin(async move {
+            let aura_path = self.resolve_aura_path().await?;
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, &aura_path, AURA_IFACE)
+                .await?;
+            let bri: u32 = match proxy.get_property("Brightness").await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.clear_aura_cache().await;
+                    return Err(AsusiusError::Backend(e.to_string()));
+                }
+            };
+            let levels: Vec<u32> = proxy
+                .get_property("SupportedBrightness")
                 .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                .unwrap_or_default();
+            let max = levels.into_iter().max().unwrap_or(3).max(1);
+            Ok((bri, max))
+        })
+    }
+
+    fn set_kbd_brightness<'a>(&'a self, level: u32) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let aura_path = self.resolve_aura_path().await?;
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, &aura_path, AURA_IFACE)
+                .await?;
+            if let Err(e) = proxy.set_property("Brightness", level).await {
+                self.clear_aura_cache().await;
+                return Err(AsusiusError::Backend(e.to_string()));
+            }
             Ok(())
         })
     }
 
     fn is_metered<'a>(&'a self) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            let proxy = zbus::Proxy::new(&self.conn, NM_BUS, NM_PATH, NM_BUS)
-                .await
-                .map_err(|e| AsusiusError::BackendUnavailable(e.to_string()))?;
+            let proxy = self.nocache_proxy(NM_BUS, NM_PATH, NM_BUS).await?;
             let num: u32 = proxy
                 .get_property("Metered")
                 .await
@@ -390,6 +586,9 @@ pub struct MockDbusTransport {
     pub gpu_status: Mutex<GpuStatus>,
     pub metered: Mutex<bool>,
     pub kbd_effects: Mutex<Vec<KbdEffect>>,
+    pub kbd_rgb: Mutex<KbdRgbState>,
+    pub kbd_brightness: Mutex<(u32, u32)>,
+    pub fail_kbd_writes: Mutex<bool>,
 }
 
 impl Default for MockDbusTransport {
@@ -411,6 +610,9 @@ impl Default for MockDbusTransport {
             }),
             metered: Mutex::new(false),
             kbd_effects: Mutex::new(Vec::new()),
+            kbd_rgb: Mutex::new(KbdRgbState::default()),
+            kbd_brightness: Mutex::new((3, 3)),
+            fail_kbd_writes: Mutex::new(false),
         }
     }
 }
@@ -494,13 +696,57 @@ impl DbusTransport for MockDbusTransport {
         })
     }
 
+    fn get_kbd_rgb<'a>(&'a self) -> BoxFuture<'a, Result<KbdRgbState>> {
+        Box::pin(async move {
+            Ok(self
+                .kbd_rgb
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
+                .clone())
+        })
+    }
+
     fn set_kbd_effect<'a>(&'a self, effect: &'a KbdEffect) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             effect.validate()?;
+            if *self
+                .fail_kbd_writes
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
+            {
+                return Err(AsusiusError::Backend("mock Aura write failure".into()));
+            }
             self.kbd_effects
                 .lock()
                 .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
                 .push(effect.clone());
+            let mut rgb = self
+                .kbd_rgb
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+            rgb.mode = effect.mode;
+            rgb.mode_data = effect.clone();
+            rgb.builtins.insert(effect.mode, effect.clone());
+            Ok(())
+        })
+    }
+
+    fn get_kbd_brightness<'a>(&'a self) -> BoxFuture<'a, Result<(u32, u32)>> {
+        Box::pin(async move {
+            Ok(*self
+                .kbd_brightness
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?)
+        })
+    }
+
+    fn set_kbd_brightness<'a>(&'a self, level: u32) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut b = self
+                .kbd_brightness
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+            b.0 = level.min(b.1);
             Ok(())
         })
     }

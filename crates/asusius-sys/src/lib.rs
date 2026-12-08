@@ -11,4 +11,5 @@ pub mod disk;
 pub mod nvml;
 pub mod procs;
 pub mod snapd;
+pub mod subproc;
 pub mod sysfs;
