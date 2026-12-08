@@ -10,7 +10,7 @@ import sys
 from . import __version__
 from .controller import Controller
 from .core import Capability, Profile, AsusiusError, jsonable
-from .core.diagnostics import collect_diagnostics, format_diagnostics
+from .core.diagnostics import collect_diagnostics, format_diagnostics, hardware_report
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -22,7 +22,26 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("telemetry", help="temperatures, fans, GPU, battery power")
     sub.add_parser("limits", help="power limits with firmware bounds")
     sub.add_parser("capabilities", help="what each backend can do and why not")
-    sub.add_parser("doctor", help="sanitized diagnostic bundle for bug and hardware reports")
+    doc = sub.add_parser("doctor", help="sanitized diagnostic bundle for bug and hardware reports")
+    doc.add_argument("--hardware-report", action="store_true", help="emit hardware quirk report")
+    doc.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    doc.add_argument("--reset-quirks", action="store_true", help="remove user quirk overrides")
+    doc.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("culprits", help="processes keeping the discrete NVIDIA GPU awake")
+    scen = sub.add_parser("scenarios", help="unified power & thermal scenarios")
+    ss = scen.add_subparsers(dest="sub", required=True)
+    ss.add_parser("list")
+    ss_show = ss.add_parser("show")
+    ss_show.add_argument("id")
+    ss_app = ss.add_parser("apply")
+    ss_app.add_argument("id")
+    ss_app.add_argument("--dry-run", action="store_true")
+    ss_rest = ss.add_parser("restore")
+    ss_rest.add_argument("--dry-run", action="store_true")
+
+    an = sub.add_parser("analytics", help="battery health & power draw summary")
+    an.add_argument("--since", default="7d")
 
     prof = sub.add_parser("profile", help="platform profile")
     ps = prof.add_subparsers(dest="sub", required=True)
@@ -105,8 +124,57 @@ def run(args, ctl: Controller) -> int:
                 lines.append(f"    {b}: {why}")
         _emit(args, caps, "\n".join(lines))
     elif cmd == "doctor":
-        rep = collect_diagnostics(ctl)
-        _emit(args, rep, format_diagnostics(rep))
+        from .core.quirks import reset_quirks_override
+        if getattr(args, "reset_quirks", False):
+            res = reset_quirks_override(dry_run=bool(getattr(args, "dry_run", False)))
+            _emit(args, res, f"quirks override removed={res['removed']} ({res['path']})")
+        elif getattr(args, "hardware_report", False):
+            fmt = "json" if args.json else getattr(args, "format", "markdown")
+            rep = hardware_report(ctl, fmt=fmt)
+            if fmt == "json" or args.json:
+                print(json.dumps(jsonable(rep), indent=2))
+            else:
+                print(rep)
+        else:
+            rep = collect_diagnostics(ctl)
+            _emit(args, rep, format_diagnostics(rep))
+    elif cmd == "culprits":
+        import os
+        from .telemetry.culprits import detect_dgpu_culprits
+        root = os.environ.get("ASUSIUS_FAKE_ROOT") or "/"
+        rep = detect_dgpu_culprits(root)
+        txt = rep["note"] if not rep["culprits"] else "\n".join(
+            f"PID {c['pid']:<6} {c['name']:<20} ~{c['estimated_penalty_w']:.1f}W  {c['reason']}"
+            for c in rep["culprits"]
+        )
+        _emit(args, rep, txt)
+    elif cmd == "scenarios":
+        from .core import scenarios as sc_mod
+        if args.sub == "list":
+            lst = [s.to_dict() for s in sc_mod.builtin_scenarios()]
+            _emit(args, lst, "\n".join(f"{s['id']:<15} {s['name']} ({s['profile']})" for s in lst))
+        elif args.sub == "show":
+            found = next((s for s in sc_mod.builtin_scenarios() if s.id == args.id), None)
+            if found is None:
+                raise AsusiusError(f"unknown scenario {args.id!r}")
+            _emit(args, found.to_dict(), json.dumps(found.to_dict(), indent=2))
+        elif args.sub == "apply":
+            res = sc_mod.apply_scenario(ctl, args.id, dry_run=bool(args.dry_run))
+            _emit(args, res, f"scenario {args.id} applied (dry_run={res['dry_run']})")
+        elif args.sub == "restore":
+            res = sc_mod.restore_scenario(ctl, dry_run=bool(args.dry_run))
+            _emit(args, res, f"scenario restored={res['restored']}")
+    elif cmd == "analytics":
+        from .telemetry.analytics import AnalyticsStore, summarize_samples
+        from .updates.history import parse_since
+        since_ts = parse_since(getattr(args, "since", "7d"))
+        samples = AnalyticsStore().read_since(since_ts)
+        summary = summarize_samples(samples)
+        _emit(
+            args, summary,
+            f"samples={summary['total_samples']} discharging={summary['discharging_samples']} "
+            f"avg_w={summary['avg_discharge_watts']}",
+        )
     elif cmd == "status":
         reads = {
             "profile": ctl.get_profile,

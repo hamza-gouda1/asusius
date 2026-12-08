@@ -42,7 +42,8 @@ class GpuPage(Page):
         self.power_row, self.power_val = value_row("State", numeric=False)
         self.temp_row, self.temp_val = value_row("Temperature")
         self.draw_row, self.draw_val = value_row("Power draw")
-        for r in (self.power_row, self.temp_row, self.draw_row):
+        self.culprit_row, self.culprit_val = value_row("Wake culprits", numeric=False)
+        for r in (self.power_row, self.temp_row, self.draw_row, self.culprit_row):
             self.dgpu.add(r)
         self.dgpu.add(info_row("Battery tip", "A sleeping dGPU uses almost no power. Asusius "
                                "only reads its sensors while it is awake.",
@@ -57,6 +58,30 @@ class GpuPage(Page):
 
     def refresh(self) -> None:
         run_bg(lambda: self.ctl.get_gpu_status()[0], done=self._show, error=self._failed)
+        self._refresh_culprits()
+
+    def _refresh_culprits(self) -> None:
+        import os
+        from ...telemetry.culprits import detect_dgpu_culprits
+
+        root = os.environ.get("ASUSIUS_FAKE_ROOT") or "/"
+
+        def show_c(rep: dict) -> None:
+            if not rep.get("present"):
+                self.culprit_val.set_label("None")
+                self.culprit_row.set_subtitle("")
+            elif not rep.get("dgpu_active"):
+                self.culprit_val.set_label("Asleep (D3cold)")
+                self.culprit_row.set_subtitle(rep.get("note") or "")
+            else:
+                cs = rep.get("culprits") or []
+                self.culprit_val.set_label(f"{len(cs)} process{'es' if len(cs) != 1 else ''}")
+                self.culprit_row.set_subtitle(
+                    ", ".join(f"{c['name']} ({c['pid']})" for c in cs[:3])
+                    if cs else (rep.get("note") or "")
+                )
+
+        run_bg(lambda: detect_dgpu_culprits(root), done=show_c)
 
     def _failed(self, exc) -> None:
         self.unavail.set_subtitle(

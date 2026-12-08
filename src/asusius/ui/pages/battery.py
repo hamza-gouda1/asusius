@@ -360,7 +360,10 @@ class BatteryPage(Page):
         self.cap_row, self.cap_val = value_row("Capacity")
         self.cyc_row, self.cyc_val = value_row("Charge cycles")
         self.now_row, self.now_val = value_row("Right now")
-        for r in (self.h_row, self.cap_row, self.cyc_row, self.now_row):
+        self.analytics_row, self.analytics_val = value_row(
+            "Power analytics", "Rolling average discharge and dGPU impact", numeric=False
+        )
+        for r in (self.h_row, self.cap_row, self.cyc_row, self.now_row, self.analytics_row):
             self.health.add(r)
 
         # -- UPower device groups (new) ----------------------------------------------------------
@@ -497,6 +500,33 @@ class BatteryPage(Page):
                error=self._limit_failed)
         run_bg(lambda: self.ctl.read(Capability.BATTERY_HEALTH)[0], done=self._got_health,
                error=self._health_failed)
+        self._refresh_analytics()
+
+    def _refresh_analytics(self) -> None:
+        from ...telemetry.analytics import AnalyticsStore, summarize_samples
+        from ...updates.history import parse_since
+
+        def load():
+            samples = AnalyticsStore().read_since(parse_since("7d"))
+            return summarize_samples(samples)
+
+        def show(s: dict) -> None:
+            avg_w = s.get("avg_discharge_watts")
+            if avg_w is None:
+                self.analytics_val.set_label("Collecting…")
+                self.analytics_row.set_subtitle("Rolling samples will appear here.")
+            else:
+                self.analytics_val.set_label(f"{avg_w:.1f} W avg")
+                on = s.get("dgpu_active_avg_watts")
+                off = s.get("dgpu_sleeping_avg_watts")
+                parts = [f"{s.get('discharging_samples', 0)} discharge samples"]
+                if off is not None:
+                    parts.append(f"dGPU asleep {off:.1f} W")
+                if on is not None:
+                    parts.append(f"dGPU awake {on:.1f} W")
+                self.analytics_row.set_subtitle(" · ".join(parts))
+
+        run_bg(load, done=show)
 
     def on_shown(self) -> None:
         super().on_shown()

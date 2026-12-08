@@ -724,6 +724,25 @@ def t_get_update_history(svc: AgentService, a: dict) -> dict:
     return get_update_history(svc, a)
 
 
+def t_get_dgpu_culprits(_svc: AgentService, _a: dict) -> dict:
+    from ..telemetry.culprits import detect_dgpu_culprits
+    root = os.environ.get("ASUSIUS_FAKE_ROOT") or "/"
+    return detect_dgpu_culprits(root)
+
+
+def t_get_power_analytics(_svc: AgentService, a: dict) -> dict:
+    from ..telemetry.analytics import AnalyticsStore, summarize_samples
+    from ..updates.history import parse_since
+    since_ts = parse_since(a.get("since") or "7d")
+    samples = AnalyticsStore().read_since(since_ts)
+    return summarize_samples(samples)
+
+
+def t_list_scenarios(_svc: AgentService, _a: dict) -> dict:
+    from ..core.scenarios import builtin_scenarios
+    return {"scenarios": [s.to_dict() for s in builtin_scenarios()]}
+
+
 def t_run_automation_dry_run(svc: AgentService, a: dict) -> dict:
     from ..automation.actions import ControllerSink
     from ..automation.config import load_config

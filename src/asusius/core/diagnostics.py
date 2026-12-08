@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -14,12 +15,24 @@ from .. import __version__
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _HOME_SEG_RE = re.compile(r"(/home/)([^/\s'\"]+)")
+_MAC_RE = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_IPV4_RE = re.compile(
+    r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"
+)
+_IPV6_RE = re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}\b")
+_SERIAL_KV_RE = re.compile(
+    r"(?i)\b(serial(?:_number)?|board_serial|product_serial|chassis_serial"
+    r"|product_uuid|machine-id)\s*[:=]\s*[^\s,;]+"
+)
 _DMI_DIR = Path("/sys/class/dmi/id")
 _EXT_UUID = "asusius-quick@hamza-gouda"
 
 
-def redact_text(text: object, *, max_len: int = 400) -> str:
-    """Redact local home paths, usernames, and control characters from diagnostic text."""
+def redact_text(text: object, *, max_len: int = 400, extra_tokens: list[str] | None = None) -> str:
+    """Redact hostnames, usernames, home paths, UUIDs, MACs, IPs, serials, and controls."""
     if text is None:
         return ""
     s = str(text)
@@ -29,7 +42,22 @@ def redact_text(text: object, *, max_len: int = 400) -> str:
     s = _HOME_SEG_RE.sub(r"\1<user>", s)
     user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
     if len(user) >= 3 and user not in ("root", "user", "asus", "linux"):
-        s = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(user)}(?![A-Za-z0-9_])", "<user>", s)
+        s = re.sub(rf"(?<![A-Za-z0-9_-]){re.escape(user)}(?![A-Za-z0-9_-])", "<user>", s)
+    try:
+        host = socket.gethostname().strip()
+    except OSError:
+        host = ""
+    if len(host) >= 2 and host != "localhost":
+        s = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(host)}(?![A-Za-z0-9_.-])", "<hostname>", s)
+    for tok in extra_tokens or ():
+        t = (tok or "").strip()
+        if len(t) >= 4:
+            s = s.replace(t, "<serial>")
+    s = _SERIAL_KV_RE.sub(r"\1=<redacted>", s)
+    s = _UUID_RE.sub("<uuid>", s)
+    s = _MAC_RE.sub("<mac>", s)
+    s = _IPV4_RE.sub("<ip>", s)
+    s = _IPV6_RE.sub("<ip6>", s)
     s = _CTRL_RE.sub(" ", s)
     s = " ".join(s.split())
     if len(s) > max_len:
@@ -208,4 +236,56 @@ def format_diagnostics(report: dict) -> str:
         else:
             why = "; ".join(f"{b}: {r}" for b, r in (info.get("unavailable") or {}).items())
             lines.append(f"  [--] {k}: {why or 'unavailable'}")
+    return "\n".join(lines)
+
+
+def hardware_report(ctl, *, fmt: str = "markdown") -> dict | str:
+    """Generate a PII-scrubbed hardware compatibility & quirk report."""
+    from .quirks import match_dmi, read_dmi
+
+    root = Path(os.environ.get("ASUSIUS_FAKE_ROOT") or "/")
+    dmi = read_dmi(root)
+    quirk = match_dmi(dmi)
+    diag = collect_diagnostics(ctl)
+    payload = {
+        "asusius_version": diag["asusius_version"],
+        "os": diag["os"],
+        "kernel": diag["kernel"],
+        "machine": diag["machine"],
+        "dmi": {
+            "sys_vendor": redact_text(dmi.sys_vendor, max_len=120),
+            "product_name": redact_text(dmi.product_name, max_len=120),
+            "board_name": redact_text(dmi.board_name, max_len=120),
+            "bios_version": redact_text(dmi.bios_version, max_len=120),
+        },
+        "quirk_profile": {
+            "id": quirk.get("id"),
+            "family": quirk.get("family"),
+            "cpu_platform": quirk.get("cpu_platform"),
+            "firmware_driver": quirk.get("firmware_driver"),
+            "rgb_topology": quirk.get("rgb_topology"),
+            "supports_fan_curves": quirk.get("supports_fan_curves"),
+            "supports_mux": quirk.get("supports_mux"),
+        },
+        "capabilities": diag["capabilities"],
+    }
+    if fmt == "json":
+        return payload
+    lines = [
+        f"## Asusius {payload['asusius_version']} Hardware Report",
+        f"- **Model**: {payload['dmi']['sys_vendor'] or '?'} "
+        f"{payload['dmi']['product_name'] or '?'} ({payload['dmi']['board_name'] or '?'})",
+        f"- **BIOS**: {payload['dmi']['bios_version'] or '?'}",
+        f"- **OS / Kernel**: {payload['os']} | {payload['kernel']} ({payload['machine']})",
+        f"- **Quirk Profile**: `{quirk.get('id')}` "
+        f"({quirk.get('cpu_platform')}, {quirk.get('firmware_driver')}, "
+        f"RGB: {quirk.get('rgb_topology')})",
+        "",
+        "| Capability | Available | Backend |",
+        "| --- | --- | --- |",
+    ]
+    for cap, info in payload["capabilities"].items():
+        avail = "yes" if info.get("available") else "no"
+        backend = info.get("backend") or "-"
+        lines.append(f"| `{cap}` | {avail} | {backend} |")
     return "\n".join(lines)

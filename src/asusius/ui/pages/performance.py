@@ -100,11 +100,45 @@ class PerformancePage(Page):
                 ch.set_focusable(False)
                 ch.set_visible(False)
         g1.add(self.live_strip)
+        self.scenario_group = Adw.PreferencesGroup(
+            title="Power scenarios",
+            description="One-click coordinated profiles with automatic snapshot and restore.",
+        )
+        scen_row = Adw.ActionRow(
+            title="Apply preset",
+            subtitle="Quiet Study, Balanced daily driver, or Docked Max performance.",
+        )
+        scen_row.set_subtitle_lines(0)
+        scen_box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        for sid, lbl in (("quiet-study", "Quiet Study"), ("balanced", "Balanced"),
+                         ("docked-max", "Docked Max")):
+            scen_box.append(button(lbl, "flat", on_click=lambda s=sid: self._apply_scenario(s)))
+        scen_box.append(button("Restore", "flat", on_click=self._restore_scenario))
+        scen_row.add_suffix(scen_box)
+        self.scenario_group.add(scen_row)
         self.limits = Adw.PreferencesGroup(title="Power limits")
         self.limit_rows: list = []
         self.scales: dict[str, tuple] = {}
-        self.page = prefs_page(g1, self.limits)
+        self.page = prefs_page(g1, self.scenario_group, self.limits)
         self.set_child(self.page)
+
+    def _apply_scenario(self, scenario_id: str) -> None:
+        from ...core.scenarios import apply_scenario
+
+        self.win.run_write(
+            lambda: apply_scenario(self.ctl, scenario_id),
+            f"Scenario {scenario_id} applied",
+            after=self.refresh,
+        )
+
+    def _restore_scenario(self) -> None:
+        from ...core.scenarios import restore_scenario
+
+        self.win.run_write(
+            lambda: restore_scenario(self.ctl),
+            "Previous settings restored",
+            after=self.refresh,
+        )
 
     def set_profile(self, prof) -> None:
         self.cards.set_profile(prof)
