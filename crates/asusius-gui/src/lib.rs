@@ -10,6 +10,8 @@ pub mod lean;
 pub mod pages;
 pub mod palette;
 pub mod prefs;
+#[cfg(feature = "qa")]
+pub mod qa;
 pub mod runtime;
 pub mod shell;
 pub mod theme;
