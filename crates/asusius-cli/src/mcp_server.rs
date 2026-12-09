@@ -14,17 +14,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use asusius_core::analytics::{summarize_samples, AnalyticsStore};
 use asusius_core::config::{config_dir, state_dir, write_json_atomic, AppConfig};
 use asusius_core::mcp::{
-    params_hash, AgentAccess, RateLimiter, ToolTier, APPROVED_TTL_S, GLOBAL_RATE_PER_MIN,
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    JSONRPC_RESOURCE_NOT_FOUND, MAX_ARGS_BYTES, MAX_PENDING_APPROVALS, MCP_LATEST_PROTOCOL,
-    MCP_MAX_LINE_BYTES, MCP_SERVER_NAME, MCP_SUPPORTED_PROTOCOLS, PENDING_TTL_S,
+    params_hash, AgentAccess, ApprovalEntry, ApprovalQueueFile, RateLimiter, ToolTier,
+    APPROVED_TTL_S, GLOBAL_RATE_PER_MIN, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JSONRPC_RESOURCE_NOT_FOUND, MAX_ARGS_BYTES,
+    MAX_PENDING_APPROVALS, MCP_LATEST_PROTOCOL, MCP_MAX_LINE_BYTES, MCP_SERVER_NAME,
+    MCP_SUPPORTED_PROTOCOLS, PENDING_TTL_S,
 };
 use asusius_core::models::{FanCurve, KbdEffect, Profile};
 use asusius_core::sanitize::{clean, untrusted};
 use asusius_sys::culprits::detect_dgpu_culprits;
 use asusius_sys::procs::ProcessWalker;
 use asusius_sys::sysfs::SysfsBackend;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,32 +46,6 @@ pub struct ToolSpec {
     pub read_only: bool,
     pub destructive: bool,
     pub schema: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApprovalEntry {
-    pub id: String,
-    pub tool: String,
-    pub tier: String,
-    pub params: Value,
-    pub params_hash: String,
-    pub summary: String,
-    pub reason: String,
-    pub client: String,
-    pub session: String,
-    pub created_at: f64,
-    pub expires_at: f64,
-    pub status: String,
-    pub decided_at: Option<f64>,
-    pub decided_by: Option<String>,
-    pub use_by: Option<f64>,
-    pub used_at: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct ApprovalQueueFile {
-    version: u32,
-    requests: Vec<ApprovalEntry>,
 }
 
 pub fn build_tool_specs() -> Vec<ToolSpec> {

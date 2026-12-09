@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::state_dir;
+use crate::config::{config_dir, state_dir, write_json_atomic};
 use crate::error::{AsusiusError, Result};
 
 pub const MCP_SERVER_NAME: &str = "asusius";
@@ -249,6 +251,56 @@ impl AgentAccess {
                 .map(|g| g.level >= AccessLevel::ControlBasic)
                 .unwrap_or(false)
     }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        #[derive(Serialize)]
+        struct AgentAccessFile<'a> {
+            version: u32,
+            #[serde(flatten)]
+            access: &'a AgentAccess,
+        }
+        write_json_atomic(
+            path,
+            &AgentAccessFile {
+                version: 1,
+                access: self,
+            },
+            false,
+        )
+    }
+
+    pub fn grant_standing(
+        &mut self,
+        level: AccessLevel,
+        duration_s: f64,
+        now_s: f64,
+    ) -> Result<()> {
+        if !matches!(level, AccessLevel::ControlBasic | AccessLevel::ControlAll) {
+            return Err(AsusiusError::Validation(
+                "standing grant requires control-basic or control-all".into(),
+            ));
+        }
+        if !duration_s.is_finite() || !(1.0..=86400.0).contains(&duration_s) {
+            return Err(AsusiusError::Validation(format!(
+                "standing grant duration {duration_s} outside 1..=86400s"
+            )));
+        }
+        self.enabled = true;
+        self.standing_grant = Some(StandingGrant {
+            level,
+            granted_at: now_s,
+            expires_at: now_s + duration_s,
+        });
+        Ok(())
+    }
+
+    pub fn revoke_all(&mut self, now_s: f64) {
+        self.enabled = false;
+        self.level = AccessLevel::None;
+        self.high_risk_tools = false;
+        self.standing_grant = None;
+        self.revoked_at = Some(now_s);
+    }
 }
 
 /// Deterministic SHA-256 hash matching `agent.approvals.params_hash`.
@@ -323,4 +375,192 @@ impl RateLimiter {
 
 pub fn approvals_path() -> PathBuf {
     state_dir().join("agent-approvals.json")
+}
+
+pub fn access_path() -> PathBuf {
+    config_dir().join("agent.json")
+}
+
+pub fn audit_path() -> PathBuf {
+    state_dir().join("agent-audit.jsonl")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalEntry {
+    pub id: String,
+    pub tool: String,
+    pub tier: String,
+    pub params: serde_json::Value,
+    pub params_hash: String,
+    pub summary: String,
+    pub reason: String,
+    pub client: String,
+    pub session: String,
+    pub created_at: f64,
+    pub expires_at: f64,
+    pub status: String,
+    pub decided_at: Option<f64>,
+    pub decided_by: Option<String>,
+    pub use_by: Option<f64>,
+    pub used_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalQueueFile {
+    pub version: u32,
+    pub requests: Vec<ApprovalEntry>,
+}
+
+pub fn load_approvals_file(path: &Path) -> ApprovalQueueFile {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<ApprovalQueueFile>(&t).ok())
+        .unwrap_or(ApprovalQueueFile {
+            version: 1,
+            requests: Vec::new(),
+        })
+}
+
+pub fn save_approvals_file(path: &Path, q: &ApprovalQueueFile) -> Result<()> {
+    write_json_atomic(path, q, false)
+}
+
+pub fn expire_approvals(q: &mut ApprovalQueueFile, now_s: f64) {
+    for r in &mut q.requests {
+        if (r.status == "pending" && now_s >= r.expires_at)
+            || (r.status == "approved" && r.use_by.map(|u| now_s >= u).unwrap_or(false))
+        {
+            r.status = "expired".into();
+        }
+    }
+}
+
+pub fn decide_approval(path: &Path, id: &str, approve: bool, now_s: f64) -> Result<ApprovalEntry> {
+    let mut q = load_approvals_file(path);
+    expire_approvals(&mut q, now_s);
+    let idx = q
+        .requests
+        .iter()
+        .position(|r| r.id == id)
+        .ok_or_else(|| AsusiusError::Validation(format!("unknown approval_id {id}")))?;
+    if q.requests[idx].status != "pending" {
+        return Err(AsusiusError::Validation(format!(
+            "approval {id} is already {}",
+            q.requests[idx].status
+        )));
+    }
+    let entry = &mut q.requests[idx];
+    entry.decided_at = Some(now_s);
+    entry.decided_by = Some("user".into());
+    if approve {
+        entry.status = "approved".into();
+        entry.use_by = Some(now_s + APPROVED_TTL_S);
+    } else {
+        entry.status = "denied".into();
+        entry.use_by = None;
+    }
+    let decided = entry.clone();
+    save_approvals_file(path, &q)?;
+    Ok(decided)
+}
+
+pub fn recent_audit(path: &Path, limit: usize) -> Vec<serde_json::Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut ring: VecDeque<serde_json::Value> = VecDeque::with_capacity(limit.min(256));
+    let reader = BufReader::new(f);
+    for line in reader.lines().map_while(|l| l.ok()) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if ring.len() >= limit {
+                ring.pop_front();
+            }
+            ring.push_back(val);
+        }
+    }
+    ring.into_iter().rev().collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentStoreSnapshot {
+    pub access: AgentAccess,
+    pub pending: Vec<ApprovalEntry>,
+    pub audit: Vec<serde_json::Value>,
+}
+
+impl AgentStoreSnapshot {
+    pub fn load(access_p: &Path, approvals_p: &Path, audit_p: &Path, now_s: f64) -> Self {
+        let access = AgentAccess::load_or_default(access_p);
+        let mut q = load_approvals_file(approvals_p);
+        expire_approvals(&mut q, now_s);
+        let pending = q
+            .requests
+            .into_iter()
+            .filter(|r| r.status == "pending")
+            .collect();
+        let audit = recent_audit(audit_p, 50);
+        Self {
+            access,
+            pending,
+            audit,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentStoreWatcher {
+    access_path: PathBuf,
+    approvals_path: PathBuf,
+    audit_path: PathBuf,
+    last_sigs: [(Option<SystemTime>, u64); 3],
+    initialized: bool,
+}
+
+impl AgentStoreWatcher {
+    pub fn new(access_path: PathBuf, approvals_path: PathBuf, audit_path: PathBuf) -> Self {
+        Self {
+            access_path,
+            approvals_path,
+            audit_path,
+            last_sigs: [(None, 0); 3],
+            initialized: false,
+        }
+    }
+
+    pub fn from_defaults() -> Self {
+        Self::new(access_path(), approvals_path(), audit_path())
+    }
+
+    fn sig(p: &Path) -> (Option<SystemTime>, u64) {
+        match fs::metadata(p) {
+            Ok(m) => (m.modified().ok(), m.len()),
+            Err(_) => (None, 0),
+        }
+    }
+
+    pub fn poll_if_changed(&mut self, force: bool, now_s: f64) -> Option<AgentStoreSnapshot> {
+        let cur = [
+            Self::sig(&self.access_path),
+            Self::sig(&self.approvals_path),
+            Self::sig(&self.audit_path),
+        ];
+        if !force && self.initialized && cur == self.last_sigs {
+            return None;
+        }
+        self.last_sigs = cur;
+        self.initialized = true;
+        Some(AgentStoreSnapshot::load(
+            &self.access_path,
+            &self.approvals_path,
+            &self.audit_path,
+            now_s,
+        ))
+    }
 }
