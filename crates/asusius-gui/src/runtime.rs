@@ -4,22 +4,51 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! Background `tokio` bridge for telemetry, process walking, daemon IPC, and async writes.
+//! Background `tokio` bridge for telemetry, process walking, daemon IPC, systemd,
+//! UPower, Mutter display, disk space scanning, updates, and async hardware writes.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use asusius_core::config::runtime_dir;
+use asusius_core::analytics::{summarize_samples, AnalyticsSummary};
+use asusius_core::config::{config_path, runtime_dir, state_dir, write_json_atomic, AppConfig};
 use asusius_core::ipc::{IpcOp, IpcRequest, IpcResponse};
-use asusius_core::models::Profile;
+use asusius_core::models::{
+    CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuMode, GpuStatus,
+    KbdEffect, KbdRgbState, PowerLimit, Profile, RepoProbeResult, UpdateItem,
+};
+use asusius_core::quirks::DmiInfo;
+use asusius_sys::apt_preflight::{
+    discover_apt_origins, probe_origins, ProxyConfig, DEFAULT_PREFLIGHT_TIMEOUT,
+};
+use asusius_sys::culprits::{detect_dgpu_culprits, DgpuCulpritReport};
 use asusius_sys::dbus::{DbusTransport, ZbusTransport};
+use asusius_sys::disk::{scan_disk, DiskScanResult};
+use asusius_sys::display::{
+    select_refresh_mode, DisplayConfigBackend, DisplayState, FakeDisplayConfig, MutterDisplayConfig,
+};
 use asusius_sys::procs::{ProcEntry, ProcessWalker};
 use asusius_sys::sampler::{
     AppMemoryRow, AppMemoryTracker, FakeWorld, FakeWorldMode, MemHistory, MemHistorySlot,
     StaticSystemInfo, TelemetrySampler, TelemetrySnapshot,
 };
-use asusius_sys::sysfs::SysfsBackend;
+use asusius_sys::services::{
+    FakeServicesBackend, ServiceAction, ServiceDetails, ServiceScope, ServiceUnit, ServicesBackend,
+    SystemdDbusServices,
+};
+use asusius_sys::sysfs::{write_via_helper_async, BatteryHealthSummary, SysfsBackend};
+use asusius_sys::updates_runner::{
+    default_updates_history_path, diff_package_versions, ApplySelection, FakeUpdatesRunner,
+    SystemUpdatesRunner, UpdateProgress, UpdateRunRecord, UpdatesHistoryStore, UpdatesReport,
+    UpdatesRunner, VersionDiff,
+};
+use asusius_sys::upower::{
+    FakeUPower, HistoryPoint, HistoryRange, LocalVoltageStore, PowerDevice, PowerHistorySeries,
+    UPowerBackend, UPowerDbus,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -72,8 +101,67 @@ pub struct DaemonStatus {
 pub enum GuiCommand {
     SetProfile(Profile),
     SetChargeLimit(i64),
+    OneShotFullCharge,
     SetKbdBrightness(u32),
+    SetKbdEffect(KbdEffect),
+    FetchKbdState,
     ReloadDaemon,
+    ControlAsusiusd(ServiceAction),
+    FetchDaemonActivity,
+    SaveAppConfig {
+        config: AppConfig,
+        reload_daemon: bool,
+    },
+    SignalProcess {
+        pid: u32,
+        force_kill: bool,
+    },
+    FetchServices(ServiceScope),
+    ServiceAction {
+        scope: ServiceScope,
+        unit: ServiceUnit,
+        action: ServiceAction,
+    },
+    FetchServiceDetails(ServiceUnit),
+    FetchDgpuCulprits,
+    StartDiskScan(PathBuf),
+    CancelDiskScan,
+    FetchDisplayState,
+    ApplyDisplayRefresh {
+        state: DisplayState,
+        connector: String,
+        hz: f64,
+    },
+    FetchUPowerHistory(HistoryRange),
+    FetchBatteryAnalytics,
+    FetchGpuStatus,
+    SetGpuMode(GpuMode),
+    FetchFanCurves(Profile),
+    SetFanCurve {
+        profile: Profile,
+        curve: FanCurve,
+    },
+    ResetFanCurves(Profile),
+    FetchPowerAndFirmware,
+    SetPowerLimit {
+        name: String,
+        value: i64,
+    },
+    SetPlatformAttr {
+        name: String,
+        value: i64,
+    },
+    ApplyScenario(String),
+    RestoreScenario,
+    CheckUpdates,
+    ProbeAptRepos,
+    FetchChangelog(UpdateItem),
+    ApplyUpdates {
+        report: UpdatesReport,
+        selection: ApplySelection,
+    },
+    FetchUpdateHistory,
+    FetchCapabilities,
     Shutdown,
 }
 
@@ -86,6 +174,57 @@ pub enum GuiEvent {
         apps: Vec<AppMemoryRow>,
     },
     DaemonStatus(Box<DaemonStatus>),
+    ServicesLoaded {
+        scope: ServiceScope,
+        units: Result<Vec<ServiceUnit>, String>,
+    },
+    ServiceDetailsLoaded {
+        name: String,
+        details: ServiceDetails,
+    },
+    DgpuCulpritsLoaded(Box<DgpuCulpritReport>),
+    DiskScanDone(Result<DiskScanResult, String>),
+    DisplayStateLoaded(Result<DisplayState, String>),
+    UPowerLoaded {
+        devices: Vec<PowerDevice>,
+        series: PowerHistorySeries,
+        range: HistoryRange,
+        err: Option<String>,
+    },
+    BatteryAnalyticsLoaded {
+        health: Box<BatteryHealthSummary>,
+        summary: Box<AnalyticsSummary>,
+    },
+    GpuStatusLoaded(Result<GpuStatus, String>),
+    FanCurvesLoaded {
+        profile: Profile,
+        curves: Result<Vec<FanCurve>, String>,
+    },
+    PowerAndFirmwareLoaded {
+        limits: Vec<PowerLimit>,
+        attrs: Vec<FirmwareAttribute>,
+        config: Box<AppConfig>,
+    },
+    KbdStateLoaded {
+        brightness: (u32, u32),
+        rgb: Option<KbdRgbState>,
+        config: Box<AppConfig>,
+    },
+    DaemonActivityLoaded(Vec<String>),
+    UpdatesChecked(Result<UpdatesReport, String>),
+    PreflightDone(Vec<RepoProbeResult>),
+    ChangelogLoaded(Result<ChangelogEntry, String>),
+    UpdateProgress(UpdateProgress),
+    UpdatesApplied {
+        diffs: Vec<VersionDiff>,
+        ok: bool,
+        summary: String,
+    },
+    UpdateHistoryLoaded(Vec<UpdateRunRecord>),
+    CapabilitiesLoaded {
+        dmi: DmiInfo,
+        caps: BTreeMap<Capability, CapStatus>,
+    },
     ActionOk(String),
     ActionErr(String),
 }
@@ -95,21 +234,24 @@ pub struct GuiBackendHub {
     pub want_processes: Arc<AtomicBool>,
     pub want_vmstat: Arc<AtomicBool>,
     pub sample_hz: Arc<AtomicU8>,
+    disk_scan_cancel: Arc<AtomicBool>,
     mem_history: Arc<std::sync::Mutex<MemHistory>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl GuiBackendHub {
     pub fn start(ev_tx: async_channel::Sender<GuiEvent>) -> Self {
-        let (cmd_tx, cmd_rx) = async_channel::bounded::<GuiCommand>(64);
+        let (cmd_tx, cmd_rx) = async_channel::bounded::<GuiCommand>(128);
         let want_processes = Arc::new(AtomicBool::new(false));
         let want_vmstat = Arc::new(AtomicBool::new(false));
         let sample_hz = Arc::new(AtomicU8::new(1));
+        let disk_scan_cancel = Arc::new(AtomicBool::new(false));
         let mem_history = Arc::new(std::sync::Mutex::new(MemHistory::default()));
 
         let wp = Arc::clone(&want_processes);
         let wv = Arc::clone(&want_vmstat);
         let hz = Arc::clone(&sample_hz);
+        let dsc = Arc::clone(&disk_scan_cancel);
         let mh = Arc::clone(&mem_history);
 
         let join = std::thread::Builder::new()
@@ -122,7 +264,7 @@ impl GuiBackendHub {
                 else {
                     return;
                 };
-                rt.block_on(run_bg_loop(ev_tx, cmd_rx, wp, wv, hz, mh));
+                rt.block_on(run_bg_loop(ev_tx, cmd_rx, wp, wv, hz, dsc, mh));
             })
             .ok();
 
@@ -131,12 +273,16 @@ impl GuiBackendHub {
             want_processes,
             want_vmstat,
             sample_hz,
+            disk_scan_cancel,
             mem_history,
             join,
         }
     }
 
     pub fn send(&self, cmd: GuiCommand) {
+        if matches!(cmd, GuiCommand::CancelDiskScan) {
+            self.disk_scan_cancel.store(true, Ordering::SeqCst);
+        }
         let _ = self.cmd_tx.try_send(cmd);
     }
 
@@ -157,6 +303,7 @@ impl GuiBackendHub {
 
 impl Drop for GuiBackendHub {
     fn drop(&mut self) {
+        self.disk_scan_cancel.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.try_send(GuiCommand::Shutdown);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -171,12 +318,40 @@ fn now_s() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Safe signal validation helper exposed for tests: never permits PID 0, PID 1, or self.
+pub fn validate_signal_target(pid: u32, self_pid: u32) -> std::result::Result<(), String> {
+    if pid <= 1 {
+        return Err("Refusing to signal kernel init / PID 0".into());
+    }
+    if pid == self_pid {
+        return Err("Refusing to signal Asusius itself".into());
+    }
+    Ok(())
+}
+
+struct BackendCtx {
+    sysfs: SysfsBackend,
+    dbus: Option<ZbusTransport>,
+    sock_path: PathBuf,
+    use_fake_world: bool,
+    services_real: SystemdDbusServices,
+    services_fake: FakeServicesBackend,
+    display_real: MutterDisplayConfig,
+    display_fake: FakeDisplayConfig,
+    upower_real: UPowerDbus,
+    upower_fake: FakeUPower,
+    updates_real: SystemUpdatesRunner,
+    updates_fake: FakeUpdatesRunner,
+    disk_scan_cancel: Arc<AtomicBool>,
+}
+
 async fn run_bg_loop(
     ev_tx: async_channel::Sender<GuiEvent>,
     cmd_rx: async_channel::Receiver<GuiCommand>,
     want_processes: Arc<AtomicBool>,
     want_vmstat: Arc<AtomicBool>,
     sample_hz: Arc<AtomicU8>,
+    disk_scan_cancel: Arc<AtomicBool>,
     mem_history: Arc<std::sync::Mutex<MemHistory>>,
 ) {
     let sysfs = SysfsBackend::from_env();
@@ -193,7 +368,6 @@ async fn run_bg_loop(
     };
     let _ = ev_tx.send(GuiEvent::StaticInfo(Box::new(info))).await;
 
-    // Initial daemon status from status.json if available
     let status_path = runtime_dir().join("status.json");
     if let Ok(raw) = std::fs::read_to_string(&status_path) {
         if let Ok(st) = serde_json::from_str::<DaemonStatus>(&raw) {
@@ -203,6 +377,21 @@ async fn run_bg_loop(
 
     let dbus_opt = ZbusTransport::system().await.ok();
     let sock_path = runtime_dir().join("ipc.sock");
+    let ctx = BackendCtx {
+        services_real: SystemdDbusServices::with_sysfs_root(sysfs.root().to_path_buf()),
+        services_fake: FakeServicesBackend::default(),
+        display_real: MutterDisplayConfig,
+        display_fake: FakeDisplayConfig::default(),
+        upower_real: UPowerDbus,
+        upower_fake: FakeUPower::default(),
+        updates_real: SystemUpdatesRunner::default(),
+        updates_fake: FakeUpdatesRunner::default(),
+        sysfs: sysfs.clone(),
+        dbus: dbus_opt,
+        sock_path: sock_path.clone(),
+        use_fake_world,
+        disk_scan_cancel,
+    };
 
     let mut tick_count: u64 = 0;
     let mut ipc_backoff_until: f64 = 0.0;
@@ -219,7 +408,7 @@ async fn run_bg_loop(
                 if matches!(cmd, GuiCommand::Shutdown) {
                     break;
                 }
-                handle_command(&cmd, &sysfs, dbus_opt.as_ref(), &sock_path, &ev_tx).await;
+                handle_command(cmd, &ctx, &ev_tx).await;
             }
             _ = tokio::time::sleep(sleep_dur) => {
                 tick_count = tick_count.saturating_add(1);
@@ -246,13 +435,12 @@ async fn run_bg_loop(
 
                 if want_processes.load(Ordering::Relaxed) && (now - last_proc_poll) >= 2.0 {
                     last_proc_poll = now;
-                    let procs = walker.walk(sysfs.root(), now);
+                    let procs = walker.walk(ctx.sysfs.root(), now);
                     app_tracker.observe(&procs);
                     let apps = app_tracker.rows().to_vec();
                     let _ = ev_tx.try_send(GuiEvent::Processes { procs, apps });
                 }
 
-                // Poll daemon status via ipc.sock with backoff or fallback status.json every ~2s
                 if tick_count.is_multiple_of(2) {
                     if now >= ipc_backoff_until && sock_path.exists() {
                         match query_daemon_status(&sock_path).await {
@@ -278,17 +466,21 @@ async fn run_bg_loop(
     }
 }
 
-async fn query_daemon_status(sock_path: &std::path::Path) -> Result<DaemonStatus, String> {
-    let stream = tokio::time::timeout(Duration::from_millis(250), UnixStream::connect(sock_path))
+async fn send_ipc_op(
+    sock_path: &Path,
+    op: IpcOp,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let stream = tokio::time::timeout(Duration::from_millis(450), UnixStream::connect(sock_path))
         .await
         .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| e.to_string())?;
     let (rd, mut wr) = stream.into_split();
     let req = IpcRequest {
         v: 1,
-        id: "gui-status".into(),
-        op: IpcOp::Status,
-        params: serde_json::json!({}),
+        id: "gui-req".into(),
+        op,
+        params,
     };
     let line = format!("{}\n", serde_json::to_string(&req).unwrap_or_default());
     wr.write_all(line.as_bytes())
@@ -297,7 +489,7 @@ async fn query_daemon_status(sock_path: &std::path::Path) -> Result<DaemonStatus
     wr.flush().await.map_err(|e| e.to_string())?;
 
     let mut lines = BufReader::new(rd).lines();
-    let first = tokio::time::timeout(Duration::from_millis(250), lines.next_line())
+    let first = tokio::time::timeout(Duration::from_millis(600), lines.next_line())
         .await
         .map_err(|_| "read timeout".to_string())?
         .map_err(|e| e.to_string())?
@@ -309,69 +501,224 @@ async fn query_daemon_status(sock_path: &std::path::Path) -> Result<DaemonStatus
             .map(|e| e.message)
             .unwrap_or_else(|| "ipc error".into()));
     }
-    let data = resp
-        .data
-        .ok_or_else(|| "missing status payload".to_string())?;
+    Ok(resp.data.unwrap_or(serde_json::Value::Null))
+}
+
+async fn query_daemon_status(sock_path: &Path) -> Result<DaemonStatus, String> {
+    let data = send_ipc_op(sock_path, IpcOp::Status, serde_json::json!({})).await?;
     serde_json::from_value::<DaemonStatus>(data).map_err(|e| e.to_string())
 }
 
+async fn notify_res(ev_tx: &async_channel::Sender<GuiEvent>, res: Result<String, String>) {
+    match res {
+        Ok(msg) => {
+            let _ = ev_tx.send(GuiEvent::ActionOk(msg)).await;
+        }
+        Err(e) => {
+            let _ = ev_tx.send(GuiEvent::ActionErr(e)).await;
+        }
+    }
+}
+
+async fn write_armoury_attr(ctx: &BackendCtx, name: &str, value: i64) -> Result<(), String> {
+    if ctx.sysfs.is_fake() {
+        return ctx
+            .sysfs
+            .set_attribute(name, value)
+            .map_err(|e| e.to_string());
+    }
+    if let Some(d) = ctx.dbus.as_ref() {
+        if d.set_platform_attr(name, value).await.is_ok() {
+            return Ok(());
+        }
+    }
+    let full =
+        format!("/sys/class/firmware-attributes/asus-armoury/attributes/{name}/current_value");
+    write_via_helper_async(&[(full, value.to_string())], None, true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn handle_command(
-    cmd: &GuiCommand,
-    sysfs: &SysfsBackend,
-    dbus: Option<&ZbusTransport>,
-    sock_path: &std::path::Path,
+    cmd: GuiCommand,
+    ctx: &BackendCtx,
     ev_tx: &async_channel::Sender<GuiEvent>,
 ) {
     match cmd {
         GuiCommand::SetProfile(p) => {
-            let res = if let Some(d) = dbus {
-                d.set_profile(*p).await.map(|_| ())
+            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                ctx.sysfs.set_profile(p)
+            } else if let Some(d) = ctx.dbus.as_ref() {
+                d.set_profile(p).await.map(|_| ())
             } else {
-                sysfs.set_profile(*p)
+                ctx.sysfs.set_profile(p)
             };
-            match res {
-                Ok(()) => {
-                    let _ = ev_tx
-                        .send(GuiEvent::ActionOk(format!(
-                            "Profile set to {}",
-                            p.cli_name()
-                        )))
-                        .await;
-                }
-                Err(e) => {
-                    let _ = ev_tx.send(GuiEvent::ActionErr(e.to_string())).await;
-                }
-            }
+            notify_res(
+                ev_tx,
+                res.map(|()| format!("Profile set to {}", p.cli_name()))
+                    .map_err(|e| e.to_string()),
+            )
+            .await;
         }
         GuiCommand::SetChargeLimit(pct) => {
-            let res = if let Some(d) = dbus {
-                d.set_battery_threshold(*pct).await
+            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                ctx.sysfs.set_battery_threshold(pct)
+            } else if let Some(d) = ctx.dbus.as_ref() {
+                d.set_battery_threshold(pct).await
             } else {
-                sysfs.set_battery_threshold(*pct)
+                ctx.sysfs.set_battery_threshold(pct)
             };
-            match res {
-                Ok(()) => {
-                    let _ = ev_tx
-                        .send(GuiEvent::ActionOk(format!("Charge limit set to {pct}%")))
-                        .await;
-                }
-                Err(e) => {
-                    let _ = ev_tx.send(GuiEvent::ActionErr(e.to_string())).await;
-                }
-            }
+            notify_res(
+                ev_tx,
+                res.map(|()| format!("Charge limit set to {pct}%"))
+                    .map_err(|e| e.to_string()),
+            )
+            .await;
+        }
+        GuiCommand::OneShotFullCharge => {
+            let res = if let Some(d) = ctx.dbus.as_ref() {
+                d.one_shot_full_charge().await.map_err(|e| e.to_string())
+            } else {
+                Err("asusd D-Bus interface unavailable".to_string())
+            };
+            notify_res(
+                ev_tx,
+                res.map(|()| "One-shot 100% charge enabled".to_string()),
+            )
+            .await;
         }
         GuiCommand::SetKbdBrightness(lvl) => {
-            let res = if let Some(d) = dbus {
-                d.set_kbd_brightness(*lvl).await
+            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                ctx.sysfs.set_kbd_brightness(lvl)
+            } else if let Some(d) = ctx.dbus.as_ref() {
+                d.set_kbd_brightness(lvl).await
             } else {
-                sysfs.set_kbd_brightness(*lvl)
+                ctx.sysfs.set_kbd_brightness(lvl)
             };
-            match res {
+            notify_res(
+                ev_tx,
+                res.map(|()| format!("Keyboard brightness set to {lvl}"))
+                    .map_err(|e| e.to_string()),
+            )
+            .await;
+        }
+        GuiCommand::SetKbdEffect(fx) => {
+            let res = if let Some(d) = ctx.dbus.as_ref() {
+                d.set_kbd_effect(&fx).await.map_err(|e| e.to_string())
+            } else {
+                Err("asusd Aura interface unavailable".to_string())
+            };
+            notify_res(
+                ev_tx,
+                res.map(|()| "Keyboard hardware effect applied".to_string()),
+            )
+            .await;
+        }
+        GuiCommand::FetchKbdState => {
+            let bri = ctx.sysfs.get_kbd_brightness().unwrap_or((3, 3));
+            let rgb = match ctx.dbus.as_ref() {
+                Some(d) => d.get_kbd_rgb().await.ok(),
+                None => None,
+            };
+            let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+            let _ = ev_tx
+                .send(GuiEvent::KbdStateLoaded {
+                    brightness: bri,
+                    rgb,
+                    config: Box::new(cfg),
+                })
+                .await;
+        }
+        GuiCommand::ReloadDaemon => {
+            if ctx.sock_path.exists() {
+                let res = send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
+                notify_res(
+                    ev_tx,
+                    res.map(|_| "Daemon configuration reloaded".to_string()),
+                )
+                .await;
+            }
+        }
+        GuiCommand::ControlAsusiusd(action) => {
+            let svc_unit = ServiceUnit {
+                name: "asusiusd.service".into(),
+                description: "Asusius background daemon".into(),
+                load_state: "loaded".into(),
+                active_state: "inactive".into(),
+                sub_state: "dead".into(),
+                unit_file_state: "enabled".into(),
+                unit_type: "service".into(),
+                main_pid: None,
+                memory_bytes: None,
+                tasks_current: None,
+                cgroup_path: None,
+                path: String::new(),
+                object_path: String::new(),
+                scope: ServiceScope::User,
+                core_protected: false,
+            };
+            let res = if ctx.use_fake_world {
+                ctx.services_fake.act(&svc_unit, action).await
+            } else {
+                ctx.services_real.act(&svc_unit, action).await
+            };
+            notify_res(
+                ev_tx,
+                res.map(|s| format!("asusiusd: {s}"))
+                    .map_err(|e| e.to_string()),
+            )
+            .await;
+            if ctx.sock_path.exists() {
+                if let Ok(st) = query_daemon_status(&ctx.sock_path).await {
+                    let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
+                }
+            }
+        }
+        GuiCommand::FetchDaemonActivity => {
+            let log_path = state_dir().join("daemon.log");
+            let mut lines = if let Ok(txt) = std::fs::read_to_string(&log_path) {
+                txt.lines()
+                    .rev()
+                    .take(40)
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            if lines.is_empty() && ctx.sock_path.exists() {
+                if let Ok(st) = query_daemon_status(&ctx.sock_path).await {
+                    lines.push(format!(
+                        "daemon v{} active={} profile={} scenario={} game_mode={}",
+                        st.version,
+                        st.running,
+                        st.profile.as_deref().unwrap_or("–"),
+                        st.active_scenario.as_deref().unwrap_or("none"),
+                        st.game_mode_active
+                    ));
+                }
+            }
+            let _ = ev_tx.send(GuiEvent::DaemonActivityLoaded(lines)).await;
+        }
+        GuiCommand::SaveAppConfig {
+            config,
+            reload_daemon,
+        } => {
+            if let Err(e) = config.validate() {
+                let _ = ev_tx.send(GuiEvent::ActionErr(e.to_string())).await;
+                return;
+            }
+            let path = config_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match write_json_atomic(&path, &config, true) {
                 Ok(()) => {
+                    if reload_daemon && ctx.sock_path.exists() {
+                        let _ =
+                            send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
+                    }
                     let _ = ev_tx
-                        .send(GuiEvent::ActionOk(format!(
-                            "Keyboard brightness set to {lvl}"
-                        )))
+                        .send(GuiEvent::ActionOk("Configuration saved".into()))
                         .await;
                 }
                 Err(e) => {
@@ -379,20 +726,475 @@ async fn handle_command(
                 }
             }
         }
-        GuiCommand::ReloadDaemon => {
-            if sock_path.exists() {
-                if let Ok(mut s) = UnixStream::connect(sock_path).await {
-                    let req = IpcRequest {
-                        v: 1,
-                        id: "gui-reload".into(),
-                        op: IpcOp::Reload,
-                        params: serde_json::json!({}),
+        GuiCommand::SignalProcess { pid, force_kill } => {
+            if let Err(msg) = validate_signal_target(pid, std::process::id()) {
+                let _ = ev_tx.send(GuiEvent::ActionErr(msg)).await;
+                return;
+            }
+            let Some(target) = rustix::process::Pid::from_raw(pid as i32) else {
+                let _ = ev_tx.send(GuiEvent::ActionErr("Invalid PID".into())).await;
+                return;
+            };
+            let sig = if force_kill {
+                rustix::process::Signal::KILL
+            } else {
+                rustix::process::Signal::TERM
+            };
+            let res = rustix::process::kill_process(target, sig)
+                .map(|()| {
+                    format!(
+                        "Sent {} to PID {pid}",
+                        if force_kill { "SIGKILL" } else { "SIGTERM" }
+                    )
+                })
+                .map_err(|e| format!("Failed to signal PID {pid}: {e}"));
+            notify_res(ev_tx, res).await;
+        }
+        GuiCommand::FetchServices(scope) => {
+            let res = if ctx.use_fake_world {
+                ctx.services_fake.list_units(scope, false).await
+            } else {
+                ctx.services_real.list_units(scope, false).await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::ServicesLoaded {
+                    scope,
+                    units: res.map_err(|e| e.to_string()),
+                })
+                .await;
+        }
+        GuiCommand::ServiceAction {
+            scope,
+            unit,
+            action,
+        } => {
+            let res = if ctx.use_fake_world {
+                ctx.services_fake.act(&unit, action).await
+            } else {
+                ctx.services_real.act(&unit, action).await
+            };
+            notify_res(ev_tx, res.map_err(|e| e.to_string())).await;
+            let list_res = if ctx.use_fake_world {
+                ctx.services_fake.list_units(scope, true).await
+            } else {
+                ctx.services_real.list_units(scope, true).await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::ServicesLoaded {
+                    scope,
+                    units: list_res.map_err(|e| e.to_string()),
+                })
+                .await;
+        }
+        GuiCommand::FetchServiceDetails(unit) => {
+            let details = if ctx.use_fake_world {
+                ctx.services_fake.details(&unit).await
+            } else {
+                ctx.services_real.details(&unit).await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::ServiceDetailsLoaded {
+                    name: unit.name,
+                    details,
+                })
+                .await;
+        }
+        GuiCommand::FetchDgpuCulprits => {
+            let rep = detect_dgpu_culprits(&ctx.sysfs);
+            let _ = ev_tx
+                .send(GuiEvent::DgpuCulpritsLoaded(Box::new(rep)))
+                .await;
+        }
+        GuiCommand::StartDiskScan(root) => {
+            ctx.disk_scan_cancel.store(false, Ordering::SeqCst);
+            let cancel = Arc::clone(&ctx.disk_scan_cancel);
+            let tx = ev_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let res = scan_disk(&root, Some(cancel.as_ref())).map_err(|e| e.to_string());
+                let _ = tx.send_blocking(GuiEvent::DiskScanDone(res));
+            });
+        }
+        GuiCommand::CancelDiskScan => {
+            ctx.disk_scan_cancel.store(true, Ordering::SeqCst);
+        }
+        GuiCommand::FetchDisplayState => {
+            let res = if ctx.use_fake_world {
+                ctx.display_fake.get_state().await
+            } else {
+                ctx.display_real.get_state().await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::DisplayStateLoaded(res.map_err(|e| e.to_string())))
+                .await;
+        }
+        GuiCommand::ApplyDisplayRefresh {
+            state,
+            connector,
+            hz,
+        } => {
+            let mon = state.monitors.iter().find(|m| m.connector == connector);
+            let mode_id = mon
+                .and_then(|m| select_refresh_mode(m, hz))
+                .map(|m| m.id.clone());
+            let Some(mode_id) = mode_id else {
+                let _ = ev_tx
+                    .send(GuiEvent::ActionErr(format!(
+                        "Refresh rate {hz:.0} Hz unavailable for {connector}"
+                    )))
+                    .await;
+                return;
+            };
+            let res = if ctx.use_fake_world {
+                ctx.display_fake
+                    .set_mode(&state, &connector, &mode_id)
+                    .await
+            } else {
+                ctx.display_real
+                    .set_mode(&state, &connector, &mode_id)
+                    .await
+            };
+            notify_res(
+                ev_tx,
+                res.map(|()| format!("{connector} set to {hz:.0} Hz"))
+                    .map_err(|e| e.to_string()),
+            )
+            .await;
+            let refreshed = if ctx.use_fake_world {
+                ctx.display_fake.get_state().await
+            } else {
+                ctx.display_real.get_state().await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::DisplayStateLoaded(
+                    refreshed.map_err(|e| e.to_string()),
+                ))
+                .await;
+        }
+        GuiCommand::FetchUPowerHistory(range) => {
+            let dev_res = if ctx.use_fake_world {
+                ctx.upower_fake.enumerate_devices().await
+            } else {
+                ctx.upower_real.enumerate_devices().await
+            };
+            match dev_res {
+                Ok(devices) => {
+                    let bat_path = devices
+                        .iter()
+                        .find(|d| d.power_supply && d.is_rechargeable)
+                        .map(|d| d.object_path.clone())
+                        .unwrap_or_else(|| "/org/freedesktop/UPower/devices/DisplayDevice".into());
+                    let hist_res = if ctx.use_fake_world {
+                        ctx.upower_fake.get_history(&bat_path, range).await
+                    } else {
+                        ctx.upower_real.get_history(&bat_path, range).await
                     };
-                    if let Ok(txt) = serde_json::to_string(&req) {
-                        let _ = s.write_all(format!("{txt}\n").as_bytes()).await;
+                    let (mut series, err) = match hist_res {
+                        Ok(s) => (s, None),
+                        Err(e) => (PowerHistorySeries::default(), Some(e.to_string())),
+                    };
+                    if series.voltage.is_empty() && !ctx.use_fake_world {
+                        let vstore = LocalVoltageStore::default();
+                        let now = now_s();
+                        let min_ts = now - f64::from(range.timespan_secs());
+                        series.voltage = vstore
+                            .read_all(None, Some(now))
+                            .into_iter()
+                            .filter(|v| v.ts >= min_ts)
+                            .map(|v| HistoryPoint {
+                                ts: v.ts,
+                                value: v.voltage_v,
+                                state: v.state,
+                            })
+                            .collect();
                     }
+                    let _ = ev_tx
+                        .send(GuiEvent::UPowerLoaded {
+                            devices,
+                            series,
+                            range,
+                            err,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = ev_tx
+                        .send(GuiEvent::UPowerLoaded {
+                            devices: Vec::new(),
+                            series: PowerHistorySeries::default(),
+                            range,
+                            err: Some(e.to_string()),
+                        })
+                        .await;
                 }
             }
+        }
+        GuiCommand::FetchBatteryAnalytics => {
+            let health = ctx.sysfs.read_battery_health_summary();
+            let store = asusius_core::analytics::AnalyticsStore::new(
+                state_dir().join("power_analytics.jsonl"),
+            );
+            let rows = store.read_since(None, 2000).unwrap_or_default();
+            let summary =
+                summarize_samples(&rows, health.energy_full_wh, health.energy_full_design_wh);
+            let _ = ev_tx
+                .send(GuiEvent::BatteryAnalyticsLoaded {
+                    health: Box::new(health),
+                    summary: Box::new(summary),
+                })
+                .await;
+        }
+        GuiCommand::FetchGpuStatus => {
+            let res = if let Some(d) = ctx.dbus.as_ref() {
+                d.get_gpu_status().await.map_err(|e| e.to_string())
+            } else {
+                Err("supergfxd unavailable".into())
+            };
+            let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(res)).await;
+        }
+        GuiCommand::SetGpuMode(mode) => {
+            let res = if let Some(d) = ctx.dbus.as_ref() {
+                d.set_gpu_mode(mode)
+                    .await
+                    .map(|act| format!("GPU mode set to {} ({act:?})", mode.as_str()))
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("supergfxd unavailable".into())
+            };
+            notify_res(ev_tx, res).await;
+            if let Some(d) = ctx.dbus.as_ref() {
+                if let Ok(st) = d.get_gpu_status().await {
+                    let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(Ok(st))).await;
+                }
+            }
+        }
+        GuiCommand::FetchFanCurves(profile) => {
+            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+            } else if let Some(d) = ctx.dbus.as_ref() {
+                d.get_fan_curves(profile).await.map_err(|e| e.to_string())
+            } else {
+                ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+            };
+            let _ = ev_tx
+                .send(GuiEvent::FanCurvesLoaded {
+                    profile,
+                    curves: res,
+                })
+                .await;
+        }
+        GuiCommand::SetFanCurve { profile, curve } => {
+            let res = if let Some(d) = ctx.dbus.as_ref() {
+                d.set_fan_curve(profile, &curve)
+                    .await
+                    .map(|()| format!("Applied {} fan curve for {}", curve.fan, profile.cli_name()))
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("asusd FanCurves interface unavailable".into())
+            };
+            notify_res(ev_tx, res).await;
+        }
+        GuiCommand::ResetFanCurves(profile) => {
+            let res = if let Some(d) = ctx.dbus.as_ref() {
+                d.reset_fan_curves(profile)
+                    .await
+                    .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("asusd FanCurves interface unavailable".into())
+            };
+            notify_res(ev_tx, res).await;
+            if let Some(d) = ctx.dbus.as_ref() {
+                let refreshed = d.get_fan_curves(profile).await.map_err(|e| e.to_string());
+                let _ = ev_tx
+                    .send(GuiEvent::FanCurvesLoaded {
+                        profile,
+                        curves: refreshed,
+                    })
+                    .await;
+            }
+        }
+        GuiCommand::FetchPowerAndFirmware => {
+            let limits = ctx.sysfs.get_limits().unwrap_or_default();
+            let attrs = ctx.sysfs.get_attributes().unwrap_or_default();
+            let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+            let _ = ev_tx
+                .send(GuiEvent::PowerAndFirmwareLoaded {
+                    limits,
+                    attrs,
+                    config: Box::new(cfg),
+                })
+                .await;
+        }
+        GuiCommand::SetPowerLimit { name, value } => {
+            let res = if ctx.sysfs.is_fake() {
+                ctx.sysfs
+                    .set_limit(&name, value)
+                    .map(|()| format!("{name} set to {value}"))
+                    .map_err(|e| e.to_string())
+            } else {
+                write_armoury_attr(ctx, &name, value)
+                    .await
+                    .map(|()| format!("{name} set to {value}"))
+            };
+            notify_res(ev_tx, res).await;
+        }
+        GuiCommand::SetPlatformAttr { name, value } => {
+            let res = write_armoury_attr(ctx, &name, value)
+                .await
+                .map(|()| format!("{name} set to {value}"));
+            notify_res(ev_tx, res).await;
+        }
+        GuiCommand::ApplyScenario(id) => {
+            if ctx.sock_path.exists() {
+                let res = send_ipc_op(
+                    &ctx.sock_path,
+                    IpcOp::ApplyScenario,
+                    serde_json::json!({ "id": id }),
+                )
+                .await;
+                notify_res(ev_tx, res.map(|_| format!("Applied scenario {id}"))).await;
+            } else {
+                let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+                if let Some(sc) = cfg.all_scenarios().into_iter().find(|s| s.id == id) {
+                    let res = ctx
+                        .sysfs
+                        .set_profile(sc.profile)
+                        .map(|()| format!("Applied scenario {}", sc.name))
+                        .map_err(|e| e.to_string());
+                    notify_res(ev_tx, res).await;
+                } else {
+                    let _ = ev_tx
+                        .send(GuiEvent::ActionErr(format!("Unknown scenario {id}")))
+                        .await;
+                }
+            }
+        }
+        GuiCommand::RestoreScenario => {
+            let res = if ctx.sock_path.exists() {
+                send_ipc_op(
+                    &ctx.sock_path,
+                    IpcOp::ApplyScenario,
+                    serde_json::json!({ "id": "balanced" }),
+                )
+                .await
+                .map(|_| "Restored Balanced scenario".to_string())
+            } else {
+                ctx.sysfs
+                    .set_profile(Profile::Balanced)
+                    .map(|()| "Restored Balanced profile".to_string())
+                    .map_err(|e| e.to_string())
+            };
+            notify_res(ev_tx, res).await;
+        }
+        GuiCommand::CheckUpdates => {
+            let res = if ctx.use_fake_world {
+                ctx.updates_fake.check(ctx.sysfs.root()).await
+            } else {
+                ctx.updates_real.check(ctx.sysfs.root()).await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::UpdatesChecked(res.map_err(|e| e.to_string())))
+                .await;
+        }
+        GuiCommand::ProbeAptRepos => {
+            let origins = discover_apt_origins(ctx.sysfs.root());
+            let proxy = ProxyConfig::from_root_and_env(ctx.sysfs.root());
+            let res = if origins.is_empty() {
+                Vec::new()
+            } else {
+                probe_origins(&origins, &proxy, DEFAULT_PREFLIGHT_TIMEOUT).await
+            };
+            let _ = ev_tx.send(GuiEvent::PreflightDone(res)).await;
+        }
+        GuiCommand::FetchChangelog(item) => {
+            let res = if ctx.use_fake_world {
+                ctx.updates_fake.fetch_changelog(&item).await
+            } else {
+                ctx.updates_real.fetch_changelog(&item).await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::ChangelogLoaded(res.map_err(|e| e.to_string())))
+                .await;
+        }
+        GuiCommand::ApplyUpdates { report, selection } => {
+            let _ = ev_tx
+                .send(GuiEvent::UpdateProgress(UpdateProgress {
+                    source: "all".into(),
+                    stage: "applying".into(),
+                    fraction: 0.25,
+                    line: "Applying selected updates…".into(),
+                }))
+                .await;
+            let before_map: BTreeMap<String, String> = report
+                .items()
+                .into_iter()
+                .filter_map(|i| i.current.as_ref().map(|c| (i.id.clone(), c.clone())))
+                .collect();
+            let res = if ctx.use_fake_world {
+                ctx.updates_fake.apply(&report, &selection).await
+            } else {
+                ctx.updates_real.apply(&report, &selection).await
+            };
+            match res {
+                Ok(rec) => {
+                    let after_map: BTreeMap<String, String> = rec
+                        .items
+                        .iter()
+                        .filter_map(|i| {
+                            i.new_version
+                                .as_ref()
+                                .or(i.old_version.as_ref())
+                                .map(|v| (i.id.clone(), v.clone()))
+                        })
+                        .collect();
+                    let diffs = if rec.diffs.is_empty() {
+                        diff_package_versions(&before_map, &after_map)
+                    } else {
+                        rec.diffs.clone()
+                    };
+                    let store = UpdatesHistoryStore::new(default_updates_history_path());
+                    let _ = store.append(&rec);
+                    let _ = ev_tx
+                        .send(GuiEvent::UpdatesApplied {
+                            diffs,
+                            ok: true,
+                            summary: format!("Updated {} item(s)", rec.items.len()),
+                        })
+                        .await;
+                    let hist = store.read(None, None);
+                    let _ = ev_tx.send(GuiEvent::UpdateHistoryLoaded(hist)).await;
+                }
+                Err(e) => {
+                    let _ = ev_tx
+                        .send(GuiEvent::UpdatesApplied {
+                            diffs: Vec::new(),
+                            ok: false,
+                            summary: e.to_string(),
+                        })
+                        .await;
+                }
+            }
+        }
+        GuiCommand::FetchUpdateHistory => {
+            let store = UpdatesHistoryStore::new(default_updates_history_path());
+            let hist = store.read(None, None);
+            let _ = ev_tx.send(GuiEvent::UpdateHistoryLoaded(hist)).await;
+        }
+        GuiCommand::FetchCapabilities => {
+            let dmi = ctx.sysfs.read_dmi_safe();
+            let mut caps = ctx.sysfs.probe();
+            if let Some(d) = ctx.dbus.as_ref() {
+                if d.get_gpu_status().await.is_ok() {
+                    caps.insert(Capability::GpuMode, CapStatus::ok());
+                }
+                if d.get_kbd_rgb().await.is_ok() {
+                    caps.insert(Capability::KbdRgb, CapStatus::ok());
+                }
+                if d.get_fan_curves(Profile::Balanced).await.is_ok() {
+                    caps.insert(Capability::FanCurves, CapStatus::ok());
+                }
+            }
+            let _ = ev_tx.send(GuiEvent::CapabilitiesLoaded { dmi, caps }).await;
         }
         GuiCommand::Shutdown => {}
     }

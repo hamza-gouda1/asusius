@@ -470,6 +470,21 @@ impl SysfsBackend {
         self.write_sysfs(&rel, &value.to_string())
     }
 
+    pub fn set_attribute(&self, name: &str, value: i64) -> Result<()> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(AsusiusError::Validation(format!(
+                "bad attribute name {name:?}"
+            )));
+        }
+        let rel =
+            format!("sys/class/firmware-attributes/asus-armoury/attributes/{name}/current_value");
+        self.write_sysfs(&rel, &value.to_string())
+    }
+
     pub fn get_battery_threshold(&self) -> Result<i64> {
         let bat = self
             .battery_dir()
