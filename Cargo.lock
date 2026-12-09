@@ -102,6 +102,7 @@ dependencies = [
  "libadwaita",
  "pangocairo",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
