@@ -15,7 +15,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_pref_group_rows, confirm_dialog, pill_label, prefs_scroll_page,
+    action_button, clear_pref_group_rows, confirm_dialog, esc, pill_label, prefs_scroll_page,
     set_pill_tone, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
@@ -136,7 +136,7 @@ impl PageWidget for GpuPage {
                         (Some(m), Some(a)) => format!("Pending: {} ({a:?})", m.as_str()),
                         _ => format!("Active: {}", st.mode.as_str()),
                     };
-                    self.current_row.set_subtitle(&pending);
+                    self.current_row.set_subtitle(&esc(&pending));
                     clear_pref_group_rows(&self.modes_grp, &mut self.mode_rows);
                     for &m in &st.supported {
                         let (title, sub) = describe_mode(m);
@@ -171,7 +171,7 @@ impl PageWidget for GpuPage {
                 }
                 Err(e) => {
                     set_pill_tone(&self.current_pill, "Unavailable", "dim");
-                    self.current_row.set_subtitle(e);
+                    self.current_row.set_subtitle(&esc(e));
                 }
             },
             GuiEvent::DgpuCulpritsLoaded(rep) => {
@@ -179,15 +179,15 @@ impl PageWidget for GpuPage {
                 if rep.culprits.is_empty() {
                     let r = adw::ActionRow::new();
                     r.set_title("No active wake culprits");
-                    r.set_subtitle(&rep.note);
+                    r.set_subtitle(&esc(&rep.note));
                     let w: gtk4::Widget = r.upcast();
                     self.culprits_grp.add(&w);
                     self.culprit_rows.push(w);
                 } else {
                     for c in rep.culprits.iter().take(12) {
                         let r = adw::ActionRow::new();
-                        r.set_title(&format!("{} (PID {})", c.name, c.pid));
-                        r.set_subtitle(&c.reason);
+                        r.set_title(&esc(&format!("{} (PID {})", c.name, c.pid)));
+                        r.set_subtitle(&esc(&c.reason));
                         r.add_suffix(&pill_label(
                             &format!("~{:.1} W", c.estimated_penalty_w),
                             "warn",

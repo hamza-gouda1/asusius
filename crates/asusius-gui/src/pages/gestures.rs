@@ -15,7 +15,7 @@ use gtk4::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::pages::{pill_label, prefs_scroll_page, set_pill_tone, PageContext};
+use crate::pages::{esc, pill_label, prefs_scroll_page, set_pill_tone, PageContext};
 use crate::shell::PageWidget;
 
 pub const TOUCHPAD_SCHEMA: &str = "org.gnome.desktop.peripherals.touchpad";
@@ -237,13 +237,13 @@ impl GesturesPage {
         let banner = classify_session_banner(&sess, ext_ok);
 
         let g_status = adw::PreferencesGroup::new();
-        g_status.set_title("Desktop & Extension");
+        g_status.set_title(&esc("Desktop & Extension"));
         let ext_row = adw::ActionRow::new();
         ext_row.set_title("asusius-quick GNOME Shell Extension");
-        ext_row.set_subtitle(&format!(
+        ext_row.set_subtitle(&esc(&format!(
             "Desktop: {} ({})",
             sess.desktop, sess.session_type
-        ));
+        )));
         let ext_pill = pill_label(
             banner.ext_label,
             if banner.err_visible { "warn" } else { "ok" },
@@ -252,8 +252,8 @@ impl GesturesPage {
         g_status.add(&ext_row);
 
         let err_row = adw::ActionRow::new();
-        err_row.set_title(&banner.err_title);
-        err_row.set_subtitle(&banner.err_subtitle);
+        err_row.set_title(&esc(&banner.err_title));
+        err_row.set_subtitle(&esc(&banner.err_subtitle));
         err_row.set_subtitle_lines(0);
         err_row.set_visible(banner.err_visible);
         g_status.add(&err_row);

@@ -10,12 +10,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use asusius_sys::services::{refusal_reason, ServiceAction, ServiceScope, ServiceUnit};
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_listbox, confirm_dialog, monitor_scroll_page, pill_label, PageContext,
+    action_button, clear_listbox, confirm_dialog, esc, monitor_scroll_page, pill_label, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -85,7 +86,22 @@ impl ServicesPage {
     pub fn new(ctx: PageContext) -> Self {
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
 
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let search = gtk4::SearchEntry::new();
+        search.set_placeholder_text(Some("Search systemd units…"));
+        search.set_hexpand(true);
+        let status_pill = pill_label("Loading…", "dim");
+        search_row.append(&search);
+        search_row.append(&status_pill);
+        root_box.append(&search_row);
+
+        let bar = gtk4::FlowBox::new();
+        bar.set_selection_mode(gtk4::SelectionMode::None);
+        bar.set_min_children_per_line(1);
+        bar.set_max_children_per_line(4);
+        bar.set_column_spacing(8);
+        bar.set_row_spacing(6);
+
         let user_btn = gtk4::ToggleButton::with_label("User");
         user_btn.set_active(true);
         let sys_btn = gtk4::ToggleButton::with_label("System");
@@ -94,22 +110,14 @@ impl ServicesPage {
         scope_box.add_css_class("linked");
         scope_box.append(&user_btn);
         scope_box.append(&sys_btn);
-        bar.append(&scope_box);
-
-        let search = gtk4::SearchEntry::new();
-        search.set_placeholder_text(Some("Search systemd units…"));
-        search.set_hexpand(true);
-        bar.append(&search);
+        bar.insert(&scope_box, -1);
 
         let f_labels: Vec<&str> = ServiceFilter::ALL.iter().map(|f| f.label()).collect();
         let f_dd = gtk4::DropDown::from_strings(&f_labels);
-        bar.append(&f_dd);
+        bar.insert(&f_dd, -1);
 
         let refresh_btn = action_button("Refresh", "", Some("view-refresh-symbolic"));
-        bar.append(&refresh_btn);
-
-        let status_pill = pill_label("Loading…", "dim");
-        bar.append(&status_pill);
+        bar.insert(&refresh_btn, -1);
         root_box.append(&bar);
 
         let list = gtk4::ListBox::new();
@@ -135,27 +143,29 @@ impl ServicesPage {
             ctx: ctx.clone(),
         };
 
-        let render_st = (
-            Rc::clone(&scope),
-            Rc::clone(&filter),
-            Rc::clone(&query),
-            Rc::clone(&units_user),
-            Rc::clone(&units_system),
-            status_pill,
-            list,
-            ctx.clone(),
-        );
-
-        let redraw = Rc::new(move || {
-            let (sc, fl, qr, uu, us, sp, lb, cx) = &render_st;
-            let cur_scope = sc.get();
-            let list_ref = if cur_scope == ServiceScope::User {
-                uu.borrow()
-            } else {
-                us.borrow()
-            };
-            render_units(lb, sp, &list_ref, fl.get(), &qr.borrow(), cx);
-        });
+        let redraw = {
+            let sc = Rc::clone(&scope);
+            let fl = Rc::clone(&filter);
+            let qr = Rc::clone(&query);
+            let uu = Rc::clone(&units_user);
+            let us = Rc::clone(&units_system);
+            let cx = ctx.clone();
+            Rc::new(glib::clone!(
+                #[weak]
+                status_pill,
+                #[weak]
+                list,
+                move || {
+                    let cur_scope = sc.get();
+                    let list_ref = if cur_scope == ServiceScope::User {
+                        uu.borrow()
+                    } else {
+                        us.borrow()
+                    };
+                    render_units(&list, &status_pill, &list_ref, fl.get(), &qr.borrow(), &cx);
+                }
+            ))
+        };
 
         let rd1 = Rc::clone(&redraw);
         let sc1 = Rc::clone(&scope);
@@ -219,7 +229,7 @@ fn render_units(
     status_pill.set_text(&format!("{} / {}", shown.len(), units.len()));
     for u in shown {
         let row = adw::ActionRow::new();
-        row.set_title(&u.name);
+        row.set_title(&esc(&u.name));
         let mut sub_parts = vec![u.description.clone()];
         if let Some(mem) = u.memory_bytes {
             sub_parts.push(fmt_bytes(mem));
@@ -228,7 +238,7 @@ fn render_units(
             sub_parts.push(format!("{tasks} tasks"));
         }
         sub_parts.push(u.enabled_text().to_string());
-        row.set_subtitle(&sub_parts.join(" · "));
+        row.set_subtitle(&esc(&sub_parts.join(" · ")));
 
         let state_p = pill_label(&u.state_text(), u.state_tone());
         row.add_suffix(&state_p);
@@ -369,8 +379,8 @@ impl PageWidget for ServicesPage {
                     ),
                 ] {
                     let r = adw::ActionRow::new();
-                    r.set_title(k);
-                    r.set_subtitle(&v);
+                    r.set_title(&esc(k));
+                    r.set_subtitle(&esc(&v));
                     r.set_subtitle_lines(0);
                     grp.add(&r);
                 }

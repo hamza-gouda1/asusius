@@ -184,6 +184,9 @@ pub fn resolve_renderer_plan(
 
 /// Apply renderer environment isolation before `gtk4::init()` opens the display.
 pub fn apply_renderer_before_gtk_init() -> String {
+    if env::var_os("RAYON_NUM_THREADS").is_none() {
+        env::set_var("RAYON_NUM_THREADS", "2");
+    }
     let preset = env::var("GSK_RENDERER").ok();
     let want = env::var(RENDERER_ENV).ok();
     let vk_dirs: Vec<&Path> = DEFAULT_VULKAN_ICD_DIRS.iter().map(Path::new).collect();

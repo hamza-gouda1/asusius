@@ -13,12 +13,13 @@ use asusius_core::config::AppConfig;
 use asusius_core::models::{FirmwareAttribute, PowerLimit, Profile};
 use asusius_core::scenarios::builtin_scenarios;
 use asusius_sys::sampler::TelemetrySnapshot;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_pref_group_rows, pill_label, prefs_scroll_page, PageContext,
+    action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -117,14 +118,19 @@ impl PerformancePage {
         }
         g_prof.add(&cards_flow);
 
-        let pills_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let pills_box = gtk4::FlowBox::new();
+        pills_box.set_selection_mode(gtk4::SelectionMode::None);
+        pills_box.set_min_children_per_line(1);
+        pills_box.set_max_children_per_line(4);
+        pills_box.set_column_spacing(8);
+        pills_box.set_row_spacing(6);
         pills_box.set_margin_top(10);
         let live_temp_pill = pill_label("–", "dim");
         let live_watts_pill = pill_label("–", "dim");
         let live_gov_pill = pill_label("–", "dim");
-        pills_box.append(&live_temp_pill);
-        pills_box.append(&live_watts_pill);
-        pills_box.append(&live_gov_pill);
+        pills_box.insert(&live_temp_pill, -1);
+        pills_box.insert(&live_watts_pill, -1);
+        pills_box.insert(&live_gov_pill, -1);
         g_prof.add(&pills_box);
 
         // 2. Power Scenarios
@@ -141,8 +147,8 @@ impl PerformancePage {
         let mut scen_rows = Vec::new();
         for sc in builtin_scenarios() {
             let row = adw::ActionRow::new();
-            row.set_title(&sc.name);
-            row.set_subtitle(&sc.description);
+            row.set_title(&esc(&sc.name));
+            row.set_subtitle(&esc(&sc.description));
             row.set_subtitle_lines(0);
             let apply_btn = action_button("Apply", "suggested-action", None);
             let sc_id = sc.id.clone();
@@ -178,25 +184,30 @@ impl PerformancePage {
 
         let cfg_s = Rc::clone(&cur_cfg);
         let hub_gm = Rc::clone(&ctx.hub);
-        let gme = gm_enabled.clone();
-        let gma = gm_ac.clone();
-        let gmp = gm_procs.clone();
-        gm_save_btn.connect_clicked(move |_| {
-            let mut cfg = cfg_s.borrow().clone();
-            cfg.game_mode.enabled = gme.is_active();
-            cfg.game_mode.require_ac = gma.is_active();
-            cfg.game_mode.custom_process_names = gmp
-                .text()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            *cfg_s.borrow_mut() = cfg.clone();
-            hub_gm.send(GuiCommand::SaveAppConfig {
-                config: cfg,
-                reload_daemon: true,
-            });
-        });
+        gm_save_btn.connect_clicked(glib::clone!(
+            #[weak]
+            gm_enabled,
+            #[weak]
+            gm_ac,
+            #[weak]
+            gm_procs,
+            move |_| {
+                let mut cfg = cfg_s.borrow().clone();
+                cfg.game_mode.enabled = gm_enabled.is_active();
+                cfg.game_mode.require_ac = gm_ac.is_active();
+                cfg.game_mode.custom_process_names = gm_procs
+                    .text()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                *cfg_s.borrow_mut() = cfg.clone();
+                hub_gm.send(GuiCommand::SaveAppConfig {
+                    config: cfg,
+                    reload_daemon: true,
+                });
+            }
+        ));
 
         // 4. Hardware Power Limits
         let limits_group = adw::PreferencesGroup::new();
@@ -263,24 +274,27 @@ fn rebuild_limits(
         let cur = lim.current.unwrap_or(lim.default.unwrap_or(lo as i64)) as f64;
 
         let sr = adw::SpinRow::with_range(lo, hi, step);
-        sr.set_title(if lim.display_name.is_empty() {
+        sr.set_title(&esc(if lim.display_name.is_empty() {
             &lim.name
         } else {
             &lim.display_name
-        });
-        sr.set_subtitle(&format!("{} · Bounds [{lo:.0}, {hi:.0}]", lim.name));
+        }));
+        sr.set_subtitle(&esc(&format!("{} · Bounds [{lo:.0}, {hi:.0}]", lim.name)));
         sr.set_value(cur);
 
         let apply_b = action_button("Apply", "", None);
         let lim_name = lim.name.clone();
         let hub = Rc::clone(&ctx.hub);
-        let sr_c = sr.clone();
-        apply_b.connect_clicked(move |_| {
-            hub.send(GuiCommand::SetPowerLimit {
-                name: lim_name.clone(),
-                value: sr_c.value().round() as i64,
-            });
-        });
+        apply_b.connect_clicked(glib::clone!(
+            #[weak]
+            sr,
+            move |_| {
+                hub.send(GuiCommand::SetPowerLimit {
+                    name: lim_name.clone(),
+                    value: sr.value().round() as i64,
+                });
+            }
+        ));
         sr.add_suffix(&apply_b);
         let w: gtk4::Widget = sr.upcast();
         grp.add(&w);
@@ -314,12 +328,12 @@ fn rebuild_attrs(
             && a.possible_values.contains(&"1".to_string())
         {
             let sw = adw::SwitchRow::new();
-            sw.set_title(if a.display_name.is_empty() {
+            sw.set_title(&esc(if a.display_name.is_empty() {
                 &a.name
             } else {
                 &a.display_name
-            });
-            sw.set_subtitle(&a.name);
+            }));
+            sw.set_subtitle(&esc(&a.name));
             let is_on = a
                 .current
                 .as_ref()
@@ -343,19 +357,19 @@ fn rebuild_attrs(
             rows.push(w);
         } else {
             let r = adw::ActionRow::new();
-            r.set_title(if a.display_name.is_empty() {
+            r.set_title(&esc(if a.display_name.is_empty() {
                 &a.name
             } else {
                 &a.display_name
-            });
-            r.set_subtitle(&format!(
+            }));
+            r.set_subtitle(&esc(&format!(
                 "{} = {}",
                 a.name,
                 a.current
                     .as_ref()
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "–".into())
-            ));
+            )));
             let w: gtk4::Widget = r.upcast();
             grp.add(&w);
             rows.push(w);
@@ -414,8 +428,8 @@ impl PageWidget for PerformancePage {
             clear_pref_group_rows(&self.scen_group, &mut self.scen_rows);
             for sc in config.all_scenarios() {
                 let r = adw::ActionRow::new();
-                r.set_title(&sc.name);
-                r.set_subtitle(&sc.description);
+                r.set_title(&esc(&sc.name));
+                r.set_subtitle(&esc(&sc.description));
                 r.set_subtitle_lines(0);
                 let b = action_button("Apply", "suggested-action", None);
                 let sid = sc.id.clone();

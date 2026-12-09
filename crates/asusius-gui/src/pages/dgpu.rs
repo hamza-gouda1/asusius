@@ -15,8 +15,8 @@ use libadwaita::prelude::*;
 
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, Meter};
 use crate::pages::{
-    action_button, clear_pref_group_rows, kpi_card, monitor_scroll_page, pill_label, set_pill_tone,
-    PageContext,
+    action_button, clear_pref_group_rows, esc, kpi_card, monitor_scroll_page, pill_label,
+    set_pill_tone, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -52,8 +52,10 @@ impl DgpuPage {
         ttl.add_css_class("heading");
         ttl.set_xalign(0.0);
         ttl.set_hexpand(true);
+        ttl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let power_pill = pill_label("Unknown", "dim");
-        let scan_btn = action_button("Scan Wake Culprits", "", Some("edit-find-symbolic"));
+        let scan_btn = action_button("Scan Culprits", "", Some("edit-find-symbolic"));
+        scan_btn.set_tooltip_text(Some("Scan Wake Culprits"));
         let hub = Rc::clone(&ctx.hub);
         scan_btn.connect_clicked(move |_| {
             hub.send(GuiCommand::FetchDgpuCulprits);
@@ -77,7 +79,7 @@ impl DgpuPage {
         let kpis = gtk4::FlowBox::new();
         kpis.set_selection_mode(gtk4::SelectionMode::None);
         kpis.set_homogeneous(true);
-        kpis.set_min_children_per_line(2);
+        kpis.set_min_children_per_line(1);
         kpis.set_max_children_per_line(4);
         kpis.set_column_spacing(10);
         kpis.set_row_spacing(10);
@@ -243,7 +245,7 @@ impl PageWidget for DgpuPage {
         } else {
             for proc_item in snap.dgpu.processes.iter().take(16) {
                 let r = adw::ActionRow::new();
-                r.set_title(&format!("PID {} ({})", proc_item.pid, proc_item.kind));
+                r.set_title(&esc(&format!("PID {} ({})", proc_item.pid, proc_item.kind)));
                 r.add_suffix(&pill_label(
                     &proc_item
                         .vram_bytes
@@ -264,19 +266,19 @@ impl PageWidget for DgpuPage {
             if rep.culprits.is_empty() {
                 let r = adw::ActionRow::new();
                 r.set_title("No wake culprits detected");
-                r.set_subtitle(&rep.note);
+                r.set_subtitle(&esc(&rep.note));
                 let w: gtk4::Widget = r.upcast();
                 self.culprits_grp.add(&w);
                 self.culprit_rows.push(w);
             } else {
                 for c in rep.culprits.iter().take(20) {
                     let r = adw::ActionRow::new();
-                    r.set_title(&format!("{} (PID {})", c.name, c.pid));
-                    r.set_subtitle(&format!(
+                    r.set_title(&esc(&format!("{} (PID {})", c.name, c.pid)));
+                    r.set_subtitle(&esc(&format!(
                         "{} · held: {}",
                         c.reason,
                         c.held_devices.join(", ")
-                    ));
+                    )));
                     r.set_subtitle_lines(0);
                     r.add_suffix(&pill_label(
                         &format!("~{:.1} W", c.estimated_penalty_w),

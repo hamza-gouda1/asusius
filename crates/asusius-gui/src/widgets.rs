@@ -14,6 +14,7 @@ use asusius_core::models::FanPoint;
 use asusius_sys::upower::PowerHistorySeries;
 use gtk4::cairo;
 use gtk4::gdk;
+use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::charts::rounded_rect;
@@ -44,7 +45,7 @@ pub struct FanCurveCanvas {
 impl FanCurveCanvas {
     pub fn new(on_change: impl Fn(&[FanPoint; 8]) + 'static) -> Self {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(340);
+        area.set_content_width(240);
         area.set_content_height(210);
         area.set_hexpand(true);
         area.set_focusable(true);
@@ -63,48 +64,54 @@ impl FanCurveCanvas {
         // Drag controller
         let drag = gtk4::GestureDrag::new();
         let st_b = Rc::clone(&state);
-        let a_b = area.clone();
-        drag.connect_drag_begin(move |_, x, y| {
-            let (w, h) = (a_b.width() as f64, a_b.height() as f64);
-            let mut st = st_b.borrow_mut();
-            let mut best = 0usize;
-            let mut best_d = f64::INFINITY;
-            for (idx, pt) in st.points.iter().enumerate() {
-                let (px, py) = fan_point_to_px(*pt, w, h);
-                let d = (px - x).hypot(py - y);
-                if d < best_d {
-                    best_d = d;
-                    best = idx;
+        drag.connect_drag_begin(glib::clone!(
+            #[weak]
+            area,
+            move |_, x, y| {
+                let (w, h) = (area.width() as f64, area.height() as f64);
+                let mut st = st_b.borrow_mut();
+                let mut best = 0usize;
+                let mut best_d = f64::INFINITY;
+                for (idx, pt) in st.points.iter().enumerate() {
+                    let (px, py) = fan_point_to_px(*pt, w, h);
+                    let d = (px - x).hypot(py - y);
+                    if d < best_d {
+                        best_d = d;
+                        best = idx;
+                    }
                 }
+                if best_d <= 28.0 {
+                    st.selected = best;
+                    st.drag_idx = Some(best);
+                } else {
+                    st.drag_idx = None;
+                }
+                area.grab_focus();
+                area.queue_draw();
             }
-            if best_d <= 28.0 {
-                st.selected = best;
-                st.drag_idx = Some(best);
-            } else {
-                st.drag_idx = None;
-            }
-            a_b.grab_focus();
-            a_b.queue_draw();
-        });
+        ));
 
         let st_u = Rc::clone(&state);
-        let a_u = area.clone();
-        drag.connect_drag_update(move |g, dx, dy| {
-            let Some((sx, sy)) = g.start_point() else {
-                return;
-            };
-            let (w, h) = (a_u.width() as f64, a_u.height() as f64);
-            let mut st = st_u.borrow_mut();
-            if let Some(idx) = st.drag_idx {
-                let (temp, pwm) = px_to_fan_point(sx + dx, sy + dy, w, h);
-                clamp_fan_point(&mut st.points, idx, temp, pwm);
-                let copy = st.points;
-                if let Some(cb) = &st.on_change {
-                    cb(&copy);
+        drag.connect_drag_update(glib::clone!(
+            #[weak]
+            area,
+            move |g, dx, dy| {
+                let Some((sx, sy)) = g.start_point() else {
+                    return;
+                };
+                let (w, h) = (area.width() as f64, area.height() as f64);
+                let mut st = st_u.borrow_mut();
+                if let Some(idx) = st.drag_idx {
+                    let (temp, pwm) = px_to_fan_point(sx + dx, sy + dy, w, h);
+                    clamp_fan_point(&mut st.points, idx, temp, pwm);
+                    let copy = st.points;
+                    if let Some(cb) = &st.on_change {
+                        cb(&copy);
+                    }
+                    area.queue_draw();
                 }
-                a_u.queue_draw();
             }
-        });
+        ));
 
         let st_e = Rc::clone(&state);
         drag.connect_drag_end(move |_, _, _| {
@@ -115,50 +122,55 @@ impl FanCurveCanvas {
         // Keyboard nudging
         let keys = gtk4::EventControllerKey::new();
         let st_k = Rc::clone(&state);
-        let a_k = area.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            let mut st = st_k.borrow_mut();
-            let idx = st.selected;
-            let handled = match key {
-                gdk::Key::Left => {
-                    nudge_fan_point(&mut st.points, idx, -1, 0);
-                    true
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            area,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                let mut st = st_k.borrow_mut();
+                let idx = st.selected;
+                let handled = match key {
+                    gdk::Key::Left => {
+                        nudge_fan_point(&mut st.points, idx, -1, 0);
+                        true
+                    }
+                    gdk::Key::Right => {
+                        nudge_fan_point(&mut st.points, idx, 1, 0);
+                        true
+                    }
+                    gdk::Key::Up => {
+                        nudge_fan_point(&mut st.points, idx, 0, 5);
+                        true
+                    }
+                    gdk::Key::Down => {
+                        nudge_fan_point(&mut st.points, idx, 0, -5);
+                        true
+                    }
+                    gdk::Key::bracketleft | gdk::Key::Prior => {
+                        st.selected = st.selected.saturating_sub(1);
+                        true
+                    }
+                    gdk::Key::bracketright | gdk::Key::Next => {
+                        st.selected = (st.selected + 1).min(7);
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    let copy = st.points;
+                    if let Some(cb) = &st.on_change {
+                        cb(&copy);
+                    }
+                    area.queue_draw();
                 }
-                gdk::Key::Right => {
-                    nudge_fan_point(&mut st.points, idx, 1, 0);
-                    true
+                if handled {
+                    gtk4::glib::Propagation::Stop
+                } else {
+                    gtk4::glib::Propagation::Proceed
                 }
-                gdk::Key::Up => {
-                    nudge_fan_point(&mut st.points, idx, 0, 5);
-                    true
-                }
-                gdk::Key::Down => {
-                    nudge_fan_point(&mut st.points, idx, 0, -5);
-                    true
-                }
-                gdk::Key::bracketleft | gdk::Key::Prior => {
-                    st.selected = st.selected.saturating_sub(1);
-                    true
-                }
-                gdk::Key::bracketright | gdk::Key::Next => {
-                    st.selected = (st.selected + 1).min(7);
-                    true
-                }
-                _ => false,
-            };
-            if handled {
-                let copy = st.points;
-                if let Some(cb) = &st.on_change {
-                    cb(&copy);
-                }
-                a_k.queue_draw();
             }
-            if handled {
-                gtk4::glib::Propagation::Stop
-            } else {
-                gtk4::glib::Propagation::Proceed
-            }
-        });
+        ));
         area.add_controller(keys);
 
         let st_d = Rc::clone(&state);
@@ -314,7 +326,7 @@ pub struct KeyboardPreview {
 impl KeyboardPreview {
     pub fn new(width: i32, height: i32) -> Self {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(width);
+        area.set_content_width(width.min(240));
         area.set_content_height(height);
         area.set_hexpand(true);
         let color_state = Rc::new(RefCell::new(([158, 42, 71], 3)));
@@ -450,15 +462,37 @@ struct DiskChartState {
 }
 
 #[derive(Clone)]
+pub struct WeakDiskUsageChart {
+    area: glib::WeakRef<gtk4::DrawingArea>,
+    state: std::rc::Weak<RefCell<DiskChartState>>,
+}
+
+impl WeakDiskUsageChart {
+    pub fn upgrade(&self) -> Option<DiskUsageChart> {
+        Some(DiskUsageChart {
+            area: self.area.upgrade()?,
+            state: self.state.upgrade()?,
+        })
+    }
+}
+
+#[derive(Clone)]
 pub struct DiskUsageChart {
     area: gtk4::DrawingArea,
     state: Rc<RefCell<DiskChartState>>,
 }
 
 impl DiskUsageChart {
+    pub fn downgrade(&self) -> WeakDiskUsageChart {
+        WeakDiskUsageChart {
+            area: self.area.downgrade(),
+            state: Rc::downgrade(&self.state),
+        }
+    }
+
     pub fn new(on_select: impl Fn(usize) + 'static) -> Self {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(360);
+        area.set_content_width(240);
         area.set_content_height(240);
         area.set_hexpand(true);
         connect_style_redraw(&area);
@@ -474,36 +508,45 @@ impl DiskUsageChart {
 
         let motion = gtk4::EventControllerMotion::new();
         let st_m = Rc::clone(&state);
-        let a_m = area.clone();
-        motion.connect_motion(move |_, x, y| {
-            let (w, h) = (a_m.width() as f64, a_m.height() as f64);
-            let mut st = st_m.borrow_mut();
-            let hit = hit_disk_chart(&st, x, y, w, h);
-            if hit != st.hovered {
-                st.hovered = hit;
-                a_m.queue_draw();
+        motion.connect_motion(glib::clone!(
+            #[weak]
+            area,
+            move |_, x, y| {
+                let (w, h) = (area.width() as f64, area.height() as f64);
+                let mut st = st_m.borrow_mut();
+                let hit = hit_disk_chart(&st, x, y, w, h);
+                if hit != st.hovered {
+                    st.hovered = hit;
+                    area.queue_draw();
+                }
             }
-        });
+        ));
         let st_l = Rc::clone(&state);
-        let a_l = area.clone();
-        motion.connect_leave(move |_| {
-            st_l.borrow_mut().hovered = None;
-            a_l.queue_draw();
-        });
+        motion.connect_leave(glib::clone!(
+            #[weak]
+            area,
+            move |_| {
+                st_l.borrow_mut().hovered = None;
+                area.queue_draw();
+            }
+        ));
         area.add_controller(motion);
 
         let click = gtk4::GestureClick::new();
         let st_c = Rc::clone(&state);
-        let a_c = area.clone();
-        click.connect_released(move |_, _, x, y| {
-            let (w, h) = (a_c.width() as f64, a_c.height() as f64);
-            let st = st_c.borrow();
-            if let Some(idx) = hit_disk_chart(&st, x, y, w, h) {
-                if let Some(cb) = &st.on_select {
-                    cb(idx);
+        click.connect_released(glib::clone!(
+            #[weak]
+            area,
+            move |_, _, x, y| {
+                let (w, h) = (area.width() as f64, area.height() as f64);
+                let st = st_c.borrow();
+                if let Some(idx) = hit_disk_chart(&st, x, y, w, h) {
+                    if let Some(cb) = &st.on_select {
+                        cb(idx);
+                    }
                 }
             }
-        });
+        ));
         area.add_controller(click);
 
         let st_d = Rc::clone(&state);
@@ -660,7 +703,7 @@ impl Default for HistoryChart {
 impl HistoryChart {
     pub fn new() -> Self {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(360);
+        area.set_content_width(240);
         area.set_content_height(220);
         area.set_hexpand(true);
         area.set_focusable(true);
@@ -675,34 +718,39 @@ impl HistoryChart {
 
         let keys = gtk4::EventControllerKey::new();
         let st_k = Rc::clone(&state);
-        let a_k = area.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            let mut st = st_k.borrow_mut();
-            let len = st.series.percent.len();
-            if len == 0 {
-                return gtk4::glib::Propagation::Proceed;
-            }
-            let cur = st.cursor_idx.unwrap_or(len - 1);
-            let next = match key {
-                gdk::Key::Left => Some(cur.saturating_sub(1)),
-                gdk::Key::Right => Some((cur + 1).min(len - 1)),
-                gdk::Key::Home => Some(0),
-                gdk::Key::End => Some(len - 1),
-                gdk::Key::Escape => {
-                    st.cursor_idx = None;
-                    a_k.queue_draw();
-                    return gtk4::glib::Propagation::Stop;
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            area,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                let mut st = st_k.borrow_mut();
+                let len = st.series.percent.len();
+                if len == 0 {
+                    return gtk4::glib::Propagation::Proceed;
                 }
-                _ => None,
-            };
-            if let Some(i) = next {
-                st.cursor_idx = Some(i);
-                a_k.queue_draw();
-                gtk4::glib::Propagation::Stop
-            } else {
-                gtk4::glib::Propagation::Proceed
+                let cur = st.cursor_idx.unwrap_or(len - 1);
+                let next = match key {
+                    gdk::Key::Left => Some(cur.saturating_sub(1)),
+                    gdk::Key::Right => Some((cur + 1).min(len - 1)),
+                    gdk::Key::Home => Some(0),
+                    gdk::Key::End => Some(len - 1),
+                    gdk::Key::Escape => {
+                        st.cursor_idx = None;
+                        area.queue_draw();
+                        return gtk4::glib::Propagation::Stop;
+                    }
+                    _ => None,
+                };
+                if let Some(i) = next {
+                    st.cursor_idx = Some(i);
+                    area.queue_draw();
+                    gtk4::glib::Propagation::Stop
+                } else {
+                    gtk4::glib::Propagation::Proceed
+                }
             }
-        });
+        ));
         area.add_controller(keys);
 
         let st_d = Rc::clone(&state);

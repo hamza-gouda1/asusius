@@ -32,6 +32,8 @@ const SYSTEM_CSS: &str = include_str!("../resources/system.css");
 
 pub const ICON_SVG: &[u8] =
     include_bytes!("../resources/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg");
+pub const ICON_PNG: &[u8] =
+    include_bytes!("../resources/icons/hicolor/128x128/apps/io.github.hamzagouda.Asusius.png");
 pub const ICON_SYMBOLIC_SVG: &[u8] = include_bytes!(
     "../resources/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg"
 );
@@ -55,6 +57,7 @@ pub fn mono_family() -> &'static str {
 
 thread_local! {
     static FONT_CACHE: RefCell<HashMap<(u32, bool), pango::FontDescription>> = RefCell::new(HashMap::new());
+    static ICON_CACHE: RefCell<Option<Option<gdk::Texture>>> = const { RefCell::new(None) };
 }
 
 /// Cached Pango monospace `FontDescription` (tenth-of-pt quantized key).
@@ -107,30 +110,20 @@ pub fn register_icons(display: &gdk::Display) {
     }
 }
 
-pub fn app_icon_texture() -> Option<gdk::MemoryTexture> {
-    let bytes = glib::Bytes::from_static(ICON_SVG);
-    let stream = gtk4::gio::MemoryInputStream::from_bytes(&bytes);
-    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
-        &stream,
-        96,
-        96,
-        true,
-        gtk4::gio::Cancellable::NONE,
-    )
-    .ok()?;
-    let has_alpha = pixbuf.has_alpha();
-    let format = if has_alpha {
-        gdk::MemoryFormat::R8g8b8a8
-    } else {
-        gdk::MemoryFormat::R8g8b8
-    };
-    let stride = pixbuf.rowstride() as usize;
-    let width = pixbuf.width();
-    let height = pixbuf.height();
-    let data = pixbuf.read_pixel_bytes();
-    Some(gdk::MemoryTexture::new(
-        width, height, format, &data, stride,
-    ))
+pub fn app_icon_texture() -> Option<gdk::Texture> {
+    ICON_CACHE.with(|cell| {
+        if let Some(ref cached) = *cell.borrow() {
+            return cached.clone();
+        }
+        let decoded = decode_app_icon_texture();
+        *cell.borrow_mut() = Some(decoded.clone());
+        decoded
+    })
+}
+
+fn decode_app_icon_texture() -> Option<gdk::Texture> {
+    let bytes = glib::Bytes::from_static(ICON_PNG);
+    gdk::Texture::from_bytes(&bytes).ok()
 }
 
 #[allow(dead_code)]

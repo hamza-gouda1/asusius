@@ -13,12 +13,14 @@ use std::rc::Rc;
 
 use asusius_core::models::{extract_security_advisories, UpdateItem};
 use asusius_sys::updates_runner::{item_is_waiting, item_repo, ApplySelection, UpdatesReport};
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_pref_group_rows, pill_label, prefs_scroll_page, set_pill_tone, PageContext,
+    action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, set_pill_tone,
+    PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -83,7 +85,7 @@ impl UpdatesPage {
         }));
 
         let g_top = adw::PreferencesGroup::new();
-        g_top.set_title("Software & Firmware Updates");
+        g_top.set_title(&esc("Software & Firmware Updates"));
         g_top.set_description(Some(
             "Supports APT, Snap (180s interactive timeout), Flatpak, and fwupd firmware.",
         ));
@@ -93,11 +95,17 @@ impl UpdatesPage {
         let apply_btn = action_button("Apply Selected", "suggested-action", None);
         apply_btn.set_sensitive(false);
 
-        let hdr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        hdr_box.append(&probe_btn);
-        hdr_box.append(&check_btn);
-        hdr_box.append(&apply_btn);
-        g_top.set_header_suffix(Some(&hdr_box));
+        let hdr_box = gtk4::FlowBox::new();
+        hdr_box.set_selection_mode(gtk4::SelectionMode::None);
+        hdr_box.set_min_children_per_line(1);
+        hdr_box.set_max_children_per_line(3);
+        hdr_box.set_column_spacing(6);
+        hdr_box.set_row_spacing(6);
+        hdr_box.set_margin_bottom(8);
+        hdr_box.insert(&probe_btn, -1);
+        hdr_box.insert(&check_btn, -1);
+        hdr_box.insert(&apply_btn, -1);
+        g_top.add(&hdr_box);
 
         let summary_row = adw::ActionRow::new();
         summary_row.set_title("Update Status");
@@ -110,13 +118,13 @@ impl UpdatesPage {
         progress_row.set_title("Applying updates…");
         let progress_bar = gtk4::ProgressBar::new();
         progress_bar.set_valign(gtk4::Align::Center);
-        progress_bar.set_size_request(180, -1);
+        progress_bar.set_size_request(110, -1);
         progress_row.add_suffix(&progress_bar);
         progress_row.set_visible(false);
         g_top.add(&progress_row);
 
         let preflight_grp = adw::PreferencesGroup::new();
-        preflight_grp.set_title("APT Mirror Preflight & Per-Repo Filters");
+        preflight_grp.set_title(&esc("APT Mirror Preflight & Per-Repo Filters"));
 
         let items_grp = adw::PreferencesGroup::new();
         items_grp.set_title("Available Packages");
@@ -136,16 +144,19 @@ impl UpdatesPage {
         let rep_a = Rc::clone(&report);
         let sel_a = Rc::clone(&selection);
         let hub_a = Rc::clone(&ctx.hub);
-        let pr_a = progress_row.clone();
-        apply_btn.connect_clicked(move |_| {
-            if let Some(ref r) = *rep_a.borrow() {
-                pr_a.set_visible(true);
-                hub_a.send(GuiCommand::ApplyUpdates {
-                    report: r.clone(),
-                    selection: sel_a.borrow().clone(),
-                });
+        apply_btn.connect_clicked(glib::clone!(
+            #[weak]
+            progress_row,
+            move |_| {
+                if let Some(ref r) = *rep_a.borrow() {
+                    progress_row.set_visible(true);
+                    hub_a.send(GuiCommand::ApplyUpdates {
+                        report: r.clone(),
+                        selection: sel_a.borrow().clone(),
+                    });
+                }
             }
-        });
+        ));
 
         Self {
             root: prefs_scroll_page(&[
@@ -190,8 +201,8 @@ impl PageWidget for UpdatesPage {
                 clear_pref_group_rows(&self.preflight_grp, &mut self.preflight_rows);
                 for pr in probes {
                     let r = adw::ActionRow::new();
-                    r.set_title(&pr.host);
-                    r.set_subtitle(&format!("{} ({} ms)", pr.origin_url, pr.latency_ms));
+                    r.set_title(&esc(&pr.host));
+                    r.set_subtitle(&esc(&format!("{} ({} ms)", pr.origin_url, pr.latency_ms)));
                     let tone = if pr.reachable { "ok" } else { "err" };
                     let msg = if pr.reachable {
                         "Reachable"
@@ -235,8 +246,8 @@ impl PageWidget for UpdatesPage {
                     }
                     for (repo_name, cnt) in repo_counts {
                         let r = adw::ActionRow::new();
-                        r.set_title(&repo_name);
-                        r.set_subtitle(&format!("{cnt} package(s) from this origin"));
+                        r.set_title(&esc(&repo_name));
+                        r.set_subtitle(&esc(&format!("{cnt} package(s) from this origin")));
                         let cb = gtk4::CheckButton::new();
                         cb.set_active(!sel_snapshot.excluded_repos.contains(&repo_name));
                         cb.set_valign(gtk4::Align::Center);
@@ -259,14 +270,14 @@ impl PageWidget for UpdatesPage {
                     clear_pref_group_rows(&self.items_grp, &mut self.item_rows);
                     for item in rep.items().into_iter().take(120) {
                         let r = adw::ActionRow::new();
-                        r.set_title(&format!("{} [{}]", item.name, item.source));
+                        r.set_title(&esc(&format!("{} [{}]", item.name, item.source)));
                         let sz = item.size.map(fmt_bytes).unwrap_or_else(|| "–".into());
                         let ver = format!(
                             "{} -> {} · {sz}",
                             item.current.as_deref().unwrap_or("new"),
                             item.available.as_deref().unwrap_or("latest"),
                         );
-                        r.set_subtitle(&ver);
+                        r.set_subtitle(&esc(&ver));
 
                         let cb = gtk4::CheckButton::new();
                         cb.set_active(!sel_snapshot.excluded_ids.contains(&item.id));
@@ -305,7 +316,7 @@ impl PageWidget for UpdatesPage {
                 }
                 Err(e) => {
                     set_pill_tone(&self.summary_pill, "Error", "err");
-                    self.summary_row.set_subtitle(e);
+                    self.summary_row.set_subtitle(&esc(e));
                 }
             },
             GuiEvent::ChangelogLoaded(res) => match res {
@@ -348,7 +359,7 @@ impl PageWidget for UpdatesPage {
             },
             GuiEvent::UpdateProgress(p) => {
                 self.progress_row.set_visible(true);
-                self.progress_row.set_subtitle(&p.line);
+                self.progress_row.set_subtitle(&esc(&p.line));
                 self.progress_bar.set_fraction(p.fraction.clamp(0.0, 1.0));
             }
             GuiEvent::UpdatesApplied { diffs, ok, summary } => {
@@ -358,16 +369,16 @@ impl PageWidget for UpdatesPage {
                     if *ok { "Complete" } else { "Failed" },
                     if *ok { "ok" } else { "err" },
                 );
-                self.summary_row.set_subtitle(summary);
+                self.summary_row.set_subtitle(&esc(summary));
                 clear_pref_group_rows(&self.diffs_grp, &mut self.diff_rows);
                 for d in diffs.iter().take(40) {
                     let r = adw::ActionRow::new();
-                    r.set_title(&d.name);
-                    r.set_subtitle(&format!(
+                    r.set_title(&esc(&d.name));
+                    r.set_subtitle(&esc(&format!(
                         "{} -> {}",
                         d.before.as_deref().unwrap_or("none"),
                         d.after.as_deref().unwrap_or("removed")
-                    ));
+                    )));
                     let w: gtk4::Widget = r.upcast();
                     self.diffs_grp.add(&w);
                     self.diff_rows.push(w);

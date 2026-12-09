@@ -11,13 +11,15 @@ use std::rc::Rc;
 
 use asusius_core::config::AppConfig;
 use asusius_sys::services::ServiceAction;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use serde_json::{json, Value};
 
 use crate::pages::{
-    action_button, clear_pref_group_rows, pill_label, prefs_scroll_page, set_pill_tone, PageContext,
+    action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, set_pill_tone,
+    PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -199,15 +201,14 @@ impl AutomationPage {
         for preset in preset_rule_suggestions() {
             let sum = summarize_rule(&preset);
             let r = adw::ActionRow::new();
-            r.set_title(&sum.name);
-            r.set_subtitle(&format!(
+            r.set_title(&esc(&sum.name));
+            r.set_subtitle(&esc(&format!(
                 "Trigger: {} · Priority {}",
                 sum.trigger, sum.priority
-            ));
+            )));
             let use_btn = action_button("Add Preset", "", None);
             let cfg_p = Rc::clone(&cfg);
             let hub_p = Rc::clone(&ctx.hub);
-            let rg_p = rules_grp.clone();
             use_btn.connect_clicked(move |_| {
                 let mut c = cfg_p.borrow().clone();
                 if !c
@@ -222,7 +223,6 @@ impl AutomationPage {
                         config: c,
                         reload_daemon: true,
                     });
-                    let _ = &rg_p;
                 }
             });
             r.add_suffix(&use_btn);
@@ -272,8 +272,11 @@ impl AutomationPage {
         for (idx, rv) in rules.iter().enumerate() {
             let s = summarize_rule(rv);
             let r = adw::ActionRow::new();
-            r.set_title(&s.name);
-            r.set_subtitle(&format!("Trigger: {} · Priority {}", s.trigger, s.priority));
+            r.set_title(&esc(&s.name));
+            r.set_subtitle(&esc(&format!(
+                "Trigger: {} · Priority {}",
+                s.trigger, s.priority
+            )));
             r.add_prefix(&pill_label(
                 if s.enabled { "On" } else { "Off" },
                 if s.enabled { "ok" } else { "dim" },
@@ -281,19 +284,22 @@ impl AutomationPage {
             let del = action_button("Delete", "destructive-action", Some("user-trash-symbolic"));
             let cfg_d = Rc::clone(&self.cfg);
             let hub_d = Rc::clone(&self.ctx.hub);
-            let r_w = r.clone();
-            del.connect_clicked(move |_| {
-                let mut c = cfg_d.borrow().clone();
-                if idx < c.automation.rules.len() {
-                    c.automation.rules.remove(idx);
-                    *cfg_d.borrow_mut() = c.clone();
-                    r_w.set_visible(false);
-                    hub_d.send(GuiCommand::SaveAppConfig {
-                        config: c,
-                        reload_daemon: true,
-                    });
+            del.connect_clicked(glib::clone!(
+                #[weak]
+                r,
+                move |_| {
+                    let mut c = cfg_d.borrow().clone();
+                    if idx < c.automation.rules.len() {
+                        c.automation.rules.remove(idx);
+                        *cfg_d.borrow_mut() = c.clone();
+                        r.set_visible(false);
+                        hub_d.send(GuiCommand::SaveAppConfig {
+                            config: c,
+                            reload_daemon: true,
+                        });
+                    }
                 }
-            });
+            ));
             r.add_suffix(&del);
             let w: gtk4::Widget = r.upcast();
             self.rules_grp.add(&w);
@@ -407,10 +413,10 @@ impl PageWidget for AutomationPage {
         if status.running {
             set_pill_tone(&self.svc_pill, &format!("PID {}", status.pid), "ok");
             self.svc_toggle_btn.set_label("Stop");
-            self.svc_row.set_subtitle(&format!(
+            self.svc_row.set_subtitle(&esc(&format!(
                 "v{} · NoNewPrivileges={} · GameMode={}",
                 status.version, status.no_new_privs, status.game_mode_active
-            ));
+            )));
         } else {
             set_pill_tone(&self.svc_pill, "Stopped", "dim");
             self.svc_toggle_btn.set_label("Start");
@@ -434,7 +440,7 @@ impl PageWidget for AutomationPage {
                 } else {
                     for line in lines.iter().take(20) {
                         let r = adw::ActionRow::new();
-                        r.set_title(line);
+                        r.set_title(&esc(line));
                         let w: gtk4::Widget = r.upcast();
                         self.activity_grp.add(&w);
                         self.act_rows.push(w);

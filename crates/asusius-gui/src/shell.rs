@@ -26,6 +26,7 @@ use crate::theme::{app_icon_texture, ThemeStyles, APP_ID};
 use crate::viewmodels::{find_nav_entry, fmt_watts, NavSection, NAV_ENTRIES};
 
 pub const PARK_AFTER_S: u64 = 30;
+pub const MAX_LIVE_PAGES: usize = 2;
 
 pub trait PageWidget {
     fn widget(&self) -> gtk4::Widget;
@@ -52,12 +53,39 @@ struct WindowState {
     battery_chip: gtk4::Label,
     pages: HashMap<String, Box<dyn PageWidget>>,
     park_timers: HashMap<String, glib::SourceId>,
+    lru_order: Vec<String>,
     active_key: String,
     prefs: UiPrefs,
     hub: Rc<GuiBackendHub>,
     last_static: Option<StaticSystemInfo>,
     last_status: Option<DaemonStatus>,
     last_telemetry: Option<TelemetrySnapshot>,
+}
+
+#[cfg(feature = "qa")]
+pub fn init_app_theme_and_actions(
+    app: &adw::Application,
+    styles_holder: &Rc<RefCell<Option<Rc<ThemeStyles>>>>,
+) {
+    let prefs = load_prefs();
+    apply_color_scheme(&prefs.scheme);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        *styles_holder.borrow_mut() = Some(ThemeStyles::install(&display));
+    }
+    register_app_actions(app);
+}
+
+#[cfg(not(feature = "qa"))]
+fn init_app_theme_and_actions(
+    app: &adw::Application,
+    styles_holder: &Rc<RefCell<Option<Rc<ThemeStyles>>>>,
+) {
+    let prefs = load_prefs();
+    apply_color_scheme(&prefs.scheme);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        *styles_holder.borrow_mut() = Some(ThemeStyles::install(&display));
+    }
+    register_app_actions(app);
 }
 
 pub fn build_application(initial_page: Option<String>) -> adw::Application {
@@ -70,12 +98,7 @@ pub fn build_application(initial_page: Option<String>) -> adw::Application {
         #[strong]
         styles_holder,
         move |app| {
-            let prefs = load_prefs();
-            apply_color_scheme(&prefs.scheme);
-            if let Some(display) = gtk4::gdk::Display::default() {
-                *styles_holder.borrow_mut() = Some(ThemeStyles::install(&display));
-            }
-            register_app_actions(app);
+            init_app_theme_and_actions(app, &styles_holder);
         }
     ));
 
@@ -146,7 +169,94 @@ fn register_app_actions(app: &adw::Application) {
     app.set_accels_for_action("app.quit", &["<Ctrl>q", "<Ctrl>w"]);
 }
 
+#[cfg(feature = "qa")]
+#[derive(Clone)]
+pub struct QaWindowController {
+    window: adw::ApplicationWindow,
+    state: Rc<RefCell<WindowState>>,
+}
+
+#[cfg(feature = "qa")]
+impl QaWindowController {
+    pub fn navigate(&self, key: &str) {
+        let sb = self.state.borrow().sidebar_list.clone();
+        if let Some(row) = find_sidebar_row(&sb, key) {
+            sb.select_row(Some(&row));
+        } else {
+            navigate_to(&self.state, key);
+        }
+    }
+
+    pub fn resize(&self, width: i32, height: i32) {
+        self.window.set_default_size(width, height);
+    }
+
+    pub fn active_allocation(&self) -> (i32, i32) {
+        let child = self.state.borrow().stack.visible_child();
+        child.map(|w| (w.width(), w.height())).unwrap_or((0, 0))
+    }
+
+    pub fn window_size(&self) -> (i32, i32) {
+        (self.window.width(), self.window.height())
+    }
+
+    pub fn live_page_count(&self) -> usize {
+        self.state.borrow().pages.len()
+    }
+
+    pub fn force_park_inactive(&self) {
+        let mut st = self.state.borrow_mut();
+        let active = st.active_key.clone();
+        let parkable_keys: Vec<String> = st
+            .pages
+            .iter()
+            .filter(|(k, p)| k.as_str() != active && p.can_park())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut trimmed = false;
+        for key in parkable_keys {
+            if let Some(id) = st.park_timers.remove(&key) {
+                id.remove();
+            }
+            if let Some(mut page) = st.pages.remove(&key) {
+                page.on_hidden();
+                st.stack.remove(&page.widget());
+                trimmed = true;
+            }
+            st.lru_order.retain(|k| k != &key);
+        }
+        drop(st);
+        if trimmed {
+            asusius_sys::mem::trim_heap();
+        }
+    }
+
+    pub fn close(&self) {
+        self.window.close();
+    }
+}
+
+#[cfg(feature = "qa")]
+pub fn build_main_window_qa(
+    app: &adw::Application,
+    initial_page: &str,
+) -> (adw::ApplicationWindow, QaWindowController) {
+    let (window, state) = build_main_window_internal(app, initial_page);
+    let ctrl = QaWindowController {
+        window: window.clone(),
+        state,
+    };
+    (window, ctrl)
+}
+
 pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::ApplicationWindow {
+    build_main_window_internal(app, initial_page).0
+}
+
+fn build_main_window_internal(
+    app: &adw::Application,
+    initial_page: &str,
+) -> (adw::ApplicationWindow, Rc<RefCell<WindowState>>) {
     let win = adw::ApplicationWindow::builder()
         .application(app)
         .title("Asusius")
@@ -258,6 +368,8 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
     let stack = gtk4::Stack::new();
     stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
     stack.set_transition_duration(140);
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
     stack.set_vexpand(true);
     stack.set_hexpand(true);
 
@@ -269,20 +381,23 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
 
     win.set_content(Some(&split_view));
 
-    // All 4 responsive Adw.Breakpoints matching window.py (900, 720, 640, 460 sp)
+    // All 4 responsive Adw.Breakpoints matching window.py (900, 720, 640, 460 sp).
+    // Note: AdwBreakpoint instances are mutually exclusive in Libadwaita (only the
+    // narrowest matching breakpoint is active), so narrower breakpoints must repeat
+    // all wider setters.
     for width_sp in [900i32, 720, 640, 460] {
         let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
             width_sp as f64,
             adw::LengthUnit::Sp,
         ));
-        if width_sp == 720 {
+        if width_sp <= 720 {
             bp.add_setter(&split_view, "collapsed", Some(&true.to_value()));
         }
-        if width_sp == 640 {
+        if width_sp <= 640 {
             bp.add_setter(&battery_chip, "visible", Some(&false.to_value()));
         }
-        if width_sp == 460 {
+        if width_sp <= 460 {
             bp.add_setter(&profile_chip, "visible", Some(&false.to_value()));
         }
         win.add_breakpoint(bp);
@@ -299,6 +414,7 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
         battery_chip,
         pages: HashMap::new(),
         park_timers: HashMap::new(),
+        lru_order: vec![initial_page.to_string()],
         active_key: initial_page.to_string(),
         prefs: load_prefs(),
         hub,
@@ -357,7 +473,7 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
         }
     ));
 
-    win
+    (win, state)
 }
 
 fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
@@ -392,7 +508,7 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
         }
     };
 
-    let old_key = {
+    let (old_key, evicted) = {
         let mut st = state.borrow_mut();
         let prev = st.active_key.clone();
         if let Some(id) = st.park_timers.remove(key) {
@@ -425,14 +541,44 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
         st.stack.set_visible_child_name(key);
         st.header_title.set_title(entry.title);
         st.active_key = key.to_string();
+        st.lru_order.retain(|k| k != key);
+        st.lru_order.push(key.to_string());
         st.split_view.set_show_content(true);
         st.hub.set_page_demand(
             matches!(key, "processes" | "memory"),
             key == "memory",
             entry.sample_hz,
         );
-        prev
+
+        let mut evicted_any = false;
+        while st.pages.len() > MAX_LIVE_PAGES {
+            let victim = st
+                .lru_order
+                .iter()
+                .find(|k| {
+                    k.as_str() != st.active_key && st.pages.get(*k).is_some_and(|p| p.can_park())
+                })
+                .cloned();
+            let Some(vkey) = victim else {
+                break;
+            };
+            if let Some(id) = st.park_timers.remove(&vkey) {
+                id.remove();
+            }
+            if let Some(mut page) = st.pages.remove(&vkey) {
+                page.on_hidden();
+                st.stack.remove(&page.widget());
+                evicted_any = true;
+            }
+            st.lru_order.retain(|k| k != &vkey);
+        }
+
+        (prev, evicted_any)
     };
+
+    if evicted {
+        asusius_sys::mem::trim_heap();
+    }
 
     if old_key != key {
         schedule_park(state, &old_key);
@@ -450,15 +596,22 @@ fn schedule_park(state: &Rc<RefCell<WindowState>>, key: &str) {
     let key_owned = key.to_string();
     let st_w = Rc::downgrade(state);
     let id = glib::timeout_add_seconds_local_once(PARK_AFTER_S as u32, move || {
+        let mut parked = false;
         if let Some(st_rc) = st_w.upgrade() {
             let mut st = st_rc.borrow_mut();
             st.park_timers.remove(&key_owned);
             if st.active_key != key_owned && st.pages.get(&key_owned).is_some_and(|p| p.can_park())
             {
-                if let Some(page) = st.pages.remove(&key_owned) {
+                if let Some(mut page) = st.pages.remove(&key_owned) {
+                    page.on_hidden();
                     st.stack.remove(&page.widget());
+                    parked = true;
                 }
+                st.lru_order.retain(|k| k != &key_owned);
             }
+        }
+        if parked {
+            asusius_sys::mem::trim_heap();
         }
     });
     state.borrow_mut().park_timers.insert(key.to_string(), id);
@@ -571,8 +724,8 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
         let row = gtk4::ListBoxRow::new();
         row.set_widget_name(entry.key);
         let ar = adw::ActionRow::new();
-        ar.set_title(entry.title);
-        ar.set_subtitle(entry.keywords);
+        ar.set_title(&glib::markup_escape_text(entry.title));
+        ar.set_subtitle(&glib::markup_escape_text(entry.keywords));
         ar.set_activatable(false);
         row.set_child(Some(&ar));
         list.append(&row);

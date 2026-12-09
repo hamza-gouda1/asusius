@@ -13,7 +13,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, Meter};
-use crate::pages::{kpi_card, monitor_scroll_page, pill_label, PageContext};
+use crate::pages::{esc, kpi_card, monitor_scroll_page, pill_label, PageContext};
 use crate::shell::PageWidget;
 use crate::viewmodels::fmt_bytes;
 
@@ -43,7 +43,7 @@ impl MemoryPage {
         let kpis = gtk4::FlowBox::new();
         kpis.set_selection_mode(gtk4::SelectionMode::None);
         kpis.set_homogeneous(true);
-        kpis.set_min_children_per_line(2);
+        kpis.set_min_children_per_line(1);
         kpis.set_max_children_per_line(4);
         kpis.set_column_spacing(10);
         kpis.set_row_spacing(10);
@@ -82,7 +82,7 @@ impl MemoryPage {
         let breakdown_row = adw::ActionRow::new();
         breakdown_row.set_title("Anon / File / Slab / Available");
         let zram_row = adw::ActionRow::new();
-        zram_row.set_title("zram & zswap Compression");
+        zram_row.set_title(&esc("zram & zswap Compression"));
         details.add(&breakdown_row);
         details.add(&zram_row);
         root_box.append(&details);
@@ -181,14 +181,14 @@ impl PageWidget for MemoryPage {
         };
         self.chart.push_values(snap.ts, &[pct, swap_pct]);
 
-        self.breakdown_row.set_subtitle(&format!(
+        self.breakdown_row.set_subtitle(&esc(&format!(
             "Anon {} · File {} · Slab {} · Avail {}",
             fmt_bytes(snap.mem.active_anon_bytes),
             fmt_bytes(snap.mem.active_file_bytes),
             fmt_bytes(snap.mem.slab_bytes),
             fmt_bytes(snap.mem.available_bytes),
-        ));
-        self.zram_row.set_subtitle(&format!(
+        )));
+        self.zram_row.set_subtitle(&esc(&format!(
             "zram {} -> {} · zswap stored {}",
             snap.mem
                 .zram_orig_bytes
@@ -202,7 +202,7 @@ impl PageWidget for MemoryPage {
                 .zswap_stored_bytes
                 .map(fmt_bytes)
                 .unwrap_or_else(|| "–".into()),
-        ));
+        )));
     }
 
     fn on_processes(&mut self, _procs: &[ProcEntry], apps: &[AppMemoryRow]) {
@@ -210,7 +210,7 @@ impl PageWidget for MemoryPage {
         sorted.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
         for (i, (row, pill)) in self.app_rows.iter().enumerate() {
             if let Some(app) = sorted.get(i) {
-                row.set_title(&app.app_id);
+                row.set_title(&esc(&app.app_id));
                 let growth = app
                     .growth_bytes
                     .map(|g| {
@@ -221,7 +221,7 @@ impl PageWidget for MemoryPage {
                         }
                     })
                     .unwrap_or_else(|| "0 B".into());
-                row.set_subtitle(&format!("{} proc(s) · Δ {growth}", app.proc_count));
+                row.set_subtitle(&esc(&format!("{} proc(s) · Δ {growth}", app.proc_count)));
                 pill.set_text(&fmt_bytes(app.size_bytes));
                 row.set_visible(true);
             } else {

@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::cairo;
+use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 
@@ -81,7 +82,7 @@ pub struct Chart {
 impl Chart {
     pub fn new(cfg: ChartConfig, series: Vec<ChartSeriesSpec>, width: i32, height: i32) -> Self {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(width);
+        area.set_content_width(width.min(240));
         area.set_content_height(height);
         area.set_hexpand(true);
         area.set_vexpand(false);
@@ -98,17 +99,23 @@ impl Chart {
 
         let motion = gtk4::EventControllerMotion::new();
         let st_m = Rc::clone(&state);
-        let a_m = area.clone();
-        motion.connect_motion(move |_, x, _| {
-            st_m.borrow_mut().hover_x = Some(x);
-            a_m.queue_draw();
-        });
+        motion.connect_motion(glib::clone!(
+            #[weak]
+            area,
+            move |_, x, _| {
+                st_m.borrow_mut().hover_x = Some(x);
+                area.queue_draw();
+            }
+        ));
         let st_l = Rc::clone(&state);
-        let a_l = area.clone();
-        motion.connect_leave(move |_| {
-            st_l.borrow_mut().hover_x = None;
-            a_l.queue_draw();
-        });
+        motion.connect_leave(glib::clone!(
+            #[weak]
+            area,
+            move |_| {
+                st_l.borrow_mut().hover_x = None;
+                area.queue_draw();
+            }
+        ));
         area.add_controller(motion);
 
         connect_style_redraw(&area);
@@ -353,7 +360,7 @@ pub struct CoreGrid {
 impl CoreGrid {
     pub fn new(width: i32, height: i32) -> Self {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(width);
+        area.set_content_width(width.min(240));
         area.set_content_height(height);
         area.set_hexpand(true);
         let loads = Rc::new(RefCell::new(Vec::<f64>::new()));
@@ -430,9 +437,9 @@ pub struct Meter {
 impl Meter {
     pub fn new(width: i32, height: i32) -> Self {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(width);
+        area.set_content_width(width.min(220));
         area.set_content_height(height);
-        area.set_hexpand(true);
+        area.set_hexpand(width >= 200);
         let fraction = Rc::new(RefCell::new((0.0_f64, false)));
         connect_style_redraw(&area);
         let f = Rc::clone(&fraction);

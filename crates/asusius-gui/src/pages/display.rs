@@ -15,7 +15,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_pref_group_rows, pill_label, prefs_scroll_page, PageContext,
+    action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -86,10 +86,10 @@ impl PageWidget for DisplayPage {
                         } else {
                             "External"
                         };
-                        r.set_title(&format!(
+                        r.set_title(&esc(&format!(
                             "{} ({} · {kind})",
                             mon.display_name, mon.connector
-                        ));
+                        )));
                         let cur_desc = mon
                             .current_mode()
                             .map(|m| {
@@ -103,7 +103,7 @@ impl PageWidget for DisplayPage {
                                 )
                             })
                             .unwrap_or_else(|| "No active mode".into());
-                        r.set_subtitle(&cur_desc);
+                        r.set_subtitle(&esc(&cur_desc));
 
                         let opts = mon.refresh_options();
                         let labels: Vec<String> = opts.iter().map(|m| m.label()).collect();
@@ -147,8 +147,8 @@ impl PageWidget for DisplayPage {
                 Err(e) => {
                     let r = adw::ActionRow::new();
                     r.set_title("Mutter DisplayConfig unavailable");
-                    r.set_subtitle(e);
-                    r.add_suffix(&pill_label("GNOME Wayland/Mutter required", "dim"));
+                    r.set_subtitle(&esc(e));
+                    r.add_suffix(&pill_label("Wayland", "dim"));
                     let w: gtk4::Widget = r.upcast();
                     self.mons_grp.add(&w);
                     self.mon_rows.push(w);

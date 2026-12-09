@@ -20,7 +20,8 @@ use crate::lean::{
     resolve_renderer_plan, DEFAULT_EGL_VENDOR_DIRS, DEFAULT_VULKAN_ICD_DIRS, RENDERER_ENV,
 };
 use crate::pages::{
-    action_button, clear_pref_group_rows, pill_label, prefs_scroll_page, set_pill_tone, PageContext,
+    action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, set_pill_tone,
+    PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -136,8 +137,8 @@ impl AboutPage {
         g_hero.add(&hero);
 
         let quirk_row = adw::ActionRow::new();
-        quirk_row.set_title("Hardware Identity & Quirk Match");
-        quirk_row.set_subtitle("Probing DMI & lean renderer…");
+        quirk_row.set_title(&esc("Hardware Identity & Quirk Match"));
+        quirk_row.set_subtitle(&esc("Probing DMI & lean renderer…"));
         g_hero.add(&quirk_row);
 
         let support_grp = adw::PreferencesGroup::new();
@@ -248,12 +249,12 @@ impl PageWidget for AboutPage {
                 .ok()
                 .map(|r| r.match_dmi(dmi).id.clone())
                 .unwrap_or_else(|| "generic".into());
-            self.quirk_row.set_subtitle(&format!(
+            self.quirk_row.set_subtitle(&esc(&format!(
                 "{} {} · Quirk: {q_id} · Renderer: {}",
                 dmi.sys_vendor,
                 dmi.product_name,
                 renderer_summary()
-            ));
+            )));
 
             clear_pref_group_rows(&self.support_grp, &mut self.support_rows);
             for c in Capability::ALL {
@@ -263,7 +264,7 @@ impl PageWidget for AboutPage {
                 r.set_title(cap_title(c));
                 if let Some(s) = st {
                     if !s.reason.is_empty() {
-                        r.set_subtitle(&s.reason);
+                        r.set_subtitle(&esc(&s.reason));
                     }
                 }
                 let p = pill_label("–", "dim");

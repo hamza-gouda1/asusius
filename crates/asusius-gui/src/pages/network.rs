@@ -12,7 +12,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec};
-use crate::pages::{monitor_scroll_page, pill_label, set_pill_tone};
+use crate::pages::{esc, monitor_scroll_page, pill_label, set_pill_tone};
 use crate::shell::PageWidget;
 use crate::viewmodels::fmt_rate_bps;
 
@@ -95,12 +95,12 @@ impl PageWidget for NetworkPage {
                     .signal_dbm
                     .map(|s| format!(" · {s} dBm"))
                     .unwrap_or_default();
-                row.set_title(&format!("{} ({kind}{sig})", n.iface));
-                row.set_subtitle(&format!(
+                row.set_title(&esc(&format!("{} ({kind}{sig})", n.iface)));
+                row.set_subtitle(&esc(&format!(
                     "Rx {} · Tx {}",
                     fmt_rate_bps(n.rx_bps),
                     fmt_rate_bps(n.tx_bps)
-                ));
+                )));
                 set_pill_tone(
                     pill,
                     if n.link_up { "Up" } else { "Down" },

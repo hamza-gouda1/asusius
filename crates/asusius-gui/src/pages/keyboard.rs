@@ -127,7 +127,8 @@ impl KeyboardPage {
         g_hw.set_description(Some(
             "Runs natively on the keyboard controller with zero CPU cost.",
         ));
-        let hw_apply = action_button("Apply Hardware Effect", "suggested-action", None);
+        let hw_apply = action_button("Apply", "suggested-action", None);
+        hw_apply.set_tooltip_text(Some("Apply Hardware Effect"));
         g_hw.set_header_suffix(Some(&hw_apply));
 
         let mode_titles: Vec<&str> = HW_MODES.iter().map(|(_, t)| *t).collect();
@@ -160,25 +161,35 @@ impl KeyboardPage {
 
         let pal_row = adw::ActionRow::new();
         pal_row.set_title("Quick Swatches");
-        let pal_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        pal_box.set_valign(gtk4::Align::Center);
+        g_hw.add(&pal_row);
+
+        let pal_flow = gtk4::FlowBox::new();
+        pal_flow.set_selection_mode(gtk4::SelectionMode::None);
+        pal_flow.set_min_children_per_line(1);
+        pal_flow.set_max_children_per_line(5);
+        pal_flow.set_column_spacing(6);
+        pal_flow.set_row_spacing(6);
+        pal_flow.set_margin_top(6);
+        pal_flow.set_margin_bottom(6);
         for (name, rgb) in QUICK_PALETTES {
             let pb = action_button(name, "", None);
-            let b1 = c1_btn.clone();
             let sw = swatch.clone();
             let pv = preview.clone();
             let cr = Rc::clone(&cur_rgb);
             let cb = Rc::clone(&cur_bri);
-            pb.connect_clicked(move |_| {
-                b1.set_rgba(&rgba_from_rgb(rgb));
-                sw.set_rgb(rgb);
-                *cr.borrow_mut() = rgb;
-                pv.set_rgb(rgb, cb.get());
-            });
-            pal_box.append(&pb);
+            pb.connect_clicked(glib::clone!(
+                #[weak]
+                c1_btn,
+                move |_| {
+                    c1_btn.set_rgba(&rgba_from_rgb(rgb));
+                    sw.set_rgb(rgb);
+                    *cr.borrow_mut() = rgb;
+                    pv.set_rgb(rgb, cb.get());
+                }
+            ));
+            pal_flow.insert(&pb, -1);
         }
-        pal_row.add_suffix(&pal_box);
-        g_hw.add(&pal_row);
+        g_hw.add(&pal_flow);
 
         let speed_dd = adw::ComboRow::new();
         speed_dd.set_title("Speed");
@@ -193,39 +204,46 @@ impl KeyboardPage {
         ])));
         g_hw.add(&dir_dd);
 
-        let hw_c1 = c1_btn.clone();
-        let hw_c2 = c2_btn.clone();
-        let hw_md = mode_dd.clone();
-        let hw_sp = speed_dd.clone();
-        let hw_dr = dir_dd.clone();
         let hub_hw = Rc::clone(&ctx.hub);
-        hw_apply.connect_clicked(move |_| {
-            let mode = HW_MODES
-                .get(hw_md.selected() as usize)
-                .map(|(id, _)| *id)
-                .unwrap_or(0);
-            let c1 = rgb_from_rgba(&hw_c1.rgba());
-            let c2 = rgb_from_rgba(&hw_c2.rgba());
-            let sp_name = match hw_sp.selected() {
-                0 => "low",
-                2 => "high",
-                _ => "med",
-            };
-            let dir_name = match hw_dr.selected() {
-                1 => "left",
-                2 => "up",
-                3 => "down",
-                _ => "right",
-            };
-            hub_hw.send(GuiCommand::SetKbdEffect(KbdEffect {
-                mode,
-                zone: 0,
-                colour1: c1,
-                colour2: c2,
-                speed: aura_speed_from_name(sp_name),
-                direction: aura_direction_from_name(dir_name),
-            }));
-        });
+        hw_apply.connect_clicked(glib::clone!(
+            #[weak]
+            c1_btn,
+            #[weak]
+            c2_btn,
+            #[weak]
+            mode_dd,
+            #[weak]
+            speed_dd,
+            #[weak]
+            dir_dd,
+            move |_| {
+                let mode = HW_MODES
+                    .get(mode_dd.selected() as usize)
+                    .map(|(id, _)| *id)
+                    .unwrap_or(0);
+                let c1 = rgb_from_rgba(&c1_btn.rgba());
+                let c2 = rgb_from_rgba(&c2_btn.rgba());
+                let sp_name = match speed_dd.selected() {
+                    0 => "low",
+                    2 => "high",
+                    _ => "med",
+                };
+                let dir_name = match dir_dd.selected() {
+                    1 => "left",
+                    2 => "up",
+                    3 => "down",
+                    _ => "right",
+                };
+                hub_hw.send(GuiCommand::SetKbdEffect(KbdEffect {
+                    mode,
+                    zone: 0,
+                    colour1: c1,
+                    colour2: c2,
+                    speed: aura_speed_from_name(sp_name),
+                    direction: aura_direction_from_name(dir_name),
+                }));
+            }
+        ));
 
         // 4. Software Effects (asusiusd)
         let g_soft = adw::PreferencesGroup::new();
@@ -234,11 +252,14 @@ impl KeyboardPage {
             "Daemon-driven reactive, audio, ambient, and gradient RGB effects.",
         ));
         let daemon_pill = pill_label("Daemon status", "dim");
-        let soft_apply = action_button("Save & Apply Effect", "suggested-action", None);
-        let sh_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        sh_box.append(&daemon_pill);
-        sh_box.append(&soft_apply);
-        g_soft.set_header_suffix(Some(&sh_box));
+        let soft_apply = action_button("Apply", "suggested-action", None);
+        soft_apply.set_tooltip_text(Some("Save & Apply Effect"));
+        g_soft.set_header_suffix(Some(&soft_apply));
+
+        let engine_row = adw::ActionRow::new();
+        engine_row.set_title("Daemon Effect Engine");
+        engine_row.add_suffix(&daemon_pill);
+        g_soft.add(&engine_row);
 
         let mut soft_titles = vec!["Off (use hardware effect)"];
         for fx in SOFTWARE_EFFECTS {
@@ -279,41 +300,48 @@ impl KeyboardPage {
         g_soft.add(&soft_notif);
 
         let cfg_rc = Rc::clone(&cur_cfg);
-        let sp_k = soft_pick.clone();
-        let sc1_k = soft_c1.clone();
-        let sc2_k = soft_c2.clone();
-        let sf_k = soft_fps.clone();
-        let sn_k = soft_notif.clone();
         let hub_sa = Rc::clone(&ctx.hub);
-        soft_apply.connect_clicked(move |_| {
-            let mut cfg = cfg_rc.borrow().clone();
-            let sel = sp_k.selected() as usize;
-            let active_id = if sel == 0 {
-                None
-            } else {
-                SOFTWARE_EFFECTS.get(sel - 1).map(|fx| fx.id.to_string())
-            };
-            let h1 = format_hex_rgb(rgb_from_rgba(&sc1_k.rgba()));
-            let h2 = format_hex_rgb(rgb_from_rgba(&sc2_k.rgba()));
-            cfg.effects.active = active_id.clone();
-            cfg.effects.fps = sf_k.value().round().clamp(5.0, 60.0) as u32;
-            cfg.effects.notifications.enabled = sn_k.is_active();
-            if let Some(ref fx_id) = active_id {
-                cfg.effects.params.insert(
-                    fx_id.clone(),
-                    serde_json::json!({
-                        "colour": h1,
-                        "colour1": h1,
-                        "colour2": h2,
-                    }),
-                );
+        soft_apply.connect_clicked(glib::clone!(
+            #[weak]
+            soft_pick,
+            #[weak]
+            soft_c1,
+            #[weak]
+            soft_c2,
+            #[weak]
+            soft_fps,
+            #[weak]
+            soft_notif,
+            move |_| {
+                let mut cfg = cfg_rc.borrow().clone();
+                let sel = soft_pick.selected() as usize;
+                let active_id = if sel == 0 {
+                    None
+                } else {
+                    SOFTWARE_EFFECTS.get(sel - 1).map(|fx| fx.id.to_string())
+                };
+                let h1 = format_hex_rgb(rgb_from_rgba(&soft_c1.rgba()));
+                let h2 = format_hex_rgb(rgb_from_rgba(&soft_c2.rgba()));
+                cfg.effects.active = active_id.clone();
+                cfg.effects.fps = soft_fps.value().round().clamp(5.0, 60.0) as u32;
+                cfg.effects.notifications.enabled = soft_notif.is_active();
+                if let Some(ref fx_id) = active_id {
+                    cfg.effects.params.insert(
+                        fx_id.clone(),
+                        serde_json::json!({
+                            "colour": h1,
+                            "colour1": h1,
+                            "colour2": h2,
+                        }),
+                    );
+                }
+                *cfg_rc.borrow_mut() = cfg.clone();
+                hub_sa.send(GuiCommand::SaveAppConfig {
+                    config: cfg,
+                    reload_daemon: true,
+                });
             }
-            *cfg_rc.borrow_mut() = cfg.clone();
-            hub_sa.send(GuiCommand::SaveAppConfig {
-                config: cfg,
-                reload_daemon: true,
-            });
-        });
+        ));
 
         Self {
             root: prefs_scroll_page(&[&g_prev, &g_bri, &g_hw, &g_soft]),
@@ -361,28 +389,41 @@ impl KeyboardPage {
         let sp = self.soft_pick.clone();
         let c1 = self.soft_c1.clone();
         let c2 = self.soft_c2.clone();
-        let id = glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-            let sel = sp.selected();
-            if sel == 0 {
-                let rgb = *cr.borrow();
-                pv.set_rgb(rgb, cb.get());
-                sw.set_rgb(rgb);
-                return glib::ControlFlow::Continue;
-            }
-            let next = (ph.get() + 0.08) % std::f64::consts::TAU;
-            ph.set(next);
-            let t = (next.sin() + 1.0) * 0.5;
-            let a = rgb_from_rgba(&c1.rgba());
-            let b = rgb_from_rgba(&c2.rgba());
-            let mix = [
-                ((f64::from(a[0]) * (1.0 - t) + f64::from(b[0]) * t).round()) as u8,
-                ((f64::from(a[1]) * (1.0 - t) + f64::from(b[1]) * t).round()) as u8,
-                ((f64::from(a[2]) * (1.0 - t) + f64::from(b[2]) * t).round()) as u8,
-            ];
-            pv.set_rgb(mix, cb.get());
-            sw.set_rgb(mix);
-            glib::ControlFlow::Continue
-        });
+        let id = glib::timeout_add_local(
+            std::time::Duration::from_millis(80),
+            glib::clone!(
+                #[weak]
+                sp,
+                #[weak]
+                c1,
+                #[weak]
+                c2,
+                #[upgrade_or]
+                glib::ControlFlow::Break,
+                move || {
+                    let sel = sp.selected();
+                    if sel == 0 {
+                        let rgb = *cr.borrow();
+                        pv.set_rgb(rgb, cb.get());
+                        sw.set_rgb(rgb);
+                        return glib::ControlFlow::Continue;
+                    }
+                    let next = (ph.get() + 0.08) % std::f64::consts::TAU;
+                    ph.set(next);
+                    let t = (next.sin() + 1.0) * 0.5;
+                    let a = rgb_from_rgba(&c1.rgba());
+                    let b = rgb_from_rgba(&c2.rgba());
+                    let mix = [
+                        ((f64::from(a[0]) * (1.0 - t) + f64::from(b[0]) * t).round()) as u8,
+                        ((f64::from(a[1]) * (1.0 - t) + f64::from(b[1]) * t).round()) as u8,
+                        ((f64::from(a[2]) * (1.0 - t) + f64::from(b[2]) * t).round()) as u8,
+                    ];
+                    pv.set_rgb(mix, cb.get());
+                    sw.set_rgb(mix);
+                    glib::ControlFlow::Continue
+                }
+            ),
+        );
         *self.anim_timer.borrow_mut() = Some(id);
     }
 }

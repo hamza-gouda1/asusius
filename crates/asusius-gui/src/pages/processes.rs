@@ -11,12 +11,13 @@ use std::rc::Rc;
 
 use asusius_sys::procs::ProcEntry;
 use asusius_sys::sampler::AppMemoryRow;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_listbox, confirm_dialog, monitor_scroll_page, pill_label, PageContext,
+    action_button, clear_listbox, confirm_dialog, esc, monitor_scroll_page, pill_label, PageContext,
 };
 use crate::runtime::{validate_signal_target, GuiCommand};
 use crate::shell::PageWidget;
@@ -140,29 +141,37 @@ impl ProcessesPage {
     pub fn new(ctx: PageContext) -> Self {
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
 
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let search = gtk4::SearchEntry::new();
+        search.set_placeholder_text(Some("Filter name, cmd, PID…"));
+        search.set_hexpand(true);
+        let count_pill = pill_label("0 items", "dim");
+        search_row.append(&search);
+        search_row.append(&count_pill);
+        root_box.append(&search_row);
+
+        let bar = gtk4::FlowBox::new();
+        bar.set_selection_mode(gtk4::SelectionMode::None);
+        bar.set_min_children_per_line(1);
+        bar.set_max_children_per_line(4);
+        bar.set_column_spacing(8);
+        bar.set_row_spacing(6);
+
         let apps_btn = gtk4::ToggleButton::with_label("Apps");
         apps_btn.set_active(true);
-        let all_btn = gtk4::ToggleButton::with_label("All Processes");
+        let all_btn = gtk4::ToggleButton::with_label("All");
+        all_btn.set_tooltip_text(Some("All Processes"));
         all_btn.set_group(Some(&apps_btn));
         let mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         mode_box.add_css_class("linked");
         mode_box.append(&apps_btn);
         mode_box.append(&all_btn);
-        bar.append(&mode_box);
-
-        let search = gtk4::SearchEntry::new();
-        search.set_placeholder_text(Some("Filter by name, command, or PID…"));
-        search.set_hexpand(true);
-        bar.append(&search);
+        bar.insert(&mode_box, -1);
 
         let sort_labels: Vec<&str> = ProcSortCol::ALL.iter().map(|s| s.label()).collect();
         let sort_dd = gtk4::DropDown::from_strings(&sort_labels);
         sort_dd.set_selected(0);
-        bar.append(&sort_dd);
-
-        let count_pill = pill_label("0 items", "dim");
-        bar.append(&count_pill);
+        bar.insert(&sort_dd, -1);
         root_box.append(&bar);
 
         let list = gtk4::ListBox::new();
@@ -188,30 +197,32 @@ impl ProcessesPage {
             ctx: ctx.clone(),
         };
 
-        let rebuild_state = (
-            Rc::clone(&apps_mode),
-            Rc::clone(&sort_col),
-            Rc::clone(&search_text),
-            Rc::clone(&last_procs),
-            Rc::clone(&last_apps),
-            count_pill,
-            list,
-            ctx,
-        );
-
-        let trigger_rebuild = Rc::new(move || {
-            let (am, sc, st, lp, la, cp, lb, c) = &rebuild_state;
-            render_rows(
-                lb,
-                cp,
-                &lp.borrow(),
-                &la.borrow(),
-                am.get(),
-                &st.borrow(),
-                sc.get(),
-                c,
-            );
-        });
+        let trigger_rebuild = {
+            let am = Rc::clone(&apps_mode);
+            let sc = Rc::clone(&sort_col);
+            let st = Rc::clone(&search_text);
+            let lp = Rc::clone(&last_procs);
+            let la = Rc::clone(&last_apps);
+            let c = ctx;
+            Rc::new(glib::clone!(
+                #[weak]
+                count_pill,
+                #[weak]
+                list,
+                move || {
+                    render_rows(
+                        &list,
+                        &count_pill,
+                        &lp.borrow(),
+                        &la.borrow(),
+                        am.get(),
+                        &st.borrow(),
+                        sc.get(),
+                        &c,
+                    );
+                }
+            ))
+        };
 
         let tr1 = Rc::clone(&trigger_rebuild);
         let am1 = Rc::clone(&apps_mode);
@@ -266,7 +277,7 @@ fn render_rows(
         count_pill.set_text(&format!("{} apps", rows.len()));
         for app in rows {
             let row = adw::ActionRow::new();
-            row.set_title(&app.app_id);
+            row.set_title(&esc(&app.app_id));
             let growth = app
                 .growth_bytes
                 .map(|g| {
@@ -277,7 +288,7 @@ fn render_rows(
                     }
                 })
                 .unwrap_or_else(|| "0 B".into());
-            row.set_subtitle(&format!("{} proc(s) · Δ {growth}", app.proc_count));
+            row.set_subtitle(&esc(&format!("{} proc(s) · Δ {growth}", app.proc_count)));
             let mem_p = pill_label(&fmt_bytes(app.size_bytes), "ok");
             row.add_suffix(&mem_p);
             row.set_activatable(false);
@@ -288,7 +299,7 @@ fn render_rows(
         count_pill.set_text(&format!("{} procs", rows.len()));
         for proc_item in rows {
             let row = adw::ActionRow::new();
-            row.set_title(&proc_item.name);
+            row.set_title(&esc(&proc_item.name));
             let sub = format!(
                 "PID {} · PPID {} · State {} · {} thr · Swap {}",
                 proc_item.pid,
@@ -297,7 +308,7 @@ fn render_rows(
                 proc_item.threads,
                 fmt_bytes(proc_item.swap_bytes.unwrap_or(0))
             );
-            row.set_subtitle(&sub);
+            row.set_subtitle(&esc(&sub));
             row.add_suffix(&pill_label(&format!("{:.1}%", proc_item.cpu_pct), "dim"));
             row.add_suffix(&pill_label(&fmt_bytes(proc_item.rss_bytes), "ok"));
             row.set_activatable(true);
@@ -356,8 +367,8 @@ fn show_proc_inspector(p: &ProcEntry, ctx: &PageContext) {
         ("Command Line", p.cmdline.clone()),
     ] {
         let r = adw::ActionRow::new();
-        r.set_title(k);
-        r.set_subtitle(&v);
+        r.set_title(&esc(k));
+        r.set_subtitle(&esc(&v));
         r.set_subtitle_lines(0);
         grp.add(&r);
     }

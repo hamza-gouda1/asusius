@@ -54,22 +54,27 @@ impl DashboardPage {
         let hero = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         hero.add_css_class("monitor-panel");
 
-        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         let host_label = gtk4::Label::new(Some("ASUS TUF / ROG Hardware Control"));
         host_label.add_css_class("heading");
         host_label.set_xalign(0.0);
-        host_label.set_hexpand(true);
-        top_row.append(&host_label);
+        host_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        hero.append(&host_label);
 
+        let pills_flow = gtk4::FlowBox::new();
+        pills_flow.set_selection_mode(gtk4::SelectionMode::None);
+        pills_flow.set_min_children_per_line(1);
+        pills_flow.set_max_children_per_line(4);
+        pills_flow.set_column_spacing(6);
+        pills_flow.set_row_spacing(6);
         let daemon_pill = pill_label("Daemon: offline", "dim");
         let scenario_pill = pill_label("No scenario", "dim");
         let gamemode_pill = pill_label("Game Mode off", "dim");
         let fx_pill = pill_label("Aura static", "dim");
-        top_row.append(&daemon_pill);
-        top_row.append(&scenario_pill);
-        top_row.append(&gamemode_pill);
-        top_row.append(&fx_pill);
-        hero.append(&top_row);
+        pills_flow.insert(&daemon_pill, -1);
+        pills_flow.insert(&scenario_pill, -1);
+        pills_flow.insert(&gamemode_pill, -1);
+        pills_flow.insert(&fx_pill, -1);
+        hero.append(&pills_flow);
 
         let prof_flow = gtk4::FlowBox::new();
         prof_flow.set_selection_mode(gtk4::SelectionMode::None);
@@ -143,7 +148,7 @@ impl DashboardPage {
         let kpi_flow = gtk4::FlowBox::new();
         kpi_flow.set_selection_mode(gtk4::SelectionMode::None);
         kpi_flow.set_homogeneous(true);
-        kpi_flow.set_min_children_per_line(2);
+        kpi_flow.set_min_children_per_line(1);
         kpi_flow.set_max_children_per_line(3);
         kpi_flow.set_column_spacing(10);
         kpi_flow.set_row_spacing(10);

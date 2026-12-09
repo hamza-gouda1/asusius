@@ -12,18 +12,19 @@ use std::rc::Rc;
 
 use asusius_sys::disk::{DiskScanResult, BUCKETS};
 use asusius_sys::sampler::TelemetrySnapshot;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, Meter};
 use crate::pages::{
-    action_button, clear_pref_group_rows, monitor_scroll_page, pill_label, PageContext,
+    action_button, clear_pref_group_rows, esc, monitor_scroll_page, pill_label, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_bytes, fmt_rate_bps, fmt_temp};
-use crate::widgets::{DiskChartMode, DiskSliceItem, DiskUsageChart};
+use crate::widgets::{DiskChartMode, DiskSliceItem, DiskUsageChart, WeakDiskUsageChart};
 
 pub struct StoragePage {
     root: gtk4::ScrolledWindow,
@@ -77,7 +78,7 @@ impl StoragePage {
 
         // Pre-built mount pool (up to 8 mounts, zero allocation per tick)
         let mounts_grp = adw::PreferencesGroup::new();
-        mounts_grp.set_title("Filesystems & Drives");
+        mounts_grp.set_title(&esc("Filesystems & Drives"));
         let mut mount_rows = Vec::with_capacity(8);
         for _ in 0..8 {
             let row = adw::ActionRow::new();
@@ -94,18 +95,19 @@ impl StoragePage {
         // Interactive Disk Analyzer card
         let analyzer = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         analyzer.add_css_class("monitor-panel");
-        let a_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let a_hdr = gtk4::Label::new(Some("Disk Space Analyzer"));
         a_hdr.add_css_class("heading");
         a_hdr.set_xalign(0.0);
-        a_hdr.set_hexpand(true);
+        analyzer.append(&a_hdr);
 
+        let a_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let home_dir = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
         let path_entry = gtk4::Entry::new();
         path_entry.set_text(&home_dir.to_string_lossy());
-        path_entry.set_width_chars(24);
+        path_entry.set_width_chars(8);
+        path_entry.set_hexpand(true);
 
         let scan_btn = action_button(
             "Scan",
@@ -128,30 +130,33 @@ impl StoragePage {
         mode_box.append(&treemap_btn);
         mode_box.append(&sunburst_btn);
 
-        a_bar.append(&a_hdr);
         a_bar.append(&path_entry);
         a_bar.append(&scan_btn);
         a_bar.append(&cancel_btn);
-        a_bar.append(&mode_box);
         analyzer.append(&a_bar);
 
         let nav_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let up_btn = action_button("Up", "", Some("go-up-symbolic"));
         up_btn.set_sensitive(false);
+        let scan_status = pill_label("Idle", "dim");
+        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        nav_bar.append(&mode_box);
+        nav_bar.append(&up_btn);
+        nav_bar.append(&spacer);
+        nav_bar.append(&scan_status);
+        analyzer.append(&nav_bar);
+
         let crumb_lbl = gtk4::Label::new(Some("Choose a directory and click Scan."));
         crumb_lbl.add_css_class("dim-label");
         crumb_lbl.set_xalign(0.0);
-        crumb_lbl.set_hexpand(true);
-        let scan_status = pill_label("Idle", "dim");
-        nav_bar.append(&up_btn);
-        nav_bar.append(&crumb_lbl);
-        nav_bar.append(&scan_status);
-        analyzer.append(&nav_bar);
+        crumb_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        analyzer.append(&crumb_lbl);
 
         let scan_result: Rc<RefCell<Option<DiskScanResult>>> = Rc::new(RefCell::new(None));
         let cur_node = Rc::new(RefCell::new(0usize));
         let files_grp = adw::PreferencesGroup::new();
-        files_grp.set_title("Subdirectories & Largest Files");
+        files_grp.set_title(&esc("Subdirectories & Largest Files"));
         let buckets_grp = adw::PreferencesGroup::new();
         buckets_grp.set_title("Category Breakdown");
 
@@ -163,37 +168,47 @@ impl StoragePage {
         let bg_sel = buckets_grp.clone();
         let fr_sel: Rc<RefCell<Vec<gtk4::Widget>>> = Rc::new(RefCell::new(Vec::new()));
         let br_sel: Rc<RefCell<Vec<gtk4::Widget>>> = Rc::new(RefCell::new(Vec::new()));
-        let chart_holder: Rc<RefCell<Option<DiskUsageChart>>> = Rc::new(RefCell::new(None));
+        let chart_holder: Rc<RefCell<Option<WeakDiskUsageChart>>> = Rc::new(RefCell::new(None));
 
         let fr_c = Rc::clone(&fr_sel);
         let br_c = Rc::clone(&br_sel);
         let ch_c = Rc::clone(&chart_holder);
-        let disk_chart = DiskUsageChart::new(move |child_idx| {
-            let guard = sr_sel.borrow();
-            let Some(ref res) = *guard else {
-                return;
-            };
-            let cur = *cn_sel.borrow();
-            if let Some(node) = res.nodes.get(cur) {
-                if let Some(&target_idx) = node.children.get(child_idx) {
-                    *cn_sel.borrow_mut() = target_idx;
-                    if let Some(ref dc) = *ch_c.borrow() {
-                        populate_dir_view(
-                            res,
-                            target_idx,
-                            dc,
-                            &up_sel,
-                            &cr_sel,
-                            &fg_sel,
-                            &mut fr_c.borrow_mut(),
-                            &bg_sel,
-                            &mut br_c.borrow_mut(),
-                        );
+        let disk_chart = DiskUsageChart::new(glib::clone!(
+            #[weak]
+            up_sel,
+            #[weak]
+            cr_sel,
+            #[weak]
+            fg_sel,
+            #[weak]
+            bg_sel,
+            move |child_idx| {
+                let guard = sr_sel.borrow();
+                let Some(ref res) = *guard else {
+                    return;
+                };
+                let cur = *cn_sel.borrow();
+                if let Some(node) = res.nodes.get(cur) {
+                    if let Some(&target_idx) = node.children.get(child_idx) {
+                        *cn_sel.borrow_mut() = target_idx;
+                        if let Some(dc) = ch_c.borrow().as_ref().and_then(|w| w.upgrade()) {
+                            populate_dir_view(
+                                res,
+                                target_idx,
+                                &dc,
+                                &up_sel,
+                                &cr_sel,
+                                &fg_sel,
+                                &mut fr_c.borrow_mut(),
+                                &bg_sel,
+                                &mut br_c.borrow_mut(),
+                            );
+                        }
                     }
                 }
             }
-        });
-        *chart_holder.borrow_mut() = Some(disk_chart.clone());
+        ));
+        *chart_holder.borrow_mut() = Some(disk_chart.downgrade());
         analyzer.append(disk_chart.widget());
         root_box.append(&analyzer);
         root_box.append(&buckets_grp);
@@ -212,58 +227,70 @@ impl StoragePage {
             }
         });
 
-        let sb = scan_btn.clone();
-        let cb = cancel_btn.clone();
-        let ss = scan_status.clone();
         let hub_s = Rc::clone(&ctx.hub);
-        let pe = path_entry.clone();
-        scan_btn.connect_clicked(move |_| {
-            let p = PathBuf::from(pe.text().as_str());
-            sb.set_sensitive(false);
-            cb.set_sensitive(true);
-            ss.set_text("Scanning…");
-            hub_s.send(GuiCommand::StartDiskScan(p));
-        });
+        scan_btn.connect_clicked(glib::clone!(
+            #[weak]
+            cancel_btn,
+            #[weak]
+            scan_status,
+            #[weak]
+            path_entry,
+            move |sb| {
+                let p = PathBuf::from(path_entry.text().as_str());
+                sb.set_sensitive(false);
+                cancel_btn.set_sensitive(true);
+                scan_status.set_text("Scanning…");
+                hub_s.send(GuiCommand::StartDiskScan(p));
+            }
+        ));
 
-        let cb_c = cancel_btn.clone();
-        let ss_c = scan_status.clone();
         let hub_c = Rc::clone(&ctx.hub);
-        cancel_btn.connect_clicked(move |_| {
-            cb_c.set_sensitive(false);
-            ss_c.set_text("Cancelling…");
-            hub_c.send(GuiCommand::CancelDiskScan);
-        });
+        cancel_btn.connect_clicked(glib::clone!(
+            #[weak]
+            scan_status,
+            move |cb_c| {
+                cb_c.set_sensitive(false);
+                scan_status.set_text("Cancelling…");
+                hub_c.send(GuiCommand::CancelDiskScan);
+            }
+        ));
 
         let sr_up = Rc::clone(&scan_result);
         let cn_up = Rc::clone(&cur_node);
-        let dc_up = disk_chart.clone();
-        let up_c = up_btn.clone();
-        let cr_up = crumb_lbl.clone();
-        let fg_up = files_grp.clone();
-        let bg_up = buckets_grp.clone();
+        let dc_up = disk_chart.downgrade();
         let fr_up = Rc::clone(&fr_sel);
         let br_up = Rc::clone(&br_sel);
-        up_btn.connect_clicked(move |_| {
-            let guard = sr_up.borrow();
-            let Some(ref res) = *guard else {
-                return;
-            };
-            let cur = *cn_up.borrow();
-            if let Some(p_idx) = res.nodes.get(cur).and_then(|n| n.parent_idx) {
-                *cn_up.borrow_mut() = p_idx;
-                populate_dir_view(
-                    res,
-                    p_idx,
-                    &dc_up,
-                    &up_c,
-                    &cr_up,
-                    &fg_up,
-                    &mut fr_up.borrow_mut(),
-                    &bg_up,
-                    &mut br_up.borrow_mut(),
-                );
+        up_btn.connect_clicked(glib::clone!(
+            #[weak]
+            crumb_lbl,
+            #[weak]
+            files_grp,
+            #[weak]
+            buckets_grp,
+            move |up_c| {
+                let guard = sr_up.borrow();
+                let Some(ref res) = *guard else {
+                    return;
+                };
+                let cur = *cn_up.borrow();
+                if let Some(p_idx) = res.nodes.get(cur).and_then(|n| n.parent_idx) {
+                    *cn_up.borrow_mut() = p_idx;
+                    if let Some(dc) = dc_up.upgrade() {
+                        populate_dir_view(
+                            res,
+                            p_idx,
+                            &dc,
+                            up_c,
+                            &crumb_lbl,
+                            &files_grp,
+                            &mut fr_up.borrow_mut(),
+                            &buckets_grp,
+                            &mut br_up.borrow_mut(),
+                        );
+                    }
+                }
             }
-        });
+        ));
 
         Self {
             root: monitor_scroll_page(&root_box),
@@ -327,8 +354,8 @@ fn populate_dir_view(
     for &ci in node.children.iter().take(12) {
         if let Some(ch) = res.nodes.get(ci) {
             let r = adw::ActionRow::new();
-            r.set_title(&ch.name);
-            r.set_subtitle(&format!("{} file(s)", ch.file_count));
+            r.set_title(&esc(&ch.name));
+            r.set_subtitle(&esc(&format!("{} file(s)", ch.file_count)));
             if let Some(ref tag) = ch.reclaimable_tag {
                 r.add_suffix(&pill_label(tag, "warn"));
             }
@@ -340,8 +367,8 @@ fn populate_dir_view(
     }
     for tf in node.top_files.iter().take(6) {
         let r = adw::ActionRow::new();
-        r.set_title(&tf.name);
-        r.set_subtitle(&format!("file · {}", tf.bucket));
+        r.set_title(&esc(&tf.name));
+        r.set_subtitle(&esc(&format!("file · {}", tf.bucket)));
         r.add_suffix(&pill_label(&fmt_bytes(tf.size), "dim"));
         let w: gtk4::Widget = r.upcast();
         files_grp.add(&w);
@@ -355,7 +382,7 @@ fn populate_dir_view(
             continue;
         }
         let r = adw::ActionRow::new();
-        r.set_title(b);
+        r.set_title(&esc(b));
         r.add_suffix(&pill_label(&fmt_bytes(sz), "dim"));
         let w: gtk4::Widget = r.upcast();
         buckets_grp.add(&w);
@@ -400,18 +427,18 @@ impl PageWidget for StoragePage {
             .collect::<Vec<_>>()
             .join(" · ");
         if !disk_summary.is_empty() {
-            self.mounts_grp.set_description(Some(&disk_summary));
+            self.mounts_grp.set_description(Some(&esc(&disk_summary)));
         }
 
         for (i, (row, meter, pill)) in self.mount_rows.iter().enumerate() {
             if let Some(m) = snap.mounts.get(i) {
-                row.set_title(&m.mount_point);
-                row.set_subtitle(&format!(
+                row.set_title(&esc(&m.mount_point));
+                row.set_subtitle(&esc(&format!(
                     "{} ({}) · {} free",
                     m.source,
                     m.fs_type,
                     fmt_bytes(m.avail_bytes)
-                ));
+                )));
                 let frac = if m.total_bytes > 0 {
                     (m.used_bytes as f64 / m.total_bytes as f64).clamp(0.0, 1.0)
                 } else {

@@ -156,11 +156,17 @@ pub fn set_pill_tone(lbl: &gtk4::Label, text: &str, tone: &str) {
     }
 }
 
+/// Escape plain text for libadwaita properties that parse Pango markup
+/// (`AdwPreferencesGroup` titles/descriptions and `AdwPreferencesRow` titles/subtitles).
+pub fn esc(s: &str) -> String {
+    gtk4::glib::markup_escape_text(s).to_string()
+}
+
 pub fn info_row(title: &str, subtitle: &str, icon_name: &str) -> adw::ActionRow {
     let row = adw::ActionRow::new();
-    row.set_title(title);
+    row.set_title(&esc(title));
     if !subtitle.is_empty() {
-        row.set_subtitle(subtitle);
+        row.set_subtitle(&esc(subtitle));
     }
     row.set_subtitle_lines(0);
     if !icon_name.is_empty() {

@@ -12,7 +12,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, CoreGrid};
-use crate::pages::{kpi_card, monitor_scroll_page};
+use crate::pages::{esc, kpi_card, monitor_scroll_page};
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_mhz, fmt_percent, fmt_temp, fmt_watts};
 
@@ -48,7 +48,7 @@ impl CpuPage {
         let kpis = gtk4::FlowBox::new();
         kpis.set_selection_mode(gtk4::SelectionMode::None);
         kpis.set_homogeneous(true);
-        kpis.set_min_children_per_line(2);
+        kpis.set_min_children_per_line(1);
         kpis.set_max_children_per_line(4);
         kpis.set_column_spacing(10);
         kpis.set_row_spacing(10);
@@ -98,7 +98,7 @@ impl CpuPage {
         let model_row = adw::ActionRow::new();
         model_row.set_title("Model");
         let topo_row = adw::ActionRow::new();
-        topo_row.set_title("Topology & Turbo");
+        topo_row.set_title(&esc("Topology & Turbo"));
         let cache_row = adw::ActionRow::new();
         cache_row.set_title("CPU Caches");
         let load_row = adw::ActionRow::new();
@@ -135,11 +135,11 @@ impl PageWidget for CpuPage {
     }
 
     fn on_static_info(&mut self, info: &StaticSystemInfo) {
-        self.model_row.set_subtitle(&info.cpu_model);
-        self.topo_row.set_subtitle(&format!(
+        self.model_row.set_subtitle(&esc(&info.cpu_model));
+        self.topo_row.set_subtitle(&esc(&format!(
             "{} physical cores · {} logical threads",
             info.cpu_cores_physical, info.cpu_cores_logical
-        ));
+        )));
         let caches: Vec<String> = info
             .cpu_caches
             .iter()
@@ -150,7 +150,7 @@ impl PageWidget for CpuPage {
         } else {
             caches.join(" · ")
         };
-        self.cache_row.set_subtitle(&cache_str);
+        self.cache_row.set_subtitle(&esc(&cache_str));
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
@@ -181,10 +181,10 @@ impl PageWidget for CpuPage {
         self.pwr_sub
             .set_text(&format!("EPP: {}", snap.cpu.epp.as_deref().unwrap_or("–")));
 
-        self.load_row.set_subtitle(&format!(
+        self.load_row.set_subtitle(&esc(&format!(
             "{:.2} · {:.2} · {:.2}",
             snap.cpu.load_1, snap.cpu.load_5, snap.cpu.load_15
-        ));
+        )));
 
         self.chart
             .push_values(snap.ts, &[snap.cpu.total_pct, snap.cpu.sys_pct]);

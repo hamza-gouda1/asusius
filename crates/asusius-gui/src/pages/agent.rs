@@ -20,7 +20,8 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_pref_group_rows, pill_label, prefs_scroll_page, set_pill_tone, PageContext,
+    action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, set_pill_tone,
+    PageContext,
 };
 use crate::shell::PageWidget;
 
@@ -94,65 +95,80 @@ impl AgentPage {
         grant_row.set_title("Temporary Standing Grant");
         let standing_pill = pill_label("None", "dim");
         grant_row.add_suffix(&standing_pill);
-
-        let grant_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        grant_box.set_valign(gtk4::Align::Center);
-        for (lbl, secs) in [("15m", 900.0), ("1h", 3600.0), ("4h", 14400.0)] {
-            let b = action_button(lbl, "", None);
-            let sp = standing_pill.clone();
-            let q = Rc::clone(&quiet);
-            b.connect_clicked(move |_| {
-                if q.get() {
-                    return;
-                }
-                let mut cur = AgentAccess::load_or_default(&access_path());
-                let now = now_unix();
-                cur.standing_grant = Some(StandingGrant {
-                    level: AccessLevel::ControlBasic,
-                    granted_at: now,
-                    expires_at: now + secs,
-                });
-                let _ = cur.save(&access_path());
-                set_pill_tone(&sp, &format!("Basic ({lbl})"), "ok");
-            });
-            grant_box.append(&b);
-        }
-        let revoke_btn = action_button("Revoke All", "destructive-action", None);
-        let sp_r = standing_pill.clone();
-        revoke_btn.connect_clicked(move |_| {
-            let mut cur = AgentAccess::load_or_default(&access_path());
-            cur.standing_grant = None;
-            cur.enabled = false;
-            cur.level = AccessLevel::None;
-            cur.high_risk_tools = false;
-            let _ = cur.save(&access_path());
-            set_pill_tone(&sp_r, "Revoked", "dim");
-        });
-        grant_box.append(&revoke_btn);
-        grant_row.add_suffix(&grant_box);
         g_perm.add(&grant_row);
 
-        let save_policy = {
-            let es = enable_sw.clone();
-            let ld = level_dd.clone();
-            let hs = high_sw.clone();
+        let grant_box = gtk4::FlowBox::new();
+        grant_box.set_selection_mode(gtk4::SelectionMode::None);
+        grant_box.set_min_children_per_line(1);
+        grant_box.set_max_children_per_line(4);
+        grant_box.set_column_spacing(6);
+        grant_box.set_row_spacing(6);
+        grant_box.set_margin_top(6);
+        grant_box.set_margin_bottom(6);
+        for (lbl, secs) in [("15m", 900.0), ("1h", 3600.0), ("4h", 14400.0)] {
+            let b = action_button(lbl, "", None);
             let q = Rc::clone(&quiet);
-            Rc::new(move || {
-                if q.get() {
+            b.connect_clicked(glib::clone!(
+                #[weak]
+                standing_pill,
+                move |_| {
+                    if q.get() {
+                        return;
+                    }
+                    let mut cur = AgentAccess::load_or_default(&access_path());
+                    let now = now_unix();
+                    cur.standing_grant = Some(StandingGrant {
+                        level: AccessLevel::ControlBasic,
+                        granted_at: now,
+                        expires_at: now + secs,
+                    });
+                    let _ = cur.save(&access_path());
+                    set_pill_tone(&standing_pill, &format!("Basic ({lbl})"), "ok");
+                }
+            ));
+            grant_box.insert(&b, -1);
+        }
+        let revoke_btn = action_button("Revoke All", "destructive-action", None);
+        revoke_btn.connect_clicked(glib::clone!(
+            #[weak]
+            standing_pill,
+            move |_| {
+                let mut cur = AgentAccess::load_or_default(&access_path());
+                cur.standing_grant = None;
+                cur.enabled = false;
+                cur.level = AccessLevel::None;
+                cur.high_risk_tools = false;
+                let _ = cur.save(&access_path());
+                set_pill_tone(&standing_pill, "Revoked", "dim");
+            }
+        ));
+        grant_box.insert(&revoke_btn, -1);
+        g_perm.add(&grant_box);
+
+        let q_sp = Rc::clone(&quiet);
+        let save_policy: Rc<dyn Fn()> = Rc::new(glib::clone!(
+            #[weak]
+            enable_sw,
+            #[weak]
+            level_dd,
+            #[weak]
+            high_sw,
+            move || {
+                if q_sp.get() {
                     return;
                 }
                 let mut cur = AgentAccess::load_or_default(&access_path());
-                cur.enabled = es.is_active();
-                cur.level = match ld.selected() {
+                cur.enabled = enable_sw.is_active();
+                cur.level = match level_dd.selected() {
                     1 => AccessLevel::Read,
                     2 => AccessLevel::ControlBasic,
                     3 => AccessLevel::ControlAll,
                     _ => AccessLevel::None,
                 };
-                cur.high_risk_tools = hs.is_active();
+                cur.high_risk_tools = high_sw.is_active();
                 let _ = cur.save(&access_path());
-            })
-        };
+            }
+        ));
         let sp1 = Rc::clone(&save_policy);
         enable_sw.connect_active_notify(move |_| sp1());
         let sp2 = Rc::clone(&save_policy);
@@ -236,36 +252,44 @@ impl AgentPage {
             } else {
                 for entry in snap.pending.iter().take(10) {
                     let r = adw::ActionRow::new();
-                    r.set_title(&entry.tool);
-                    r.set_subtitle(&entry.summary);
+                    r.set_title(&esc(&entry.tool));
+                    r.set_subtitle(&esc(&entry.summary));
                     let app_b = action_button("Approve", "suggested-action", None);
                     let deny_b = action_button("Deny", "destructive-action", None);
 
                     let id_a = entry.id.clone();
                     let t_a = Rc::clone(&self.ctx.toast);
-                    let row_a = r.clone();
-                    app_b.connect_clicked(move |_| {
-                        if let Err(e) = decide_approval(&approvals_path(), &id_a, true, now_unix())
-                        {
-                            t_a(&e.to_string());
-                        } else {
-                            row_a.set_visible(false);
-                            t_a("Request approved");
+                    app_b.connect_clicked(glib::clone!(
+                        #[weak]
+                        r,
+                        move |_| {
+                            if let Err(e) =
+                                decide_approval(&approvals_path(), &id_a, true, now_unix())
+                            {
+                                t_a(&e.to_string());
+                            } else {
+                                r.set_visible(false);
+                                t_a("Request approved");
+                            }
                         }
-                    });
+                    ));
 
                     let id_d = entry.id.clone();
                     let t_d = Rc::clone(&self.ctx.toast);
-                    let row_d = r.clone();
-                    deny_b.connect_clicked(move |_| {
-                        if let Err(e) = decide_approval(&approvals_path(), &id_d, false, now_unix())
-                        {
-                            t_d(&e.to_string());
-                        } else {
-                            row_d.set_visible(false);
-                            t_d("Request denied");
+                    deny_b.connect_clicked(glib::clone!(
+                        #[weak]
+                        r,
+                        move |_| {
+                            if let Err(e) =
+                                decide_approval(&approvals_path(), &id_d, false, now_unix())
+                            {
+                                t_d(&e.to_string());
+                            } else {
+                                r.set_visible(false);
+                                t_d("Request denied");
+                            }
                         }
-                    });
+                    ));
 
                     r.add_suffix(&app_b);
                     r.add_suffix(&deny_b);
@@ -288,9 +312,9 @@ impl AgentPage {
                     .unwrap_or(false);
                 let note = item.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                 let r = adw::ActionRow::new();
-                r.set_title(tool);
+                r.set_title(&esc(tool));
                 if !note.is_empty() {
-                    r.set_subtitle(note);
+                    r.set_subtitle(&esc(note));
                 }
                 r.add_suffix(&pill_label(
                     if allowed { "Allowed" } else { "Blocked" },
@@ -324,46 +348,61 @@ impl PageWidget for AgentPage {
         let audit_grp = self.audit_grp.clone();
         let audit_rows = Rc::clone(&self.audit_rows);
         let ctx_c = self.ctx.clone();
-        let id = glib::timeout_add_seconds_local(1, move || {
-            let now = now_unix();
-            if let Some(snap) = watcher.borrow_mut().poll_if_changed(false, now) {
-                let mut pr = pending_rows.borrow_mut();
-                clear_pref_group_rows(&pending_grp, &mut pr);
-                for entry in snap.pending.iter().take(10) {
-                    let r = adw::ActionRow::new();
-                    r.set_title(&entry.tool);
-                    r.set_subtitle(&entry.summary);
-                    let app_b = action_button("Approve", "suggested-action", None);
-                    let id_a = entry.id.clone();
-                    let t_a = Rc::clone(&ctx_c.toast);
-                    let row_a = r.clone();
-                    app_b.connect_clicked(move |_| {
-                        if let Err(e) = decide_approval(&approvals_path(), &id_a, true, now_unix())
-                        {
-                            t_a(&e.to_string());
-                        } else {
-                            row_a.set_visible(false);
+        let id = glib::timeout_add_seconds_local(
+            1,
+            glib::clone!(
+                #[weak]
+                pending_grp,
+                #[weak]
+                audit_grp,
+                #[upgrade_or]
+                glib::ControlFlow::Break,
+                move || {
+                    let now = now_unix();
+                    if let Some(snap) = watcher.borrow_mut().poll_if_changed(false, now) {
+                        let mut pr = pending_rows.borrow_mut();
+                        clear_pref_group_rows(&pending_grp, &mut pr);
+                        for entry in snap.pending.iter().take(10) {
+                            let r = adw::ActionRow::new();
+                            r.set_title(&esc(&entry.tool));
+                            r.set_subtitle(&esc(&entry.summary));
+                            let app_b = action_button("Approve", "suggested-action", None);
+                            let id_a = entry.id.clone();
+                            let t_a = Rc::clone(&ctx_c.toast);
+                            app_b.connect_clicked(glib::clone!(
+                                #[weak]
+                                r,
+                                move |_| {
+                                    if let Err(e) =
+                                        decide_approval(&approvals_path(), &id_a, true, now_unix())
+                                    {
+                                        t_a(&e.to_string());
+                                    } else {
+                                        r.set_visible(false);
+                                    }
+                                }
+                            ));
+                            r.add_suffix(&app_b);
+                            let w: gtk4::Widget = r.upcast();
+                            pending_grp.add(&w);
+                            pr.push(w);
                         }
-                    });
-                    r.add_suffix(&app_b);
-                    let w: gtk4::Widget = r.upcast();
-                    pending_grp.add(&w);
-                    pr.push(w);
-                }
 
-                let mut ar = audit_rows.borrow_mut();
-                clear_pref_group_rows(&audit_grp, &mut ar);
-                for item in snap.audit.iter().rev().take(20) {
-                    let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp");
-                    let r = adw::ActionRow::new();
-                    r.set_title(tool);
-                    let w: gtk4::Widget = r.upcast();
-                    audit_grp.add(&w);
-                    ar.push(w);
+                        let mut ar = audit_rows.borrow_mut();
+                        clear_pref_group_rows(&audit_grp, &mut ar);
+                        for item in snap.audit.iter().rev().take(20) {
+                            let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp");
+                            let r = adw::ActionRow::new();
+                            r.set_title(&esc(tool));
+                            let w: gtk4::Widget = r.upcast();
+                            audit_grp.add(&w);
+                            ar.push(w);
+                        }
+                    }
+                    glib::ControlFlow::Continue
                 }
-            }
-            glib::ControlFlow::Continue
-        });
+            ),
+        );
         *self.poll_timer.borrow_mut() = Some(id);
     }
 

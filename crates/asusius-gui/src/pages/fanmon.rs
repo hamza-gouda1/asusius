@@ -12,7 +12,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec};
-use crate::pages::{clear_pref_group_rows, kpi_card, monitor_scroll_page, pill_label};
+use crate::pages::{clear_pref_group_rows, esc, kpi_card, monitor_scroll_page, pill_label};
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_rpm, fmt_temp};
 
@@ -142,8 +142,8 @@ impl PageWidget for FanMonPage {
         clear_pref_group_rows(&self.sensors_grp, &mut self.sensor_rows);
         for tr in snap.fans.readings.iter().take(24) {
             let r = adw::ActionRow::new();
-            r.set_title(&tr.label);
-            r.set_subtitle(&tr.source);
+            r.set_title(&esc(&tr.label));
+            r.set_subtitle(&esc(&tr.source));
             let tone = if tr.temp_c >= 88.0 {
                 "err"
             } else if tr.temp_c >= 75.0 {

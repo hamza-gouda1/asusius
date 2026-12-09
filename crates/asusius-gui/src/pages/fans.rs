@@ -11,11 +11,12 @@ use std::rc::Rc;
 
 use asusius_core::models::{FanCurve, Profile};
 use asusius_sys::sampler::TelemetrySnapshot;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::pages::{action_button, prefs_scroll_page, PageContext};
+use crate::pages::{action_button, esc, prefs_scroll_page, PageContext};
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::FanPreset;
@@ -46,7 +47,8 @@ impl FansPage {
         ));
 
         let reset_btn = action_button("Reset", "", Some("edit-undo-symbolic"));
-        let apply_btn = action_button("Apply Curve", "suggested-action", None);
+        let apply_btn = action_button("Apply", "suggested-action", None);
+        apply_btn.set_tooltip_text(Some("Apply Curve"));
         let hdr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         hdr_box.append(&reset_btn);
         hdr_box.append(&apply_btn);
@@ -77,7 +79,12 @@ impl FansPage {
 
         let g_canvas = adw::PreferencesGroup::new();
         g_canvas.set_title("Curve Editor");
-        let preset_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let preset_box = gtk4::FlowBox::new();
+        preset_box.set_selection_mode(gtk4::SelectionMode::None);
+        preset_box.set_min_children_per_line(1);
+        preset_box.set_max_children_per_line(4);
+        preset_box.set_column_spacing(6);
+        preset_box.set_row_spacing(6);
         preset_box.set_margin_bottom(8);
         let canvas = FanCurveCanvas::new(|_| {});
         for preset in FanPreset::ALL {
@@ -86,7 +93,7 @@ impl FansPage {
             pb.connect_clicked(move |_| {
                 cv.set_points(preset.points());
             });
-            preset_box.append(&pb);
+            preset_box.insert(&pb, -1);
         }
         g_canvas.add(&preset_box);
         g_canvas.add(canvas.widget());
@@ -106,40 +113,46 @@ impl FansPage {
         let fn_c = Rc::clone(&fan_name);
         let cv_f = canvas.clone();
         let curves_f = Rc::clone(&curves);
-        let sw_f = enabled_sw.clone();
-        fan_dd.connect_selected_notify(move |dd| {
-            let sel = match dd.selected() {
-                1 => "gpu",
-                2 => "mid",
-                _ => "cpu",
-            };
-            *fn_c.borrow_mut() = sel.to_string();
-            if let Some(found) = curves_f.borrow().iter().find(|c| c.fan == sel) {
-                sw_f.set_active(found.enabled);
-                if found.points.len() == 8 {
-                    let mut arr = FanPreset::Balanced.points();
-                    arr.copy_from_slice(&found.points[..8]);
-                    cv_f.set_points(arr);
+        fan_dd.connect_selected_notify(glib::clone!(
+            #[weak]
+            enabled_sw,
+            move |dd| {
+                let sel = match dd.selected() {
+                    1 => "gpu",
+                    2 => "mid",
+                    _ => "cpu",
+                };
+                *fn_c.borrow_mut() = sel.to_string();
+                if let Some(found) = curves_f.borrow().iter().find(|c| c.fan == sel) {
+                    enabled_sw.set_active(found.enabled);
+                    if found.points.len() == 8 {
+                        let mut arr = FanPreset::Balanced.points();
+                        arr.copy_from_slice(&found.points[..8]);
+                        cv_f.set_points(arr);
+                    }
                 }
             }
-        });
+        ));
 
         let pr_a = Rc::clone(&profile);
         let fn_a = Rc::clone(&fan_name);
         let cv_a = canvas.clone();
-        let sw_a = enabled_sw.clone();
         let hub_a = Rc::clone(&ctx.hub);
-        apply_btn.connect_clicked(move |_| {
-            let pts = cv_a.points().to_vec();
-            hub_a.send(GuiCommand::SetFanCurve {
-                profile: pr_a.get(),
-                curve: FanCurve {
-                    fan: fn_a.borrow().clone(),
-                    points: pts,
-                    enabled: sw_a.is_active(),
-                },
-            });
-        });
+        apply_btn.connect_clicked(glib::clone!(
+            #[weak]
+            enabled_sw,
+            move |_| {
+                let pts = cv_a.points().to_vec();
+                hub_a.send(GuiCommand::SetFanCurve {
+                    profile: pr_a.get(),
+                    curve: FanCurve {
+                        fan: fn_a.borrow().clone(),
+                        points: pts,
+                        enabled: enabled_sw.is_active(),
+                    },
+                });
+            }
+        ));
 
         let pr_r = Rc::clone(&profile);
         let hub_r = Rc::clone(&ctx.hub);
@@ -210,7 +223,7 @@ impl PageWidget for FansPage {
                     }
                 }
                 Err(e) => {
-                    self.err_row.set_subtitle(e);
+                    self.err_row.set_subtitle(&esc(e));
                     self.err_row.set_visible(true);
                 }
             }

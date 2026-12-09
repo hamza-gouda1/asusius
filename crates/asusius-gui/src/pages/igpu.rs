@@ -12,7 +12,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, Meter};
-use crate::pages::{clear_pref_group_rows, kpi_card, monitor_scroll_page, pill_label};
+use crate::pages::{clear_pref_group_rows, esc, kpi_card, monitor_scroll_page, pill_label};
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_percent, fmt_temp};
 
@@ -111,12 +111,12 @@ impl PageWidget for IgpuPage {
     }
 
     fn on_static_info(&mut self, info: &StaticSystemInfo) {
-        self.hw_row.set_subtitle(&format!(
+        self.hw_row.set_subtitle(&esc(&format!(
             "{} · driver {} · PCI {}",
             info.igpu_name.as_deref().unwrap_or("Integrated GPU"),
             info.igpu_driver.as_deref().unwrap_or("–"),
             info.igpu_pci_addr.as_deref().unwrap_or("–")
-        ));
+        )));
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
@@ -172,7 +172,7 @@ impl PageWidget for IgpuPage {
         } else {
             for c in snap.igpu.clients.iter().take(16) {
                 let r = adw::ActionRow::new();
-                r.set_title(&format!("{} (PID {})", c.comm, c.pid));
+                r.set_title(&esc(&format!("{} (PID {})", c.comm, c.pid)));
                 r.add_suffix(&pill_label(&format!("{:.1}%", c.render_pct), "dim"));
                 let w: gtk4::Widget = r.upcast();
                 self.clients_grp.add(&w);

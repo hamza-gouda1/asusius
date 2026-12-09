@@ -24,12 +24,13 @@ use asusius_core::quirks::DmiInfo;
 use asusius_sys::apt_preflight::{
     discover_apt_origins, probe_origins, ProxyConfig, DEFAULT_PREFLIGHT_TIMEOUT,
 };
-use asusius_sys::culprits::{detect_dgpu_culprits, DgpuCulpritReport};
+use asusius_sys::culprits::{detect_dgpu_culprits_with, DgpuCulpritReport};
 use asusius_sys::dbus::{DbusTransport, ZbusTransport};
 use asusius_sys::disk::{scan_disk, DiskScanResult};
 use asusius_sys::display::{
     select_refresh_mode, DisplayConfigBackend, DisplayState, FakeDisplayConfig, MutterDisplayConfig,
 };
+use asusius_sys::nvml::NoopNvml;
 use asusius_sys::procs::{ProcEntry, ProcessWalker};
 use asusius_sys::sampler::{
     AppMemoryRow, AppMemoryTracker, FakeWorld, FakeWorldMode, MemHistory, MemHistorySlot,
@@ -257,8 +258,7 @@ impl GuiBackendHub {
         let join = std::thread::Builder::new()
             .name("asusius-bg".into())
             .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 else {
@@ -331,7 +331,7 @@ pub fn validate_signal_target(pid: u32, self_pid: u32) -> std::result::Result<()
 
 struct BackendCtx {
     sysfs: SysfsBackend,
-    dbus: Option<ZbusTransport>,
+    dbus: tokio::sync::OnceCell<Option<ZbusTransport>>,
     sock_path: PathBuf,
     use_fake_world: bool,
     services_real: SystemdDbusServices,
@@ -343,6 +343,18 @@ struct BackendCtx {
     updates_real: SystemUpdatesRunner,
     updates_fake: FakeUpdatesRunner,
     disk_scan_cancel: Arc<AtomicBool>,
+}
+
+impl BackendCtx {
+    async fn dbus(&self) -> Option<&ZbusTransport> {
+        if self.use_fake_world {
+            return None;
+        }
+        self.dbus
+            .get_or_init(|| async { ZbusTransport::system().await.ok() })
+            .await
+            .as_ref()
+    }
 }
 
 async fn run_bg_loop(
@@ -357,7 +369,7 @@ async fn run_bg_loop(
     let sysfs = SysfsBackend::from_env();
     let use_fake_world = std::env::var_os("ASUSIUS_FAKE_WORLD").is_some();
     let mut fake_world = use_fake_world.then(|| FakeWorld::new(FakeWorldMode::Normal));
-    let mut sampler = TelemetrySampler::new(sysfs.clone());
+    let mut sampler = TelemetrySampler::with_nvml(sysfs.clone(), Box::new(NoopNvml), None);
     let mut walker = ProcessWalker::new();
     let mut app_tracker =
         AppMemoryTracker::new(std::process::id(), Some(crate::theme::APP_ID.to_string()));
@@ -375,7 +387,6 @@ async fn run_bg_loop(
         }
     }
 
-    let dbus_opt = ZbusTransport::system().await.ok();
     let sock_path = runtime_dir().join("ipc.sock");
     let ctx = BackendCtx {
         services_real: SystemdDbusServices::with_sysfs_root(sysfs.root().to_path_buf()),
@@ -387,7 +398,7 @@ async fn run_bg_loop(
         updates_real: SystemUpdatesRunner::default(),
         updates_fake: FakeUpdatesRunner::default(),
         sysfs: sysfs.clone(),
-        dbus: dbus_opt,
+        dbus: tokio::sync::OnceCell::new(),
         sock_path: sock_path.clone(),
         use_fake_world,
         disk_scan_cancel,
@@ -435,7 +446,84 @@ async fn run_bg_loop(
 
                 if want_processes.load(Ordering::Relaxed) && (now - last_proc_poll) >= 2.0 {
                     last_proc_poll = now;
-                    let procs = walker.walk(ctx.sysfs.root(), now);
+                    let procs = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                        vec![
+                            ProcEntry {
+                                pid: 1001,
+                                ppid: 1,
+                                start: 100,
+                                name: "asusiusd".into(),
+                                cmdline: "asusiusd".into(),
+                                uid: Some(1000),
+                                rss_bytes: 7 * 1024 * 1024,
+                                cpu_pct: 0.1,
+                                state: 'S',
+                                threads: 2,
+                                swap_bytes: Some(0),
+                                io_read_bytes: Some(4096),
+                                io_write_bytes: Some(0),
+                                app: Some("Asusius Daemon".into()),
+                                unit: Some("asusiusd.service".into()),
+                                kthread: false,
+                            },
+                            ProcEntry {
+                                pid: 1002,
+                                ppid: 1,
+                                start: 110,
+                                name: "gnome-shell".into(),
+                                cmdline: "/usr/bin/gnome-shell".into(),
+                                uid: Some(1000),
+                                rss_bytes: 180 * 1024 * 1024,
+                                cpu_pct: 3.2,
+                                state: 'S',
+                                threads: 8,
+                                swap_bytes: Some(0),
+                                io_read_bytes: Some(0),
+                                io_write_bytes: Some(0),
+                                app: Some("GNOME Shell".into()),
+                                unit: Some("org.gnome.Shell@wayland.service".into()),
+                                kthread: false,
+                            },
+                            ProcEntry {
+                                pid: 1003,
+                                ppid: 1002,
+                                start: 120,
+                                name: "firefox".into(),
+                                cmdline: "/usr/lib/firefox/firefox".into(),
+                                uid: Some(1000),
+                                rss_bytes: 340 * 1024 * 1024,
+                                cpu_pct: 2.1,
+                                state: 'S',
+                                threads: 16,
+                                swap_bytes: Some(0),
+                                io_read_bytes: Some(0),
+                                io_write_bytes: Some(0),
+                                app: Some("Firefox".into()),
+                                unit: Some("app-firefox.scope".into()),
+                                kthread: false,
+                            },
+                            ProcEntry {
+                                pid: 1004,
+                                ppid: 1002,
+                                start: 130,
+                                name: "code".into(),
+                                cmdline: "/usr/share/code/code".into(),
+                                uid: Some(1000),
+                                rss_bytes: 290 * 1024 * 1024,
+                                cpu_pct: 1.4,
+                                state: 'S',
+                                threads: 12,
+                                swap_bytes: Some(0),
+                                io_read_bytes: Some(0),
+                                io_write_bytes: Some(0),
+                                app: Some("Visual Studio Code".into()),
+                                unit: Some("app-code.scope".into()),
+                                kthread: false,
+                            },
+                        ]
+                    } else {
+                        walker.walk(ctx.sysfs.root(), now)
+                    };
                     app_tracker.observe(&procs);
                     let apps = app_tracker.rows().to_vec();
                     let _ = ev_tx.try_send(GuiEvent::Processes { procs, apps });
@@ -527,7 +615,7 @@ async fn write_armoury_attr(ctx: &BackendCtx, name: &str, value: i64) -> Result<
             .set_attribute(name, value)
             .map_err(|e| e.to_string());
     }
-    if let Some(d) = ctx.dbus.as_ref() {
+    if let Some(d) = ctx.dbus().await {
         if d.set_platform_attr(name, value).await.is_ok() {
             return Ok(());
         }
@@ -548,7 +636,7 @@ async fn handle_command(
         GuiCommand::SetProfile(p) => {
             let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
                 ctx.sysfs.set_profile(p)
-            } else if let Some(d) = ctx.dbus.as_ref() {
+            } else if let Some(d) = ctx.dbus().await {
                 d.set_profile(p).await.map(|_| ())
             } else {
                 ctx.sysfs.set_profile(p)
@@ -563,7 +651,7 @@ async fn handle_command(
         GuiCommand::SetChargeLimit(pct) => {
             let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
                 ctx.sysfs.set_battery_threshold(pct)
-            } else if let Some(d) = ctx.dbus.as_ref() {
+            } else if let Some(d) = ctx.dbus().await {
                 d.set_battery_threshold(pct).await
             } else {
                 ctx.sysfs.set_battery_threshold(pct)
@@ -576,7 +664,7 @@ async fn handle_command(
             .await;
         }
         GuiCommand::OneShotFullCharge => {
-            let res = if let Some(d) = ctx.dbus.as_ref() {
+            let res = if let Some(d) = ctx.dbus().await {
                 d.one_shot_full_charge().await.map_err(|e| e.to_string())
             } else {
                 Err("asusd D-Bus interface unavailable".to_string())
@@ -590,7 +678,7 @@ async fn handle_command(
         GuiCommand::SetKbdBrightness(lvl) => {
             let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
                 ctx.sysfs.set_kbd_brightness(lvl)
-            } else if let Some(d) = ctx.dbus.as_ref() {
+            } else if let Some(d) = ctx.dbus().await {
                 d.set_kbd_brightness(lvl).await
             } else {
                 ctx.sysfs.set_kbd_brightness(lvl)
@@ -603,7 +691,7 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetKbdEffect(fx) => {
-            let res = if let Some(d) = ctx.dbus.as_ref() {
+            let res = if let Some(d) = ctx.dbus().await {
                 d.set_kbd_effect(&fx).await.map_err(|e| e.to_string())
             } else {
                 Err("asusd Aura interface unavailable".to_string())
@@ -616,7 +704,7 @@ async fn handle_command(
         }
         GuiCommand::FetchKbdState => {
             let bri = ctx.sysfs.get_kbd_brightness().unwrap_or((3, 3));
-            let rgb = match ctx.dbus.as_ref() {
+            let rgb = match ctx.dbus().await {
                 Some(d) => d.get_kbd_rgb().await.ok(),
                 None => None,
             };
@@ -800,7 +888,27 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::FetchDgpuCulprits => {
-            let rep = detect_dgpu_culprits(&ctx.sysfs);
+            let rep = if ctx.use_fake_world {
+                DgpuCulpritReport {
+                    present: true,
+                    pci_addr: Some("0000:01:00.0".into()),
+                    runtime_status: Some("suspended".into()),
+                    power_state: Some("D3cold".into()),
+                    dgpu_active: false,
+                    on_ac: Some(true),
+                    power_w: None,
+                    culprits: Vec::new(),
+                    note: "Fake world: dGPU suspended in D3cold.".into(),
+                }
+            } else if ctx.sock_path.exists() {
+                match send_ipc_op(&ctx.sock_path, IpcOp::GetCulprits, serde_json::json!({})).await {
+                    Ok(val) => serde_json::from_value::<DgpuCulpritReport>(val)
+                        .unwrap_or_else(|_| detect_dgpu_culprits_with(&ctx.sysfs, &NoopNvml)),
+                    Err(_) => detect_dgpu_culprits_with(&ctx.sysfs, &NoopNvml),
+                }
+            } else {
+                detect_dgpu_culprits_with(&ctx.sysfs, &NoopNvml)
+            };
             let _ = ev_tx
                 .send(GuiEvent::DgpuCulpritsLoaded(Box::new(rep)))
                 .await;
@@ -944,7 +1052,7 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::FetchGpuStatus => {
-            let res = if let Some(d) = ctx.dbus.as_ref() {
+            let res = if let Some(d) = ctx.dbus().await {
                 d.get_gpu_status().await.map_err(|e| e.to_string())
             } else {
                 Err("supergfxd unavailable".into())
@@ -952,7 +1060,7 @@ async fn handle_command(
             let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(res)).await;
         }
         GuiCommand::SetGpuMode(mode) => {
-            let res = if let Some(d) = ctx.dbus.as_ref() {
+            let res = if let Some(d) = ctx.dbus().await {
                 d.set_gpu_mode(mode)
                     .await
                     .map(|act| format!("GPU mode set to {} ({act:?})", mode.as_str()))
@@ -961,7 +1069,7 @@ async fn handle_command(
                 Err("supergfxd unavailable".into())
             };
             notify_res(ev_tx, res).await;
-            if let Some(d) = ctx.dbus.as_ref() {
+            if let Some(d) = ctx.dbus().await {
                 if let Ok(st) = d.get_gpu_status().await {
                     let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(Ok(st))).await;
                 }
@@ -970,7 +1078,7 @@ async fn handle_command(
         GuiCommand::FetchFanCurves(profile) => {
             let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
                 ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
-            } else if let Some(d) = ctx.dbus.as_ref() {
+            } else if let Some(d) = ctx.dbus().await {
                 d.get_fan_curves(profile).await.map_err(|e| e.to_string())
             } else {
                 ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
@@ -983,7 +1091,7 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::SetFanCurve { profile, curve } => {
-            let res = if let Some(d) = ctx.dbus.as_ref() {
+            let res = if let Some(d) = ctx.dbus().await {
                 d.set_fan_curve(profile, &curve)
                     .await
                     .map(|()| format!("Applied {} fan curve for {}", curve.fan, profile.cli_name()))
@@ -994,7 +1102,7 @@ async fn handle_command(
             notify_res(ev_tx, res).await;
         }
         GuiCommand::ResetFanCurves(profile) => {
-            let res = if let Some(d) = ctx.dbus.as_ref() {
+            let res = if let Some(d) = ctx.dbus().await {
                 d.reset_fan_curves(profile)
                     .await
                     .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
@@ -1003,7 +1111,7 @@ async fn handle_command(
                 Err("asusd FanCurves interface unavailable".into())
             };
             notify_res(ev_tx, res).await;
-            if let Some(d) = ctx.dbus.as_ref() {
+            if let Some(d) = ctx.dbus().await {
                 let refreshed = d.get_fan_curves(profile).await.map_err(|e| e.to_string());
                 let _ = ev_tx
                     .send(GuiEvent::FanCurvesLoaded {
@@ -1014,9 +1122,15 @@ async fn handle_command(
             }
         }
         GuiCommand::FetchPowerAndFirmware => {
-            let limits = ctx.sysfs.get_limits().unwrap_or_default();
-            let attrs = ctx.sysfs.get_attributes().unwrap_or_default();
-            let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+            let (limits, attrs, cfg) = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                (Vec::new(), Vec::new(), AppConfig::default())
+            } else {
+                (
+                    ctx.sysfs.get_limits().unwrap_or_default(),
+                    ctx.sysfs.get_attributes().unwrap_or_default(),
+                    AppConfig::load(Some(&config_path())).unwrap_or_default(),
+                )
+            };
             let _ = ev_tx
                 .send(GuiEvent::PowerAndFirmwareLoaded {
                     limits,
@@ -1181,19 +1295,33 @@ async fn handle_command(
             let _ = ev_tx.send(GuiEvent::UpdateHistoryLoaded(hist)).await;
         }
         GuiCommand::FetchCapabilities => {
-            let dmi = ctx.sysfs.read_dmi_safe();
-            let mut caps = ctx.sysfs.probe();
-            if let Some(d) = ctx.dbus.as_ref() {
-                if d.get_gpu_status().await.is_ok() {
-                    caps.insert(Capability::GpuMode, CapStatus::ok());
+            let (dmi, caps) = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                (
+                    DmiInfo {
+                        sys_vendor: "ASUSTeK COMPUTER INC.".into(),
+                        product_name: "ASUS TUF Gaming F16 FX608JHR".into(),
+                        board_name: "FX608JHR".into(),
+                        bios_version: "306".into(),
+                        ..DmiInfo::default()
+                    },
+                    BTreeMap::new(),
+                )
+            } else {
+                let dmi = ctx.sysfs.read_dmi_safe();
+                let mut caps = ctx.sysfs.probe();
+                if let Some(d) = ctx.dbus().await {
+                    if d.get_gpu_status().await.is_ok() {
+                        caps.insert(Capability::GpuMode, CapStatus::ok());
+                    }
+                    if d.get_kbd_rgb().await.is_ok() {
+                        caps.insert(Capability::KbdRgb, CapStatus::ok());
+                    }
+                    if d.get_fan_curves(Profile::Balanced).await.is_ok() {
+                        caps.insert(Capability::FanCurves, CapStatus::ok());
+                    }
                 }
-                if d.get_kbd_rgb().await.is_ok() {
-                    caps.insert(Capability::KbdRgb, CapStatus::ok());
-                }
-                if d.get_fan_curves(Profile::Balanced).await.is_ok() {
-                    caps.insert(Capability::FanCurves, CapStatus::ok());
-                }
-            }
+                (dmi, caps)
+            };
             let _ = ev_tx.send(GuiEvent::CapabilitiesLoaded { dmi, caps }).await;
         }
         GuiCommand::Shutdown => {}

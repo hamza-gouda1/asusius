@@ -10,13 +10,15 @@ use std::rc::Rc;
 
 use asusius_sys::sampler::TelemetrySnapshot;
 use asusius_sys::upower::HistoryRange;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::Meter;
 use crate::pages::{
-    action_button, clear_pref_group_rows, pill_label, prefs_scroll_page, set_pill_tone, PageContext,
+    action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, set_pill_tone,
+    PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -45,11 +47,12 @@ impl BatteryPage {
     pub fn new(ctx: PageContext) -> Self {
         // 1. Live Hero & Charge Limit
         let g_bat = adw::PreferencesGroup::new();
-        g_bat.set_title("Battery & Charge Limit");
+        g_bat.set_title(&esc("Battery & Charge Limit"));
         g_bat.set_description(Some(
             "Limiting charge to 60–80% significantly slows lithium-ion cell wear.",
         ));
-        let oneshot_btn = action_button("Charge to 100% Once", "", Some("battery-full-symbolic"));
+        let oneshot_btn = action_button("100% Once", "", Some("battery-full-symbolic"));
+        oneshot_btn.set_tooltip_text(Some("Charge to 100% Once"));
         let hub_os = Rc::clone(&ctx.hub);
         oneshot_btn.connect_clicked(move |_| hub_os.send(GuiCommand::OneShotFullCharge));
         g_bat.set_header_suffix(Some(&oneshot_btn));
@@ -67,31 +70,44 @@ impl BatteryPage {
         let presets_row = adw::ActionRow::new();
         presets_row.set_title("Charge Limit Presets");
         presets_row.set_subtitle("Long life (60%), Daily travel (80%), Full trip (100%)");
-        let preset_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        preset_box.set_valign(gtk4::Align::Center);
+        g_bat.add(&presets_row);
+
+        let preset_box = gtk4::FlowBox::new();
+        preset_box.set_selection_mode(gtk4::SelectionMode::None);
+        preset_box.set_min_children_per_line(1);
+        preset_box.set_max_children_per_line(3);
+        preset_box.set_column_spacing(6);
+        preset_box.set_row_spacing(6);
+        preset_box.set_margin_top(6);
+        preset_box.set_margin_bottom(6);
         let limit_spin = adw::SpinRow::with_range(20.0, 100.0, 1.0);
         limit_spin.set_title("Custom Charge Limit (%)");
         limit_spin.set_value(80.0);
 
         for pct in [60i64, 80, 100] {
-            let b = action_button(&format!("{pct}%"), "", None);
+            let b = action_button(&format!("{pct}% Preset"), "", None);
             let hub_p = Rc::clone(&ctx.hub);
-            let ls = limit_spin.clone();
-            b.connect_clicked(move |_| {
-                ls.set_value(pct as f64);
-                hub_p.send(GuiCommand::SetChargeLimit(pct));
-            });
-            preset_box.append(&b);
+            b.connect_clicked(glib::clone!(
+                #[weak]
+                limit_spin,
+                move |_| {
+                    limit_spin.set_value(pct as f64);
+                    hub_p.send(GuiCommand::SetChargeLimit(pct));
+                }
+            ));
+            preset_box.insert(&b, -1);
         }
-        presets_row.add_suffix(&preset_box);
-        g_bat.add(&presets_row);
+        g_bat.add(&preset_box);
 
         let apply_lim = action_button("Apply", "suggested-action", None);
-        let ls_a = limit_spin.clone();
         let hub_l = Rc::clone(&ctx.hub);
-        apply_lim.connect_clicked(move |_| {
-            hub_l.send(GuiCommand::SetChargeLimit(ls_a.value().round() as i64));
-        });
+        apply_lim.connect_clicked(glib::clone!(
+            #[weak]
+            limit_spin,
+            move |_| {
+                hub_l.send(GuiCommand::SetChargeLimit(limit_spin.value().round() as i64));
+            }
+        ));
         limit_spin.add_suffix(&apply_lim);
         g_bat.add(&limit_spin);
 
@@ -100,6 +116,8 @@ impl BatteryPage {
         g_hist.set_title("UPower Battery History");
         let range_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         range_box.add_css_class("linked");
+        range_box.set_halign(gtk4::Align::End);
+        range_box.set_margin_bottom(8);
         let mut first_r: Option<gtk4::ToggleButton> = None;
         for (idx, (lbl, rng)) in [
             ("1h", HistoryRange::H1),
@@ -127,7 +145,7 @@ impl BatteryPage {
             });
             range_box.append(&tb);
         }
-        g_hist.set_header_suffix(Some(&range_box));
+        g_hist.add(&range_box);
 
         let history_chart = HistoryChart::new();
         g_hist.add(history_chart.widget());
@@ -137,11 +155,11 @@ impl BatteryPage {
 
         // 3. Health & Power Analytics
         let g_an = adw::PreferencesGroup::new();
-        g_an.set_title("Battery Health & Power Analytics");
+        g_an.set_title(&esc("Battery Health & Power Analytics"));
         let health_row = adw::ActionRow::new();
-        health_row.set_title("Capacity & Wear");
+        health_row.set_title(&esc("Capacity & Wear"));
         let cycles_row = adw::ActionRow::new();
-        cycles_row.set_title("Cycles & Design Margin");
+        cycles_row.set_title(&esc("Cycles & Design Margin"));
         let screen_row = adw::ActionRow::new();
         screen_row.set_title("Screen-on Time Estimates");
         let profile_row = adw::ActionRow::new();
@@ -223,7 +241,7 @@ impl PageWidget for BatteryPage {
                 self.history_chart.set_series(series.clone());
                 if let Some(ref msg) = err {
                     self.hist_err_row.set_title("UPower history notice");
-                    self.hist_err_row.set_subtitle(msg);
+                    self.hist_err_row.set_subtitle(&esc(msg));
                     self.hist_err_row.set_visible(true);
                 } else {
                     self.hist_err_row.set_visible(false);
@@ -231,12 +249,12 @@ impl PageWidget for BatteryPage {
                 clear_pref_group_rows(&self.dev_grp, &mut self.dev_rows);
                 for d in devices.iter().filter(|d| d.is_present).take(10) {
                     let r = adw::ActionRow::new();
-                    r.set_title(if d.model.is_empty() {
+                    r.set_title(&esc(if d.model.is_empty() {
                         &d.native_path
                     } else {
                         &d.model
-                    });
-                    r.set_subtitle(&format!("{} · {}", d.vendor, d.state));
+                    }));
+                    r.set_subtitle(&esc(&format!("{} · {}", d.vendor, d.state)));
                     if let Some(p) = d.percentage {
                         r.add_suffix(&pill_label(&format!("{p:.0}%"), "dim"));
                     }
@@ -257,13 +275,13 @@ impl PageWidget for BatteryPage {
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "–".into())
                 );
-                self.health_row.set_subtitle(&wear_str);
-                self.cycles_row.set_subtitle(&format!(
+                self.health_row.set_subtitle(&esc(&wear_str));
+                self.cycles_row.set_subtitle(&esc(&format!(
                     "Full {:.1} Wh / Design {:.1} Wh · Health {:.1}%",
                     health.energy_full_wh.unwrap_or(0.0),
                     health.energy_full_design_wh.unwrap_or(0.0),
                     health.health_pct.unwrap_or(100.0)
-                ));
+                )));
                 let ests: Vec<String> = summary
                     .screen_on_estimates
                     .iter()
@@ -283,7 +301,7 @@ impl PageWidget for BatteryPage {
                 } else {
                     ests.join(" · ")
                 };
-                self.screen_row.set_subtitle(&screen_txt);
+                self.screen_row.set_subtitle(&esc(&screen_txt));
                 let profs: Vec<String> = summary
                     .by_profile
                     .iter()
@@ -294,7 +312,7 @@ impl PageWidget for BatteryPage {
                 } else {
                     profs.join(" · ")
                 };
-                self.profile_row.set_subtitle(&prof_txt);
+                self.profile_row.set_subtitle(&esc(&prof_txt));
             }
             _ => {}
         }
