@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+#![deny(clippy::all)]
+
+pub mod chartmath;
+pub mod charts;
+pub mod lean;
+pub mod palette;
+pub mod prefs;
+pub mod runtime;
+pub mod shell;
+pub mod theme;
+pub mod viewmodels;
+pub mod widgets;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

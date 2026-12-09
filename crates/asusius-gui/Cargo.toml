@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) Hamza Gouda
+
+[package]
+name = "asusius-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust GTK4 and libadwaita hardware control centre and monitor for ASUS laptops"
+
+[[bin]]
+name = "asusius-gui"
+path = "src/main.rs"
+
+[features]
+default = []
+qa = []
+
+[dependencies]
+asusius-core.workspace = true
+asusius-sys.workspace = true
+async-channel.workspace = true
+clap.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+pangocairo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

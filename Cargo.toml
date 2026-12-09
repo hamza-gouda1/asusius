@@ -9,6 +9,7 @@ members = [
     "crates/asusius-helper",
     "crates/asusius-cli",
     "crates/asusiusd",
+    "crates/asusius-gui",
 ]
 
 [workspace.package]
@@ -20,11 +21,15 @@ repository = "https://github.com/hamza-gouda1/asusius"
 authors = ["Hamza Gouda <hraafat357@gmail.com>"]
 
 [workspace.dependencies]
+async-channel = "2.5"
 clap = { version = "4.6", features = ["derive"] }
 futures-util = "0.3"
+gtk4 = { version = "0.10", features = ["v4_14"] }
 hex = "0.4"
 jwalk = "0.8"
+libadwaita = { version = "0.8", features = ["v1_5"] }
 libloading = "0.9"
+pangocairo = "0.21"
 proptest = "1"
 rayon = "1"
 regex = "1.13"
