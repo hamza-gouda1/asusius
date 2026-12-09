@@ -94,6 +94,17 @@ impl NvmlProvider for DynamicNvml {
     }
 }
 
+/// No-op NVML provider for GUI processes that must never `dlopen("libnvidia-ml.so.1")`
+/// or transitively map `libcuda.so`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopNvml;
+
+impl NvmlProvider for NoopNvml {
+    fn query_active(&self, _pci_addr: &str) -> Option<NvmlSnapshot> {
+        None
+    }
+}
+
 struct OpenNvml {
     lib: libloading::Library,
     shutdown: FnShutdown,

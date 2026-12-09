@@ -9,6 +9,7 @@ pub mod culprits;
 pub mod dbus;
 pub mod disk;
 pub mod display;
+pub mod mem;
 pub mod nvml;
 pub mod procs;
 pub mod sampler;

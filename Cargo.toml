@@ -51,9 +51,9 @@ asusius-core = { path = "crates/asusius-core" }
 asusius-sys = { path = "crates/asusius-sys" }
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
-opt-level = "s"
+opt-level = "z"
 strip = true
 panic = "abort"
 
