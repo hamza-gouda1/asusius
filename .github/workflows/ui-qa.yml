@@ -19,26 +19,85 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - name: Install headless UI test dependencies
+      - name: Install headless UI and GTK 4 dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mutter dbus-x11 python3-gi python3-gi-cairo python3-cairo python3-pil gir1.2-gtk-4.0 gir1.2-adw-1 gsettings-desktop-schemas libglib2.0-bin
-      - name: Start the memory-limited user scope manager
+          sudo apt-get install -y --no-install-recommends mutter dbus-x11 libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev pkg-config gsettings-desktop-schemas
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build opt-in QA GUI binary
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo build -p asusius-gui --features qa --release --locked
+      - name: Run headless Mutter QA audit, measure, and memory soak
+        env:
+          SWEEPS: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && '15' || '5' }}
         run: |
-          sudo loginctl enable-linger "$USER"
-          sudo systemctl start "user@$(id -u).service"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
-      - name: Run quick headless UI QA gate (PR / push)
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
-        run: timeout -k 10 900 python3 tests/ui/qa_lint.py --quick --report tests/ui/qa_report.md
-      - name: Run every size, theme and stress mode with fake hardware
-        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-        run: timeout -k 10 4800 python3 tests/ui/qa_lint.py --report tests/ui/qa_report.md
+          set -euo pipefail
+          mkdir -p build
+          T=$(mktemp -d)
+          trap 'rm -rf "$T"' EXIT
+          mkdir -p "$T/config" "$T/state" "$T/data" "$T/cache" "$T/run"
+          chmod 0700 "$T/run"
+          cat >"$T/dbus.conf" <<'XML'
+          <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+           "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+          <busconfig>
+            <type>session</type>
+            <listen>unix:tmpdir=/tmp</listen>
+            <policy context="default">
+              <allow send_destination="*" eavesdrop="true"/>
+              <allow eavesdrop="true"/>
+              <allow own="*"/>
+            </policy>
+          </busconfig>
+          XML
+          XDG_RUNTIME_DIR="$T/run" \
+          XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" \
+          XDG_DATA_HOME="$T/data" XDG_CACHE_HOME="$T/cache" \
+          GSETTINGS_BACKEND=memory GTK_A11Y=none GTK_USE_PORTAL=0 \
+          GDK_BACKEND=wayland GDK_DEBUG=no-portals ASUSIUS_FAKE_WORLD=1 \
+          SWEEPS="$SWEEPS" \
+          timeout -k 10 300 dbus-run-session --config-file="$T/dbus.conf" -- bash -c '
+            set -euo pipefail
+            mutter --headless --no-x11 --wayland-display=asusius-qa --virtual-monitor 1480x1000 >/dev/null 2>&1 &
+            MPID=$!
+            trap "kill $MPID 2>/dev/null || true; wait $MPID 2>/dev/null || true" EXIT
+            for _ in $(seq 1 100); do
+              [ -S "$XDG_RUNTIME_DIR/asusius-qa" ] && break
+              sleep 0.1
+            done
+            [ -S "$XDG_RUNTIME_DIR/asusius-qa" ] || { echo "Mutter Wayland socket did not appear" >&2; exit 1; }
+            export WAYLAND_DISPLAY=asusius-qa
+            run_app() {
+              local name=$1; shift
+              "$@" 2>"build/${name}.stderr"
+              if [ -s "build/${name}.stderr" ]; then
+                echo "Unexpected GTK/Adwaita/GLib warnings in ${name}:"
+                cat "build/${name}.stderr"
+                exit 1
+              fi
+            }
+            run_app qa_audit ./target/release/asusius-gui --qa-audit --qa-report build/qa_audit.md
+            run_app qa_measure ./target/release/asusius-gui --measure --qa-report build/qa_measure.md
+            run_app qa_soak ./target/release/asusius-gui --soak --soak-sweeps "$SWEEPS" --qa-report build/qa_soak.md
+          '
+          {
+              echo "# Asusius Pure-Rust Headless UI QA Report"
+              echo
+              echo "## Responsive & Accessibility Audit"
+              cat build/qa_audit.md
+              echo
+              echo "## Single-Sweep Measurement"
+              cat build/qa_measure.md
+              echo
+              echo "## Multi-Sweep Memory Leak Soak ($SWEEPS sweeps)"
+              cat build/qa_soak.md
+          } > build/qa_report.md
       - name: Upload the complete QA report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: full-ui-qa-report
-          path: tests/ui/qa_report.md
+          path: build/qa_report.md
           if-no-files-found: error

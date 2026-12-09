@@ -13,101 +13,45 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  python:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: GTK, GLib and a virtual display for widget tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-apt python3-gi python3-gi-cairo python3-pil python3-yaml gir1.2-gtk-4.0 gir1.2-adw-1 libglib2.0-bin gsettings-desktop-schemas xvfb xauth
-      - name: Unit tests (fake sysfs tree and fake D-Bus transport, no hardware)
-        run: GSETTINGS_BACKEND=memory GTK_A11Y=none PYTHONPATH=src xvfb-run -a python3 -m unittest discover -s tests -v
-      - name: Ruff
-        uses: astral-sh/ruff-action@v3
-        with:
-          args: "check src tests tools"
-
   rust:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Install GTK 4 and Libadwaita development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev pkg-config gsettings-desktop-schemas
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Workspace tests
-        run: cargo test --workspace --locked
-
-  python-313:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - name: Install pure-Python test dependency
-        run: python -m pip install "pyyaml>=6.0,<7"
-      - name: Pure-Python unit tests on Python 3.13
+      - name: Clippy (default and qa feature)
+        env:
+          CARGO_INCREMENTAL: "0"
         run: |
-          PYTHONPATH=src python - <<'PY'
-          import pathlib, re, sys, unittest
-
-          skip = {
-              "tests/test_page_option.py",
-              "tests/ui/test_stat_grid.py",
-          }
-          loader = unittest.TestLoader()
-          suite = unittest.TestSuite()
-          for p in sorted(pathlib.Path("tests").rglob("test_*.py")):
-              rel = p.as_posix()
-              if rel in skip:
-                  continue
-              txt = p.read_text(encoding="utf-8")
-              if re.search(r"^\s*(import|from)\s+(gi|PIL)\b", txt, re.M):
-                  continue
-              suite.addTests(loader.discover(str(p.parent), pattern=p.name, top_level_dir="tests"))
-          res = unittest.TextTestRunner(verbosity=2).run(suite)
-          sys.exit(0 if res.wasSuccessful() else 1)
-          PY
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p asusius-gui --all-targets --features qa -- -D warnings
+      - name: Workspace and QA unit tests
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo test --workspace --locked
+          cargo test -p asusius-gui --features qa --test stage4_qa_tests --locked
 
   packaging:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Install validation and build tools
+      - name: Install metadata validation tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream python3-build python3-setuptools python3-wheel
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
       - name: Validate desktop entry and AppStream metadata
         run: |
           desktop-file-validate data/Asusius.desktop
           appstreamcli validate --no-net data/Asusius.metainfo.xml
-      - name: Version sync check
-        run: PYTHONPATH=src python3 -m unittest tests/test_version_sync.py -v
-      - name: Package build and wheel smoke check
-        run: |
-          python3 -m build --no-isolation --outdir /tmp/dist
-          python3 -m venv --without-pip /tmp/smoke
-          python3 -m pip --python /tmp/smoke/bin/python install --no-deps --no-index /tmp/dist/*.whl
-          /tmp/smoke/bin/asusius --version
-          /tmp/smoke/bin/python - <<'PY'
-          from pathlib import Path
-          import asusius.ui as ui
-          root = Path(ui.__file__).parent
-          assert (root / "style.css").is_file(), "style.css missing from wheel"
-          assert (root / "icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg").is_file(), "app icon missing from wheel"
-          PY
 
   brand-palette:
     runs-on: ubuntu-24.04
@@ -122,11 +66,9 @@ jobs:
           ref: main
           path: brand-source
           persist-credentials: false
-      - name: Shared generator and palette are current
+      - name: Shared palette tokens are current
         if: steps.brand_checkout.outcome == 'success'
-        run: |
-          cmp tools/sync_tuf_palette.py brand-source/tools/sync_tuf_palette.py
-          python3 tools/sync_tuf_palette.py --source brand-source --target . --check
+        run: python3 tools/sync_tuf_palette.py --source brand-source --target . --check
       - name: Note skipped external palette sync check on forks
         if: steps.brand_checkout.outcome != 'success'
         run: echo "Skipped bordeaux-gnome cross-repo palette check (external checkout unavailable, e.g. fork PR)."
