@@ -509,6 +509,43 @@ impl SysfsBackend {
         }
     }
 
+    pub fn read_battery_health_summary(&self) -> BatteryHealthSummary {
+        let (capacity_pct, status, power_w) = self.read_battery_snapshot();
+        let charge_limit = self.get_battery_threshold().ok();
+        let voltage_v = self
+            .battery_dir()
+            .and_then(|b| read_i64(&b.join("voltage_now")))
+            .map(|uv| (uv.abs() as f64) / 1_000_000.0);
+        match self.get_battery_health() {
+            Ok(h) => BatteryHealthSummary {
+                capacity_pct,
+                health_pct: h.health_percent().ok(),
+                wear_pct: h.wear_percent().ok(),
+                energy_full_wh: Some((h.energy_full_uwh as f64) / 1_000_000.0),
+                energy_full_design_wh: Some((h.energy_full_design_uwh as f64) / 1_000_000.0),
+                cycle_count: h.cycle_count,
+                voltage_v,
+                power_w,
+                status,
+                charge_limit,
+            },
+            Err(_) => BatteryHealthSummary {
+                capacity_pct,
+                health_pct: None,
+                wear_pct: None,
+                energy_full_wh: None,
+                energy_full_design_wh: None,
+                cycle_count: self
+                    .battery_dir()
+                    .and_then(|b| read_i64(&b.join("cycle_count"))),
+                voltage_v,
+                power_w,
+                status,
+                charge_limit,
+            },
+        }
+    }
+
     pub fn read_battery_snapshot(&self) -> (Option<u8>, Option<String>, Option<f64>) {
         let Some(bat) = self.battery_dir() else {
             return (None, None, None);
@@ -666,6 +703,92 @@ impl SysfsBackend {
             }
         }
         out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BatteryHealthSummary {
+    pub capacity_pct: Option<u8>,
+    pub health_pct: Option<f64>,
+    pub wear_pct: Option<f64>,
+    pub energy_full_wh: Option<f64>,
+    pub energy_full_design_wh: Option<f64>,
+    pub cycle_count: Option<i64>,
+    pub voltage_v: Option<f64>,
+    pub power_w: Option<f64>,
+    pub status: Option<String>,
+    pub charge_limit: Option<i64>,
+}
+
+/// Asynchronous pkexec + `asusius-helper` sysfs batch writer (never blocks the UI thread).
+pub async fn write_via_helper_async(
+    pairs: &[(String, String)],
+    helper_bin: Option<&Path>,
+    use_pkexec: bool,
+) -> Result<()> {
+    if pairs.is_empty() {
+        return Err(AsusiusError::Validation(
+            "helper write requires at least one path/value pair".into(),
+        ));
+    }
+    if pairs.len() > 64 {
+        return Err(AsusiusError::Validation(
+            "helper write exceeds 64-pair limit".into(),
+        ));
+    }
+    for (p, v) in pairs {
+        if !p.starts_with("/sys/") || p.contains('\0') || p.chars().any(char::is_control) {
+            return Err(AsusiusError::Validation(format!(
+                "invalid helper sysfs path {p:?}"
+            )));
+        }
+        if v.is_empty() || v.len() > 64 || v.contains('\0') || v.chars().any(char::is_control) {
+            return Err(AsusiusError::Validation(format!(
+                "invalid helper value for {p:?}"
+            )));
+        }
+    }
+    let bin = helper_bin
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/libexec/asusius-helper"));
+    let mut cmd = if use_pkexec {
+        let mut c = tokio::process::Command::new("pkexec");
+        c.arg(&bin);
+        c
+    } else {
+        tokio::process::Command::new(&bin)
+    };
+    if pairs.len() == 1 {
+        cmd.arg("write").arg(&pairs[0].0).arg(&pairs[0].1);
+    } else {
+        cmd.arg("write-batch");
+        for (p, v) in pairs {
+            cmd.arg(p).arg(v);
+        }
+    }
+    cmd.stdin(std::process::Stdio::null());
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| AsusiusError::Backend(format!("failed to invoke helper: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let code = out.status.code().unwrap_or(-1);
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if code == 126 || code == 127 {
+            Err(AsusiusError::PrivilegeRequired(if msg.is_empty() {
+                "polkit authentication dismissed or pkexec unavailable".into()
+            } else {
+                msg
+            }))
+        } else {
+            Err(AsusiusError::Backend(if msg.is_empty() {
+                format!("helper exited with status {code}")
+            } else {
+                msg
+            }))
+        }
     }
 }
 

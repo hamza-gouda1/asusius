@@ -9,8 +9,8 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use asusius_core::models::{
-    aura_direction_from_name, aura_speed_from_name, GpuAction, GpuMode, GpuStatus, KbdEffect,
-    KbdRgbState, Profile,
+    aura_direction_from_name, aura_speed_from_name, FanCurve, GpuAction, GpuMode, GpuStatus,
+    KbdEffect, KbdRgbState, Profile,
 };
 use asusius_core::{AsusiusError, Result};
 use zbus::OwnedVariant;
@@ -174,6 +174,58 @@ pub trait DbusTransport: Send + Sync {
     fn get_kbd_brightness<'a>(&'a self) -> BoxFuture<'a, Result<(u32, u32)>>;
     fn set_kbd_brightness<'a>(&'a self, level: u32) -> BoxFuture<'a, Result<()>>;
     fn is_metered<'a>(&'a self) -> BoxFuture<'a, Result<bool>>;
+
+    fn get_fan_curves(&self, _profile: Profile) -> BoxFuture<'_, Result<Vec<FanCurve>>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "fan curves not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn set_fan_curve<'a>(
+        &'a self,
+        _profile: Profile,
+        _curve: &'a FanCurve,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "set_fan_curve not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn reset_fan_curves(&self, _profile: Profile) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "reset_fan_curves not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn get_platform_attr<'a>(&'a self, _name: &'a str) -> BoxFuture<'a, Result<i64>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "get_platform_attr not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn set_platform_attr<'a>(&'a self, _name: &'a str, _value: i64) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "set_platform_attr not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn one_shot_full_charge(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "one_shot_full_charge not implemented on transport".into(),
+            ))
+        })
+    }
 }
 
 pub struct ZbusTransport {
@@ -269,6 +321,21 @@ fn tuple_to_kbd_effect(raw: RawModeTuple) -> KbdEffect {
         speed: aura_speed_from_name(&raw.4),
         direction: aura_direction_from_name(&raw.5),
     }
+}
+
+type RawFanTuple = (String, [u8; 8], [u8; 8], bool);
+
+fn valid_attr_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(AsusiusError::Validation(format!(
+            "bad armoury attribute name {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 impl DbusTransport for ZbusTransport {
@@ -575,6 +642,122 @@ impl DbusTransport for ZbusTransport {
             Ok(matches!(num, 1 | 3))
         })
     }
+
+    fn get_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<Vec<FanCurve>>> {
+        Box::pin(async move {
+            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+                return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+            }
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, FANCURVES_IFACE)
+                .await?;
+            let rows: Vec<RawFanTuple> = proxy
+                .call("FanCurveData", &(profile.asusd_id(),))
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (fan, pwms, temps, enabled) in rows {
+                let temps_i: Vec<i64> = temps.into_iter().map(i64::from).collect();
+                let pwms_i: Vec<i64> = pwms.into_iter().map(i64::from).collect();
+                out.push(FanCurve::from_lists(fan, &temps_i, &pwms_i, enabled)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn set_fan_curve<'a>(
+        &'a self,
+        profile: Profile,
+        curve: &'a FanCurve,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            curve.validate()?;
+            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+                return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+            }
+            let mut pwms = [0u8; 8];
+            let mut temps = [0u8; 8];
+            for (idx, pt) in curve.points.iter().enumerate() {
+                pwms[idx] = pt.pwm as u8;
+                temps[idx] = pt.temp as u8;
+            }
+            let payload = (
+                profile.asusd_id(),
+                (curve.fan.as_str(), pwms, temps, curve.enabled),
+            );
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, FANCURVES_IFACE)
+                .await?;
+            proxy
+                .call_noreply("SetFanCurve", &payload)
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))
+        })
+    }
+
+    fn reset_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+                return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+            }
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, FANCURVES_IFACE)
+                .await?;
+            proxy
+                .call_noreply("SetCurvesToDefaults", &(profile.asusd_id(),))
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))
+        })
+    }
+
+    fn get_platform_attr<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<i64>> {
+        Box::pin(async move {
+            valid_attr_name(name)?;
+            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+                return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+            }
+            let path = format!("{ARMOURY_PATH}/{name}");
+            let proxy = self.nocache_proxy(ASUSD_BUS, &path, ARMOURY_IFACE).await?;
+            let val: i32 = proxy
+                .get_property("CurrentValue")
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            Ok(i64::from(val))
+        })
+    }
+
+    fn set_platform_attr<'a>(&'a self, name: &'a str, value: i64) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            valid_attr_name(name)?;
+            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+                return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+            }
+            let path = format!("{ARMOURY_PATH}/{name}");
+            let proxy = self.nocache_proxy(ASUSD_BUS, &path, ARMOURY_IFACE).await?;
+            let val_i32 = i32::try_from(value).map_err(|_| {
+                AsusiusError::Validation(format!("{name}: {value} out of i32 range"))
+            })?;
+            proxy
+                .set_property("CurrentValue", val_i32)
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))
+        })
+    }
+
+    fn one_shot_full_charge(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+                return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+            }
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
+                .await?;
+            proxy
+                .call_noreply("OneShotFullCharge", &())
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))
+        })
+    }
 }
 
 /// Deterministic in-memory mock transport for unit and contract tests.
@@ -589,6 +772,46 @@ pub struct MockDbusTransport {
     pub kbd_rgb: Mutex<KbdRgbState>,
     pub kbd_brightness: Mutex<(u32, u32)>,
     pub fail_kbd_writes: Mutex<bool>,
+    pub fan_curves: Mutex<BTreeMap<Profile, Vec<FanCurve>>>,
+    pub platform_attrs: Mutex<BTreeMap<String, i64>>,
+    pub one_shot_count: Mutex<u32>,
+}
+
+fn default_mock_curves() -> BTreeMap<Profile, Vec<FanCurve>> {
+    use asusius_core::models::FanPoint;
+    let pts = |offset: i64| {
+        [30, 40, 50, 60, 70, 80, 90, 95]
+            .into_iter()
+            .zip([20, 40, 70, 110, 150, 190, 230, 255])
+            .map(|(t, p)| FanPoint {
+                temp: t,
+                pwm: (p + offset).clamp(0, 255),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut map = BTreeMap::new();
+    for (prof, off) in [
+        (Profile::Quiet, -20),
+        (Profile::Balanced, 0),
+        (Profile::Performance, 20),
+    ] {
+        map.insert(
+            prof,
+            vec![
+                FanCurve {
+                    fan: "cpu".into(),
+                    points: pts(off),
+                    enabled: true,
+                },
+                FanCurve {
+                    fan: "gpu".into(),
+                    points: pts(off),
+                    enabled: true,
+                },
+            ],
+        );
+    }
+    map
 }
 
 impl Default for MockDbusTransport {
@@ -597,6 +820,8 @@ impl Default for MockDbusTransport {
         owners.insert(ASUSD_BUS.into(), true);
         owners.insert(SUPERGFX_BUS.into(), true);
         owners.insert(PPD_UPOWER_BUS.into(), true);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("panel_overdrive".into(), 1);
         Self {
             owners: Mutex::new(owners),
             profile: Mutex::new(Profile::Balanced),
@@ -613,6 +838,9 @@ impl Default for MockDbusTransport {
             kbd_rgb: Mutex::new(KbdRgbState::default()),
             kbd_brightness: Mutex::new((3, 3)),
             fail_kbd_writes: Mutex::new(false),
+            fan_curves: Mutex::new(default_mock_curves()),
+            platform_attrs: Mutex::new(attrs),
+            one_shot_count: Mutex::new(0),
         }
     }
 }
@@ -757,6 +985,86 @@ impl DbusTransport for MockDbusTransport {
                 .metered
                 .lock()
                 .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?)
+        })
+    }
+
+    fn get_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<Vec<FanCurve>>> {
+        Box::pin(async move {
+            let map = self
+                .fan_curves
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+            Ok(map.get(&profile).cloned().unwrap_or_default())
+        })
+    }
+
+    fn set_fan_curve<'a>(
+        &'a self,
+        profile: Profile,
+        curve: &'a FanCurve,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            curve.validate()?;
+            let mut map = self
+                .fan_curves
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+            let entry = map.entry(profile).or_default();
+            if let Some(slot) = entry.iter_mut().find(|c| c.fan == curve.fan) {
+                *slot = curve.clone();
+            } else {
+                entry.push(curve.clone());
+            }
+            Ok(())
+        })
+    }
+
+    fn reset_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut map = self
+                .fan_curves
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+            if let Some(orig) = default_mock_curves().remove(&profile) {
+                map.insert(profile, orig);
+            }
+            Ok(())
+        })
+    }
+
+    fn get_platform_attr<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<i64>> {
+        Box::pin(async move {
+            valid_attr_name(name)?;
+            let attrs = self
+                .platform_attrs
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+            attrs
+                .get(name)
+                .copied()
+                .ok_or_else(|| AsusiusError::BackendUnavailable(format!("unknown attr {name}")))
+        })
+    }
+
+    fn set_platform_attr<'a>(&'a self, name: &'a str, value: i64) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            valid_attr_name(name)?;
+            self.platform_attrs
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
+                .insert(name.to_string(), value);
+            Ok(())
+        })
+    }
+
+    fn one_shot_full_charge(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut c = self
+                .one_shot_count
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+            *c += 1;
+            Ok(())
         })
     }
 }

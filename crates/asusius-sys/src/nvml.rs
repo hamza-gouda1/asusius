@@ -8,6 +8,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +74,9 @@ pub struct NvmlSnapshot {
     pub gr_mhz: Option<u32>,
     pub mem_mhz: Option<u32>,
     pub pstate: Option<u32>,
+    pub enc_util_pct: Option<f64>,
+    pub dec_util_pct: Option<f64>,
+    pub power_limit_w: Option<f64>,
     pub processes: Vec<NvmlProcessEntry>,
 }
 
@@ -87,6 +91,83 @@ pub struct DynamicNvml;
 impl NvmlProvider for DynamicNvml {
     fn query_active(&self, pci_addr: &str) -> Option<NvmlSnapshot> {
         query_nvml_lib("libnvidia-ml.so.1", pci_addr)
+    }
+}
+
+struct OpenNvml {
+    lib: libloading::Library,
+    shutdown: FnShutdown,
+}
+
+impl Drop for OpenNvml {
+    fn drop(&mut self) {
+        // SAFETY: `shutdown` is resolved from `self.lib` after a successful `nvmlInit_v2`.
+        unsafe {
+            let _ = (self.shutdown)();
+        }
+    }
+}
+
+/// Persistent NVML session for live GUI ticks when the dGPU is `active`.
+/// Lazily opens `libnvidia-ml.so.1` ONLY inside `query_active()` and immediately
+/// calls `nvmlShutdown()` + drops the handle on `shutdown_if_open()` or `Drop`.
+pub struct NvmlSession {
+    lib_name: String,
+    open: Mutex<Option<OpenNvml>>,
+}
+
+impl Default for NvmlSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NvmlSession {
+    pub fn new() -> Self {
+        Self::with_lib_name("libnvidia-ml.so.1")
+    }
+
+    pub fn with_lib_name(lib_name: impl Into<String>) -> Self {
+        Self {
+            lib_name: lib_name.into(),
+            open: Mutex::new(None),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn shutdown_if_open(&self) {
+        if let Ok(mut guard) = self.open.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl NvmlProvider for NvmlSession {
+    fn query_active(&self, pci_addr: &str) -> Option<NvmlSnapshot> {
+        let mut guard = self.open.lock().ok()?;
+        if guard.is_none() {
+            // SAFETY: Called only when PCI runtime_status == "active"; resolves
+            // nvmlInit_v2 and nvmlShutdown, keeping the handle only on init success.
+            unsafe {
+                let lib = libloading::Library::new(&self.lib_name).ok()?;
+                let init: FnInitV2 = *lib.get::<FnInitV2>(b"nvmlInit_v2\0").ok()?;
+                let shutdown: FnShutdown = *lib.get::<FnShutdown>(b"nvmlShutdown\0").ok()?;
+                if init() != NVML_SUCCESS {
+                    return None;
+                }
+                *guard = Some(OpenNvml { lib, shutdown });
+            }
+        }
+        let open = guard.as_ref()?;
+        // SAFETY: `open.lib` is initialized and held under the session mutex.
+        let snap = unsafe { query_open_nvml(&open.lib, pci_addr) };
+        if snap.is_none() {
+            *guard = None;
+        }
+        snap
     }
 }
 
@@ -116,6 +197,7 @@ type FnUintQuery = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
 type FnClockQuery = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 type FnTempQuery = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 type FnPstateQuery = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type FnCodecUtil = unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint) -> c_int;
 type FnProcs = unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfo) -> c_int;
 
 pub fn query_nvml_lib(lib_name: &str, pci_addr: &str) -> Option<NvmlSnapshot> {
@@ -207,6 +289,26 @@ unsafe fn query_open_nvml(lib: &libloading::Library, pci_addr: &str) -> Option<N
         let mut mw: c_uint = 0;
         if get_pow(handle, &mut mw) == NVML_SUCCESS {
             snap.power_w = Some((mw as f64) / 1000.0);
+        }
+    }
+    if let Ok(get_lim) = lib.get::<FnUintQuery>(b"nvmlDeviceGetPowerManagementLimit\0") {
+        let mut mw: c_uint = 0;
+        if get_lim(handle, &mut mw) == NVML_SUCCESS {
+            snap.power_limit_w = Some((mw as f64) / 1000.0);
+        }
+    }
+    if let Ok(get_enc) = lib.get::<FnCodecUtil>(b"nvmlDeviceGetEncoderUtilization\0") {
+        let mut u: c_uint = 0;
+        let mut period: c_uint = 0;
+        if get_enc(handle, &mut u, &mut period) == NVML_SUCCESS {
+            snap.enc_util_pct = Some(u as f64);
+        }
+    }
+    if let Ok(get_dec) = lib.get::<FnCodecUtil>(b"nvmlDeviceGetDecoderUtilization\0") {
+        let mut u: c_uint = 0;
+        let mut period: c_uint = 0;
+        if get_dec(handle, &mut u, &mut period) == NVML_SUCCESS {
+            snap.dec_util_pct = Some(u as f64);
         }
     }
     if let Ok(get_ps) = lib.get::<FnPstateQuery>(b"nvmlDeviceGetPerformanceState\0") {
