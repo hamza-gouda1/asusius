@@ -21,16 +21,19 @@ PALETTE_REPOSITORY = "bordeaux-gnome"
 def _is_project_repository(repo: Path) -> bool:
     """Accept an Asusius checkout even when its directory keeps a stale name.
 
-    ``pyproject.toml`` declares the project identity, so a checkout of this
-    repository is recognized by content rather than by directory name.
+    ``Cargo.toml`` declares the project workspace and repository, so a checkout
+    of this repository is recognized by content rather than by directory name.
     """
     if repo.name.lower() in (PROJECT_NAME, PALETTE_REPOSITORY):
         return True
     try:
-        metadata = (repo / "pyproject.toml").read_text(encoding="utf-8")
+        metadata = (repo / "Cargo.toml").read_text(encoding="utf-8")
     except OSError:
         return False
-    return re.search(r'(?m)^name = "asusius"\s*$', metadata) is not None
+    return (
+        "crates/asusius-core" in metadata
+        or "hamza-gouda1/asusius" in metadata
+    )
 
 
 def build_archive(repo: Path, tag: str, output: Path) -> tuple[Path, str]:

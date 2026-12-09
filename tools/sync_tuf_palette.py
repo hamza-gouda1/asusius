@@ -10,7 +10,6 @@ Both repository paths are explicit. Only generated palette files in target are w
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 import tomllib
@@ -18,6 +17,8 @@ from pathlib import Path
 
 BEGIN = "/* BEGIN GENERATED BORDEAUX PALETTE */"
 END = "/* END GENERATED BORDEAUX PALETTE */"
+RUST_BEGIN = "// BEGIN GENERATED BORDEAUX PALETTE"
+RUST_END = "// END GENERATED BORDEAUX PALETTE"
 ROLE_TOKENS = {
     "accent_bg_color": "accent", "accent_fg_color": "on-accent",
     "accent_color": "accent-text", "gold_color": "gold",
@@ -48,34 +49,47 @@ def source_palettes(source: Path) -> tuple[dict, dict]:
     return palettes, accents
 
 
-def python_palette(palettes: dict, accents: dict) -> str:
-    return '''# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) Hamza Gouda
-"""Generated from hamza-gouda1/bordeaux-gnome tokens/tokens.toml.
+def _rust_hex_struct(name: str, palette: dict) -> list[str]:
+    fields = (
+        ("accent", "accent"),
+        ("accent_text", "accent-text"),
+        ("bg_1", "bg-1"),
+        ("bg_2", "bg-2"),
+        ("bg_3", "bg-3"),
+        ("fg_0", "fg-0"),
+        ("fg_1", "fg-1"),
+        ("gold", "gold"),
+        ("on_accent", "on-accent"),
+        ("sidebar", "sidebar"),
+    )
+    lines = [f"pub const {name}: PaletteHex = PaletteHex {{"]
+    lines.extend(f'    {field}: "{palette[token]}",' for field, token in fields)
+    lines.append("};")
+    return lines
 
-Regenerate with tools/sync_tuf_palette.py; do not edit the shared values here.
-This module is display-free and can also be used by keyboard effects.
-"""
-''' + "\nHEX_PALETTES = " + json.dumps(palettes, indent=4) + \
-        "\nACCENTS = " + json.dumps(accents, indent=4) + '''
 
-
-def rgb(value: str) -> tuple[float, float, float]:
-    return tuple(int(value[i:i + 2], 16) / 255 for i in (1, 3, 5))
-
-
-BURGUNDY = rgb(ACCENTS["bordeaux"])
-GOLD = rgb(HEX_PALETTES["dark"]["gold"])
-
-# Cairo drawing roles use the same token colours as the CSS surfaces.
-PALETTE = {
-    scheme: {"line": rgb(p["accent-text"]), "fill": rgb(p["accent"]),
-             "grid": (*rgb(p["fg-0"]), 0.07 if scheme == "dark" else 0.08),
-             "dim": (*rgb(p["fg-1"]), 0.75), "gold": rgb(p["gold"]),
-             "point": rgb(p["on-accent"] if scheme == "dark" else p["bg-2"])}
-    for scheme, p in HEX_PALETTES.items()
-}
-'''
+def rust_palette_block(original: str, palettes: dict, accents: dict) -> str:
+    if RUST_BEGIN not in original:
+        raise ValueError(f"target palette.rs missing {RUST_BEGIN}")
+    start = original.index(RUST_BEGIN)
+    if RUST_END not in original[start:]:
+        raise ValueError("target palette.rs has BEGIN marker without matching END marker")
+    stop = original.index(RUST_END, start) + len(RUST_END)
+    lines = [RUST_BEGIN]
+    lines.extend(_rust_hex_struct("DARK_HEX", palettes["dark"]))
+    lines.append("")
+    lines.extend(_rust_hex_struct("LIGHT_HEX", palettes["light"]))
+    lines.append("")
+    for rust_name, key in (
+        ("ACCENT_BORDEAUX", "bordeaux"),
+        ("ACCENT_OXBLOOD_NOIR", "oxblood-noir"),
+        ("ACCENT_MERLOT_DAY", "merlot-day"),
+    ):
+        if key not in accents:
+            raise ValueError(f"missing Bordeaux variant accent: {key}")
+        lines.append(f'pub const {rust_name}: &str = "{accents[key]}";')
+    lines.append(RUST_END)
+    return original[:start] + "\n".join(lines) + original[stop:]
 
 
 def css_palette(original: str, palette: dict, scheme: str) -> str:
@@ -110,13 +124,19 @@ def generated_files(source: Path, target: Path) -> dict[Path, str]:
     tokens_path = source / "tokens/tokens.toml"
     if not tokens_path.is_file():
         raise FileNotFoundError(f"missing Bordeaux tokens file: {tokens_path}")
-    ui = target / "src/asusius/ui"
-    if not target.is_dir() or not ui.is_dir():
-        raise FileNotFoundError(f"Asusius UI directory not found at {ui}")
+    gui = target / "crates/asusius-gui"
+    palette_rs = gui / "src/palette.rs"
+    resources = gui / "resources"
+    if not target.is_dir() or not resources.is_dir() or not palette_rs.is_file():
+        raise FileNotFoundError(f"Asusius Rust GUI palette targets not found under {gui}")
     palettes, accents = source_palettes(source)
-    outputs = {target / "src/asusius/brand_palette.py": python_palette(palettes, accents)}
+    outputs = {
+        palette_rs: rust_palette_block(
+            palette_rs.read_text(encoding="utf-8"), palettes, accents
+        )
+    }
     for scheme, filename in (("light", "style.css"), ("dark", "style-dark.css")):
-        path = ui / filename
+        path = resources / filename
         if not path.is_file():
             raise FileNotFoundError(f"missing target stylesheet: {path}")
         outputs[path] = css_palette(path.read_text(encoding="utf-8"), palettes[scheme], scheme)

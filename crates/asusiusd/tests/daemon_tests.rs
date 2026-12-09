@@ -225,7 +225,7 @@ fn status_tracker_writes_on_transition_skips_unchanged_until_heartbeat() {
     let mut st = DaemonStatus {
         running: true,
         pid: 1,
-        version: "0.4.0".into(),
+        version: asusiusd::VERSION.to_string(),
         profile: Some("balanced".into()),
         active_scenario: None,
         game_mode_active: false,

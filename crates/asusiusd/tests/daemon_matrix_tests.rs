@@ -475,7 +475,7 @@ macro_rules! status_transition_case {
             let mut st = DaemonStatus {
                 running: true,
                 pid: 10,
-                version: "0.4.0".into(),
+                version: asusiusd::VERSION.to_string(),
                 profile: Some("balanced".into()),
                 active_scenario: None,
                 game_mode_active: false,
@@ -1191,7 +1191,7 @@ macro_rules! st_force_case {
             let mut st = DaemonStatus {
                 running: true,
                 pid: 1,
-                version: "0.4.0".into(),
+                version: asusiusd::VERSION.to_string(),
                 profile: Some("balanced".into()),
                 active_scenario: None,
                 game_mode_active: false,
