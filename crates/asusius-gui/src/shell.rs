@@ -19,13 +19,11 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, Meter};
+use crate::pages::{build_page, PageContext};
 use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::runtime::{DaemonStatus, GuiBackendHub, GuiEvent};
 use crate::theme::{app_icon_texture, ThemeStyles, APP_ID};
-use crate::viewmodels::{
-    find_nav_entry, fmt_bytes, fmt_percent, fmt_temp, fmt_watts, NavEntry, NavSection, NAV_ENTRIES,
-};
+use crate::viewmodels::{find_nav_entry, fmt_watts, NavSection, NAV_ENTRIES};
 
 pub const PARK_AFTER_S: u64 = 30;
 
@@ -40,118 +38,11 @@ pub trait PageWidget {
     fn on_static_info(&mut self, _info: &StaticSystemInfo) {}
     fn on_processes(&mut self, _procs: &[ProcEntry], _apps: &[AppMemoryRow]) {}
     fn on_daemon_status(&mut self, _status: &DaemonStatus) {}
-}
-
-struct PlaceholderPage {
-    entry: &'static NavEntry,
-    root: gtk4::Box,
-    summary: gtk4::Label,
-    chart: Option<Chart>,
-    meter: Option<Meter>,
-}
-
-impl PlaceholderPage {
-    fn new(entry: &'static NavEntry) -> Self {
-        let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-        outer.add_css_class("content-area");
-        outer.set_margin_top(18);
-        outer.set_margin_bottom(24);
-        outer.set_margin_start(18);
-        outer.set_margin_end(18);
-
-        let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(1100);
-        clamp.set_tightening_threshold(720);
-
-        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        let title = gtk4::Label::new(Some(entry.title));
-        title.add_css_class("title-2");
-        title.set_xalign(0.0);
-        inner.append(&title);
-
-        let summary = gtk4::Label::new(Some("Loading live hardware telemetry…"));
-        summary.add_css_class("dim-label");
-        summary.set_xalign(0.0);
-        summary.set_wrap(true);
-        inner.append(&summary);
-
-        let (chart, meter) = if entry.section == NavSection::Monitor {
-            let c = Chart::new(
-                ChartConfig::default(),
-                vec![ChartSeriesSpec::new(entry.title, "primary", true, false)],
-                320,
-                160,
-            );
-            let card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-            card.add_css_class("monitor-panel");
-            card.append(c.widget());
-            let m = Meter::new(240, 8);
-            card.append(m.widget());
-            inner.append(&card);
-            (Some(c), Some(m))
-        } else {
-            let grp = adw::PreferencesGroup::new();
-            grp.set_title(entry.title);
-            let row = adw::ActionRow::new();
-            row.set_title(entry.title);
-            row.set_subtitle(entry.keywords);
-            grp.add(&row);
-            inner.append(&grp);
-            (None, None)
-        };
-
-        clamp.set_child(Some(&inner));
-        let sc = gtk4::ScrolledWindow::new();
-        sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        sc.set_vexpand(true);
-        sc.set_child(Some(&clamp));
-        outer.append(&sc);
-
-        Self {
-            entry,
-            root: outer,
-            summary,
-            chart,
-            meter,
-        }
-    }
-}
-
-impl PageWidget for PlaceholderPage {
-    fn widget(&self) -> gtk4::Widget {
-        self.root.clone().upcast()
-    }
-
-    fn can_park(&self) -> bool {
-        self.entry.parkable
-    }
-
-    fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
-        let text = format!(
-            "CPU {} ({}) · Mem {} / {} · dGPU {}",
-            fmt_percent(Some(snap.cpu.total_pct)),
-            fmt_temp(snap.cpu.temp_c, temp_unit),
-            fmt_bytes(snap.mem.used_bytes),
-            fmt_bytes(snap.mem.total_bytes),
-            snap.dgpu.power_state.as_deref().unwrap_or("–"),
-        );
-        self.summary.set_text(&text);
-        let pct = match self.entry.key {
-            "memory" => snap.mem.used_pct(),
-            "dgpu" => snap.dgpu.util_pct.unwrap_or(0.0),
-            "igpu" => snap.igpu.render_busy_pct.unwrap_or(0.0),
-            _ => snap.cpu.total_pct,
-        };
-        if let Some(c) = &self.chart {
-            c.push_values(snap.ts, &[pct]);
-        }
-        if let Some(m) = &self.meter {
-            m.set_fraction((pct / 100.0).clamp(0.0, 1.0), pct >= 85.0);
-        }
-    }
+    fn on_event(&mut self, _ev: &GuiEvent) {}
 }
 
 struct WindowState {
+    window: adw::ApplicationWindow,
     stack: gtk4::Stack,
     toast_overlay: adw::ToastOverlay,
     split_view: adw::NavigationSplitView,
@@ -166,6 +57,7 @@ struct WindowState {
     hub: Rc<GuiBackendHub>,
     last_static: Option<StaticSystemInfo>,
     last_status: Option<DaemonStatus>,
+    last_telemetry: Option<TelemetrySnapshot>,
 }
 
 pub fn build_application(initial_page: Option<String>) -> adw::Application {
@@ -264,7 +156,7 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
         .height_request(440)
         .build();
 
-    let (ev_tx, ev_rx) = async_channel::bounded::<GuiEvent>(128);
+    let (ev_tx, ev_rx) = async_channel::bounded::<GuiEvent>(256);
     let hub = Rc::new(GuiBackendHub::start(ev_tx));
 
     let split_view = adw::NavigationSplitView::new();
@@ -397,6 +289,7 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
     }
 
     let state = Rc::new(RefCell::new(WindowState {
+        window: win.clone(),
         stack,
         toast_overlay,
         split_view,
@@ -411,6 +304,7 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
         hub,
         last_static: None,
         last_status: None,
+        last_telemetry: None,
     }));
 
     // Row selection navigation
@@ -470,22 +364,55 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
     let Some(entry) = find_nav_entry(key) else {
         return;
     };
+    let built_page = {
+        let st = state.borrow();
+        if st.pages.contains_key(key) {
+            None
+        } else {
+            let toast_ov = st.toast_overlay.clone();
+            let sb = st.sidebar_list.clone();
+            let st_nav = Rc::downgrade(state);
+            let ctx = PageContext {
+                hub: Rc::clone(&st.hub),
+                navigate: Rc::new(move |target| {
+                    let row_opt = find_sidebar_row(&sb, target);
+                    if let Some(row) = row_opt {
+                        sb.select_row(Some(&row));
+                    } else if let Some(s_rc) = st_nav.upgrade() {
+                        navigate_to(&s_rc, target);
+                    }
+                }),
+                toast: Rc::new(move |msg| {
+                    toast_ov.add_toast(adw::Toast::new(msg));
+                }),
+                window: st.window.clone(),
+            };
+            drop(st);
+            Some(build_page(key, ctx))
+        }
+    };
+
     let old_key = {
         let mut st = state.borrow_mut();
         let prev = st.active_key.clone();
         if let Some(id) = st.park_timers.remove(key) {
             id.remove();
         }
-        if !st.pages.contains_key(key) {
-            let mut page: Box<dyn PageWidget> = Box::new(PlaceholderPage::new(entry));
-            if let Some(info) = st.last_static.as_ref() {
-                page.on_static_info(info);
+        if let Some(mut page) = built_page {
+            if !st.pages.contains_key(key) {
+                if let Some(info) = st.last_static.as_ref() {
+                    page.on_static_info(info);
+                }
+                if let Some(ds) = st.last_status.as_ref() {
+                    page.on_daemon_status(ds);
+                }
+                if let Some(snap) = st.last_telemetry.as_ref() {
+                    let tu = st.prefs.temp_unit.clone();
+                    page.on_telemetry(snap, &tu);
+                }
+                st.stack.add_named(&page.widget(), Some(key));
+                st.pages.insert(key.to_string(), page);
             }
-            if let Some(ds) = st.last_status.as_ref() {
-                page.on_daemon_status(ds);
-            }
-            st.stack.add_named(&page.widget(), Some(key));
-            st.pages.insert(key.to_string(), page);
         }
         if prev != key {
             if let Some(old_page) = st.pages.get_mut(&prev) {
@@ -541,12 +468,12 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
     let mut st = state.borrow_mut();
     st.prefs = load_prefs();
     let temp_unit = st.prefs.temp_unit.clone();
-    match ev {
+    match &ev {
         GuiEvent::StaticInfo(info) => {
             for p in st.pages.values_mut() {
-                p.on_static_info(&info);
+                p.on_static_info(info);
             }
-            st.last_static = Some(*info);
+            st.last_static = Some((**info).clone());
         }
         GuiEvent::Telemetry(snap) => {
             let bat = match snap.battery.percent {
@@ -556,13 +483,14 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
             st.battery_chip.set_text(&bat);
             let active = st.active_key.clone();
             if let Some(page) = st.pages.get_mut(&active) {
-                page.on_telemetry(&snap, &temp_unit);
+                page.on_telemetry(snap, &temp_unit);
             }
+            st.last_telemetry = Some((**snap).clone());
         }
         GuiEvent::Processes { procs, apps } => {
             let active = st.active_key.clone();
             if let Some(page) = st.pages.get_mut(&active) {
-                page.on_processes(&procs, &apps);
+                page.on_processes(procs, apps);
             }
         }
         GuiEvent::DaemonStatus(ds) => {
@@ -575,17 +503,28 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                 st.profile_chip.set_text(&title);
             }
             for p in st.pages.values_mut() {
-                p.on_daemon_status(&ds);
+                p.on_daemon_status(ds);
             }
-            st.last_status = Some(*ds);
+            st.last_status = Some((**ds).clone());
         }
         GuiEvent::ActionOk(msg) => {
-            st.toast_overlay.add_toast(adw::Toast::new(&msg));
+            st.toast_overlay.add_toast(adw::Toast::new(msg));
+            for p in st.pages.values_mut() {
+                p.on_event(&ev);
+            }
         }
         GuiEvent::ActionErr(err) => {
-            let t = adw::Toast::new(&err);
+            let t = adw::Toast::new(err);
             t.set_timeout(5);
             st.toast_overlay.add_toast(t);
+            for p in st.pages.values_mut() {
+                p.on_event(&ev);
+            }
+        }
+        _ => {
+            for p in st.pages.values_mut() {
+                p.on_event(&ev);
+            }
         }
     }
 }

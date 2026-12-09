@@ -7,6 +7,7 @@
 pub mod chartmath;
 pub mod charts;
 pub mod lean;
+pub mod pages;
 pub mod palette;
 pub mod prefs;
 pub mod runtime;
