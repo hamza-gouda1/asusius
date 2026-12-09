@@ -2,6 +2,8 @@ id: io.github.hamzagouda.Asusius
 runtime: org.gnome.Platform
 runtime-version: "48"
 sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
 command: asusius-gui
 finish-args:
   - --share=ipc
@@ -20,18 +22,20 @@ finish-args:
   - --talk-name=org.freedesktop.Flatpak
   # Note: Direct root sysfs writes via pkexec and local system-bus daemons require
   # host helper installation (/usr/libexec/asusius-helper) or native distro packages.
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/asusius/.cargo
+    CARGO_INCREMENTAL: "0"
 modules:
-  - name: python3-pyyaml
-    buildsystem: simple
-    build-commands:
-      - pip3 install --verbose --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} "pyyaml"
-    sources:
-      - type: dir
-        path: ../..
   - name: asusius
     buildsystem: simple
     build-commands:
-      - pip3 install --no-deps --no-build-isolation --prefix=${FLATPAK_DEST} .
+      - cargo build --release --workspace --locked --offline
+      - install -Dm0755 target/release/asusius-gui ${FLATPAK_DEST}/bin/asusius-gui
+      - install -Dm0755 target/release/asusius ${FLATPAK_DEST}/bin/asusius
+      - install -Dm0755 target/release/asusiusd ${FLATPAK_DEST}/bin/asusiusd
+      - ln -s asusius ${FLATPAK_DEST}/bin/asusius-mcp
       - install -Dm0644 data/Asusius.desktop ${FLATPAK_DEST}/share/applications/io.github.hamzagouda.Asusius.desktop
       - install -Dm0644 data/Asusius.metainfo.xml ${FLATPAK_DEST}/share/metainfo/io.github.hamzagouda.Asusius.metainfo.xml
       - install -Dm0644 data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg

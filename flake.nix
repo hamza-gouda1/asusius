@@ -14,44 +14,31 @@
       packages = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          pythonEnv = pkgs.python312.withPackages (ps: with ps; [
-            pygobject3
-            pycairo
-            pyyaml
-          ]);
-          rustBinaries = pkgs.rustPlatform.buildRustPackage {
-            pname = "asusius-bin";
-            version = "0.4.0";
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            meta.mainProgram = "asusius";
-          };
         in
         {
-          default = pkgs.python312Packages.buildPythonApplication {
+          default = pkgs.rustPlatform.buildRustPackage {
             pname = "asusius";
-            version = "0.4.0";
-            pyproject = true;
+            version = "1.0.0";
             src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs = with pkgs; [
-              python312Packages.setuptools
+              pkg-config
               wrapGAppsHook4
-              gobject-introspection
               glib
             ];
 
-            propagatedBuildInputs = [
-              pythonEnv
-            ] ++ (with pkgs; [
+            buildInputs = with pkgs; [
               gtk4
               libadwaita
-            ]);
+              cairo
+              pango
+            ];
 
             postInstall = ''
-              install -Dm0755 ${rustBinaries}/bin/asusius $out/bin/asusius
-              install -Dm0755 ${rustBinaries}/bin/asusiusd $out/bin/asusiusd
-              install -Dm0755 ${rustBinaries}/bin/asusius-helper $out/libexec/asusius-helper
+              mkdir -p $out/libexec
+              mv $out/bin/asusius-helper $out/libexec/asusius-helper
+              ln -s asusius $out/bin/asusius-mcp
               install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
                 $out/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
               install -Dm0644 data/Asusius.desktop \

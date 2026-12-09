@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        0.4.0
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -10,16 +10,15 @@ Source0:        %{url}/releases/download/v%{version}/%{name}-%{version}.tar.gz
 BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  glib2-devel
-BuildRequires:  python3-devel
-BuildRequires:  python3-pip
-BuildRequires:  python3-setuptools
-BuildRequires:  python3-wheel
+BuildRequires:  pkgconfig(gtk4)
+BuildRequires:  pkgconfig(libadwaita-1)
+BuildRequires:  pkgconfig(cairo)
+BuildRequires:  pkgconfig(pangocairo)
 
-Requires:       python3 >= 3.12
-Requires:       python3-gobject
-Requires:       python3-cairo
 Requires:       gtk4
 Requires:       libadwaita
+Requires:       cairo
+Requires:       pango
 Requires:       hicolor-icon-theme
 Requires:       polkit
 
@@ -27,26 +26,25 @@ Recommends:     asusctl
 Recommends:     supergfxctl
 
 %description
-Asusius provides live telemetry, power profiles, fan curves, GPU mode
-switching, battery charge limits, display refresh control, keyboard RGB
-effects, system update pre-flight checking, and an MCP agent server for ASUS
-TUF and ROG laptops.
+Asusius provides a pure-Rust GTK 4 / Libadwaita control centre, live telemetry,
+power profiles, fan curves, GPU mode switching, battery charge limits, display
+refresh control, keyboard RGB effects, system update pre-flight checking, and an
+MCP agent server for ASUS TUF and ROG laptops.
 
 %prep
 %autosetup
 
 %build
 export CARGO_NET_OFFLINE=true
+export CARGO_INCREMENTAL=0
 cargo build --release --workspace --locked || cargo build --release --workspace
-%pyproject_wheel
 
 %install
-%pyproject_install
-%pyproject_save_files asusius
-
 install -Dm0755 target/release/asusius %{buildroot}%{_bindir}/asusius
+install -Dm0755 target/release/asusius-gui %{buildroot}%{_bindir}/asusius-gui
 install -Dm0755 target/release/asusiusd %{buildroot}%{_bindir}/asusiusd
 install -Dm0755 target/release/asusius-helper %{buildroot}%{_libexecdir}/asusius-helper
+ln -s asusius %{buildroot}%{_bindir}/asusius-mcp
 
 install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
     %{buildroot}%{_datadir}/polkit-1/actions/io.github.hamzagouda.asusius.policy
@@ -69,10 +67,12 @@ cp -a extension/asusius-quick@hamza-gouda/. \
 glib-compile-schemas \
     %{buildroot}%{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas
 
-%files -f %{pyproject_files}
+%files
 %license LICENSE
 %doc README.md CHANGELOG.md
 %{_bindir}/asusius
+%{_bindir}/asusius-gui
+%{_bindir}/asusius-mcp
 %{_bindir}/asusiusd
 %{_libexecdir}/asusius-helper
 %{_datadir}/polkit-1/actions/io.github.hamzagouda.asusius.policy
@@ -84,5 +84,5 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
-* Tue Dec 08 2026 Hamza Gouda <hraafat357@gmail.com> - 0.4.0-1
-- Add Rust workspace core, static zero-unsafe helper, IPC daemon, and Group A/B/C upgrades
+* Wed Dec 09 2026 Hamza Gouda <hraafat357@gmail.com> - 1.0.0-1
+- Replace Python GTK4 UI with pure-Rust asusius-gui and drop Python runtime dependencies

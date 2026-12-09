@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) Hamza Gouda
-# Build a .deb package from the current source tree and optional release Rust binaries.
+# Build a pure-Rust .deb package from target/release binaries (building if needed).
 set -euo pipefail
 umask 022
 
@@ -14,11 +14,18 @@ VER=$(awk -F': ' '/^Version:/ {print $2; exit}' "$ROOT/packaging/deb/control")
 ARCH=$(awk -F': ' '/^Architecture:/ {print $2; exit}' "$ROOT/packaging/deb/control")
 PKG_DIR="$STAGE/asusius_${VER}_${ARCH}"
 
+for b in asusius asusius-gui asusiusd asusius-helper; do
+    if [ ! -x "$ROOT/target/release/$b" ]; then
+        CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked --offline \
+            || CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked
+        break
+    fi
+done
+
 mkdir -p \
     "$PKG_DIR/DEBIAN" \
     "$PKG_DIR/usr/bin" \
     "$PKG_DIR/usr/libexec" \
-    "$PKG_DIR/usr/lib/asusius" \
     "$PKG_DIR/usr/lib/systemd/user" \
     "$PKG_DIR/usr/share/applications" \
     "$PKG_DIR/usr/share/metainfo" \
@@ -32,57 +39,11 @@ chmod 0755 "$PKG_DIR" "$PKG_DIR/DEBIAN"
 chmod 0644 "$PKG_DIR/DEBIAN/control"
 install -Dm0755 "$ROOT/packaging/deb/postinst" "$PKG_DIR/DEBIAN/postinst"
 
-python3 - "$ROOT/src/asusius" "$PKG_DIR/usr/lib/asusius/asusius" <<'PYTHON'
-import shutil
-import sys
-
-shutil.copytree(
-    sys.argv[1],
-    sys.argv[2],
-    ignore=shutil.ignore_patterns(".mimosa", "__pycache__", "*.pyc", "*.pyo"),
-)
-PYTHON
-
-cat >"$PKG_DIR/usr/bin/asusius-gui" <<'SH'
-#!/bin/sh
-PYTHONPATH="/usr/lib/asusius${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m asusius.ui "$@"
-SH
-chmod 0755 "$PKG_DIR/usr/bin/asusius-gui"
-
-if [ -x "$ROOT/target/release/asusius" ]; then
-    install -Dm0755 "$ROOT/target/release/asusius" "$PKG_DIR/usr/bin/asusius"
-    cat >"$PKG_DIR/usr/bin/asusius-mcp" <<'SH'
-#!/bin/sh
-exec /usr/bin/asusius mcp "$@"
-SH
-    chmod 0755 "$PKG_DIR/usr/bin/asusius-mcp"
-else
-    cat >"$PKG_DIR/usr/bin/asusius" <<'SH'
-#!/bin/sh
-PYTHONPATH="/usr/lib/asusius${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m asusius "$@"
-SH
-    cat >"$PKG_DIR/usr/bin/asusius-mcp" <<'SH'
-#!/bin/sh
-PYTHONPATH="/usr/lib/asusius${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m asusius mcp "$@"
-SH
-    chmod 0755 "$PKG_DIR/usr/bin/asusius" "$PKG_DIR/usr/bin/asusius-mcp"
-fi
-
-if [ -x "$ROOT/target/release/asusiusd" ]; then
-    install -Dm0755 "$ROOT/target/release/asusiusd" "$PKG_DIR/usr/bin/asusiusd"
-else
-    cat >"$PKG_DIR/usr/bin/asusiusd" <<'SH'
-#!/bin/sh
-PYTHONPATH="/usr/lib/asusius${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m asusius.daemon "$@"
-SH
-    chmod 0755 "$PKG_DIR/usr/bin/asusiusd"
-fi
-
-if [ -x "$ROOT/target/release/asusius-helper" ]; then
-    install -Dm0755 "$ROOT/target/release/asusius-helper" "$PKG_DIR/usr/libexec/asusius-helper"
-else
-    install -Dm0755 "$ROOT/src/asusius/helper.py" "$PKG_DIR/usr/libexec/asusius-helper"
-fi
+install -Dm0755 "$ROOT/target/release/asusius" "$PKG_DIR/usr/bin/asusius"
+install -Dm0755 "$ROOT/target/release/asusius-gui" "$PKG_DIR/usr/bin/asusius-gui"
+install -Dm0755 "$ROOT/target/release/asusiusd" "$PKG_DIR/usr/bin/asusiusd"
+install -Dm0755 "$ROOT/target/release/asusius-helper" "$PKG_DIR/usr/libexec/asusius-helper"
+ln -s asusius "$PKG_DIR/usr/bin/asusius-mcp"
 
 install -Dm0644 "$ROOT/packaging/polkit/io.github.hamzagouda.asusius.policy" \
     "$PKG_DIR/usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy"

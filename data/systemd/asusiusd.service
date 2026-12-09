@@ -8,7 +8,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-# asusiusd is installed by pip into ~/.local/bin or /usr/bin; search both.
+# asusiusd is installed into ~/.local/bin or /usr/bin; search both.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/env asusiusd
 ExecReload=/bin/kill -HUP $MAINPID

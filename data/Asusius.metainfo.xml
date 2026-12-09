@@ -47,6 +47,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.0.0" date="2026-12-09">
+      <description>
+        <p>Replaced the Python GTK 4 UI with the pure-Rust asusius-gui control centre
+        (21 native pages, 7 custom Cairo widgets, zero unsafe code, and opt-in
+        headless memory-soak verification), restored full Aura RGB effect and hot-reload
+        parity across hardware and software modes, and dropped all Python runtime
+        dependencies across distro packages.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-08">
       <description>
         <p>Introduced the Rust workspace core, static zero-unsafe polkit helper,

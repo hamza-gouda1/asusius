@@ -3,21 +3,21 @@
 # NOT yet built or tested on Arch. Build it in a clean chroot (extra-x86_64-build) before
 # submitting to the AUR.
 pkgname=asusius
-pkgver=0.4.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc='Control app, daemon, CLI, and MCP server for ASUS TUF/ROG laptops'
 arch=('x86_64' 'aarch64')
 url='https://github.com/hamza-gouda1/asusius'
 license=('GPL-3.0-or-later')
-depends=('python' 'python-gobject' 'python-cairo' 'gtk4' 'libadwaita' 'hicolor-icon-theme' 'polkit')
+depends=('gtk4' 'libadwaita' 'cairo' 'pango' 'hicolor-icon-theme' 'polkit')
 optdepends=('asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd'
             'supergfxctl: GPU mode switching through supergfxd'
             'gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures'
             'power-profiles-daemon: fallback power profile switching when asusd is unavailable')
-makedepends=('cargo' 'glib2' 'python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+makedepends=('cargo' 'glib2' 'pkgconf')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('9b2b373e74ca2e262e72b3b62739a6b4f411edcb0b7cc1f2cd5ce81015dd63d1')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -28,16 +28,16 @@ prepare() {
 build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
+  export CARGO_INCREMENTAL=0
   cargo build --frozen --release --workspace
-  python -m build --wheel --no-isolation
 }
 
 package() {
   cd "$pkgname-$pkgver"
-  python -m installer --destdir="$pkgdir" dist/*.whl
-
   install -Dm0755 target/release/asusius "$pkgdir/usr/bin/asusius"
+  install -Dm0755 target/release/asusius-gui "$pkgdir/usr/bin/asusius-gui"
   install -Dm0755 target/release/asusiusd "$pkgdir/usr/bin/asusiusd"
+  ln -s asusius "$pkgdir/usr/bin/asusius-mcp"
   install -Dm0755 target/release/asusius-helper "$pkgdir/usr/lib/asusius/asusius-helper"
   install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
     "$pkgdir/usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy"

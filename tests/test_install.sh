@@ -11,6 +11,17 @@ export HOME=$T/home XDG_DATA_HOME=$T/home/.local/share XDG_STATE_HOME=$T/home/.l
 unset ASUSIUS_BIN_DIR DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 # never talk to the real systemd user manager from the tests
 export ASUSIUS_NO_SYSTEMD=1 ASUSIUS_SKIP_DEP_CHECK=1 ASUSIUS_SKIP_RUST_BUILD=1
+if [ ! -x "$ROOT/target/release/asusius" ] || [ ! -x "$ROOT/target/release/asusius-gui" ] \
+    || [ ! -x "$ROOT/target/release/asusiusd" ] || [ ! -x "$ROOT/target/release/asusius-helper" ]; then
+    mkdir -p "$T/prebuilt"
+    for b in asusius asusius-gui asusiusd asusius-helper; do
+        printf '#!/bin/sh\necho "%s 1.0.0"\nexit 0\n' "$b" >"$T/prebuilt/$b"
+        chmod +x "$T/prebuilt/$b"
+    done
+    export ASUSIUS_BIN_SRC=$T/prebuilt
+else
+    export ASUSIUS_BIN_SRC=$ROOT/target/release
+fi
 mkdir -p "$HOME/.local/bin"
 # GNOME shortcuts go to a keyfile settings backend inside the temp HOME, never the real dconf
 export GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME=$T/home/.config
@@ -54,15 +65,21 @@ grep -q "my own" "$HOME/.local/bin/asusius" || fail "dry run touched launcher"
 grep -q "sudo install -Dm0755" "$T/out.txt" || fail "--system did not print sudo commands"
 "$ROOT/install.sh" --no-copilot-key --no-mic-key >/dev/null   # second run = idempotent
 
-[ -f "$XDG_DATA_HOME/asusius/asusius/__init__.py" ] || fail "package missing"
-[ -f "$XDG_DATA_HOME/asusius/asusius/helper.py" ] || fail "helper missing from package"
-[ ! -e "$XDG_DATA_HOME/asusius/asusius/.mimosa" ] || fail ".mimosa should not be installed"
+[ -x "$XDG_DATA_HOME/asusius/bin/asusius" ] || fail "asusius binary missing"
+[ -x "$XDG_DATA_HOME/asusius/bin/asusius-gui" ] || fail "asusius-gui binary missing"
+[ -x "$XDG_DATA_HOME/asusius/bin/asusiusd" ] || fail "asusiusd binary missing"
+[ -x "$XDG_DATA_HOME/asusius/bin/asusius-helper" ] || fail "asusius-helper binary missing"
+[ -f "$XDG_DATA_HOME/asusius/quirks/models.json" ] || fail "quirks catalog missing"
 [ -x "$HOME/.local/bin/asusius-gui" ] || fail "gui launcher missing"
-grep -Fq 'exec python3 -m asusius.ui "$@"' "$HOME/.local/bin/asusius-gui" \
-    || fail "asusius-gui should launch module asusius.ui"
-! grep -Fq 'python3 -c' "$HOME/.local/bin/asusius-gui" \
-    || fail "asusius-gui still uses python3 -c"
+grep -Fq 'exec ' "$HOME/.local/bin/asusius-gui" || fail "asusius-gui launcher missing exec"
+grep -Fq '/asusius-gui "$@"' "$HOME/.local/bin/asusius-gui" \
+    || fail "asusius-gui should invoke native binary"
+! grep -Fq 'python3' "$HOME/.local/bin/asusius-gui" \
+    || fail "asusius-gui launcher still references python3"
+! grep -Fq 'python3' "$HOME/.local/bin/asusius" \
+    || fail "asusius launcher still references python3"
 [ -x "$HOME/.local/bin/asusiusd" ] || fail "daemon launcher missing"
+[ -x "$HOME/.local/bin/asusius-mcp" ] || fail "mcp launcher missing"
 [ -f "$HOME/.config/systemd/user/asusiusd.service" ] || fail "daemon unit missing"
 grep -Fq "Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
     "$HOME/.config/systemd/user/asusiusd.service" || fail "daemon unit PATH not updated"
@@ -226,9 +243,9 @@ XML
     [ "$(kblist)" = "['$KBP/custom0/', '$KBP/asusius-playpause/']" ] || fail "fresh Focus Keys install list: $(kblist)"
     case "$(fk get "$FK" bindings)" in *XF86Launch1=*) ;; *) fail "fresh install lacks Launch1" ;; esac
     PATH="$T/stubbin:$PATH" "$ROOT/uninstall.sh" >/dev/null
-    python3 -c "from gi.repository import Gio
-s = Gio.SettingsSchemaSource.new_from_directory('$FKS', None, False).lookup('$FK', False)
-assert Gio.Settings.new_full(s, None, None).get_user_value('bindings') is None" || fail "bindings not reset"
+    [ "$(fk get "$FK" bindings)" = "@as []" ] || fail "bindings value not reset"
+    ! grep -q '^bindings=' "$XDG_CONFIG_HOME/glib-2.0/settings/keyfile" \
+        || fail "bindings user key still present in keyfile"
     [ "$(kblist)" = "['$KBP/custom0/', '$KBP/asus-control/']" ] || fail "fresh uninstall list: $(kblist)"
     # 6) a foreign shortcut on Launch1 keeps it; --no-focus-keys keeps custom shortcuts
     gsettings set "$A" name 'My launcher'
@@ -321,33 +338,28 @@ if [ "$HAVE_KB" = 1 ]; then
 fi
 ASUSIUS_BIN_DIR="$custom_bin" XDG_CURRENT_DESKTOP=KDE "$ROOT/uninstall.sh" >/dev/null
 
-# Fixture copy with .mimosa + symbolic icon verifies exclusion and symbolic icon round-trip.
+# Fixture copy with symbolic icon verifies symbolic icon round-trip.
 src_copy=$T/src-copy
-mkdir -p "$src_copy/src/asusius/.mimosa" "$src_copy/data/icons/hicolor/scalable/apps"
-cp -a "$ROOT/install.sh" "$ROOT/uninstall.sh" "$ROOT/src" "$ROOT/data" "$ROOT/extension" \
+mkdir -p "$src_copy/data/icons/hicolor/scalable/apps"
+cp -a "$ROOT/install.sh" "$ROOT/uninstall.sh" "$ROOT/Cargo.toml" "$ROOT/data" "$ROOT/extension" \
     "$ROOT/packaging" "$src_copy/"
-touch "$src_copy/src/asusius/.mimosa/artifact.txt"
 cp "$src_copy/data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg" \
     "$src_copy/data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg"
 "$src_copy/install.sh" --no-hotkey >/dev/null
-[ ! -e "$XDG_DATA_HOME/asusius/asusius/.mimosa" ] || fail ".mimosa copied from fixture"
 [ -f "$XDG_DATA_HOME/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg" ] \
     || fail "symbolic icon not installed from fixture"
 "$src_copy/uninstall.sh" >/dev/null
 [ ! -e "$XDG_DATA_HOME/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg" ] \
     || fail "symbolic icon not removed on uninstall"
 
-# Missing GTK/PyGObject dependency check fails upfront with distro hints.
-mkdir -p "$T/bad-py-bin"
-cat >"$T/bad-py-bin/python3" <<'STUB'
-#!/bin/sh
-case "$*" in
-    *version_info*) exit 0 ;;
-    *) printf 'PyGObject (gi), Gtk 4.0\n' ;;
-esac
-STUB
-chmod +x "$T/bad-py-bin/python3"
-if ASUSIUS_SKIP_DEP_CHECK='' PATH="$T/bad-py-bin:$PATH" "$ROOT/install.sh" >"$T/dep.out" 2>"$T/dep.err"; then
+# Missing cargo / GTK 4 / Libadwaita dependency check fails upfront with distro hints.
+mkdir -p "$T/bad-dep-bin" "$T/empty-bin"
+for stub in cargo pkg-config ldconfig; do
+    printf '#!/bin/sh\nexit 1\n' >"$T/bad-dep-bin/$stub"
+    chmod +x "$T/bad-dep-bin/$stub"
+done
+if ASUSIUS_SKIP_DEP_CHECK='' ASUSIUS_SKIP_RUST_BUILD='' ASUSIUS_BIN_SRC="$T/empty-bin" \
+    PATH="$T/bad-dep-bin:$PATH" "$ROOT/install.sh" >"$T/dep.out" 2>"$T/dep.err"; then
     fail "missing dependency check did not fail"
 fi
 grep -q "sudo apt install" "$T/dep.err" || fail "apt install hint missing"
@@ -361,6 +373,7 @@ export HOME="$T/home with 'quotes' and \$literal"
 export XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state XDG_CONFIG_HOME=$HOME/.config
 "$ROOT/install.sh" --no-hotkey --no-daemon >/dev/null
 "$HOME/.local/bin/asusius" --help >/dev/null || fail "literal-path CLI launcher failed"
+"$HOME/.local/bin/asusius-mcp" --print-config >/dev/null || fail "literal-path MCP launcher failed"
 "$ROOT/uninstall.sh" >/dev/null
 echo "literal installation path test passed"
 
@@ -382,10 +395,3 @@ PATH="$T/ext-bin:$PATH" "$ROOT/uninstall.sh" >/dev/null
 grep -qx -- 'disable asusius-quick@hamza-gouda' "$ASUSIUS_TEST_EXT_LOG" \
     || fail "uninstall did not disable managed GNOME extension"
 echo "desktop token and extension disable tests passed"
-
-# --python-only installs launchers without requiring or copying Rust binaries.
-ASUSIUS_SKIP_RUST_BUILD='' "$ROOT/install.sh" --python-only --no-extension --no-hotkey --no-daemon >/dev/null
-[ ! -e "$XDG_DATA_HOME/asusius/bin/asusius" ] || fail "--python-only should not install Rust binaries"
-"$HOME/.local/bin/asusius" --version >/dev/null || fail "--python-only CLI launcher failed"
-"$ROOT/uninstall.sh" >/dev/null
-echo "--python-only mode tests passed"

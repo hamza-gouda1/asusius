@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) Hamza Gouda
 #
-# User-level installer for asusius. Nothing is downloaded and no root is needed:
-# the package is copied into ~/.local/share/asusius and started through small
-# launchers in ~/.local/bin. Root-only pieces (polkit helper) are only PRINTED
-# (--system), never executed. Safe to run repeatedly.
+# User-level installer for asusius (pure-Rust binaries + GNOME Shell extension).
+# Nothing is downloaded and no root is needed: release binaries are copied into
+# ~/.local/share/asusius/bin and launched from ~/.local/bin. Root-only pieces
+# (polkit helper) are only PRINTED (--system), never executed. Safe to run repeatedly.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -38,8 +38,10 @@ FOCUS_SCHEMA=org.gnome.shell.extensions.focus-keys
 FOCUS_SCHEMAS=$DATA_HOME/gnome-shell/extensions/$FOCUS_UUID/schemas
 CLAUDE_ID=com.anthropic.Claude
 
+BIN_SRC=${ASUSIUS_BIN_SRC:-$ROOT/target/release}
+
 DRY=0 UNINSTALL=0 SYSTEM=0 WITH_EXT=1 WITH_HOTKEY=1 WITH_COPILOT=0 WITH_MIC=0 WITH_FOCUS=1 \
-WITH_DAEMON=1 EXT_ENABLED=0 PYTHON_ONLY=0
+WITH_DAEMON=1 EXT_ENABLED=0
 
 usage() {
     cat <<USAGE
@@ -77,7 +79,6 @@ Usage: ./install.sh [--dry-run] [--uninstall] [--system] [--no-extension]
                   keyboard-effects service). Without it, software keyboard effects and
                   rules run only while you start the daemon yourself, and they do not
                   come back after a restart
-  --python-only   install pure-Python launchers only (skip building/copying Rust binaries)
 USAGE
 }
 
@@ -97,7 +98,6 @@ for arg in "$@"; do
         --mic-key=*) MIC_KEY=${arg#--mic-key=} ;;
         --no-focus-keys) WITH_FOCUS=0 ;;
         --no-daemon) WITH_DAEMON=0 ;;
-        --python-only) PYTHON_ONLY=1 ;;
         -h | --help) usage; exit 0 ;;
         *) echo "unknown option: $arg" >&2; usage >&2; exit 2 ;;
     esac
@@ -174,27 +174,40 @@ write_launcher() {
     chmod 0755 "$path"
 }
 
+desktop_quote_exec() {
+    local s=$1 out="" i ch
+    for ((i = 0; i < ${#s}; i++)); do
+        ch=${s:i:1}
+        case $ch in
+            \\) out+='\\\\' ;;
+            \") out+='\\\\"' ;;
+            \`) out+='\\\\`' ;;
+            \$) out+='\\\\$' ;;
+            %) out+='%%' ;;
+            *) out+="$ch" ;;
+        esac
+    done
+    printf '"%s"' "$out"
+}
+
 write_desktop() {
-    local src=$ROOT/data/Asusius.desktop dst=$DATA_HOME/applications/$APP_ID.desktop
+    local src=$ROOT/data/Asusius.desktop dst=$DATA_HOME/applications/$APP_ID.desktop quoted line
     backup "$dst"
     say "desktop entry $dst"
     [ "$DRY" = 0 ] || return 0
     mkdir -p "$(dirname "$dst")"
-    python3 - "$src" "$dst" "$BIN_DIR/asusius-gui" "$MARK" <<'PYTHON'
-from pathlib import Path
-import sys
-src, dst, launcher, marker = sys.argv[1:]
-# Desktop Entry string escaping precedes Exec quoting. Percent is a field code.
-quoted = launcher.replace('\\', '\\\\').replace('"', '\\"')
-quoted = quoted.replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
-quoted = ('"' + quoted + '"').replace('\\', '\\\\')
-lines = []
-for line in Path(src).read_text().splitlines():
-    if line.startswith('Exec=asusius-gui'):
-        line = 'Exec=' + quoted + line[len('Exec=asusius-gui'):]
-    lines.append(line)
-Path(dst).write_text('# ' + marker + '\n' + '\n'.join(lines) + '\n')
-PYTHON
+    quoted=$(desktop_quote_exec "$BIN_DIR/asusius-gui")
+    {
+        printf '# %s\n' "$MARK"
+        while IFS= read -r line || [ -n "$line" ]; do
+            case $line in
+                Exec=asusius-gui*)
+                    printf 'Exec=%s%s\n' "$quoted" "${line#Exec=asusius-gui}" ;;
+                *)
+                    printf '%s\n' "$line" ;;
+            esac
+        done <"$src"
+    } >"$dst"
 }
 
 refresh_caches() {
@@ -230,48 +243,51 @@ systemd_user_available() {
 print_distro_install_hints() {
     cat >&2 <<'HINTS'
 Install required system packages first:
-  Ubuntu / Debian: sudo apt install python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-pango-1.0 libglib2.0-bin
-  Fedora:          sudo dnf install python3 python3-gobject gtk4 libadwaita cairo-gobject glib2
-  Arch Linux:      sudo pacman -S python python-gobject python-cairo gtk4 libadwaita glib2
-  openSUSE:        sudo zypper install python3-gobject python3-gobject-cairo typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 typelib-1_0-Pango-1.0 glib2-tools
+  Ubuntu / Debian: sudo apt install cargo rustc pkg-config libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev libglib2.0-bin
+  Fedora:          sudo dnf install cargo rust pkgconf-pkg-config gtk4-devel libadwaita-devel pango-devel cairo-devel glib2
+  Arch Linux:      sudo pacman -S rust pkgconf gtk4 libadwaita pango cairo glib2
+  openSUSE:        sudo zypper install cargo rust pkg-config gtk4-devel libadwaita-devel pango-devel cairo-devel glib2-tools
 HINTS
+}
+
+have_prebuilt_binaries() {
+    local b
+    for b in asusius asusius-gui asusiusd asusius-helper; do
+        [ -x "$BIN_SRC/$b" ] || return 1
+    done
+    return 0
+}
+
+have_shared_lib() {
+    local pat=$1
+    command -v ldconfig >/dev/null 2>&1 || return 1
+    ldconfig -p 2>/dev/null | grep -Fq "$pat"
 }
 
 check_deps() {
     [ -z "${ASUSIUS_SKIP_DEP_CHECK:-}" ] || return 0
-    local missing=() gi_report
-    if ! command -v python3 >/dev/null 2>&1; then
-        missing+=("python3 (>= 3.12)")
-    elif ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
-        missing+=("python3 >= 3.12 (found $(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))'))")
+    local missing=()
+    if ! have_prebuilt_binaries && [ -z "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
+        if ! command -v cargo >/dev/null 2>&1; then
+            missing+=("cargo (Rust toolchain)")
+        fi
+        if command -v pkg-config >/dev/null 2>&1; then
+            pkg-config --exists gtk4 || missing+=("gtk4 development headers")
+            pkg-config --exists libadwaita-1 || missing+=("libadwaita-1 development headers")
+        elif ! have_shared_lib libgtk-4.so.1 || ! have_shared_lib libadwaita-1.so.0; then
+            missing+=("GTK 4 / Libadwaita libraries and pkg-config")
+        fi
     else
-        gi_report=$(python3 - <<'PY' 2>/dev/null || true
-missing = []
-try:
-    import gi
-except Exception:
-    missing.append("PyGObject (gi)")
-else:
-    for ns, ver in (("Gtk", "4.0"), ("Adw", "1"), ("PangoCairo", "1.0")):
-        try:
-            gi.require_version(ns, ver)
-        except Exception:
-            missing.append(f"{ns} {ver}")
-try:
-    import cairo  # noqa: F401
-except Exception:
-    missing.append("pycairo (cairo)")
-if missing:
-    print(", ".join(missing))
-PY
-)
-        if [ -n "$gi_report" ]; then
-            missing+=("$gi_report")
+        if command -v pkg-config >/dev/null 2>&1; then
+            pkg-config --exists gtk4 || have_shared_lib libgtk-4.so.1 || missing+=("gtk4 library")
+            pkg-config --exists libadwaita-1 || have_shared_lib libadwaita-1.so.0 || missing+=("libadwaita-1 library")
+        elif ! have_shared_lib libgtk-4.so.1 || ! have_shared_lib libadwaita-1.so.0; then
+            missing+=("GTK 4 / Libadwaita shared libraries")
         fi
     fi
 
     if [ "${#missing[@]}" -gt 0 ]; then
-        echo "Missing required runtime dependencies: ${missing[*]}" >&2
+        echo "Missing required runtime/build dependencies: ${missing[*]}" >&2
         print_distro_install_hints
         if [ "$DRY" = 0 ]; then
             exit 1
@@ -329,10 +345,14 @@ install_extension() {
 kb_list() {
     local raw
     raw=$(gsettings get "$KB_SCHEMA" custom-keybindings 2>/dev/null) || return 1
-    python3 -c 'import ast,sys
-t=sys.argv[1]
-t=t[t.index("["):] if "[" in t else "[]"
-print("\n".join(ast.literal_eval(t)))' "$raw"
+    case $raw in
+        *"["*"]"*) ;;
+        *) return 0 ;;
+    esac
+    raw=${raw#*[}
+    raw=${raw%]*}
+    [ -n "$raw" ] || return 0
+    printf '%s\n' "$raw" | awk -F"'" '{for (i = 2; i <= NF; i += 2) print $i}'
 }
 
 # Write the list given as arguments back as a GVariant string array.
@@ -445,63 +465,130 @@ claude_installed() {
     [ -e "$DATA_HOME/applications/$CLAUDE_ID.desktop" ] || [ -e "/usr/share/applications/$CLAUDE_ID.desktop" ]
 }
 
+focus_gvariant_lines() {
+    local raw=$1
+    case $raw in
+        *"["*"]"*) ;;
+        *) return 0 ;;
+    esac
+    raw=${raw#*[}
+    raw=${raw%]*}
+    [ -n "$raw" ] || return 0
+    printf '%s\n' "$raw" | awk -F"'" '{for (i = 2; i <= NF; i += 2) print $i}'
+}
+
+focus_gvariant_format() {
+    local out="" item
+    for item in "$@"; do
+        out="$out${out:+, }'$item'"
+    done
+    printf '[%s]' "$out"
+}
+
+focus_norm() {
+    local rest=${1,,} mod mods=() sorted="" k
+    rest=${rest#"${rest%%[![:space:]]*}"}
+    rest=${rest%"${rest##*[![:space:]]}"}
+    while [[ $rest =~ ^\<([^>]+)\>(.*)$ ]]; do
+        mod=${BASH_REMATCH[1]}
+        rest=${BASH_REMATCH[2]}
+        case $mod in
+            ctrl | ctl | primary) mod=control ;;
+            mod1) mod=alt ;;
+            mod4) mod=super ;;
+        esac
+        case " ${mods[*]:-} " in *" $mod "*) ;; *) mods+=("$mod") ;; esac
+    done
+    k=${rest#"${rest%%[![:space:]]*}"}
+    k=${k%"${k##*[![:space:]]}"}
+    k=${k#xf86}
+    if [ "${#mods[@]}" -gt 0 ]; then
+        mapfile -t mods < <(printf '%s\n' "${mods[@]}" | sort)
+        for mod in "${mods[@]}"; do sorted+="<$mod>"; done
+    fi
+    printf '%s%s' "$sorted" "$k"
+}
+
 # focus_merge CURRENT IGNORED ENTRY...: CURRENT is the bindings value (GVariant text), IGNORED
 # the custom-shortcut paths (one per line) that are being removed. Prints the merged list, then
 # "add|have|skip<TAB>entry[<TAB>why]" per entry. A key that already has an entry (the user's own
 # choice) or is used by another GNOME custom shortcut is skipped.
 focus_merge() {
-    python3 - "$@" <<'PY'
-import re
-import sys
+    local cur_raw=$1 ignored_raw=$2 item k e have_line
+    shift 2
+    local cur=() have_keys=() taken_keys=() taken_names=() out_lines=()
+    mapfile -t cur < <(focus_gvariant_lines "$cur_raw")
+    for item in "${cur[@]}"; do
+        [ -n "$item" ] || continue
+        if [[ $item == *=* ]]; then
+            have_keys+=("$(focus_norm "${item%=*}")")
+        fi
+    done
 
-from gi.repository import Gio, GLib
+    local ignored_list=()
+    mapfile -t ignored_list <<<"$ignored_raw"
+    local p skip_p b
+    if kb_available; then
+        local all_kb=()
+        mapfile -t all_kb < <(kb_list 2>/dev/null || true)
+        for p in "${all_kb[@]}"; do
+            [ -n "$p" ] || continue
+            skip_p=0
+            for e in "${ignored_list[@]}"; do
+                if [ "$p" = "$e" ]; then skip_p=1; break; fi
+            done
+            [ "$skip_p" = 0 ] || continue
+            b=$(kb_get "$p" binding)
+            if [ -n "$b" ]; then
+                taken_keys+=("$(focus_norm "$b")")
+                taken_names+=("$(kb_get "$p" name)")
+            fi
+        done
+    fi
 
-ALIAS = {"ctrl": "control", "ctl": "control", "primary": "control", "mod1": "alt", "mod4": "super"}
+    local idx found_have found_taken
+    for e in "$@"; do
+        k=$(focus_norm "${e%=*}")
+        found_have=0
+        for have_line in "${cur[@]}"; do
+            if [ "$have_line" = "$e" ]; then
+                found_have=1
+                out_lines+=("$(printf 'have\t%s' "$e")")
+                break
+            fi
+        done
+        [ "$found_have" = 0 ] || continue
 
+        for have_line in "${have_keys[@]}"; do
+            if [ "$have_line" = "$k" ]; then
+                found_have=1
+                out_lines+=("$(printf 'skip\t%s\tthat key already has a Focus Keys shortcut' "$e")")
+                break
+            fi
+        done
+        [ "$found_have" = 0 ] || continue
 
-def norm(a):
-    mods, rest = set(), a.strip()
-    while (m := re.match(r"<([^>]+)>", rest)):
-        n = m.group(1).lower()
-        mods.add(ALIAS.get(n, n))
-        rest = rest[m.end():]
-    k = rest.strip().lower()
-    return "".join(f"<{x}>" for x in sorted(mods)) + (k[4:] if k.startswith("xf86") else k)
+        found_taken=-1
+        for idx in "${!taken_keys[@]}"; do
+            if [ "${taken_keys[$idx]}" = "$k" ]; then
+                found_taken=$idx
+                break
+            fi
+        done
+        if [ "$found_taken" -ge 0 ]; then
+            out_lines+=("$(printf 'skip\t%s\tthe GNOME custom shortcut "%s" uses that key' "$e" "${taken_names[$found_taken]}")")
+        else
+            cur+=("$e")
+            have_keys+=("$k")
+            out_lines+=("$(printf 'add\t%s' "$e")")
+        fi
+    done
 
-
-def custom(ignored):
-    mk = "org.gnome.settings-daemon.plugins.media-keys"
-    if not Gio.SettingsSchemaSource.get_default().lookup(mk, True):
-        return {}
-    out = {}
-    for p in Gio.Settings.new(mk).get_strv("custom-keybindings"):
-        if p in ignored:
-            continue
-        c = Gio.Settings.new_with_path(mk + ".custom-keybinding", p)
-        if c.get_string("binding"):
-            out[norm(c.get_string("binding"))] = c.get_string("name")
-    return out
-
-
-cur = list(GLib.Variant.parse(GLib.VariantType("as"), sys.argv[1]).unpack())
-have = {norm(e.rpartition("=")[0]) for e in cur if "=" in e}
-taken = custom(set(sys.argv[2].split("\n")))
-lines = []
-for e in sys.argv[3:]:
-    k = norm(e.rpartition("=")[0])
-    if e in cur:
-        lines.append(f"have\t{e}")
-    elif k in have:
-        lines.append(f"skip\t{e}\tthat key already has a Focus Keys shortcut")
-    elif k in taken:
-        lines.append(f"skip\t{e}\tthe GNOME custom shortcut \"{taken[k]}\" uses that key")
-    else:
-        cur.append(e)
-        have.add(k)
-        lines.append(f"add\t{e}")
-print(GLib.Variant("as", cur).print_(False))
-print("\n".join(lines))
-PY
+    focus_gvariant_format "${cur[@]}"
+    printf '\n'
+    for have_line in "${out_lines[@]}"; do
+        printf '%s\n' "$have_line"
+    done
 }
 
 # Our earlier custom shortcuts for the app keys; Focus Keys replaces them.
@@ -553,20 +640,28 @@ install_focus_bindings() {
 }
 
 uninstall_focus_bindings() {
-    local added=$BACKUP_DIR/focus-keys.added left
+    local added=$BACKUP_DIR/focus-keys.added left cur_list=() left_list=() e ours_line keep_item
     [ -e "$added" ] || return 0
     if focus_schema; then
-        left=$(python3 - "$(focus_gs get "$FOCUS_SCHEMA" bindings)" "$added" <<'PY'
-import sys
-
-from gi.repository import GLib
-
-cur = GLib.Variant.parse(GLib.VariantType("as"), sys.argv[1]).unpack()
-ours = set(open(sys.argv[2]).read().splitlines())
-left = [e for e in cur if e not in ours]
-print(GLib.Variant("as", left).print_(False) if left else "RESET")
-PY
-)
+        mapfile -t cur_list < <(focus_gvariant_lines "$(focus_gs get "$FOCUS_SCHEMA" bindings)")
+        for e in "${cur_list[@]}"; do
+            [ -n "$e" ] || continue
+            keep_item=1
+            while IFS= read -r ours_line || [ -n "$ours_line" ]; do
+                if [ "$e" = "$ours_line" ]; then
+                    keep_item=0
+                    break
+                fi
+            done <"$added"
+            if [ "$keep_item" = 1 ]; then
+                left_list+=("$e")
+            fi
+        done
+        if [ "${#left_list[@]}" = 0 ]; then
+            left="RESET"
+        else
+            left=$(focus_gvariant_format "${left_list[@]}")
+        fi
         say "removing our Focus Keys shortcuts (yours are kept)"
         if [ "$DRY" = 1 ]; then
             say "+ gsettings $([ "$left" = RESET ] && echo "reset $FOCUS_SCHEMA bindings" || echo "set $FOCUS_SCHEMA bindings $left")"
@@ -703,9 +798,9 @@ uninstall_hotkey() {
 }
 
 print_system() {
-    local helper_src=$ROOT/src/asusius/helper.py
-    if [ "$PYTHON_ONLY" = 0 ] && [ -x "$ROOT/target/release/asusius-helper" ]; then
-        helper_src=$ROOT/target/release/asusius-helper
+    local helper_src=$APP_DIR/bin/asusius-helper
+    if [ ! -e "$helper_src" ]; then
+        helper_src=$BIN_SRC/asusius-helper
     fi
     cat <<SYS
 
@@ -722,32 +817,39 @@ Remove again with:
 SYS
 }
 
+systemd_escape_env_path() {
+    local bin_dir=${1//%/%%} path_val escaped
+    path_val="$bin_dir:/usr/local/bin:/usr/bin:/bin"
+    case $path_val in
+        *[[:space:]\"\\]*)
+            escaped=${path_val//\\/\\\\}
+            escaped=${escaped//\"/\\\"}
+            printf 'Environment="PATH=%s"' "$escaped"
+            ;;
+        *)
+            printf 'Environment=PATH=%s' "$path_val"
+            ;;
+    esac
+}
+
 install_daemon() {
-    local state=$BACKUP_DIR/daemon-state enabled active
+    local state=$BACKUP_DIR/daemon-state enabled active env_line line
     snapshot_asset daemon "$DAEMON_UNIT"
     say "daemon $DAEMON_UNIT"
     if [ "$DRY" = 0 ]; then
         mkdir -p "$(dirname "$DAEMON_UNIT")"
-        python3 - "$ROOT/data/systemd/asusiusd.service" "$DAEMON_UNIT" "$BIN_DIR" "$MARK" <<'PYTHON'
-from pathlib import Path
-import sys
-
-src, dst, bin_dir, marker = sys.argv[1:]
-escaped_bin = bin_dir.replace("%", "%%")
-path_value = f"{escaped_bin}:/usr/local/bin:/usr/bin:/bin"
-if any(ch.isspace() or ch in '"\\' for ch in path_value):
-    quoted = path_value.replace("\\", "\\\\").replace('"', '\\"')
-    env_line = f'Environment="PATH={quoted}"'
-else:
-    env_line = f"Environment=PATH={path_value}"
-
-lines = []
-for line in Path(src).read_text(encoding="utf-8").splitlines():
-    if line.startswith("Environment=PATH="):
-        line = env_line
-    lines.append(line)
-Path(dst).write_text(f"# {marker}\n" + "\n".join(lines) + "\n", encoding="utf-8")
-PYTHON
+        env_line=$(systemd_escape_env_path "$BIN_DIR")
+        {
+            printf '# %s\n' "$MARK"
+            while IFS= read -r line || [ -n "$line" ]; do
+                case $line in
+                    Environment=PATH=*)
+                        printf '%s\n' "$env_line" ;;
+                    *)
+                        printf '%s\n' "$line" ;;
+                esac
+            done <"$ROOT/data/systemd/asusiusd.service"
+        } >"$DAEMON_UNIT"
     fi
     if [ "$DRY" = 0 ] && systemd_user_available; then
         active=$(systemctl --user is-active asusiusd.service 2>/dev/null) || true
@@ -784,78 +886,59 @@ restore_daemon_state() {
     rm -f "$state"
 }
 
-copy_package() {
-    say "package $APP_DIR/asusius"
-    if [ "$DRY" = 1 ]; then
-        say "+ copy $ROOT/src/asusius -> $APP_DIR/asusius (excluding .mimosa, __pycache__, *.pyc)"
-        return 0
-    fi
-    mkdir -p "$APP_DIR"
-    python3 - "$ROOT/src/asusius" "$APP_DIR/asusius" <<'PYTHON'
-import shutil
-import sys
-
-shutil.copytree(
-    sys.argv[1],
-    sys.argv[2],
-    ignore=shutil.ignore_patterns(".mimosa", "__pycache__", "*.pyc", "*.pyo"),
-)
-PYTHON
+sh_quote() {
+    printf "'%s'" "${1//\'/\'\"\'\"\'}"
 }
 
 install_rust_binaries() {
     local b
-    if [ "$PYTHON_ONLY" = 1 ] || [ -n "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
-        return 0
-    fi
-    [ -f "$ROOT/Cargo.toml" ] || return 0
-    if [ ! -x "$ROOT/target/release/asusius" ] || [ ! -x "$ROOT/target/release/asusiusd" ] \
-        || [ ! -x "$ROOT/target/release/asusius-helper" ]; then
-        if command -v cargo >/dev/null 2>&1; then
+    if ! have_prebuilt_binaries; then
+        if [ -n "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
+            echo "Missing prebuilt Rust binaries in $BIN_SRC and ASUSIUS_SKIP_RUST_BUILD is set" >&2
+            if [ "$DRY" = 0 ]; then exit 1; fi
+        elif command -v cargo >/dev/null 2>&1; then
             say "building Rust release binaries"
             if [ "$DRY" = 0 ]; then
-                cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --offline >/dev/null 2>&1 \
-                    || cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace
+                CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked --offline >/dev/null 2>&1 \
+                    || CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked
+                BIN_SRC=$ROOT/target/release
             else
-                say "+ cargo build --release --workspace"
+                say "+ cargo build --release --workspace --locked"
             fi
         else
-            return 0
+            echo "cargo is required when prebuilt Rust binaries are not available in $BIN_SRC" >&2
+            if [ "$DRY" = 0 ]; then exit 1; fi
         fi
     fi
     if [ "$DRY" = 0 ]; then
-        mkdir -p "$APP_DIR/bin"
-        for b in asusius asusiusd asusius-helper; do
-            if [ -x "$ROOT/target/release/$b" ]; then
-                install -Dm0755 "$ROOT/target/release/$b" "$APP_DIR/bin/$b"
-            fi
+        mkdir -p "$APP_DIR/bin" "$APP_DIR/quirks"
+        for b in asusius asusius-gui asusiusd asusius-helper; do
+            install -Dm0755 "$BIN_SRC/$b" "$APP_DIR/bin/$b"
         done
+        if [ -f "$ROOT/data/quirks/models.json" ]; then
+            install -Dm0644 "$ROOT/data/quirks/models.json" "$APP_DIR/quirks/models.json"
+        fi
     else
         say "+ install Rust binaries -> $APP_DIR/bin/"
     fi
 }
 
 do_install() {
-    local app_literal bin_literal sym_icon helper_found=0 helper
+    local bin_literal sym_icon helper_found=0 helper
     check_deps
     say "installing asusius for $USER ($([ "$DRY" = 1 ] && echo dry run || echo for real))"
     snapshot_asset package "$APP_DIR"
-    act rm -rf "$APP_DIR/asusius" "$APP_DIR/bin"
-    copy_package
+    act rm -rf "$APP_DIR/asusius" "$APP_DIR/bin" "$APP_DIR/quirks"
     install_rust_binaries
-    app_literal=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$APP_DIR")
-    bin_literal=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$APP_DIR/bin")
+    bin_literal=$(sh_quote "$APP_DIR/bin")
     write_launcher "$BIN_DIR/asusius" \
-        "if [ -x $bin_literal/asusius ]; then exec $bin_literal/asusius \"\$@\"; fi
-PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius \"\$@\""
+        "exec $bin_literal/asusius \"\$@\""
     write_launcher "$BIN_DIR/asusius-mcp" \
-        "if [ -x $bin_literal/asusius ]; then exec $bin_literal/asusius mcp \"\$@\"; fi
-PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius mcp \"\$@\""
+        "exec $bin_literal/asusius mcp \"\$@\""
     write_launcher "$BIN_DIR/asusius-gui" \
-        "PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius.ui \"\$@\""
+        "exec $bin_literal/asusius-gui \"\$@\""
     write_launcher "$BIN_DIR/asusiusd" \
-        "if [ -x $bin_literal/asusiusd ]; then exec $bin_literal/asusiusd \"\$@\"; fi
-PYTHONPATH=$app_literal\"\${PYTHONPATH:+:\$PYTHONPATH}\" exec python3 -m asusius.daemon \"\$@\""
+        "exec $bin_literal/asusiusd \"\$@\""
     write_desktop
     snapshot_asset icon "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID.svg"
     snapshot_asset metainfo "$DATA_HOME/metainfo/$APP_ID.metainfo.xml"
