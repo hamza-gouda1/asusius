@@ -10,15 +10,16 @@
   <a href="https://github.com/hamza-gouda1/asusius/actions/workflows/ci.yml"><img src="https://github.com/hamza-gouda1/asusius/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
   <a href="https://github.com/hamza-gouda1/asusius/actions/workflows/codeql.yml"><img src="https://github.com/hamza-gouda1/asusius/actions/workflows/codeql.yml/badge.svg" alt="CodeQL"></a>
   <a href="https://github.com/hamza-gouda1/asusius/releases/latest"><img src="https://img.shields.io/github/v/release/hamza-gouda1/asusius" alt="Release"></a>
-  <img src="https://img.shields.io/badge/python-3.12+-3776ab" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/Rust-1.89+-dea584" alt="Rust 1.89+">
   <img src="https://img.shields.io/badge/GTK%204-Libadwaita-4a86cf" alt="GTK 4 + Libadwaita">
   <a href="https://mcpservers.org/servers/hamza-gouda1/asusius"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org" height="20"></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License">
 </p>
 
-A native control app for ASUS TUF and ROG laptops on Linux: performance profile, power
+A pure-Rust control app for ASUS TUF and ROG laptops on Linux: performance profile, power
 limits, fan curves, GPU mode, battery charge limit, keyboard lighting and display options,
-in a GTK 4 / Libadwaita interface, a CLI, and a GNOME Quick Settings toggle.
+in a GTK 4 / Libadwaita interface (`asusius-gui`), a CLI & MCP server (`asusius`), a
+low-memory daemon (`asusiusd`), and a GNOME Quick Settings toggle.
 
 <p align="center">
   <img src="docs/screenshots/dashboard-dark.png" alt="Dashboard" width="48%">
@@ -44,7 +45,9 @@ in a GTK 4 / Libadwaita interface, a CLI, and a GNOME Quick Settings toggle.
   and network. Telemetry is checked against `top`, `free`, `sensors`, `nvidia-smi` and `upower`
   ([PERFORMANCE.md](docs/PERFORMANCE.md)). The dGPU is never woken to read sensors.
   Measured release Rust footprint on FX608JHR: `0.78 ms` CLI `--version`, `8.58 ms` `status --json`,
-  and `2.31 MiB` PSS / `4.46 MiB` RSS for idle `asusiusd`.
+  `2.31 MiB` PSS / `4.46 MiB` RSS for idle `asusiusd`, and `37.26 MiB` PSS / `69.77 MiB` RSS / `0.00 MiB`
+  SwapPss for `asusius-gui` (`72.02 MiB` peak RSS / `39.96 MiB` peak PSS across a 10-minute, 638-sweep
+  memory leak soak with `-10.02 MiB` drift and zero NVIDIA library mappings).
 - **Updates**: checks apt (with ~3 s concurrent HEAD/TLS repository pre-flight and per-package
   selection), dnf/dnf5, pacman, zypper inspection, snap (180 s interactive polkit auth timeout),
   Flatpak and firmware, CVE/changelog inspection, applies supported updates and verifies each item
@@ -63,7 +66,7 @@ in a GTK 4 / Libadwaita interface, a CLI, and a GNOME Quick Settings toggle.
   <img src="docs/screenshots/battery-dark.png" alt="Battery" width="32%">
 </p>
 
-Additional page captures, light theme variants, and narrow layout renders can be generated locally into `build/screenshots/` using `tests/ui/screenshots.py`.
+Hardware-free fake mode can be launched directly with `ASUSIUS_FAKE_WORLD=1 asusius-gui`.
 
 ## Comparison
 
@@ -135,7 +138,7 @@ Try the released GUI with simulated data first: [two-minute hardware-free quicks
     git clone --branch main --depth 1 https://github.com/hamza-gouda1/asusius.git
     cd asusius
     ./install.sh --dry-run
-    ./install.sh      # builds Rust release binaries when cargo is present (--python-only skips)
+    ./install.sh      # builds and installs Rust release binaries cleanly under ~/.local
     # On Wayland, log out and back in first if GNOME Shell does not list the new extension yet:
     gnome-extensions enable asusius-quick@hamza-gouda
 
@@ -144,9 +147,18 @@ Install instructions pin the tested release tag. Contributors can clone `main` w
 
 Distro packaging definitions live under `packaging/deb/`, `packaging/rpm/asusius.spec`,
 `packaging/arch/PKGBUILD`, `flake.nix`, and `packaging/flatpak/`. See [docs/INSTALL.md](docs/INSTALL.md)
-for prerequisite packages across Ubuntu/Debian, Fedora, Arch Linux and openSUSE. `./install.sh` checks required Python 3.12 / GTK 4 / Libadwaita
+for prerequisite packages across Ubuntu/Debian, Fedora, Arch Linux and openSUSE. `./install.sh` checks required GTK 4 / Libadwaita / Cargo
 dependencies upfront, installs at user level under `~/.local` with no root and no downloads,
 and prints the optional root-only polkit helper commands with `./install.sh --system`.
+
+### Migrating from PyPI (`0.3.4`) to Pure Rust (`v1.0.0`)
+
+As of `v1.0.0`, Asusius has retired its Python package (`pyproject.toml` / `src/asusius/`) and runs natively with zero Python runtime dependency. If you previously installed `0.3.4` via `pip`:
+
+    pip uninstall asusius
+    ./install.sh --system   # or install a native .deb / .rpm / AUR / Nix / Flatpak package
+
+`asusius-mcp` remains available as a launcher/symlink to `asusius mcp` with identical stdio JSON-RPC contracts and ownership metadata.
 
 By default, the installer binds the Armoury Crate key (`XF86Launch3`) to Asusius (and
 retargets an existing `XF86Launch1` shortcut only if it still points to the retired
@@ -202,17 +214,18 @@ Tools, safety model, threat model and an example session: [docs/AGENT_API.md](do
 ## Architecture
 
 ```
- GTK app (Python/Cairo)  |  Rust CLI/MCP (asusius)  |  GNOME Quick Settings extension
-          |                        |                        | (ipc.sock v1 NDJSON + D-Bus)
-          +------------------------+------------------------+
-                                   |
-                        Controller / asusiusd
-                                   |
-     +-----------------------------+-----------------------------+
- D-Bus (asusd,                sysfs / proc / jwalk         asusctl CLI
- supergfxd, PPD)              (+ writer)                   (allow-listed args)
-                                   |
-              direct write -> EACCES -> pkexec asusius-helper (0-unsafe Rust or Python)
+ GTK 4 app (asusius-gui)  |  Rust CLI/MCP (asusius)  |  GNOME Quick Settings extension
+   (NoopNvml + Cairo)     |                          |    (ipc.sock v1 NDJSON + D-Bus)
+           |              +------------+-------------+
+           +---------------------------+
+                                       |
+                            asusius-sys / asusiusd
+                                       |
+     +---------------------------------+---------------------------------+
+ D-Bus (asusd,                    sysfs / proc / jwalk             asusctl CLI
+ supergfxd, PPD, UPower)          (+ writer)                       (allow-listed args)
+                                       |
+                  direct write -> EACCES -> pkexec asusius-helper (0-unsafe static Rust)
 ```
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
@@ -230,9 +243,9 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
 
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
-    PYTHONPATH=src python3 -m unittest discover -s tests -v
-    ruff check src tests tools
+    cargo clippy -p asusius-gui --all-targets --features qa -- -D warnings
+    cargo test --workspace --locked
+    cargo test -p asusius-gui --features qa --test stage4_qa_tests --locked
     shellcheck -S warning install.sh uninstall.sh tests/test_install.sh packaging/deb/build-deb.sh packaging/deb/postinst && bash tests/test_install.sh
     desktop-file-validate data/Asusius.desktop && appstreamcli validate --no-net data/Asusius.metainfo.xml
     gjs -m tests/test_quick_profiles.js

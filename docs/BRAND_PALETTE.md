@@ -11,14 +11,15 @@ python3 tools/sync_tuf_palette.py --source ../bordeaux-gnome --target .
 python3 tools/sync_tuf_palette.py --source ../bordeaux-gnome --target . --check
 ```
 
-Commit the generated `src/asusius/brand_palette.py` and the palette blocks in
-`src/asusius/ui/style.css` and `style-dark.css` together. Surface roles map directly
-to Bordeaux (dark) and Merlot-Day (light): windows use `bg-1`, cards use `bg-2`, raised
-surfaces use `bg-3`, and accents, foregrounds and gold use their named tokens. Cairo
-uses the same colours with drawing-specific opacity. Asusius controls retain their own
-layout and typography rules outside the generated blocks.
+Commit the generated `crates/asusius-gui/src/palette.rs` palette block and the
+palette blocks in `crates/asusius-gui/resources/style.css` and `style-dark.css`
+together. Surface roles map directly to Bordeaux (dark) and Merlot-Day (light):
+windows use `bg-1`, cards use `bg-2`, raised surfaces use `bg-3`, and accents,
+foregrounds and gold use their named tokens. Cairo uses the same colours with
+drawing-specific opacity. Asusius controls retain their own layout and typography
+rules outside the generated blocks.
 
-Asusius CI checks these outputs against the owner's Bordeaux GNOME `main` branch
-and checks that the two generator copies match. When changing shared tokens, update
-both repositories and publish the Bordeaux source before Asusius's generated copy.
-No sibling checkout is needed at runtime or to run the fixture-based unit tests.
+Asusius CI checks these outputs against the owner's Bordeaux GNOME `main` branch.
+When changing shared tokens, update both repositories and publish the Bordeaux
+source before Asusius's generated copy. No sibling checkout is needed at runtime or
+to run the Cargo integration tests.

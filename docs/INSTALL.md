@@ -1,13 +1,13 @@
 # Install
 
-Requirements: Linux, Python 3.12+, PyGObject, GTK 4, Libadwaita 1.5, and `glib-compile-schemas` (for the GNOME Shell extension).
+Requirements: Linux, GTK 4, Libadwaita 1.5, Cairo/Pango, and `glib-compile-schemas` (for the GNOME Shell extension), plus a Rust toolchain (`cargo` / `rustc >= 1.89`) when building from source.
 For ASUS hardware controls (fan curves, Aura RGB, GPU mux, charge limits): an ASUS TUF/ROG laptop with `asusd` (asusctl 6.x), `supergfxd`, and/or supported kernel sysfs drivers (`asus-nb-wmi`, `asus-armoury`). On non-ASUS machines or without `asusd`, system monitoring, process/service management, updates, and GNOME gestures remain available.
-Nothing is downloaded by the installer; `./install.sh` verifies Python/GTK4/Libadwaita dependencies upfront and prints exact distro install commands if anything is missing:
+Nothing is downloaded by the installer; `./install.sh` verifies GTK 4 / Libadwaita / Cargo dependencies upfront and prints exact distro install commands if anything is missing:
 
-- **Ubuntu / Debian**: `sudo apt install python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-pango-1.0 libglib2.0-bin`
-- **Fedora**: `sudo dnf install python3 python3-gobject gtk4 libadwaita cairo-gobject glib2`
-- **Arch Linux**: `sudo pacman -S python python-gobject python-cairo gtk4 libadwaita glib2` (optional `packaging/arch/PKGBUILD` puts `asusctl`, `playerctl`, `gst-plugins-base`, `gst-python`, `python-numpy` in `optdepends`)
-- **openSUSE**: `sudo zypper install python3-gobject python3-gobject-cairo typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 typelib-1_0-Pango-1_0 glib2-tools`
+- **Ubuntu / Debian**: `sudo apt install cargo rustc pkg-config libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev libglib2.0-bin`
+- **Fedora**: `sudo dnf install cargo rust pkgconf-pkg-config gtk4-devel libadwaita-devel pango-devel cairo-devel glib2`
+- **Arch Linux**: `sudo pacman -S rust pkgconf gtk4 libadwaita pango cairo glib2`
+- **openSUSE**: `sudo zypper install cargo rust pkg-config gtk4-devel libadwaita-devel pango-devel cairo-devel glib2-tools`
 
 ## User install (no root)
 
@@ -105,7 +105,7 @@ Most settings go through `asusd`, which already holds the privileges. Direct sys
 (for example without `asusd`) may be refused with EACCES; an allow-listed helper can then be
 used through `pkexec`. `./install.sh --system` prints the exact commands, it never runs them:
 
-    sudo install -Dm0755 src/asusius/helper.py /usr/libexec/asusius-helper
+    sudo install -Dm0755 ~/.local/share/asusius/bin/asusius-helper /usr/libexec/asusius-helper
     sudo install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
         /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
 

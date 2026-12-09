@@ -4,6 +4,18 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-09
+
+### Added
+- **Pure-Rust GTK 4 / Libadwaita GUI (`crates/asusius-gui`)**: Replaced the Python UI with a zero-`unsafe` (`#![forbid(unsafe_code)]`) native Rust binary (`5.1 MiB`, fat-LTO stripped) featuring all 21 Monitor and Control pages, 7 custom Cairo widgets (fan-curve editor, live sparkline/history charts, 24-core grid, storage treemap/rings, keyboard preview, gauges), in-process `NoopNvml` isolation (dGPU culprits queried safely over `ipc.sock`), opt-in `--features qa` responsive audit (`63/63 PASS`), and multi-sweep `SwapPss` leak soak harness (excluded from release binaries).
+  - Measured on FX608JHR (real hardware `--measure`): `69.77 MiB` RSS / `37.26 MiB` PSS / `16.64 MiB` `Pss_Anon` / `0.00 MiB` `SwapPss` / `0` NVIDIA library maps (down from live `v0.4.0` Python GTK 4 UI `261.1 MiB` RSS / `219.3 MiB` PSS + `125.4 MiB` Swap).
+  - Measured 10-minute headless Mutter soak (`638` full 21-page sweeps, `13,398` page transitions): Peak RSS `72.02 MiB` (`59.23 MiB` final), Peak PSS `39.96 MiB` (`31.82 MiB` final), Peak `Pss_Anon` `19.91 MiB`, Peak `SwapPss` `0.00 MiB`, RSS drift `-10.02 MiB`, zero violations, zero GTK warnings.
+- **Stage 5 Packaging & Version Integrity (`stage5_packaging_tests`)**: Ported SemVer synchronization, AppStream/SVG glyph checks, WCAG dark/light contrast verification, and Bordeaux palette/archive tooling tests into Cargo tests (`2,190` Rust tests + `427` GJS assertions = `2,617` automated tests/assertions).
+
+### Changed
+- **Zero Python Runtime Dependency**: Retired `src/asusius/`, `pyproject.toml`, and legacy Python unit tests in favor of pure-Rust binaries (`asusius`, `asusius-gui`, `asusiusd`, `asusius-helper`) across `install.sh`, `.deb`, `.rpm`, Arch `PKGBUILD`, Nix `flake.nix`, and Flatpak.
+- **PyPI (`0.3.4`) → Pure-Rust (`1.0.0`) Migration**: Previously installed Python/pip `asusius` packages should be uninstalled (`pip uninstall asusius`) before switching to native `1.0.0` binaries installed via `./install.sh` or distro packages (`asusius-mcp` remains a symlink/alias for `asusius mcp` with identical stdio JSON-RPC contracts).
+
 ### Fixed
 - **Aura D-Bus Discovery & Readback (`asusius-sys`)**: Fixed `parse_introspect_nodes()` so root `<node>` and `<interface>` attributes no longer shadow `/xyz/ljones/aura/tuf`, cached the resolved object path with `CacheProperties::No`, added `get_kbd_rgb()` (`AllModeData` readback), `get_kbd_brightness()`, `set_kbd_brightness()`, and safe `audio`/`ambient` subprocess monitors (`kill_on_drop`, `PR_SET_PDEATHSIG`, process-group teardown).
 - **Daemon RGB Parity, Reload & Idle CPU (`asusiusd`)**: Restored full 10-effect parity (`profile`, `accent`, `gradient`, `rainbow`, `temperature`, `cpu`, `night`, `audio`, `spectrum`, `ambient`) with nested `effects.params.<name>` lookup, notification flash overlay, `DaemonStatus.effects`, `AllModeData[0]` static-color preservation/restore, `SIGHUP` (`systemctl --user reload asusiusd`) + config watch + `IpcOp::Reload` instant wakeup, `brightness == 0` pause, and dynamic RGB loop throttling.

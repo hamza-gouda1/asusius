@@ -1,27 +1,11 @@
 # Release checks
 
-Reviewed on 2026-12-08. The check uses fake hardware and recorded system-service
-transactions; no package updates, firmware flashes or hardware writes were performed.
+Reviewed on 2026-12-09. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
 
-- Unit suite: 1121 discovered tests run (2 skips), plus 46 standalone tests in
-  `tests/test_updates.py`.
-- Full UI matrix: `tests/ui/qa_lint.py` covers all 21 pages, dialogs and transient states across
-  58 combinations (five sizes, three themes, and 17 stress modes; 4 combinations in `--quick`).
-  The UI geometry, page metadata, widget polish, page, and QA logic tests pass in the unit suite;
-  GitHub Actions runs `--quick` on push/PR and the full matrix on manual dispatch or schedule.
-- Installer: temporary-home round trips, original asset/service restoration, and
-  literal paths containing shell-special characters pass (`tests/test_install.sh`).
-- Extension logic: 43 profile assertions (`tests/test_quick_profiles.js`), 365 gesture
-  assertions across `tests/test_gestures.js` (42 desktop drag, 25 app drag, 32 gesture session,
-  266 gesture logic), 25 standalone assertions in `tests/test_app_drag.js`, and ES module syntax
-  checks across all extension files pass.
-- Focused Shell QA covers reversible desktop travel, app switching, overview handoff,
-  reduced motion and media dispatch, using existing window actors.
-- Extension schemas validate (`glib-compile-schemas --strict --dry-run`); packaging metadata,
-  version-sync unit tests, `desktop-file-validate`, `appstreamcli validate --no-net`,
-  `ruff check src tests tools` (`select = ["E", "F", "UP"]`), and `shellcheck` all pass
-  locally alongside Python 3.13 pure-Python CI verification and release build provenance
-  attestation.
+- Workspace unit, property, contract, security-boundary, and packaging suites: **2,190 Rust tests** (`2,127` default workspace + `63` `stage4_qa_tests` under `--features qa`), **427 GJS extension assertions** across 6 ES-module suites (`2,617` combined automated tests/assertions).
+- Headless Mutter UI QA (`asusius-gui --features qa` under isolated Wayland `mutter --headless`): `63/63` responsive, overflow, horizontal scroll, accessible-name, and zero-NVIDIA-mapping checks pass with 0 stderr warnings; single-sweep real FX608JHR read-only check and multi-sweep `SwapPss` leak soak pass within memory gates.
+- Installer: temporary-home round trips, original asset/service restoration, literal paths containing shell-special characters, and pure-Rust launcher generation pass (`tests/test_install.sh`).
+- Extension schemas validate (`glib-compile-schemas --strict --dry-run`); packaging metadata, SemVer version sync (`stage5_packaging_tests`), `desktop-file-validate`, `appstreamcli validate --no-net`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo audit`, and `shellcheck -S warning` all pass alongside build provenance attestation.
 - Tracked-text scan found no real home paths or obvious credential patterns.
 
 Update results use installed versions read before and after a transaction. Firmware
@@ -32,17 +16,18 @@ firmware flashing, and between firmware devices. An active flash finishes safely
 
 Real authenticated PackageKit/fwupd installations, physical shortcut mappings,
 physical gesture feel and support on other laptop models remain unverified.
-The earlier single-machine footprint measurements are documented in PERFORMANCE.md;
-they are not a controlled comparison with another application.
+Measured footprint numbers are documented in PERFORMANCE.md; they are not a controlled
+comparison with another application.
 
 ## Cutting a release
 
 Before tagging, move shipped changes from `[Unreleased]` to a dated version section in
 `CHANGELOG.md` and update the AppStream `<releases>` version/date to the publication date.
-Verify version sync (`pyproject.toml`, `src/asusius/__init__.py`, `packaging/arch/PKGBUILD`,
-`data/Asusius.metainfo.xml`, `CHANGELOG.md`), desktop/AppStream validation, `python3 -m build`,
-unit tests, `ruff`, `shellcheck`, `tests/test_install.sh`, and `gjs` extension tests on the exact
-commit to be tagged (and make sure CI passes on GitHub before publishing).
+Verify version sync across `Cargo.toml`, `Cargo.lock`, `packaging/arch/PKGBUILD`,
+`packaging/arch/.SRCINFO`, `packaging/deb/control`, `packaging/rpm/asusius.spec`,
+`flake.nix`, `data/Asusius.metainfo.xml`, and `CHANGELOG.md` via `cargo test --workspace`,
+plus desktop/AppStream validation, `shellcheck`, `tests/test_install.sh`, and all 6 `gjs`
+extension tests on the exact commit to be tagged (and confirm green CI on GitHub first).
 
 Then create a new annotated tag (`git tag -a vX.Y.Z -m "Asusius vX.Y.Z"`), build the clean
 deterministic source archive:

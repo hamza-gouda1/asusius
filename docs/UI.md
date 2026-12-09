@@ -1,41 +1,35 @@
 # User interface
 
-GTK 4 + Libadwaita 1.5 through PyGObject. Runs as the user; no root.
+GTK 4 + Libadwaita 1.5 in pure Rust (`gtk4-rs`, `libadwaita-rs`, `#![forbid(unsafe_code)]`). Runs as the user; no root.
 
-    PYTHONPATH=src python3 -m asusius.ui          # or: asusius-gui (after pip install)
-    ASUSIUS_FAKE_ROOT=/tmp/tree PYTHONPATH=src python3 -m asusius.ui   # fake hardware
+    cargo run -p asusius-gui                     # or: asusius-gui
+    ASUSIUS_FAKE_WORLD=1 asusius-gui             # simulated laptop telemetry and controls
+    ASUSIUS_FAKE_ROOT=/tmp/tree asusius-gui      # fake sysfs tree
 
 `asusius-gui --page KEY` opens a page at startup. The page keys are `dashboard`,
 `processes`, `services`, `cpu`, `memory`, `dgpu`, `igpu`, `fanmon`, `storage`, `network`,
 `performance`, `fans`, `gpu`, `display`, `gestures`, `battery`, `keyboard`, `automation`,
 `agent`, `updates`, and `about`. An unknown key is reported to stderr along with this list.
 
-Create a fake tree with `python3 -c "from asusius.backends.fake import build_fake_tree;
-build_fake_tree('/tmp/tree')"`. `ASUSIUS_COLOR_SCHEME=dark|light` forces a scheme;
-otherwise the system preference is followed.
+`ASUSIUS_COLOR_SCHEME=dark|light` forces a scheme; otherwise the system preference is followed.
 
 ## Layout
 
-`src/asusius/ui/`
+`crates/asusius-gui/`
 
 | File | Role |
 | --- | --- |
-| `app.py` | `Adw.Application` (`io.github.hamzagouda.Asusius`), styles, icon path, `main()` |
-| `window.py` | `Adw.NavigationSplitView` sidebar (Monitor / Control sections) + `Gtk.Stack`; pages imported and built on first visit (`LazyPages`), hidden monitor pages destroyed after 30 s while preserving UI state (filters/view/selection) across rebuilds; header profile chip and battery indicator, toasts, confirm dialogs |
-| `live.py` | `LiveHub`: the one telemetry timer (1 Hz, 2 Hz on a detail page, stopped while the window is hidden) over `asusius.telemetry.Sampler`; process walk only while Processes is visible |
-| `charts.py`, `chartmath.py` | Cairo `Chart` (axes, grid, time axis, hover readout, stacked areas), `CoreGrid`, `Meter`; display-free windowing, downsampling and monotone curves |
-| `history_chart.py` | Cairo UPower `HistoryChart` (hover + keyboard cursor) for battery charge/rate/discharge history |
-| `app_memory.py`, `disk_map.py` | `AppMemoryPanel` (grouped RSS + growth tracking) and interactive treemap/disk-usage analyzer (`DiskUsageChart`) |
-| `lean.py` | Cairo renderer by default (`ASUSIUS_RENDERER=gl` to change), `malloc_trim`; see [PERFORMANCE.md](PERFORMANCE.md) |
-| `prefs.py` | Persistent UI preferences (such as `°C` / `°F` temperature unit and sidebar/disk-analyzer state) |
-| `viewmodels.py`, `viewmodels_*.py` | Display-free logic: `viewmodels.py` is the compatibility facade over the `viewmodels_*.py` submodules (formatting, `History`, power-limit view, `FanCurveModel`, `CurveGeometry`, GPU/keyboard/display/battery/hardware helpers) |
-| `widgets.py` | `label`, `FanCurveCanvas`, `KeyboardPreview`, `EffectSwatch`, `PaletteSwatch`, `palette_buttons` (Cairo) |
-| `display_config.py` | `org.gnome.Mutter.DisplayConfig` client (async Gio) and an in-memory fake |
-| `tasks.py` | `run_bg()`: worker pool (`backends.pool.run_async`) -> result via `GLib.idle_add` |
-| `theme.py`, `style.css`, `style-dark.css` | Wine palette, Geist Mono detection, dark overlay |
-| `style-popover.css`, `style-popover-dark.css` | Rounded popover/dropdown surface overrides above user `gtk.css` |
-| `monitor.css`, `system.css` | Monitor pages (cards, stat cells, process table) and systemd/service styling; named colours only |
-| `pages/` | One module per page (`cpu.py`, `memory.py`, `gpu_monitor.py`, `fanmon.py`, `services.py`, etc.) plus shared helpers (`monitor_base.py`, `process_rows.py`, `process_inspector.py`) |
+| `src/main.rs`, `src/lib.rs` | `asusius-gui` entrypoint, `configure_low_mem_allocator()`, opt-in `--features qa` flags |
+| `src/shell.rs` | `adw::Application` & `adw::NavigationSplitView` sidebar + `gtk4::Stack` (`MAX_LIVE_PAGES = 2` bounded lifecycle, weak-ref broken widget cycles), cascading breakpoints (`<= 720`, `<= 640`, `<= 460` sp), header profile chip and battery readout, toasts |
+| `src/runtime.rs` | `RuntimeHub`: async worker channels + `ipc.sock` push subscription + `NoopNvml` isolated telemetry sampler |
+| `src/charts.rs`, `src/chartmath.rs` | Cairo `Chart` (axes, grid, time axis, hover readout, stacked areas), `CoreGrid`, `Meter`, `HistoryChart`, `DiskUsageChart` (weak-ref treemap/rings) |
+| `src/lean.rs` | Pure-Cairo GSK renderer by default (`ASUSIUS_RENDERER=intel-ngl\|intel-vulkan` to opt in), `trim_heap` |
+| `src/prefs.rs` | Persistent UI preferences (`°C`/`°F`, sidebar/disk-analyzer state) |
+| `src/viewmodels.rs` | Display-free `NAV_ENTRIES`, `History`, `CurveGeometry`, formatting and threshold viewmodels |
+| `src/widgets.rs` | `FanCurveCanvas`, `KeyboardPreview`, `EffectSwatch`, `PaletteSwatch` (Cairo) |
+| `src/theme.rs`, `resources/` | Bordeaux GNOME palette, bundled CSS (`style.css`, `style-dark.css`, `style-popover*.css`), pre-rendered 128×128 PNG icon |
+| `src/pages/` | Native modules for all 21 Monitor and Control pages (`dashboard.rs`, `processes.rs`, `services.rs`, `cpu.rs`, `memory.rs`, `gpu.rs`, `fanmon.rs`, `storage.rs`, `network.rs`, `performance.rs`, `fans.rs`, `gpu_mode.rs`, `display.rs`, `gestures.rs`, `battery.rs`, `keyboard.rs`, `automation.rs`, `agent.rs`, `updates.rs`, `about.rs`) |
+| `src/qa.rs` | Opt-in `--features qa` headless audit (`63` checks), `smaps_rollup` + `/proc/self/maps` measurement, and multi-sweep leak soak harness (excluded from release binaries) |
 
 `data/`: desktop file, metainfo, scalable app icon.
 
@@ -136,74 +130,19 @@ and direction as enum *names* ("Low"/"Med"/"High", "Right"/"Left"/"Up"/"Down"), 
 to `asusctl aura effect`, read back after each Apply); the other write calls have only been
 tested against a recording transport.
 
-## Tests, QA lint and screenshots
+## Tests and headless QA lint
 
-    PYTHONPATH=src python3 -m unittest discover -s tests      # includes tests/ui (no display)
-    python3 tests/ui/screenshots.py                           # build/screenshots/*-{dark,light}.png
-    python3 tests/ui/screenshots.py --exercise --dialog       # + drives the writes, checks the tree
-    python3 tests/ui/screenshots.py --size 380x820 --tag narrow --schemes dark
-    python3 tests/ui/screenshots.py --ppt --pages performance --tag ppt
-    python3 tests/ui/screenshots.py --automation --pages automation   # automation-*, keyboard-effects-*
-    python3 tests/ui/measure.py --idle 60       # RSS/PSS and idle CPU, real mode, headless
-    PYTHONPATH=src python3 tests/hardware/validate_telemetry.py   # vs top, free, sensors, ...
-    python3 tests/ui/screenshots.py --pages keyboard --popovers  # dropdowns open, colour chooser
+```sh
+cargo test --workspace --locked
+cargo test -p asusius-gui --features qa --test stage4_qa_tests --locked
+cargo build -p asusius-gui --features qa --release --locked
+```
 
-The screenshot and measurement scripts first enter a 1500 MiB systemd scope with swap
-disabled and a hard timeout. They use a private HOME/XDG tree and the keyfile GSettings
-backend; optional user-theme files are copied as read-only inputs. The screenshot script
-starts a private `dbus-run-session` with `mutter --headless --virtual-monitor`,
-runs the app on that Wayland socket against a fresh fake tree (sensor values animated for
-the graphs), and renders each page with `Gtk.WidgetPaintable` -> `Gsk.CairoRenderer` -> PNG.
-`--user-theme` keeps `~/.config/gtk-4.0/gtk.css`; by default it is bypassed so the shots
-show the app's own styling. The automation config and daemon status always live in the run's
-temporary directory; `--automation` starts a real `asusiusd` against the fake tree with demo
-rules and stops it afterwards.
+Inside a private headless Wayland session (`dbus-run-session` + `mutter --headless --no-x11 --virtual-monitor 1280x800`), `--features qa` supports three non-destructive gates:
 
-## UI QA lint
+- `--qa-audit --qa-report build/qa_audit.md`: exercises all 21 pages across `1280x800` (desktop), `700x700` (tablet), and `420x640` (narrow) viewports (`63` responsive geometry, `GtkWidget` overflow, horizontal scroll, accessible name, and `/proc/self/maps` NVIDIA isolation checks) with zero stderr warnings.
+- `--measure --qa-report build/qa_measure.md`: captures single-sweep RSS, PSS, `Pss_Anon`, `SwapPss`, and `/proc/self/maps` after visiting all 21 pages (both `ASUSIUS_FAKE_WORLD=1` and read-only real FX608JHR telemetry).
+- `--soak --soak-sweeps N [--soak-seconds S] --qa-report build/qa_soak.md`: cycles across all 21 pages continuously and verifies `RSS <= 75 MiB`, `PSS <= 48 MiB`, `Pss_Anon <= 22 MiB`, `SwapPss <= 4 MiB`, sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 
-`tests/ui/qa_lint.py` runs every page, dialog, toast and popover headless and audits the widget
-tree and the rendered pixels. It re-executes itself under
-`systemd-run --user --scope -p MemoryMax=1500M -p MemorySwapMax=0`, one GTK process at a time,
-each with a timeout, against the fake tree (nothing real is read or written).
-
-    python3 tests/ui/qa_lint.py                 # full matrix, about 20 minutes
-    python3 tests/ui/qa_lint.py --quick         # 1280x720 and 360x640, dark and light
-    python3 tests/ui/qa_lint.py --sizes 360x640 --variants dark --pages fans,battery
-    ASUSIUS_QA_SLOW=1 python3 -m unittest tests.ui.test_qa_lint   # the --quick run as a test
-
-The matrix also drives a fake Updates transaction, checking the running progress panel,
-version-verified pending result and expanded history at each normal size. The `gpu-lost`
-stress mode forces a PCI runtime error with no NVML backend to check recovery advice.
-
-Matrix (`tests/ui/qa_lint.py` — 58 combinations total; `--quick` runs 4): sizes `1920x1080`
-(maximised), `1280x720`, `900x700`, `640x700`, `360x640`; variants `dark`, `light` and
-`usertheme` (dark with the real `~/.config/gtk-4.0/gtk.css` and `settings.ini`, read-only);
-plus 17 stress modes across `1280x720`/`640x700`/`360x640`: `rtl`, `scale` (text scaling 1.5),
-`long` (80-character process names, very long GPU, disk and mount names), `empty` (no sensors,
-battery, dGPU or ASUS firmware), `ppt` (readable power limits), `gpu-lost`, seven UPower
-battery states (`bat-hist`, `bat-short`, `bat-empty`, `bat-charging`, `bat-periph`, `bat-multi`,
-`bat-nodev`), and four Memory page states (`mem-default`, `mem-pin`, `mem-missing`, `mem-apps`,
-plus `mem-apps@scale`). It writes `tests/ui/qa_report.md` (findings grouped by kind with the
-combinations they occur in) and exits 1 on any failure.
-
-Checks: GTK/Adwaita/GLib warnings on stderr (harness noise is allow-listed in `qa_core.py`);
-labels ellipsized without a tooltip or clipped; widgets outside the window, their parent or a
-scrolled viewport; the page's minimum width against the window (with the widest widget named);
-unexpected horizontal scrollbars; overlapping siblings; zero-size and too small interactive
-widgets (under 24 px fail, under 32 px warn); icon-only buttons without tooltip or accessible
-name, and unlabelled switches, scales and radio buttons; text contrast on the rendered pixels
-(WCAG 4.5:1, 3:1 for large text) at every scroll position; keyboard focus (focusable chain,
-reading order of the Tab stops, a visible focus ring); header bar overlap; blank pages; dialog
-bounds and centring; toast overlap with the profile chip; popovers drawn as one clear
-surface; stale colours after a live dark to light switch (palette comparison with a fresh
-light start). `tests/ui/test_qa_lint.py` and `test_ui_geometry.py` cover the pure logic
-(contrast maths, log allowlist, geometry, number formatting, fan editor hit sizes and readout
-placement) with no display and run with the normal suite.
-
-Limits: the headless compositor never gives the window keyboard focus, and `GtkListBox` then
-refuses to step off a row, so Tab cannot be driven; focus is checked from the widget tree
-instead. `--real` adds one read-only pass against this machine's real telemetry (no writes, dialogs,
-screenshots or label texts kept; automation, agent and daemon state go to a temp dir). HiDPI
-(scale 2) is not run: a headless mutter has no scale option, and layout is identical in
-logical pixels; only the Cairo-drawn widgets would differ and they draw in logical units.
+Opt-in `--features qa` code is excluded from default release builds (`asusius-gui --soak` fails with an unknown argument error on packaged/release binaries).
 

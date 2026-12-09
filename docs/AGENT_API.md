@@ -27,8 +27,7 @@ and explain, not change. Every change is a dry run first and needs the owner's a
 }
 ```
 
-Without an installed launcher it prints `python3 -m asusius mcp` with `PYTHONPATH`. The
-`asusius-mcp` script (from `pyproject.toml`) is the same server. The **Copy client
+`asusius-mcp` symlink/wrapper invokes the same server (`asusius mcp`). The **Copy client
 config** button on the Agent access page copies the same snippet.
 
 ## Tools
@@ -92,9 +91,8 @@ fd 1 at stderr, so nothing else can reach the stream.
 
 ## Safety model
 
-All 24 MCP tool schemas and annotations maintain 100% contract parity between the Rust
-`asusius mcp` binary (`crates/asusius-cli`) and the Python fallback (`src/asusius/agent/tools.py`).
-All access controls and dry-run enforcement run inside the server (`AgentService.call`), not
+All 24 MCP tool schemas and annotations are implemented natively in Rust (`crates/asusius-cli`
+and `crates/asusius-core`). All access controls and dry-run enforcement run inside the server, not
 by the client and not by this document.
 
 1. **Read-only by default.** `~/.config/asusius/agent.json` (absent = enabled, `read`).

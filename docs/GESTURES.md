@@ -8,8 +8,8 @@ bindings need the extension installed and enabled ([INSTALL.md](INSTALL.md)).
 ## What is configurable
 
 Touchpad settings are plain GSettings under `org.gnome.desktop.peripherals.touchpad`
-(the schema ships with `gsettings-desktop-schemas`; `src/asusius/touchpad.py` wraps it
-in `TouchpadSettings`):
+(the schema ships with `gsettings-desktop-schemas`, wrapped natively via GTK/GLib in
+`crates/asusius-gui/src/pages/gestures.rs`):
 
 | Control | Key | Values |
 | --- | --- | --- |
@@ -68,8 +68,7 @@ for the launch-app action.
 The installed schema supplies the available choices, including when an older version
 of the extension is present.
 
-The page writes both schemas directly (`touchpad.py`); GSettings reads and writes are
-fast, so nothing goes through the background worker.
+The page writes both schemas directly through `gio::Settings` (`crates/asusius-gui/src/pages/gestures.rs`).
 
 ## What needs the extension installed
 
@@ -87,17 +86,17 @@ install.
 From the repository root:
 
     gjs -m tests/test_gestures.js                                # decision maths, schema, watcher
-    PYTHONPATH=src python3 -m unittest tests.test_gestures_page  # the GSettings wrapper
+    gjs -m tests/test_desktop_drag.js
+    gjs -m tests/test_app_drag.js
+    gjs -m tests/test_gesture_session.js
 
 Pinch reads `Clutter.Event.get_gesture_pinch_scale()` (1.0 at BEGIN), not motion deltas;
 see the [Mutter API documentation](https://gnome.pages.gitlab.gnome.org/mutter/clutter/method.Event.get_gesture_pinch_scale.html).
 
-The gjs test loads `gesture_logic.js` and `gestures.js` outside the shell — the watcher
+The gjs tests load `gesture_logic.js` and `gestures.js` outside the shell — the watcher
 runs against a fake stage and fake events, and the Clutter constants are checked against
 the real typelib when `GI_TYPELIB_PATH` exposes it, otherwise mutter 46's verified values
-stand in. The Python test compiles the extension's schema into a temporary directory and
-runs `touchpad.py` under `GSETTINGS_BACKEND=keyfile`; the real dconf is never touched and
-the page is never instantiated.
+stand in.
 
 ## Limitations (honest)
 
