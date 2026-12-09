@@ -446,7 +446,8 @@ pub fn run_qa_app(
         let p_flag = Rc::clone(&passed_c);
 
         glib::MainContext::default().spawn_local(async move {
-            glib::timeout_future(Duration::from_millis(250)).await;
+            let _ = wait_for_allocation(&ctrl, Duration::from_millis(120), Duration::from_secs(4))
+                .await;
             let ok = match mode_c {
                 QaRunMode::Audit => run_audit(&ctrl, &rend_c, rep_c.as_deref()).await,
                 QaRunMode::Measure => run_measure(&ctrl, &rend_c, rep_c.as_deref()).await,
@@ -470,6 +471,22 @@ pub fn run_qa_app(
     code
 }
 
+async fn wait_for_allocation(
+    ctrl: &crate::shell::QaWindowController,
+    min_settle: Duration,
+    max_wait: Duration,
+) -> (i32, i32) {
+    glib::timeout_future(min_settle).await;
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let alloc = ctrl.active_allocation();
+        if (alloc.0 > 0 && alloc.1 > 0) || Instant::now() >= deadline {
+            return alloc;
+        }
+        glib::timeout_future(Duration::from_millis(25)).await;
+    }
+}
+
 async fn run_audit(
     ctrl: &crate::shell::QaWindowController,
     renderer: &str,
@@ -478,11 +495,13 @@ async fn run_audit(
     let mut results = Vec::new();
     for (w, h) in [(1280, 800), (700, 700), (420, 640)] {
         ctrl.resize(w, h);
-        glib::timeout_future(Duration::from_millis(120)).await;
+        let _ =
+            wait_for_allocation(ctrl, Duration::from_millis(120), Duration::from_millis(500)).await;
         for entry in &NAV_ENTRIES {
             ctrl.navigate(entry.key);
-            glib::timeout_future(Duration::from_millis(45)).await;
-            let (aw, ah) = ctrl.active_allocation();
+            let (aw, ah) =
+                wait_for_allocation(ctrl, Duration::from_millis(45), Duration::from_millis(400))
+                    .await;
             let (ww, _) = ctrl.window_size();
             let overflow_x = aw > ww.max(w) + 8;
             let ok = aw > 0 && ah > 0 && !overflow_x;
