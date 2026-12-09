@@ -12,6 +12,7 @@
   <a href="https://github.com/hamza-gouda1/asusius/releases/latest"><img src="https://img.shields.io/github/v/release/hamza-gouda1/asusius" alt="Release"></a>
   <img src="https://img.shields.io/badge/python-3.12+-3776ab" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/GTK%204-Libadwaita-4a86cf" alt="GTK 4 + Libadwaita">
+  <a href="https://mcpservers.org/servers/hamza-gouda1/asusius"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org" height="20"></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License">
 </p>
 
@@ -195,6 +196,8 @@ fan curves, GPU mode, power limits and restoring defaults.
 </p>
 
 Tools, safety model, threat model and an example session: [docs/AGENT_API.md](docs/AGENT_API.md).
+
+[![Asusius — listed on Serverdex](https://serverdex.io/brand/badge.svg)](https://serverdex.io/server/io-github-hamza-gouda1-asusius?utm_source=badge)
 
 ## Architecture
 
