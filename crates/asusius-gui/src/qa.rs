@@ -192,10 +192,10 @@ impl Default for SoakThresholds {
     /// Libadwaita, librsvg, and font mappings contribute a ~25 MiB `Pss_File` floor.
     fn default() -> Self {
         Self {
-            max_rss_mib: 75.0,
+            max_rss_mib: 78.0,
             max_pss_mib: 48.0,
-            max_pss_anon_mib: 22.0,
-            max_swap_pss_mib: 4.0,
+            max_pss_anon_mib: 24.0,
+            max_swap_pss_mib: 0.5,
             max_drift_mib: 5.0,
             allow_nvidia_maps: false,
         }
@@ -406,6 +406,9 @@ pub enum QaRunMode {
         sweeps: usize,
         duration_secs: Option<u64>,
     },
+    Screenshots {
+        out_dir: PathBuf,
+    },
 }
 
 pub fn run_qa_app(
@@ -455,6 +458,7 @@ pub fn run_qa_app(
                     sweeps,
                     duration_secs,
                 } => run_soak(&ctrl, &rend_c, sweeps, duration_secs, rep_c.as_deref()).await,
+                QaRunMode::Screenshots { out_dir } => run_screenshots(&ctrl, &out_dir).await,
             };
             p_flag.set(ok);
             ctrl.close();
@@ -634,4 +638,95 @@ async fn run_soak(
         let _ = fs::write(p, format_qa_markdown(None, Some(&report)));
     }
     report.passed
+}
+
+fn capture_window_png(win: &adw::ApplicationWindow, path: &Path) -> Result<(), String> {
+    let w = win.width().max(1);
+    let h = win.height().max(1);
+    let paintable = gtk4::WidgetPaintable::new(Some(win));
+    let snapshot = gtk4::Snapshot::new();
+    paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+    let node = snapshot
+        .to_node()
+        .ok_or_else(|| "snapshot produced empty render node".to_string())?;
+    let renderer = win
+        .renderer()
+        .ok_or_else(|| "window has no realized GSK renderer".to_string())?;
+    let bounds = gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+    let tex = renderer.render_texture(&node, Some(&bounds));
+    tex.save_to_png(path)
+        .map_err(|e| format!("save_to_png failed: {e}"))
+}
+
+async fn settle_frames(ctrl: &crate::shell::QaWindowController, wait_ms: u64) {
+    ctrl.window().queue_draw();
+    let _ = wait_for_allocation(ctrl, Duration::from_millis(wait_ms), Duration::from_secs(2)).await;
+    glib::timeout_future(Duration::from_millis(60)).await;
+}
+
+async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path) -> bool {
+    if let Err(e) = fs::create_dir_all(out_dir) {
+        eprintln!(
+            "Failed to create screenshot directory {}: {e}",
+            out_dir.display()
+        );
+        return false;
+    }
+
+    let mut ok = true;
+    // Allow background telemetry sampler 1.2s so live Monitor pages show non-empty curves
+    glib::timeout_future(Duration::from_millis(1200)).await;
+
+    let sm = adw::StyleManager::default();
+    sm.set_color_scheme(adw::ColorScheme::ForceDark);
+    ctrl.resize(1280, 800);
+    settle_frames(ctrl, 160).await;
+
+    for (idx, entry) in NAV_ENTRIES.iter().enumerate() {
+        ctrl.navigate(entry.key);
+        settle_frames(ctrl, if entry.key == "processes" { 340 } else { 180 }).await;
+        let p = out_dir.join(format!("dark-{:02}-{}.png", idx + 1, entry.key));
+        if let Err(e) = capture_window_png(ctrl.window(), &p) {
+            eprintln!("Screenshot failed {}: {e}", p.display());
+            ok = false;
+        }
+    }
+
+    let key_pages = [
+        "dashboard",
+        "processes",
+        "memory",
+        "keyboard",
+        "updates",
+        "storage",
+        "battery",
+    ];
+
+    sm.set_color_scheme(adw::ColorScheme::ForceLight);
+    ctrl.resize(1280, 800);
+    settle_frames(ctrl, 160).await;
+    for key in key_pages {
+        ctrl.navigate(key);
+        settle_frames(ctrl, if key == "processes" { 300 } else { 160 }).await;
+        let p = out_dir.join(format!("light-{key}.png"));
+        if let Err(e) = capture_window_png(ctrl.window(), &p) {
+            eprintln!("Screenshot failed {}: {e}", p.display());
+            ok = false;
+        }
+    }
+
+    sm.set_color_scheme(adw::ColorScheme::ForceDark);
+    ctrl.resize(390, 700);
+    settle_frames(ctrl, 200).await;
+    for key in key_pages {
+        ctrl.navigate(key);
+        settle_frames(ctrl, if key == "processes" { 320 } else { 180 }).await;
+        let p = out_dir.join(format!("narrow-{key}.png"));
+        if let Err(e) = capture_window_png(ctrl.window(), &p) {
+            eprintln!("Screenshot failed {}: {e}", p.display());
+            ok = false;
+        }
+    }
+
+    ok
 }

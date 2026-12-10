@@ -122,13 +122,13 @@ soak_eval_matrix! {
     se_pass_flat => (&[mk_sample(1, 38.0, 18.0, 0.0), mk_sample(2, 39.0, 19.0, 0.0), mk_sample(3, 39.2, 19.1, 0.0)], &[], true),
     se_pass_within_5mib_drift => (&[mk_sample(1, 38.0, 18.0, 0.0), mk_sample(2, 40.0, 20.0, 0.0), mk_sample(3, 44.5, 22.0, 0.0)], &[], true),
     se_fail_empty => (&[], &[], false),
-    se_fail_rss_high => (&[mk_sample(1, 75.1, 30.0, 0.0)], &[], false),
+    se_fail_rss_high => (&[mk_sample(1, 78.1, 30.0, 0.0)], &[], false),
     se_fail_pss_high => (&[mk_sample(1, 55.0, 48.1, 0.0)], &[], false),
-    se_fail_pss_anon_high => (&[mk_sample_full(1, 55.0, 38.0, 22.1, 0.0)], &[], false),
-    se_fail_swap_high => (&[mk_sample(1, 45.0, 22.0, 4.1)], &[], false),
+    se_fail_pss_anon_high => (&[mk_sample_full(1, 55.0, 38.0, 24.1, 0.0)], &[], false),
+    se_fail_swap_high => (&[mk_sample(1, 45.0, 22.0, 0.6)], &[], false),
     se_fail_drift_leak => (&[mk_sample(1, 35.0, 18.0, 0.0), mk_sample(2, 36.0, 19.0, 0.0), mk_sample(3, 42.0, 25.0, 0.0)], &[], false),
     se_fail_nvidia_map => (&[mk_sample(1, 38.0, 18.0, 0.0)], &["/usr/lib/libEGL_nvidia.so.0".into()], false),
-    se_boundary_exact => (&[mk_sample(1, 75.0, 48.0, 4.0), mk_sample(2, 75.0, 48.0, 4.0), mk_sample(3, 75.0, 48.0, 4.0)], &[], true),
+    se_boundary_exact => (&[mk_sample(1, 78.0, 48.0, 0.5), mk_sample(2, 78.0, 48.0, 0.5), mk_sample(3, 78.0, 48.0, 0.5)], &[], true),
     se_fail_combined_swap_drift => (&[mk_sample(1, 38.0, 18.0, 0.0), mk_sample(2, 39.0, 19.0, 0.0), mk_sample(3, 41.0, 20.0, 3.5)], &[], false),
 }
 
@@ -287,7 +287,7 @@ proptest! {
     fn prop_evaluate_soak_accepts_bounded_low_memory_runs(
         rss in 15.0f64..60.0,
         pss in 10.0f64..35.0,
-        swap in 0.0f64..2.0,
+        swap in 0.0f64..0.5,
     ) {
         let samples = vec![
             mk_sample(1, rss, pss, swap),

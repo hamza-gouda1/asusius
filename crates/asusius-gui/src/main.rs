@@ -54,6 +54,11 @@ struct Args {
     #[cfg(feature = "qa")]
     #[arg(long)]
     qa_report: Option<PathBuf>,
+
+    /// Capture headless screenshots for all 21 pages in dark + light/narrow key pages (`--features qa`).
+    #[cfg(feature = "qa")]
+    #[arg(long)]
+    qa_screenshots: Option<PathBuf>,
 }
 
 fn main() -> glib::ExitCode {
@@ -66,6 +71,13 @@ fn main() -> glib::ExitCode {
         if args.qa_audit {
             return asusius_gui::qa::run_qa_app(
                 asusius_gui::qa::QaRunMode::Audit,
+                renderer,
+                args.qa_report,
+            );
+        }
+        if let Some(out_dir) = args.qa_screenshots {
+            return asusius_gui::qa::run_qa_app(
+                asusius_gui::qa::QaRunMode::Screenshots { out_dir },
                 renderer,
                 args.qa_report,
             );
