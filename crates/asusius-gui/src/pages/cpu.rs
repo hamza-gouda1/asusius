@@ -316,9 +316,11 @@ impl CpuPage {
                 ("P-state", "–"),
                 ("Turbo", "–"),
                 ("Clock range", "–"),
+                ("Thermal throttling", "–"),
+                ("Throttle time", "–"),
             ],
             2,
-            4,
+            3,
         );
         freq_panel.append(&policy_fb);
         root_box.append(&freq_panel);
@@ -578,6 +580,21 @@ impl CpuPage {
             _ => "–".into(),
         };
         self.policy_vals[3].set_text(&range_txt);
+        let th_txt = if snap.cpu.throttle_events == 0 {
+            "None".to_string()
+        } else {
+            let active = if snap.cpu.throttle_active {
+                " (ACTIVE)"
+            } else {
+                ""
+            };
+            format!(
+                "{} core / {} pkg{active}",
+                snap.cpu.core_throttle_events, snap.cpu.package_throttle_events
+            )
+        };
+        self.policy_vals[4].set_text(&th_txt);
+        self.policy_vals[5].set_text(&format!("{} ms", snap.cpu.throttle_time_ms));
     }
 }
 

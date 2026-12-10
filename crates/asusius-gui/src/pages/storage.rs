@@ -180,6 +180,8 @@ impl DrivePanel {
             ("sched", "Scheduler"),
             ("model", "Model"),
             ("serial", "Serial/WWN"),
+            ("fw", "Firmware"),
+            ("health", "Health / SMART"),
             ("boot_io", "Read/Written since boot"),
         ]);
         panel.append(&stats.flow);
@@ -229,6 +231,44 @@ impl DrivePanel {
             (None, None) => "–".into(),
         };
         self.stats.set("serial", &serial_wwn);
+        let fw_txt = match (&d.firmware_rev, &d.nvme_transport) {
+            (Some(fw), Some(tr)) => format!("{fw} ({tr})"),
+            (Some(fw), None) => fw.clone(),
+            (None, Some(tr)) => tr.clone(),
+            (None, None) => "–".into(),
+        };
+        self.stats.set("fw", &fw_txt);
+        let health_txt = {
+            let thermal_tag = match (d.temp_c, d.temp_max_c, d.temp_crit_c) {
+                (Some(t), _, Some(c)) if t >= c => "Critical temp",
+                (Some(t), Some(m), _) if t >= m => "Warm",
+                _ => match d.nvme_state.as_deref() {
+                    Some("live") => "Healthy",
+                    Some(other) => other,
+                    None => "–",
+                },
+            };
+            let mut parts = vec![thermal_tag.to_string()];
+            if let Some(used) = d.smart_percentage_used {
+                parts.push(format!("{used}% wear"));
+            }
+            if let Some(spare) = d.smart_available_spare {
+                parts.push(format!("{spare}% spare"));
+            }
+            if let Some(errs) = d.smart_media_errors.filter(|&e| e > 0) {
+                parts.push(format!("{errs} media errs"));
+            }
+            if parts.len() == 1 && parts[0] == "–" {
+                if let Some(t) = d.temp_c {
+                    format!("OK ({:.0}°)", t)
+                } else {
+                    "–".into()
+                }
+            } else {
+                parts.join(" · ")
+            }
+        };
+        self.stats.set("health", &health_txt);
         self.stats.set(
             "boot_io",
             &format!(

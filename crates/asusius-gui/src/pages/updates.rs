@@ -270,6 +270,42 @@ fn copy_to_clipboard(text: &str, toast: &Rc<dyn Fn(&str)>) {
     }
 }
 
+pub fn filter_items_security(items: &[UpdateItem], security_only: bool) -> Vec<&UpdateItem> {
+    items
+        .iter()
+        .filter(|i| !security_only || i.security)
+        .collect()
+}
+
+pub fn format_update_manifest_json(rep: &UpdatesReport) -> String {
+    let items: Vec<serde_json::Value> = rep
+        .items()
+        .into_iter()
+        .map(|i| {
+            serde_json::json!({
+                "id": i.id,
+                "source": i.source,
+                "name": i.name,
+                "current": i.current,
+                "available": i.available,
+                "security": i.security,
+                "kind": i.kind,
+                "cves": i.extra.get("cves").cloned().unwrap_or_else(|| serde_json::json!([])),
+                "needs_reboot": i.needs_reboot,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "checked_ts": rep.checked_ts,
+        "total_updates": rep.update_count(),
+        "security_updates": rep.security_count(),
+        "reboot_required": rep.reboot_required,
+        "reboot_reasons": rep.reboot_reasons,
+        "items": items,
+    }))
+    .unwrap_or_default()
+}
+
 fn blocker_tone(code: &str) -> &'static str {
     match code {
         "needs-new" => "warn",
@@ -303,6 +339,7 @@ struct SharedState {
     hist_filter: Option<String>,
     last_diffs: Vec<VersionDiff>,
     last_telemetry: Option<TelemetrySnapshot>,
+    security_only: bool,
     busy: bool,
     checked_initial: bool,
     breakpoint_level: u8,
@@ -367,6 +404,7 @@ impl UpdatesPage {
             hist_filter: None,
             last_diffs: Vec::new(),
             last_telemetry: initial_tele,
+            security_only: false,
             busy: false,
             checked_initial: false,
             breakpoint_level: 0,
@@ -550,6 +588,31 @@ impl UpdatesPage {
         skip_row.set_activatable_widget(Some(&skip_switch));
         tools_g.add(&skip_row);
 
+        let sec_row = adw::ActionRow::new();
+        sec_row.set_title("Security updates only");
+        sec_row.set_subtitle(
+            "Filter visible packages and Update all selection to security advisories",
+        );
+        sec_row.set_subtitle_lines(0);
+        sec_row.add_prefix(&gtk4::Image::from_icon_name("security-high-symbolic"));
+        let sec_switch = gtk4::Switch::new();
+        sec_switch.set_valign(gtk4::Align::Center);
+        a11y_name(&sec_switch, "Security updates only");
+        sec_row.add_suffix(&sec_switch);
+        sec_row.set_activatable_widget(Some(&sec_switch));
+        tools_g.add(&sec_row);
+
+        let manifest_row = adw::ActionRow::new();
+        manifest_row.set_title("Pre-update manifest");
+        manifest_row
+            .set_subtitle("Save a JSON snapshot of pending versions and CVEs before applying");
+        manifest_row.set_subtitle_lines(0);
+        manifest_row.add_prefix(&gtk4::Image::from_icon_name("document-save-symbolic"));
+        let manifest_btn = action_button("Export…", "flat", Some("document-save-symbolic"));
+        manifest_btn.set_valign(gtk4::Align::Center);
+        manifest_row.add_suffix(&manifest_btn);
+        tools_g.add(&manifest_row);
+
         let prefs = adw::PreferencesPage::new();
         prefs.add(&hero_g);
         prefs.add(&progress_g);
@@ -675,6 +738,58 @@ impl UpdatesPage {
             hub.send(GuiCommand::SaveAppConfig {
                 config: new_cfg,
                 reload_daemon: true,
+            });
+        });
+
+        let ui_sec = Rc::downgrade(&ui);
+        sec_switch.connect_active_notify(move |sw| {
+            let Some(u) = ui_sec.upgrade() else { return };
+            {
+                let u_ref = u.borrow();
+                let mut st = u_ref.state.borrow_mut();
+                st.security_only = sw.is_active();
+            }
+            render_page(&u);
+            sync_selection_controls(&u);
+        });
+
+        let ui_man = Rc::downgrade(&ui);
+        manifest_btn.connect_clicked(move |_| {
+            let Some(u) = ui_man.upgrade() else { return };
+            let (rep_opt, win, toast_fn) = {
+                let u_ref = u.borrow();
+                let rep = u_ref.state.borrow().report.clone();
+                (rep, u_ref.ctx.window.clone(), Rc::clone(&u_ref.ctx.toast))
+            };
+            let Some(rep) = rep_opt else {
+                toast_fn("Check for updates first to export a manifest");
+                return;
+            };
+            let payload = format_update_manifest_json(&rep);
+            let ts = now_unix() as u64;
+            let fd = gtk4::FileDialog::builder()
+                .title("Export Pre-Update Manifest")
+                .initial_name(format!("asusius-updates-{ts}.json"))
+                .build();
+            let p_c = payload.clone();
+            let t_c = Rc::clone(&toast_fn);
+            fd.save(Some(&win), gio::Cancellable::NONE, move |res| match res {
+                Ok(file) => {
+                    if let Some(path) = file.path() {
+                        match std::fs::write(&path, &p_c) {
+                            Ok(()) => t_c(&format!("Manifest saved to {}", path.display())),
+                            Err(e) => t_c(&format!("Could not save manifest: {e}")),
+                        }
+                    }
+                }
+                Err(_) => {
+                    let dir = asusius_core::config::state_dir().join("manifests");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let fallback = dir.join(format!("pre-update-{ts}.json"));
+                    if std::fs::write(&fallback, &p_c).is_ok() {
+                        t_c(&format!("Saved manifest to {}", fallback.display()));
+                    }
+                }
             });
         });
 
@@ -919,7 +1034,15 @@ fn sync_selection_controls(ui: &Rc<RefCell<UiRefs>>) {
     let u = ui.borrow();
     let st = u.state.borrow();
     if let Some(ref rep) = st.report {
-        let sel_items = asusius_sys::updates_runner::filter_selected_items(rep, &st.selection);
+        let mut eff_sel = st.selection.clone();
+        if st.security_only {
+            for item in rep.items() {
+                if !item.security {
+                    eff_sel.excluded_ids.insert(item.id.clone());
+                }
+            }
+        }
+        let sel_items = asusius_sys::updates_runner::filter_selected_items(rep, &eff_sel);
         let n = sel_items.len();
         u.all_btn.set_sensitive(!st.busy && n > 0);
         if n > 0 {
@@ -1136,8 +1259,16 @@ fn update_all_selected(ui: &Rc<RefCell<UiRefs>>) {
         let Some(ref rep) = st.report else {
             return;
         };
+        let mut eff_sel = st.selection.clone();
+        if st.security_only {
+            for item in rep.items() {
+                if !item.security {
+                    eff_sel.excluded_ids.insert(item.id.clone());
+                }
+            }
+        }
         let list: Vec<UpdateItem> =
-            asusius_sys::updates_runner::filter_selected_items(rep, &st.selection)
+            asusius_sys::updates_runner::filter_selected_items(rep, &eff_sel)
                 .into_iter()
                 .cloned()
                 .collect();
@@ -1383,7 +1514,17 @@ fn show_changelog_dialog(
 }
 
 fn render_page(ui: &Rc<RefCell<UiRefs>>) {
-    let (rep_opt, sel_snap, history, history_loaded, hist_filter, last_diffs, bp_level, busy) = {
+    let (
+        rep_opt,
+        mut sel_snap,
+        security_only,
+        history,
+        history_loaded,
+        hist_filter,
+        last_diffs,
+        bp_level,
+        busy,
+    ) = {
         let mut u = ui.borrow_mut();
         let old_groups = std::mem::take(&mut u.dynamic_groups);
         for w in old_groups {
@@ -1394,6 +1535,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         (
             st.report.clone(),
             st.selection.clone(),
+            st.security_only,
             st.history.clone(),
             st.history_loaded,
             st.hist_filter.clone(),
@@ -1402,6 +1544,15 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             st.busy,
         )
     };
+    if security_only {
+        if let Some(ref rep) = rep_opt {
+            for item in rep.items() {
+                if !item.security {
+                    sel_snap.excluded_ids.insert(item.id.clone());
+                }
+            }
+        }
+    }
 
     let now = now_unix();
     let u = ui.borrow();
@@ -1552,7 +1703,13 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             if src.source == "system" && src.items.is_empty() {
                 continue;
             }
-            let grp = build_source_group(ui, src, rep, &sel_snap, bp_level, now);
+            if security_only
+                && !src.items.is_empty()
+                && filter_items_security(&src.items, true).is_empty()
+            {
+                continue;
+            }
+            let grp = build_source_group(ui, src, rep, &sel_snap, security_only, bp_level, now);
             add_dynamic_group(ui, grp);
         }
 
@@ -1601,6 +1758,7 @@ fn build_source_group(
     src: &SourceResult,
     rep: &UpdatesReport,
     sel: &ApplySelection,
+    security_only: bool,
     bp_level: u8,
     now: f64,
 ) -> adw::PreferencesGroup {
@@ -1717,7 +1875,7 @@ fn build_source_group(
         return g;
     }
 
-    let mut ordered: Vec<&UpdateItem> = src.items.iter().collect();
+    let mut ordered: Vec<&UpdateItem> = filter_items_security(&src.items, security_only);
     ordered.sort_by(|a, b| {
         (!a.security)
             .cmp(&(!b.security))

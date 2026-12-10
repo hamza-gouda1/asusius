@@ -929,6 +929,15 @@ impl DashboardPage {
         if let Some(m) = cpu_max {
             cpu_foot.push_str(&format!(" · max {m:.0} %"));
         }
+        if snap.cpu.throttle_active {
+            cpu_foot.push_str(" · THROTTLING");
+            self.cpu_card.set_badge(Some("Throttle"), "gold");
+        } else if snap.cpu.throttle_events > 0 {
+            cpu_foot.push_str(&format!(" · {} throttle", snap.cpu.throttle_events));
+            self.cpu_card.set_badge(None, "");
+        } else {
+            self.cpu_card.set_badge(None, "");
+        }
         self.cpu_card.set_foot(&cpu_foot);
 
         // 2. Memory

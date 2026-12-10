@@ -14,7 +14,8 @@ use std::rc::Rc;
 use asusius_core::models::{CapStatus, Capability};
 use asusius_core::quirks::{DmiInfo, QuirkRegistry};
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
-use asusius_sys::sampler::StaticSystemInfo;
+use asusius_sys::sampler::{StaticSystemInfo, TelemetrySnapshot};
+use gtk4::gio;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -207,6 +208,111 @@ pub fn format_rich_diagnostics(
     redact_hardware_report(&raw, &ctx)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn format_snapshot_json(
+    version: &str,
+    dmi: &DmiInfo,
+    static_info: Option<&StaticSystemInfo>,
+    status: Option<&DaemonStatus>,
+    tele: Option<&TelemetrySnapshot>,
+    renderer_label: &str,
+    fake_mode: bool,
+    caps: &BTreeMap<Capability, CapStatus>,
+) -> String {
+    let quirk = QuirkRegistry::embedded()
+        .ok()
+        .map(|r| r.match_dmi(dmi).id.clone())
+        .unwrap_or_else(|| "generic".into());
+    let effective = normalize_caps_for_mode(caps, fake_mode);
+    let mut cap_obj = serde_json::Map::new();
+    for c in Capability::ALL {
+        let st = effective
+            .get(&c)
+            .cloned()
+            .unwrap_or_else(|| CapStatus::unavailable("unprobed"));
+        let (backend, fallbacks) = cap_backends(c, fake_mode);
+        cap_obj.insert(
+            c.as_str().into(),
+            serde_json::json!({
+                "available": st.available,
+                "backend": if st.available { Some(backend) } else { None },
+                "fallbacks": fallbacks,
+                "reason": st.reason,
+            }),
+        );
+    }
+    let raw = serde_json::to_string_pretty(&serde_json::json!({
+        "asusius_version": version,
+        "mode": if fake_mode { "fake" } else { "hardware" },
+        "os": static_info.map(|s| s.os_name.clone()).unwrap_or_else(read_os_pretty_name),
+        "kernel": static_info.map(|s| s.kernel.clone()).unwrap_or_else(read_kernel_release),
+        "arch": std::env::consts::ARCH,
+        "renderer": renderer_label,
+        "dmi": {
+            "sys_vendor": dmi.sys_vendor,
+            "product_name": dmi.product_name,
+            "board_name": dmi.board_name,
+            "bios_version": dmi.bios_version,
+            "matched_quirk": quirk,
+        },
+        "daemon": status,
+        "telemetry_summary": tele.map(|t| serde_json::json!({
+            "cpu_pct": t.cpu.total_pct,
+            "cpu_temp_c": t.cpu.temp_c,
+            "cpu_throttle_events": t.cpu.throttle_events,
+            "mem_used_bytes": t.mem.used_bytes,
+            "mem_total_bytes": t.mem.total_bytes,
+            "dgpu_state": t.dgpu.runtime_status,
+            "battery_pct": t.battery.percent,
+        })),
+        "capabilities": cap_obj,
+    }))
+    .unwrap_or_default();
+    let ctx = RedactContext {
+        home: std::env::var("HOME").ok(),
+        user: std::env::var("USER").ok(),
+        hostname: resolve_hostname(static_info.map(|s| s.hostname.as_str())),
+        serial_tokens: Vec::new(),
+    };
+    redact_hardware_report(&raw, &ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_snapshot_markdown(
+    version: &str,
+    dmi: &DmiInfo,
+    static_info: Option<&StaticSystemInfo>,
+    status: Option<&DaemonStatus>,
+    tele: Option<&TelemetrySnapshot>,
+    renderer_label: &str,
+    fake_mode: bool,
+    caps: &BTreeMap<Capability, CapStatus>,
+) -> String {
+    let diag = format_rich_diagnostics(
+        version,
+        dmi,
+        static_info,
+        status.and_then(|s| s.profile.as_deref()),
+        renderer_label,
+        None,
+        fake_mode,
+        caps,
+    );
+    let json_part = format_snapshot_json(
+        version,
+        dmi,
+        static_info,
+        status,
+        tele,
+        renderer_label,
+        fake_mode,
+        caps,
+    );
+    format!(
+        "# Asusius System Snapshot (v{version})\n\n## Diagnostics\n\n```text\n{diag}\n```\n\n## Machine Summary\n\n```json\n{json_part}\n```\n"
+    )
+}
+
 fn normalize_caps_for_mode(
     caps: &BTreeMap<Capability, CapStatus>,
     fake_mode: bool,
@@ -227,12 +333,15 @@ pub struct AboutPage {
     root: adw::PreferencesPage,
     ctx: PageContext,
     quirk_row: adw::ActionRow,
+    daemon_row: adw::ActionRow,
     support_grp: adw::PreferencesGroup,
     support_rows: Vec<gtk4::Widget>,
     last_dmi: Rc<std::cell::RefCell<DmiInfo>>,
     last_caps: Rc<std::cell::RefCell<Option<BTreeMap<Capability, CapStatus>>>>,
     last_profile: Rc<std::cell::RefCell<Option<String>>>,
     last_static: Rc<std::cell::RefCell<Option<StaticSystemInfo>>>,
+    last_status: Rc<std::cell::RefCell<Option<DaemonStatus>>>,
+    last_tele: Rc<std::cell::RefCell<Option<TelemetrySnapshot>>>,
 }
 
 impl AboutPage {
@@ -241,6 +350,8 @@ impl AboutPage {
         let last_caps = Rc::new(std::cell::RefCell::new(None));
         let last_profile = Rc::new(std::cell::RefCell::new(None));
         let last_static = Rc::new(std::cell::RefCell::new(None));
+        let last_status = Rc::new(std::cell::RefCell::new(None));
+        let last_tele = Rc::new(std::cell::RefCell::new(None));
 
         let g_hero = adw::PreferencesGroup::new();
         let hero = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -273,6 +384,12 @@ impl AboutPage {
         quirk_row.set_subtitle(&esc("Probing DMI & renderer…"));
         quirk_row.set_subtitle_lines(0);
         g_hero.add(&quirk_row);
+
+        let daemon_row = adw::ActionRow::new();
+        daemon_row.set_title(&esc("Background daemon (asusiusd)"));
+        daemon_row.set_subtitle(&esc("Waiting for status…"));
+        daemon_row.set_subtitle_lines(0);
+        g_hero.add(&daemon_row);
 
         let support_grp = adw::PreferencesGroup::new();
         support_grp.set_title("Hardware support");
@@ -327,6 +444,104 @@ impl AboutPage {
         });
         support_grp.set_header_suffix(Some(&copy_btn));
 
+        let g_snap = adw::PreferencesGroup::new();
+        g_snap.set_title("Diagnostics & Snapshot");
+        g_snap.set_description(Some(
+            "Re-probe backends or export an anonymized system snapshot for bug reports.",
+        ));
+        wrap_group_title(&g_snap);
+
+        let refresh_caps_row = adw::ActionRow::new();
+        refresh_caps_row.set_title(&esc("Re-probe hardware capabilities"));
+        refresh_caps_row.set_subtitle(&esc(
+            "Checks sysfs, asusd, supergfxd, and firmware attributes",
+        ));
+        let refresh_caps_btn = action_button("Refresh", "flat", Some("view-refresh-symbolic"));
+        let hub_rc = Rc::clone(&ctx.hub);
+        refresh_caps_btn.connect_clicked(move |_| hub_rc.send(GuiCommand::FetchCapabilities));
+        refresh_caps_row.add_suffix(&refresh_caps_btn);
+        g_snap.add(&refresh_caps_row);
+
+        let export_row = adw::ActionRow::new();
+        export_row.set_title(&esc("Export redacted system snapshot"));
+        export_row.set_subtitle(&esc(
+            "Strips hostname, username, home path, IPs, MACs, and serials",
+        ));
+        let exp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        exp_box.set_valign(gtk4::Align::Center);
+        let export_json_btn = action_button("JSON…", "flat", Some("document-save-symbolic"));
+        let export_md_btn = action_button("Markdown…", "flat", Some("document-save-symbolic"));
+        exp_box.append(&export_json_btn);
+        exp_box.append(&export_md_btn);
+        export_row.add_suffix(&exp_box);
+        g_snap.add(&export_row);
+
+        for (btn, is_md) in [(export_json_btn, false), (export_md_btn, true)] {
+            let dmi_w = Rc::downgrade(&last_dmi);
+            let caps_w = Rc::downgrade(&last_caps);
+            let stat_w = Rc::downgrade(&last_static);
+            let st_w = Rc::downgrade(&last_status);
+            let tele_w = Rc::downgrade(&last_tele);
+            let win_w = ctx.window.downgrade();
+            let toast_w = Rc::clone(&ctx.toast);
+            btn.connect_clicked(move |_| {
+                let (Some(d_r), Some(c_r), Some(si_r), Some(st_r), Some(te_r), Some(win)) = (
+                    dmi_w.upgrade(),
+                    caps_w.upgrade(),
+                    stat_w.upgrade(),
+                    st_w.upgrade(),
+                    tele_w.upgrade(),
+                    win_w.upgrade(),
+                ) else {
+                    return;
+                };
+                let dmi = d_r.borrow().clone();
+                let caps = c_r.borrow().clone().unwrap_or_default();
+                let st_info = si_r.borrow().clone();
+                let status = st_r.borrow().clone();
+                let tele = te_r.borrow().clone();
+                let content = if is_md {
+                    format_snapshot_markdown(
+                        env!("CARGO_PKG_VERSION"),
+                        &dmi,
+                        st_info.as_ref(),
+                        status.as_ref(),
+                        tele.as_ref(),
+                        &renderer_summary(),
+                        is_fake_mode(),
+                        &caps,
+                    )
+                } else {
+                    format_snapshot_json(
+                        env!("CARGO_PKG_VERSION"),
+                        &dmi,
+                        st_info.as_ref(),
+                        status.as_ref(),
+                        tele.as_ref(),
+                        &renderer_summary(),
+                        is_fake_mode(),
+                        &caps,
+                    )
+                };
+                let ext = if is_md { "md" } else { "json" };
+                let fd = gtk4::FileDialog::builder()
+                    .title("Export Redacted System Snapshot")
+                    .initial_name(format!("asusius-snapshot.{ext}"))
+                    .build();
+                let t_cb = Rc::clone(&toast_w);
+                fd.save(Some(&win), gio::Cancellable::NONE, move |res| {
+                    if let Ok(file) = res {
+                        if let Some(path) = file.path() {
+                            match std::fs::write(&path, &content) {
+                                Ok(()) => t_cb(&format!("Snapshot exported to {}", path.display())),
+                                Err(e) => t_cb(&format!("Snapshot export failed: {e}")),
+                            }
+                        }
+                    }
+                });
+            });
+        }
+
         let g_proj = adw::PreferencesGroup::new();
         g_proj.set_title("Project");
         for (title, sub, url) in [
@@ -363,15 +578,18 @@ impl AboutPage {
         }
 
         let mut page = Self {
-            root: prefs_scroll_page(&[&g_hero, &support_grp, &g_proj]),
+            root: prefs_scroll_page(&[&g_hero, &g_snap, &support_grp, &g_proj]),
             ctx,
             quirk_row,
+            daemon_row,
             support_grp,
             support_rows: Vec::new(),
             last_dmi,
             last_caps,
             last_profile,
             last_static,
+            last_status,
+            last_tele,
         };
         page.render_loading_row();
         page
@@ -424,8 +642,25 @@ impl PageWidget for AboutPage {
         *self.last_static.borrow_mut() = Some(info.clone());
     }
 
+    fn on_telemetry(&mut self, snap: &TelemetrySnapshot, _temp_unit: &str) {
+        *self.last_tele.borrow_mut() = Some(snap.clone());
+    }
+
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
         *self.last_profile.borrow_mut() = status.profile.clone();
+        *self.last_status.borrow_mut() = Some(status.clone());
+        let txt = if status.running {
+            format!(
+                "Running (PID {}) · no_new_privs={} · {} active rule(s) · effects={}",
+                status.pid,
+                status.no_new_privs,
+                status.active_rules.len(),
+                status.effects.effect.as_deref().unwrap_or("off"),
+            )
+        } else {
+            "Stopped or unreachable".to_string()
+        };
+        self.daemon_row.set_subtitle(&esc(&txt));
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {

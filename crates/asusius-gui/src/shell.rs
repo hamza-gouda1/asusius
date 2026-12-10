@@ -9,11 +9,13 @@
 //! IPC push reactivity, QuickJump (`Ctrl+K`), and `ShortcutsWindow`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use asusius_core::config::{config_path, AppConfig};
 use asusius_core::ipc::IpcEventKind;
-use asusius_core::models::Profile;
+use asusius_core::models::{CapStatus, Capability, Profile};
+use asusius_core::quirks::DmiInfo;
 use asusius_sys::procs::ProcEntry;
 use asusius_sys::sampler::{AppMemoryRow, StaticSystemInfo, TelemetrySnapshot};
 use asusius_sys::updates_runner::read_updates_cache;
@@ -83,9 +85,160 @@ struct WindowState {
     prefs: UiPrefs,
     hub: Rc<GuiBackendHub>,
     app_resolver: Rc<AppResolver>,
+    app: adw::Application,
     last_static: Option<StaticSystemInfo>,
     last_status: Option<DaemonStatus>,
     last_telemetry: Option<TelemetrySnapshot>,
+    last_dmi: Option<DmiInfo>,
+    last_caps: Option<BTreeMap<Capability, CapStatus>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteKind {
+    Page(&'static str),
+    Action(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub id: String,
+    pub title: &'static str,
+    pub keywords: &'static str,
+    pub badge: &'static str,
+    pub icon_name: &'static str,
+    pub kind: PaletteKind,
+}
+
+const PALETTE_ACTIONS: [(&str, &str, &str, &str); 13] = [
+    (
+        "profile:quiet",
+        "Set profile: Quiet",
+        "quiet profile silent cool low power",
+        "power-profile-power-saver-symbolic",
+    ),
+    (
+        "profile:balanced",
+        "Set profile: Balanced",
+        "balanced profile normal default",
+        "power-profile-balanced-symbolic",
+    ),
+    (
+        "profile:performance",
+        "Set profile: Performance",
+        "performance turbo fast boost gaming profile",
+        "power-profile-performance-symbolic",
+    ),
+    (
+        "charge:80",
+        "Battery charge limit: 80%",
+        "charge limit 80 battery health lifespan",
+        "battery-level-80-symbolic",
+    ),
+    (
+        "charge:100",
+        "Battery charge limit: 100%",
+        "charge limit 100 full trip",
+        "battery-level-100-symbolic",
+    ),
+    (
+        "updates:check",
+        "Check for system updates",
+        "updates check apt snap flatpak fwupd",
+        "software-update-available-symbolic",
+    ),
+    (
+        "dgpu:culprits",
+        "Scan dGPU wake culprits",
+        "nvidia gpu dgpu wake culprit d3cold",
+        "video-display-symbolic",
+    ),
+    (
+        "about:copy",
+        "Copy redacted diagnostics",
+        "copy diagnostics bug report hardware quirk",
+        "edit-copy-symbolic",
+    ),
+    (
+        "gamemode:on",
+        "Enable Smart Game Mode",
+        "game mode enable auto scenario",
+        "input-gaming-symbolic",
+    ),
+    (
+        "gamemode:off",
+        "Disable Smart Game Mode",
+        "game mode disable off",
+        "input-gaming-symbolic",
+    ),
+    (
+        "scenario:restore",
+        "Restore saved scenario",
+        "restore scenario snapshot performance",
+        "edit-undo-symbolic",
+    ),
+    (
+        "prefs:temp",
+        "Toggle temperature unit (°C / °F)",
+        "celsius fahrenheit temperature unit toggle",
+        "thermometer-symbolic",
+    ),
+    (
+        "prefs:theme",
+        "Cycle appearance (System / Dark / Light)",
+        "theme appearance dark bordeaux light merlot system",
+        "weather-clear-night-symbolic",
+    ),
+];
+
+pub fn all_palette_entries() -> Vec<PaletteEntry> {
+    let mut out = Vec::with_capacity(NAV_ENTRIES.len() + PALETTE_ACTIONS.len());
+    for entry in &NAV_ENTRIES {
+        let badge = match entry.section {
+            NavSection::Monitor => "Monitor",
+            NavSection::Control => "Control",
+        };
+        out.push(PaletteEntry {
+            id: format!("page:{}", entry.key),
+            title: entry.title,
+            keywords: entry.keywords,
+            badge,
+            icon_name: entry.icon_name,
+            kind: PaletteKind::Page(entry.key),
+        });
+    }
+    for (act_id, title, keywords, icon_name) in PALETTE_ACTIONS {
+        out.push(PaletteEntry {
+            id: format!("action:{act_id}"),
+            title,
+            keywords,
+            badge: "Action",
+            icon_name,
+            kind: PaletteKind::Action(act_id),
+        });
+    }
+    out
+}
+
+pub fn filter_palette_entries<'a>(
+    entries: &'a [PaletteEntry],
+    query: &str,
+) -> Vec<&'a PaletteEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return entries.iter().collect();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    entries
+        .iter()
+        .filter(|e| {
+            let t = e.title.to_ascii_lowercase();
+            let k = e.keywords.to_ascii_lowercase();
+            let id = e.id.to_ascii_lowercase();
+            tokens
+                .iter()
+                .all(|tok| t.contains(tok) || k.contains(tok) || id.contains(tok))
+        })
+        .collect()
 }
 
 #[cfg(feature = "qa")]
@@ -584,9 +737,12 @@ fn build_main_window_internal(
         prefs: load_prefs(),
         hub: Rc::clone(&hub),
         app_resolver,
+        app: app.clone(),
         last_static: None,
         last_status: None,
         last_telemetry: None,
+        last_dmi: None,
+        last_caps: None,
     }));
 
     // Initialize updates badge from cached report without blocking
@@ -681,6 +837,27 @@ fn build_main_window_internal(
         }
     });
     win.add_action(&about_act);
+
+    let nav_slot_act = gio::SimpleAction::new("nav-slot", Some(glib::VariantTy::INT32));
+    let st_ns = Rc::clone(&state);
+    nav_slot_act.connect_activate(move |_, param| {
+        if let Some(idx) = param.and_then(|v| v.get::<i32>()) {
+            if let Some(entry) = NAV_ENTRIES.get(idx as usize) {
+                let sb = st_ns.borrow().sidebar_list.clone();
+                if let Some(row) = find_sidebar_row(&sb, entry.key) {
+                    sb.select_row(Some(&row));
+                } else {
+                    navigate_to(&st_ns, entry.key);
+                }
+            }
+        }
+    });
+    win.add_action(&nav_slot_act);
+    for slot in 0..9 {
+        let accel = format!("<Alt>{}", slot + 1);
+        let detail = format!("win.nav-slot({slot})");
+        app.set_accels_for_action(&detail, &[accel.as_str()]);
+    }
 
     // Select initial page
     if let Some(row) = row_by_key.get(initial_page) {
@@ -1008,9 +1185,16 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                 p.on_event(&ev);
             }
         }
+        GuiEvent::CapabilitiesLoaded { dmi, caps } => {
+            st.last_dmi = Some(dmi.clone());
+            st.last_caps = Some(caps.clone());
+            for p in st.pages.values_mut() {
+                p.on_event(&ev);
+            }
+        }
         GuiEvent::IpcPush(ipc_ev) => {
             match ipc_ev.event {
-                IpcEventKind::ProfileChanged => {
+                IpcEventKind::ProfileChanged | IpcEventKind::ScenarioChanged => {
                     if let Some(p) = ipc_ev.data.get("profile").and_then(|v| v.as_str()) {
                         update_profile_chip_ui(&st, Some(p));
                     }
@@ -1022,7 +1206,14 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                         apply_updates_badge(&st.updates_badge, cached.update_count());
                     }
                 }
-                _ => {}
+                IpcEventKind::CulpritsChanged => {
+                    if st.active_key == "dgpu" || st.active_key == "dashboard" {
+                        st.hub.send(GuiCommand::FetchDgpuCulprits);
+                    }
+                }
+                IpcEventKind::EffectsChanged
+                | IpcEventKind::StateUpdated
+                | IpcEventKind::DaemonStopping => {}
             }
             for p in st.pages.values_mut() {
                 p.on_event(&ev);
@@ -1075,11 +1266,111 @@ fn build_primary_menu() -> gio::Menu {
     root
 }
 
+fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
+    if let Some(key) = id.strip_prefix("page:") {
+        if find_nav_entry(key).is_some() {
+            let sb = state.borrow().sidebar_list.clone();
+            if let Some(sb_row) = find_sidebar_row(&sb, key) {
+                sb.select_row(Some(&sb_row));
+            } else {
+                navigate_to(state, key);
+            }
+        }
+        return;
+    }
+    let Some(act_id) = id.strip_prefix("action:") else {
+        return;
+    };
+    let (hub, toast_overlay, app, prefs_clone, dmi, caps, status) = {
+        let st = state.borrow();
+        (
+            Rc::clone(&st.hub),
+            st.toast_overlay.clone(),
+            st.app.clone(),
+            st.prefs.clone(),
+            st.last_dmi.clone().unwrap_or_default(),
+            st.last_caps.clone().unwrap_or_default(),
+            st.last_status.clone(),
+        )
+    };
+    match act_id {
+        "profile:quiet" => hub.send(GuiCommand::SetProfile(Profile::Quiet)),
+        "profile:balanced" => hub.send(GuiCommand::SetProfile(Profile::Balanced)),
+        "profile:performance" => hub.send(GuiCommand::SetProfile(Profile::Performance)),
+        "charge:80" => hub.send(GuiCommand::SetChargeLimit(80)),
+        "charge:100" => hub.send(GuiCommand::SetChargeLimit(100)),
+        "updates:check" => {
+            hub.send(GuiCommand::CheckUpdates);
+            add_toast(&toast_overlay, "Checking for system updates…", 3);
+        }
+        "dgpu:culprits" => {
+            hub.send(GuiCommand::FetchDgpuCulprits);
+            add_toast(
+                &toast_overlay,
+                "Scanning processes keeping the dGPU awake…",
+                3,
+            );
+        }
+        "about:copy" => {
+            let txt = crate::pages::about::format_redacted_diagnostics(
+                env!("CARGO_PKG_VERSION"),
+                &dmi,
+                status.as_ref().and_then(|s| s.profile.as_deref()),
+                "GTK4",
+                &caps,
+            );
+            if let Some(disp) = gtk4::gdk::Display::default() {
+                disp.clipboard().set_text(&txt);
+                add_toast(
+                    &toast_overlay,
+                    "Redacted diagnostics copied to clipboard",
+                    3,
+                );
+            }
+        }
+        "gamemode:on" | "gamemode:off" => {
+            let mut cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+            cfg.game_mode.enabled = act_id == "gamemode:on";
+            hub.send(GuiCommand::SaveAppConfig {
+                config: cfg,
+                reload_daemon: true,
+            });
+            add_toast(
+                &toast_overlay,
+                if act_id == "gamemode:on" {
+                    "Smart Game Mode enabled"
+                } else {
+                    "Smart Game Mode disabled"
+                },
+                3,
+            );
+        }
+        "scenario:restore" => hub.send(GuiCommand::RestoreScenario),
+        "prefs:temp" => {
+            let next = if prefs_clone.temp_unit == "F" {
+                "C"
+            } else {
+                "F"
+            };
+            app.activate_action("temp_unit", Some(&glib::Variant::from(next)));
+        }
+        "prefs:theme" => {
+            let next = match prefs_clone.scheme.as_str() {
+                "system" => "dark",
+                "dark" => "light",
+                _ => "system",
+            };
+            app.activate_action("scheme", Some(&glib::Variant::from(next)));
+        }
+        _ => {}
+    }
+}
+
 fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowState>>) {
     let dlg = adw::Dialog::builder()
-        .title("Jump to Page")
-        .content_width(420)
-        .content_height(460)
+        .title("Command Palette & Jump")
+        .content_width(450)
+        .content_height(480)
         .build();
 
     let tv = adw::ToolbarView::new();
@@ -1093,33 +1384,39 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     vbox.set_margin_end(14);
 
     let search = gtk4::SearchEntry::new();
-    search.set_placeholder_text(Some("Search 21 pages or settings…"));
+    search.set_placeholder_text(Some(
+        "Jump to any page or run an action (e.g. quiet, charge 80)…",
+    ));
     vbox.append(&search);
 
+    let entries = Rc::new(all_palette_entries());
     let list = gtk4::ListBox::new();
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk4::SelectionMode::Single);
-    for entry in &NAV_ENTRIES {
+    for entry in entries.iter() {
         let row = gtk4::ListBoxRow::new();
-        row.set_widget_name(entry.key);
+        row.set_widget_name(&entry.id);
         let ar = adw::ActionRow::new();
-        let dyn_title = state
-            .borrow()
-            .row_titles
-            .get(entry.key)
-            .map(|l| l.text().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| entry.title.to_string());
+        let dyn_title = match entry.kind {
+            PaletteKind::Page(key) => state
+                .borrow()
+                .row_titles
+                .get(key)
+                .map(|l| l.text().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.title.to_string()),
+            PaletteKind::Action(_) => entry.title.to_string(),
+        };
         ar.set_title(&esc(&dyn_title));
         ar.set_subtitle(&esc(entry.keywords));
         ar.add_prefix(&gtk4::Image::from_icon_name(entry.icon_name));
-        let sec = match entry.section {
-            NavSection::Monitor => "Monitor",
-            NavSection::Control => "Control",
-        };
-        let pill = gtk4::Label::new(Some(sec));
+        let pill = gtk4::Label::new(Some(entry.badge));
         pill.add_css_class("pill");
-        pill.add_css_class("dim");
+        if matches!(entry.kind, PaletteKind::Action(_)) {
+            pill.add_css_class("accent");
+        } else {
+            pill.add_css_class("dim");
+        }
         pill.set_valign(gtk4::Align::Center);
         ar.add_suffix(&pill);
         ar.set_activatable(false);
@@ -1136,18 +1433,18 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     vbox.append(&sc);
 
     let l_f = list.clone();
+    let ents_f = Rc::clone(&entries);
     search.connect_search_changed(move |se| {
-        let q = se.text().to_ascii_lowercase();
+        let q = se.text().to_string();
+        let vis_ids: std::collections::HashSet<&str> = filter_palette_entries(&ents_f, &q)
+            .into_iter()
+            .map(|e| e.id.as_str())
+            .collect();
         let mut idx = 0;
         let mut first_vis: Option<gtk4::ListBoxRow> = None;
         while let Some(row) = l_f.row_at_index(idx) {
-            let key = row.widget_name().to_string();
-            let vis = q.is_empty()
-                || find_nav_entry(&key).is_some_and(|e| {
-                    e.title.to_ascii_lowercase().contains(&q)
-                        || e.keywords.to_ascii_lowercase().contains(&q)
-                        || e.key.contains(&q)
-                });
+            let id = row.widget_name().to_string();
+            let vis = vis_ids.contains(id.as_str());
             row.set_visible(vis);
             if vis && first_vis.is_none() {
                 first_vis = Some(row);
@@ -1160,14 +1457,8 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     let st_a = Rc::clone(state);
     let dlg_a = dlg.clone();
     list.connect_row_activated(move |_, row| {
-        let key = row.widget_name().to_string();
-        if find_nav_entry(&key).is_some() {
-            if let Some(sb_row) = find_sidebar_row(&st_a.borrow().sidebar_list, &key) {
-                st_a.borrow().sidebar_list.select_row(Some(&sb_row));
-            } else {
-                navigate_to(&st_a, &key);
-            }
-        }
+        let id = row.widget_name().to_string();
+        execute_palette_item(&st_a, &id);
         dlg_a.close();
     });
 
@@ -1176,12 +1467,8 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     let l_s = list;
     search.connect_activate(move |_| {
         if let Some(sel) = l_s.selected_row().filter(|r| r.is_visible()) {
-            let key = sel.widget_name().to_string();
-            if let Some(sb_row) = find_sidebar_row(&st_s.borrow().sidebar_list, &key) {
-                st_s.borrow().sidebar_list.select_row(Some(&sb_row));
-            } else {
-                navigate_to(&st_s, &key);
-            }
+            let id = sel.widget_name().to_string();
+            execute_palette_item(&st_s, &id);
         }
         dlg_s.close();
     });
@@ -1213,9 +1500,12 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
         .visible(true)
         .build();
 
-    let grp = gtk4::ShortcutsGroup::builder().title("Navigation").build();
+    let grp = gtk4::ShortcutsGroup::builder()
+        .title("Navigation & actions")
+        .build();
     for (title, accel) in [
-        ("Quick jump", "<Ctrl>k"),
+        ("Command palette & quick jump", "<Ctrl>k"),
+        ("Jump to Monitor pages 1–9", "<Alt>1 <Alt>2 <Alt>3"),
         ("Refresh active page", "<Ctrl>r F5"),
         ("Keyboard shortcuts", "<Ctrl>question F1"),
         ("Quit", "<Ctrl>q <Ctrl>w"),

@@ -65,6 +65,19 @@ fn health_label(health_pct: f64) -> &'static str {
     }
 }
 
+pub fn compute_power_budget(
+    discharge_w: Option<f64>,
+    cpu_pkg_w: Option<f64>,
+    dgpu_w: Option<f64>,
+) -> Option<f64> {
+    let total = discharge_w.filter(|w| w.is_finite() && *w > 0.5)?;
+    let cpu = cpu_pkg_w
+        .filter(|w| w.is_finite() && *w >= 0.0)
+        .unwrap_or(0.0);
+    let gpu = dgpu_w.filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(0.0);
+    Some((total - cpu - gpu).max(0.0))
+}
+
 fn state_text(status: Option<&str>) -> String {
     let Some(raw) = status else {
         return "–".into();
@@ -868,8 +881,23 @@ fn render_live_card(ui: &UiRefs) {
         .filter(|w| w.is_finite())
         .map(|w| format!("{w:.1} W"))
         .unwrap_or_else(|| "–".into());
-    ui.now_val
-        .set_text(&format!("{pct_txt} · {st_low} · {w_str}"));
+    let mut now_parts = vec![pct_txt, st_low.clone(), w_str];
+    if st_low == "discharging" {
+        if let Some(other_w) = compute_power_budget(
+            snap.battery.power_w,
+            snap.cpu.package_power_w,
+            snap.dgpu.power_w,
+        ) {
+            if let Some(cpu_w) = snap.cpu.package_power_w.filter(|w| w.is_finite()) {
+                now_parts.push(format!(
+                    "CPU {cpu_w:.1} W · Platform & Display {other_w:.1} W"
+                ));
+            } else {
+                now_parts.push(format!("Platform & Display {other_w:.1} W"));
+            }
+        }
+    }
+    ui.now_val.set_text(&now_parts.join(" · "));
 }
 
 fn current_hist_entry(ui: &UiRefs) -> Option<HistEntry> {
