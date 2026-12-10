@@ -5,7 +5,7 @@
    only named colours, so the light/dark switch in style-dark.css applies here too. */
 
 .sidebar-section {
-  font-size: 0.72em; font-weight: 700; letter-spacing: 0.08em;
+  font-size: 0.8em; font-weight: 700; letter-spacing: 0.08em;
   margin: 14px 18px 4px 18px;
 }
 .navigation-sidebar > row:first-child .sidebar-section { margin-top: 4px; }
@@ -20,31 +20,31 @@ flowboxchild.card-child:focus-visible > .metric-card {
 flowboxchild.card-child:active > .metric-card { background-color: mix(@card_bg_color, @accent_bg_color, 0.08); }
 .metric-card { padding: 20px 18px 14px 18px; }
 .metric-card .stat-value { font-size: 34px; }
-.metric-card .stat-value.stat-status { font-size: 20px; font-weight: 600; }
+.metric-card .stat-value.stat-status { font-size: 19px; font-weight: 700; }
 .card-go { opacity: 0.0; -gtk-icon-size: 14px; }
 flowboxchild.card-child:hover .card-go,
 flowboxchild.card-child:focus-visible .card-go { opacity: 0.55; }
 
 /* detail pages */
 .monitor-panel { padding: 20px 16px 20px 16px; }
-.panel-title { font-weight: 700; font-size: 0.95em; }
+.panel-title { font-weight: 700; font-size: 0.92em; }
 .chart-legend { font-size: 0.8em; opacity: 0.75; }
 .stat-cell {
   padding: 8px 10px; border-radius: 10px;
   background-color: alpha(@window_fg_color, 0.035);
 }
-.stat-caption { font-size: 0.78em; opacity: 0.72; }
+.stat-caption { font-size: 0.8em; opacity: 0.72; }
 .stat-cell-value {
   font-family: "@MONO@", monospace; font-feature-settings: "tnum";
-  font-size: 16px; font-weight: 600;
+  font-size: 16px; font-weight: 700;
 }
-.monitor-note { font-size: 0.82em; color: alpha(@window_fg_color, 0.85); }
+.monitor-note { font-size: 0.85em; color: alpha(@window_fg_color, 0.85); }
 .monitor-callout {
   padding: 12px 14px; border-radius: 12px; font-size: 0.92em;
   background-color: alpha(@gold_color, 0.14);
 }
 .pill-button { border-radius: 999px; padding: 2px 12px; }
-.fs-mount { font-weight: 600; }
+.fs-mount { font-weight: 700; }
 
 /* disk-usage analyzer (Storage page); named colours only, so the light/dark switch
    in style.css / style-dark.css applies here too */
@@ -75,7 +75,7 @@ flowboxchild.card-child:focus-visible .card-go { opacity: 0.55; }
 columnview.proc-table { background-color: transparent; }
 columnview.proc-table > listview > row { padding: 0; min-height: 30px; }
 columnview.proc-table > listview > row > cell { padding: 3px 8px; }
-columnview.proc-table > header > button { padding: 6px 8px; font-size: 0.86em; }
+columnview.proc-table > header > button { padding: 6px 8px; font-size: 0.85em; }
 /* Adwaita draws column titles at 40 % alpha (about 2.5:1): lift to AA */
 columnview.proc-table > header > button > box { color: alpha(currentColor, 0.78); }
 columnview.proc-table > header > button:hover > box { color: currentColor; }

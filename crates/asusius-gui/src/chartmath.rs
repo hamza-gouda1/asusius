@@ -298,9 +298,18 @@ impl SeriesRing {
         let cap = cap.max(1);
         Self {
             cap,
-            times: VecDeque::with_capacity(cap),
-            values: VecDeque::with_capacity(cap),
+            times: VecDeque::new(),
+            values: VecDeque::new(),
         }
+    }
+
+    /// Copy samples from another ring while reusing this ring's existing heap capacity.
+    pub fn copy_from(&mut self, other: &Self) {
+        self.cap = other.cap;
+        self.times.clear();
+        self.times.extend(other.times.iter().copied());
+        self.values.clear();
+        self.values.extend(other.values.iter().copied());
     }
 
     pub fn push(&mut self, t: f64, v: f64) {

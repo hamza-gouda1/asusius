@@ -374,7 +374,10 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
         layout.set_text(&format!("{pct}%"));
         let (lw, lh) = layout.pixel_size();
         cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, pal.dim.a);
-        cr.move_to(pl - (lw as f64) - 6.0, y - (lh as f64) * 0.5);
+        cr.move_to(
+            (pl - (lw as f64) - 6.0).round(),
+            (y - (lh as f64) * 0.5).round(),
+        );
         pangocairo::functions::show_layout(cr, &layout);
     }
 
@@ -387,7 +390,7 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
         layout.set_text(&format!("{temp}°"));
         let (lw, _) = layout.pixel_size();
         cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, pal.dim.a);
-        cr.move_to(x - (lw as f64) * 0.5, pt_m + ph + 6.0);
+        cr.move_to((x - (lw as f64) * 0.5).round(), (pt_m + ph + 6.0).round());
         pangocairo::functions::show_layout(cr, &layout);
     }
 
@@ -466,7 +469,7 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
         cr.set_line_width(1.0);
         let _ = cr.stroke();
         cr.set_source_rgb(1.0, 0.96, 0.95);
-        cr.move_to(bx + 6.0, by + 4.0);
+        cr.move_to((bx + 6.0).round(), (by + 4.0).round());
         pangocairo::functions::show_layout(cr, &layout);
     }
 }
@@ -1048,9 +1051,7 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
             if cell.w >= 16.0 && cell.h >= 14.0 {
                 let lay = wasd_layout.get_or_insert_with(|| {
                     let l = new_layout(cr);
-                    l.set_font_description(Some(&pango::FontDescription::from_string(
-                        "Sans Bold 7",
-                    )));
+                    l.set_font_description(Some(&mono_font_desc(8.0, true)));
                     l
                 });
                 lay.set_text(lbl);
@@ -1062,8 +1063,8 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
                     if glow > 0.05 { 0.90 } else { 0.55 },
                 );
                 cr.move_to(
-                    cell.x + (cell.w - f64::from(tw)) * 0.5,
-                    cell.y + (cell.h - f64::from(th)) * 0.5 - 0.5,
+                    (cell.x + (cell.w - f64::from(tw)) * 0.5).round(),
+                    (cell.y + (cell.h - f64::from(th)) * 0.5 - 0.5).round(),
                 );
                 pangocairo::functions::show_layout(cr, lay);
             }
@@ -2201,8 +2202,8 @@ fn draw_empty_disk(cr: &cairo::Context, w: f64, h: f64, title: &str, sub: Option
     let (lw, lh) = lay.pixel_size();
     cr.set_source_rgba(pal.line.r, pal.line.g, pal.line.b, 1.0);
     cr.move_to(
-        (w - f64::from(lw)) * 0.5,
-        (h - f64::from(lh)) * 0.5 - if sub.is_some() { 6.0 } else { 0.0 },
+        ((w - f64::from(lw)) * 0.5).round(),
+        ((h - f64::from(lh)) * 0.5 - if sub.is_some() { 6.0 } else { 0.0 }).round(),
     );
     pangocairo::functions::show_layout(cr, &lay);
     if let Some(sub_txt) = sub {
@@ -2214,8 +2215,8 @@ fn draw_empty_disk(cr: &cairo::Context, w: f64, h: f64, title: &str, sub: Option
         let (sw, _) = lay2.pixel_size();
         cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, pal.dim.a);
         cr.move_to(
-            (w - f64::from(sw)) * 0.5,
-            (h - f64::from(lh)) * 0.5 + f64::from(lh) + 8.0,
+            ((w - f64::from(sw)) * 0.5).round(),
+            ((h - f64::from(lh)) * 0.5 + f64::from(lh) + 8.0).round(),
         );
         pangocairo::functions::show_layout(cr, &lay2);
     }
@@ -2266,7 +2267,7 @@ fn draw_disk_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut DiskChartState)
                     let (ink, _) = pick_contrast_ink_with_ratio((col.r, col.g, col.b));
                     layout.set_text(&st.items[r.index].label);
                     cr.set_source_rgb(ink.0, ink.1, ink.2);
-                    cr.move_to(r.x + 6.0, r.y + 6.0);
+                    cr.move_to((r.x + 6.0).round(), (r.y + 6.0).round());
                     pangocairo::functions::show_layout(cr, &layout);
                 }
             }
@@ -2387,10 +2388,10 @@ fn draw_tree_treemap(cr: &cairo::Context, w: f64, h: f64, st: &DiskChartState) {
             let _ = cr.fill();
         }
         cr.set_source_rgb(ink.0, ink.1, ink.2);
-        cr.move_to(lx, ly);
+        cr.move_to(lx.round(), ly.round());
         pangocairo::functions::show_layout(cr, &name_l);
         if show_size {
-            cr.move_to(lx, ly + f64::from(nh));
+            cr.move_to(lx.round(), (ly + f64::from(nh)).round());
             pangocairo::functions::show_layout(cr, &size_l);
         }
         let _ = cr.restore();
@@ -2482,7 +2483,7 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
             let _ = cr.fill();
         }
         cr.set_source_rgb(ink.0, ink.1, ink.2);
-        cr.move_to(tx, ty);
+        cr.move_to(tx.round(), ty.round());
         pangocairo::functions::show_layout(cr, &wl);
     }
 
@@ -2497,8 +2498,8 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
         let (tw, th) = total_l.pixel_size();
         cr.set_source_rgb(pal.line.r, pal.line.g, pal.line.b);
         cr.move_to(
-            cx - f64::from(tw) * 0.5,
-            cy - f64::from(th) * 0.5 - if center_r >= 44.0 { 7.0 } else { 0.0 },
+            (cx - f64::from(tw) * 0.5).round(),
+            (cy - f64::from(th) * 0.5 - if center_r >= 44.0 { 7.0 } else { 0.0 }).round(),
         );
         pangocairo::functions::show_layout(cr, &total_l);
         if center_r >= 44.0 {
@@ -2509,7 +2510,10 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
             name_l.set_text(&vnode.name);
             let (nw, _) = name_l.pixel_size();
             cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, pal.dim.a);
-            cr.move_to(cx - f64::from(nw) * 0.5, cy + f64::from(th) * 0.5 + 2.0);
+            cr.move_to(
+                (cx - f64::from(nw) * 0.5).round(),
+                (cy + f64::from(th) * 0.5 + 2.0).round(),
+            );
             pangocairo::functions::show_layout(cr, &name_l);
         }
     }
@@ -2999,7 +3003,10 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
             pal.dim.b,
             if dark { 0.72 } else { 0.85 },
         );
-        cr.move_to((w - f64::from(tw)) * 0.5, (h - f64::from(th)) * 0.5);
+        cr.move_to(
+            ((w - f64::from(tw)) * 0.5).round(),
+            ((h - f64::from(th)) * 0.5).round(),
+        );
         pangocairo::functions::show_layout(cr, &layout);
         return;
     }
@@ -3077,8 +3084,8 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
         if x1 - x0 >= f64::from(lw) + 8.0 {
             cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.9);
             cr.move_to(
-                (x0 + 3.0).min(plot_r - f64::from(lw) - 2.0),
-                HC_TOP_PAD + 2.0,
+                (x0 + 3.0).min(plot_r - f64::from(lw) - 2.0).round(),
+                (HC_TOP_PAD + 2.0).round(),
             );
             pangocairo::functions::show_layout(cr, &layout);
         }
@@ -3110,7 +3117,7 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
             let (lw, lh) = layout.pixel_size();
             let draw_y = if top_align { ly } else { ly - f64::from(lh) };
             cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.95);
-            cr.move_to((w - 3.0) - f64::from(lw), draw_y);
+            cr.move_to(((w - 3.0) - f64::from(lw)).round(), draw_y.round());
             pangocairo::functions::show_layout(cr, &layout);
         }
 
@@ -3207,7 +3214,7 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
     cr.set_source_rgb(pal.dim.r, pal.dim.g, pal.dim.b);
     for (lbl, lx) in labels {
         layout.set_text(lbl);
-        cr.move_to(lx, ty);
+        cr.move_to(lx.round(), ty.round());
         pangocairo::functions::show_layout(cr, &layout);
     }
 

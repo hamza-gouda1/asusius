@@ -60,9 +60,17 @@ thread_local! {
     static ICON_CACHE: RefCell<Option<Option<gdk::Texture>>> = const { RefCell::new(None) };
 }
 
-/// Cached Pango monospace `FontDescription` (tenth-of-pt quantized key).
+/// Cached Pango monospace `FontDescription` snapped to 3 canonical tiers (8 / 9 / 10 pt)
+/// so Pango/Cairo/Pixman share one small set of scaled font faces across all pages.
 pub fn mono_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
-    let key = ((size_pt.clamp(6.0, 48.0) * 10.0).round() as u32, bold);
+    let snapped: f64 = if size_pt <= 8.2 {
+        8.0
+    } else if size_pt <= 9.6 {
+        9.0
+    } else {
+        10.0
+    };
+    let key = ((snapped * 10.0).round() as u32, bold);
     FONT_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if let Some(existing) = map.get(&key) {
@@ -70,7 +78,7 @@ pub fn mono_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
         }
         let fam = mono_family();
         let weight = if bold { "Bold " } else { "" };
-        let desc = pango::FontDescription::from_string(&format!("{fam} {weight}{size_pt}"));
+        let desc = pango::FontDescription::from_string(&format!("{fam} {weight}{snapped}"));
         map.insert(key, desc.clone());
         desc
     })
@@ -90,13 +98,9 @@ pub fn new_layout(cr: &gtk4::cairo::Context) -> pango::Layout {
 
 pub fn register_icons(display: &gdk::Display) {
     let theme = gtk4::IconTheme::for_display(display);
-    for candidate in [
-        concat!(env!("CARGO_MANIFEST_DIR"), "/resources/icons"),
-        "/usr/share/icons",
-    ] {
-        if Path::new(candidate).is_dir() {
-            theme.add_search_path(candidate);
-        }
+    let local_icons = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/icons");
+    if Path::new(local_icons).is_dir() {
+        theme.add_search_path(local_icons);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

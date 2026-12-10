@@ -1038,12 +1038,12 @@ pub fn kbd_controls(mode: u32, device_type: Option<u32>, blend: bool) -> KbdCont
     let uses_speed = matches!(mode, 1..=8);
     let uses_dir = mode == 3;
     let (summary, breathe) = if mode == 1 && hw2 {
-        ("Breathe: Colour 1 ↔ Colour 2.", "alternate")
+        ("Breathe: Colour 1 – Colour 2.", "alternate")
     } else if mode == 1 && two {
-        ("Breathe: Colour 1 ↔ Colour 2, a smooth fade.", "blend")
+        ("Breathe: Colour 1 – Colour 2, a smooth fade.", "blend")
     } else if mode == 1 {
         (
-            "Breathe: colour ↔ off. This keyboard's firmware has one colour slot.",
+            "Breathe: colour – off. This keyboard's firmware has one colour slot.",
             "single",
         )
     } else if mode == 4 && !hw2 {

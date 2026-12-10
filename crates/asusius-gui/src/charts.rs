@@ -130,8 +130,8 @@ impl Chart {
             cursor_ts: None,
             plot_bounds: None,
             formatter: None,
-            buf_x: vec![Vec::with_capacity(160); n],
-            buf_y: vec![Vec::with_capacity(160); n],
+            buf_x: vec![Vec::new(); n],
+            buf_y: vec![Vec::new(); n],
         }));
 
         if tooltip_enabled {
@@ -193,8 +193,8 @@ impl Chart {
         let n = series.len();
         st.series = series;
         st.cfg.stacked = stacked;
-        st.buf_x = vec![Vec::with_capacity(160); n];
-        st.buf_y = vec![Vec::with_capacity(160); n];
+        st.buf_x = vec![Vec::new(); n];
+        st.buf_y = vec![Vec::new(); n];
         st.seen_span = None;
         drop(st);
         self.area.queue_draw();
@@ -218,7 +218,7 @@ impl Chart {
         {
             let mut st = self.state.borrow_mut();
             for (ser, ring) in st.series.iter_mut().zip(rings.iter()) {
-                ser.ring = (*ring).clone();
+                ser.ring.copy_from(ring);
             }
         }
         if self.area.is_mapped() {
@@ -765,7 +765,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.45);
             let _ = cr.stroke();
             cr.set_source_rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.95);
-            cr.move_to(bx + 6.0, by + 4.0);
+            cr.move_to((bx + 6.0).round(), (by + 4.0).round());
             pangocairo::functions::show_layout(cr, &layout);
         }
     }
@@ -795,7 +795,7 @@ fn draw_text_aligned(
         _ => y,
     };
     cr.set_source_rgba(col.r, col.g, col.b, col.a);
-    cr.move_to(dx, dy);
+    cr.move_to(dx.round(), dy.round());
     pangocairo::functions::show_layout(cr, layout);
 }
 

@@ -3,7 +3,7 @@
  */
 /* Updates and Services pages, and the sidebar count badge */
 .nav-badge {
-  border-radius: 999px; padding: 0 7px; min-width: 10px; font-size: 0.78em; font-weight: 700;
+  border-radius: 999px; padding: 0 7px; min-width: 10px; font-size: 0.8em; font-weight: 700;
   background-color: @accent_bg_color; color: @accent_fg_color;
 }
 .pill.ok { background-color: alpha(@success_color, 0.16);
@@ -20,7 +20,7 @@
 }
 .update-hero-icon { color: @accent_color; }
 .update-hero-icon.ok { color: @success_color; }
-.svc-state { border-radius: 999px; padding: 1px 9px; font-size: 0.82em; font-weight: 600;
+.svc-state { border-radius: 999px; padding: 1px 9px; font-size: 0.85em; font-weight: 700;
              color: @window_fg_color; }
 .svc-state.ok { background-color: alpha(@success_color, 0.14);
                 border: 1px solid alpha(@success_color, 0.4); }
