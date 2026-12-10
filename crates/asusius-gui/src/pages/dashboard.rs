@@ -4,267 +4,1270 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! Overview / Dashboard page (`can_park = false`).
+//! Overview / Dashboard page (`can_park = false`) at 100% parity with `f532e93:dashboard.py`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use asusius_core::models::Profile;
+use asusius_core::models::{CapStatus, Capability, GpuMode, GpuStatus, Profile};
 use asusius_sys::sampler::{StaticSystemInfo, TelemetrySnapshot};
+use asusius_sys::services::ServiceAction;
+use gtk4::glib;
 use gtk4::prelude::*;
 
-use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, Meter};
-use crate::pages::{kpi_card, monitor_scroll_page, pill_label, set_pill_tone, PageContext};
-use crate::runtime::{DaemonStatus, GuiCommand};
+use crate::chartmath::SeriesRing;
+use crate::charts::{Chart, ChartConfig, ChartSeriesSpec};
+use crate::pages::{hero_header, monitor_scroll_page, PageContext};
+use crate::prefs::{load_prefs, save_prefs};
+use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent, SharedTelemetryStore};
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_bytes, fmt_percent, fmt_rpm, fmt_temp, fmt_watts};
+use crate::viewmodels::{
+    fmt_bytes, fmt_duration, fmt_rate_bps, gpu_vendor_title, profile_display_info, temp_value,
+};
+
+const WINDOW_S: f64 = 120.0;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupAction {
+    OpenAbout,
+    StartDaemon,
+}
+
+struct MiniMetric {
+    val: gtk4::Label,
+    cap: gtk4::Label,
+}
+
+struct MetricCard {
+    box_: gtk4::Box,
+    title: gtk4::Label,
+    badge: gtk4::Label,
+    value: gtk4::Label,
+    unit: gtk4::Label,
+    extra: gtk4::Box,
+    chart: Chart,
+    foot: gtk4::Label,
+    minis: Vec<MiniMetric>,
+}
+
+impl MetricCard {
+    fn new(
+        title_txt: &str,
+        icon_name: &str,
+        cfg: ChartConfig,
+        series: Vec<ChartSeriesSpec>,
+    ) -> Self {
+        let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        box_.add_css_class("tile");
+        box_.add_css_class("metric-card");
+
+        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let img = gtk4::Image::from_icon_name(icon_name);
+        img.add_css_class("tile-icon");
+        head.append(&img);
+
+        let title = gtk4::Label::new(Some(title_txt));
+        title.add_css_class("tile-title");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        head.append(&title);
+
+        let badge = gtk4::Label::new(None);
+        badge.add_css_class("pill");
+        badge.set_visible(false);
+        head.append(&badge);
+
+        let go = gtk4::Image::from_icon_name("go-next-symbolic");
+        go.add_css_class("card-go");
+        head.append(&go);
+        box_.append(&head);
+
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        row.set_margin_top(4);
+        let value = gtk4::Label::new(Some("–"));
+        value.add_css_class("stat-value");
+        value.set_xalign(0.0);
+        let unit = gtk4::Label::new(None);
+        unit.add_css_class("stat-unit");
+        unit.set_valign(gtk4::Align::End);
+        unit.set_visible(false);
+        let extra = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        extra.set_halign(gtk4::Align::End);
+        extra.set_hexpand(true);
+        extra.set_valign(gtk4::Align::End);
+        row.append(&value);
+        row.append(&unit);
+        row.append(&extra);
+        box_.append(&row);
+
+        let chart = Chart::new(cfg, series, 220, 112);
+        chart.widget().set_margin_top(6);
+        box_.append(chart.widget());
+
+        let foot = gtk4::Label::new(None);
+        foot.add_css_class("stat-sub");
+        foot.add_css_class("numeric");
+        foot.set_xalign(0.0);
+        foot.set_wrap(true);
+        foot.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        foot.set_max_width_chars(30);
+        foot.set_margin_top(4);
+        box_.append(&foot);
+
+        Self {
+            box_,
+            title,
+            badge,
+            value,
+            unit,
+            extra,
+            chart,
+            foot,
+            minis: Vec::new(),
+        }
+    }
+
+    fn add_mini(&mut self, caption: &str, tooltip: &str) -> usize {
+        let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let val = gtk4::Label::new(Some("–"));
+        val.add_css_class("mini-value");
+        val.add_css_class("numeric");
+        val.set_xalign(1.0);
+        let cap = gtk4::Label::new(Some(caption));
+        cap.add_css_class("mini-label");
+        cap.set_xalign(1.0);
+        cap.set_max_width_chars(12);
+        cap.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        cap.set_tooltip_text(Some(tooltip));
+        bx.append(&val);
+        bx.append(&cap);
+        self.extra.append(&bx);
+        let idx = self.minis.len();
+        self.minis.push(MiniMetric { val, cap });
+        idx
+    }
+
+    fn set_mini(&self, idx: usize, txt: &str) {
+        if let Some(m) = self.minis.get(idx) {
+            if m.val.text() != txt {
+                m.val.set_text(txt);
+            }
+        }
+    }
+
+    fn set_mini_cap(&self, idx: usize, txt: &str) {
+        if let Some(m) = self.minis.get(idx) {
+            if m.cap.text() != txt {
+                m.cap.set_text(txt);
+            }
+        }
+    }
+
+    fn set_value(&self, val: &str, unit_txt: &str) {
+        if self.value.text() != val {
+            self.value.set_text(val);
+        }
+        if self.unit.text() != unit_txt {
+            self.unit.set_text(unit_txt);
+        }
+        self.unit.set_visible(!unit_txt.is_empty());
+        if matches!(val, "Unavailable" | "Sleeping" | "Asleep" | "Lost" | "Idle") {
+            self.value.add_css_class("stat-status");
+        } else {
+            self.value.remove_css_class("stat-status");
+        }
+    }
+
+    fn set_badge(&self, text: Option<&str>, css: &str) {
+        match text {
+            Some(t) if !t.is_empty() => {
+                self.badge.set_visible(true);
+                if self.badge.text() != t {
+                    self.badge.set_text(t);
+                }
+                for cls in ["accent", "gold"] {
+                    if cls == css {
+                        self.badge.add_css_class(cls);
+                    } else {
+                        self.badge.remove_css_class(cls);
+                    }
+                }
+            }
+            _ => {
+                self.badge.set_visible(false);
+                self.badge.set_text("");
+                self.badge.remove_css_class("accent");
+                self.badge.remove_css_class("gold");
+            }
+        }
+    }
+
+    fn set_foot(&self, text: &str) {
+        if self.foot.text() != text {
+            self.foot.set_text(text);
+        }
+    }
+}
+
+struct QuickPill {
+    btn: gtk4::Button,
+    icon: gtk4::Image,
+    label: gtk4::Label,
+}
+
+impl QuickPill {
+    fn set_visible(&self, vis: bool) {
+        if let Some(child) = self.btn.parent() {
+            child.set_visible(vis);
+        } else {
+            self.btn.set_visible(vis);
+        }
+    }
+}
+
+fn make_pill(
+    flow: &gtk4::FlowBox,
+    icon_name: &str,
+    extra_css: &[&str],
+    tooltip: &str,
+    label_numeric: bool,
+) -> QuickPill {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("quick-pill");
+    for cls in extra_css {
+        btn.add_css_class(cls);
+    }
+    btn.set_tooltip_text(Some(tooltip));
+    let bx = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let icon = gtk4::Image::from_icon_name(icon_name);
+    let label = gtk4::Label::new(None);
+    if label_numeric {
+        label.add_css_class("numeric");
+    }
+    bx.append(&icon);
+    bx.append(&label);
+    btn.set_child(Some(&bx));
+    flow.insert(&btn, -1);
+    if let Some(parent) = btn.parent() {
+        parent.set_focusable(false);
+    }
+    QuickPill { btn, icon, label }
+}
+
+fn ring_window_stats(ring: &SeriesRing, latest_t: f64, window_s: f64) -> Option<(f64, f64)> {
+    let (times, vals) = ring.to_slices();
+    let cutoff = latest_t - window_s;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut any = false;
+    for (&t, &v) in times.iter().zip(vals.iter()) {
+        if t >= cutoff && v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            any = true;
+        }
+    }
+    any.then_some((lo, hi))
+}
+
+fn compact_cfg(y_fixed: Option<(f64, f64)>, y_floor: Option<f64>, min_span: f64) -> ChartConfig {
+    ChartConfig {
+        window_s: WINDOW_S,
+        sample_interval_s: 1.0,
+        y_fixed,
+        y_floor,
+        min_span,
+        unit_suffix: String::new(),
+        compact: true,
+        stacked: false,
+        dense_grid: false,
+        monitor: false,
+        tooltip: false,
+        use_max: true,
+    }
+}
+
+fn split_rate(bps: f64) -> (String, String) {
+    let s = fmt_rate_bps(bps);
+    if let Some((num, unit)) = s.split_once(' ') {
+        (num.to_string(), unit.to_string())
+    } else {
+        (s, String::new())
+    }
+}
+
+fn gpu_mode_pill_label(mode: GpuMode) -> &'static str {
+    match mode {
+        GpuMode::Hybrid => "Hybrid graphics",
+        GpuMode::Integrated => "Integrated graphics",
+        GpuMode::NvidiaNoModeset => "No-modeset graphics",
+        GpuMode::Vfio => "VFIO graphics",
+        GpuMode::AsusEgpu => "eGPU graphics",
+        GpuMode::AsusMuxDgpu => "Dedicated graphics",
+        GpuMode::None => "Unknown graphics",
+    }
+}
 
 pub struct DashboardPage {
     root: gtk4::ScrolledWindow,
-    profile_btns: Vec<(Profile, gtk4::ToggleButton)>,
-    quiet_sync: Rc<Cell<bool>>,
-    cpu_val: gtk4::Label,
-    cpu_sub: gtk4::Label,
-    mem_val: gtk4::Label,
-    mem_sub: gtk4::Label,
-    dgpu_val: gtk4::Label,
-    dgpu_sub: gtk4::Label,
-    igpu_val: gtk4::Label,
-    igpu_sub: gtk4::Label,
-    fan_val: gtk4::Label,
-    fan_sub: gtk4::Label,
-    bat_val: gtk4::Label,
-    bat_sub: gtk4::Label,
-    cpu_meter: Meter,
-    mem_meter: Meter,
-    util_chart: Chart,
-    temp_chart: Chart,
-    daemon_pill: gtk4::Label,
-    scenario_pill: gtk4::Label,
-    gamemode_pill: gtk4::Label,
-    fx_pill: gtk4::Label,
-    host_label: gtk4::Label,
+    ctx: PageContext,
+    caption_lbl: gtk4::Label,
+    pill_prof: QuickPill,
+    pill_gpu: QuickPill,
+    pill_bat: QuickPill,
+    pill_therm: QuickPill,
+    setup_card: gtk4::Box,
+    setup_icon: gtk4::Image,
+    setup_title: gtk4::Label,
+    setup_body: gtk4::Label,
+    setup_btn: gtk4::Button,
+    setup_action: Rc<RefCell<Option<SetupAction>>>,
+    cpu_card: MetricCard,
+    mem_card: MetricCard,
+    dgpu_card: MetricCard,
+    igpu_card: MetricCard,
+    fan_cpu_card: MetricCard,
+    fan_gpu_card: MetricCard,
+    disk_card: MetricCard,
+    net_card: MetricCard,
+    bat_card: MetricCard,
+    profile_state: Rc<RefCell<Option<Profile>>>,
+    gpu_status: Rc<RefCell<Option<GpuStatus>>>,
+    charge_limit: Rc<Cell<Option<i64>>>,
+    toggling_bat: Rc<Cell<bool>>,
+    last_caps: Rc<RefCell<Option<BTreeMap<Capability, CapStatus>>>>,
+    last_daemon: Rc<RefCell<Option<DaemonStatus>>>,
+    last_static: Option<StaticSystemInfo>,
+    last_snap: Option<TelemetrySnapshot>,
+    battery_health_pct: Option<f64>,
+    temp_unit: String,
+    fake_mode: bool,
 }
 
 impl DashboardPage {
     pub fn new(ctx: PageContext) -> Self {
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        let fake_mode = std::env::var_os("ASUSIUS_FAKE_WORLD").is_some()
+            || std::env::var_os("ASUSIUS_FAKE_ROOT").is_some();
 
-        // Hero profile switcher + host strip
-        let hero = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        hero.add_css_class("monitor-panel");
+        let (hdr, _title_lbl, caption_lbl, _pills_hdr) =
+            hero_header("Overview", "Live readings, last two minutes");
+        root_box.append(&hdr);
 
-        let host_label = gtk4::Label::new(Some("ASUS TUF / ROG Hardware Control"));
-        host_label.add_css_class("heading");
-        host_label.set_xalign(0.0);
-        host_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        hero.append(&host_label);
-
+        // 4 clickable .quick-pill buttons
         let pills_flow = gtk4::FlowBox::new();
         pills_flow.set_selection_mode(gtk4::SelectionMode::None);
+        pills_flow.set_homogeneous(false);
         pills_flow.set_min_children_per_line(1);
-        pills_flow.set_max_children_per_line(4);
-        pills_flow.set_column_spacing(6);
+        pills_flow.set_max_children_per_line(6);
+        pills_flow.set_column_spacing(8);
         pills_flow.set_row_spacing(6);
-        let daemon_pill = pill_label("Daemon: offline", "dim");
-        let scenario_pill = pill_label("No scenario", "dim");
-        let gamemode_pill = pill_label("Game Mode off", "dim");
-        let fx_pill = pill_label("Aura static", "dim");
-        pills_flow.insert(&daemon_pill, -1);
-        pills_flow.insert(&scenario_pill, -1);
-        pills_flow.insert(&gamemode_pill, -1);
-        pills_flow.insert(&fx_pill, -1);
-        hero.append(&pills_flow);
+        pills_flow.set_halign(gtk4::Align::Fill);
 
-        let prof_flow = gtk4::FlowBox::new();
-        prof_flow.set_selection_mode(gtk4::SelectionMode::None);
-        prof_flow.set_homogeneous(true);
-        prof_flow.set_min_children_per_line(1);
-        prof_flow.set_max_children_per_line(3);
-        prof_flow.set_column_spacing(10);
-        prof_flow.set_row_spacing(8);
+        let pill_prof = make_pill(
+            &pills_flow,
+            "power-profile-balanced-symbolic",
+            &["accent"],
+            "Power profile — click to cycle mode",
+            false,
+        );
+        let pill_gpu = make_pill(
+            &pills_flow,
+            "applications-graphics-symbolic",
+            &[],
+            "Click to change GPU mode",
+            false,
+        );
+        let pill_bat = make_pill(
+            &pills_flow,
+            "battery-level-80-symbolic",
+            &[],
+            "Click to toggle 80% / 100% battery charge limit",
+            false,
+        );
+        let pill_therm = make_pill(
+            &pills_flow,
+            "weather-windy-symbolic",
+            &["gold"],
+            "Open Fans & temperatures monitor",
+            true,
+        );
+        pill_prof.set_visible(false);
+        pill_gpu.set_visible(false);
+        pill_bat.set_visible(false);
+        pill_therm.set_visible(false);
+        root_box.append(&pills_flow);
 
-        let quiet_sync = Rc::new(Cell::new(false));
-        let mut profile_btns: Vec<(Profile, gtk4::ToggleButton)> = Vec::new();
-        let mut first_btn: Option<gtk4::ToggleButton> = None;
+        // Dismissible .setup-card readiness banner
+        let setup_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        setup_card.add_css_class("setup-card");
+        setup_card.set_valign(gtk4::Align::Center);
+        setup_card.set_visible(false);
 
-        for (prof, title, desc, icon) in [
-            (
-                Profile::Quiet,
-                "Quiet",
-                "Whisper acoustics, power-saving boost",
-                "weather-clear-night-symbolic",
-            ),
-            (
-                Profile::Balanced,
-                "Balanced",
-                "Adaptive acoustics & dynamic boost",
-                "power-profile-balanced-symbolic",
-            ),
-            (
-                Profile::Performance,
-                "Performance",
-                "Maximum thermal & sustained wattage",
-                "power-profile-performance-symbolic",
-            ),
-        ] {
-            let b_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            b_box.set_margin_top(6);
-            b_box.set_margin_bottom(6);
-            let h = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            h.append(&gtk4::Image::from_icon_name(icon));
-            let t = gtk4::Label::new(Some(title));
-            t.add_css_class("card-title");
-            h.append(&t);
-            b_box.append(&h);
-            let s = gtk4::Label::new(Some(desc));
-            s.add_css_class("card-sub");
-            s.set_xalign(0.0);
-            s.set_wrap(true);
-            b_box.append(&s);
+        let setup_icon = gtk4::Image::from_icon_name("dialog-information-symbolic");
+        setup_icon.set_valign(gtk4::Align::Start);
+        setup_card.append(&setup_icon);
 
-            let btn = gtk4::ToggleButton::new();
-            btn.set_child(Some(&b_box));
-            btn.add_css_class("profile-card");
-            if let Some(ref g) = first_btn {
-                btn.set_group(Some(g));
+        let stexts = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        stexts.set_hexpand(true);
+        let setup_title = gtk4::Label::new(None);
+        setup_title.add_css_class("panel-title");
+        setup_title.set_xalign(0.0);
+        setup_title.set_wrap(true);
+        setup_title.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        let setup_body = gtk4::Label::new(None);
+        setup_body.add_css_class("section-caption");
+        setup_body.set_xalign(0.0);
+        setup_body.set_wrap(true);
+        setup_body.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        stexts.append(&setup_title);
+        stexts.append(&setup_body);
+        setup_card.append(&stexts);
+
+        let setup_btn = gtk4::Button::new();
+        setup_btn.add_css_class("pill-button");
+        setup_btn.set_valign(gtk4::Align::Center);
+        setup_card.append(&setup_btn);
+
+        let dismiss_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+        dismiss_btn.set_valign(gtk4::Align::Start);
+        dismiss_btn.set_tooltip_text(Some("Dismiss setup hint"));
+        dismiss_btn.add_css_class("flat");
+        dismiss_btn.add_css_class("circular");
+        setup_card.append(&dismiss_btn);
+        root_box.append(&setup_card);
+
+        // 9 MetricCards in a 3-column FlowBox
+        let mut cpu_card = MetricCard::new(
+            "Processor",
+            "computer-symbolic",
+            compact_cfg(Some((0.0, 100.0)), Some(0.0), 10.0),
+            vec![ChartSeriesSpec::new("CPU", "primary", true, false)],
+        );
+        cpu_card.chart.set_formatter(|v| format!("{v:.0}%"));
+        cpu_card.add_mini("°C pkg", "CPU package temperature");
+        cpu_card.add_mini("GHz avg", "CPU average frequency");
+
+        let mut mem_card = MetricCard::new(
+            "Memory",
+            "media-flash-symbolic",
+            compact_cfg(None, Some(0.0), 16.0),
+            vec![ChartSeriesSpec::new("In use", "primary", true, false)],
+        );
+        mem_card.chart.set_formatter(|v| {
+            if (v - v.round()).abs() < 0.05 {
+                format!("{v:.0} G")
             } else {
-                first_btn = Some(btn.clone());
+                format!("{v:.1} G")
             }
-            let hub = Rc::clone(&ctx.hub);
-            let q = Rc::clone(&quiet_sync);
-            btn.connect_toggled(move |b| {
-                if b.is_active() && !q.get() {
-                    hub.send(GuiCommand::SetProfile(prof));
+        });
+        mem_card.add_mini("GiB swap", "Swap used");
+        mem_card.add_mini("GiB avail", "Available memory");
+
+        let mut dgpu_card = MetricCard::new(
+            "NVIDIA graphics",
+            "applications-graphics-symbolic",
+            compact_cfg(Some((0.0, 100.0)), Some(0.0), 10.0),
+            vec![ChartSeriesSpec::new("dGPU", "primary", true, false)],
+        );
+        dgpu_card.chart.set_formatter(|v| format!("{v:.0}%"));
+        dgpu_card.add_mini("°C", "GPU temperature");
+        dgpu_card.add_mini("W", "GPU power draw");
+
+        let mut igpu_card = MetricCard::new(
+            "Intel graphics",
+            "video-display-symbolic",
+            compact_cfg(Some((0.0, 100.0)), Some(0.0), 10.0),
+            vec![ChartSeriesSpec::new("iGPU", "primary", true, false)],
+        );
+        igpu_card.chart.set_formatter(|v| format!("{v:.0}%"));
+        igpu_card.add_mini("MHz", "GPU frequency");
+        igpu_card.add_mini("% awake", "GPU awake share");
+
+        let mut fan_cpu_card = MetricCard::new(
+            "CPU fan",
+            "weather-windy-symbolic",
+            compact_cfg(Some((0.0, 7000.0)), Some(0.0), 1000.0),
+            vec![ChartSeriesSpec::new("CPU fan", "primary", true, false)],
+        );
+        fan_cpu_card
+            .chart
+            .set_formatter(|v| format!("{:.0}k", v / 1000.0));
+        fan_cpu_card.add_mini("°C cpu", "CPU temperature");
+
+        let mut fan_gpu_card = MetricCard::new(
+            "GPU fan",
+            "weather-windy-symbolic",
+            compact_cfg(Some((0.0, 7000.0)), Some(0.0), 1000.0),
+            vec![ChartSeriesSpec::new("GPU fan", "gold", true, false)],
+        );
+        fan_gpu_card
+            .chart
+            .set_formatter(|v| format!("{:.0}k", v / 1000.0));
+        fan_gpu_card.add_mini("°C gpu", "GPU temperature");
+
+        let mut disk_card = MetricCard::new(
+            "Storage",
+            "drive-harddisk-solidstate-symbolic",
+            compact_cfg(None, Some(0.0), 1_000_000.0),
+            vec![
+                ChartSeriesSpec::new("read", "primary", true, false),
+                ChartSeriesSpec::new("write", "gold", false, false),
+            ],
+        );
+        disk_card.chart.set_formatter(fmt_rate_bps);
+        disk_card.add_mini("write", "Disk write rate");
+        disk_card.add_mini("°C", "Disk temperature");
+
+        let mut net_card = MetricCard::new(
+            "Network",
+            "network-transmit-receive-symbolic",
+            compact_cfg(None, Some(0.0), 1_000_000.0),
+            vec![
+                ChartSeriesSpec::new("down", "primary", true, false),
+                ChartSeriesSpec::new("up", "gold", false, false),
+            ],
+        );
+        net_card.chart.set_formatter(fmt_rate_bps);
+        net_card.add_mini("up", "Network upload rate");
+
+        let mut bat_card = MetricCard::new(
+            "Battery",
+            "battery-level-80-symbolic",
+            compact_cfg(None, Some(0.0), 60.0),
+            vec![ChartSeriesSpec::new("Power", "primary", true, false)],
+        );
+        bat_card.chart.set_formatter(|v| {
+            if (v - v.round()).abs() < 0.05 {
+                format!("{v:.0} W")
+            } else {
+                format!("{v:.1} W")
+            }
+        });
+        bat_card.add_mini("% charge", "Battery charge");
+        bat_card.add_mini("% health", "Battery health");
+
+        let flow = gtk4::FlowBox::new();
+        flow.set_selection_mode(gtk4::SelectionMode::None);
+        flow.set_homogeneous(true);
+        flow.set_max_children_per_line(3);
+        flow.set_min_children_per_line(1);
+        flow.set_column_spacing(14);
+        flow.set_row_spacing(14);
+        flow.set_activate_on_single_click(true);
+
+        let card_keys: [&'static str; 9] = [
+            "cpu", "memory", "dgpu", "igpu", "fanmon", "fanmon", "storage", "network", "battery",
+        ];
+        for card in [
+            &cpu_card,
+            &mem_card,
+            &dgpu_card,
+            &igpu_card,
+            &fan_cpu_card,
+            &fan_gpu_card,
+            &disk_card,
+            &net_card,
+            &bat_card,
+        ] {
+            flow.insert(&card.box_, -1);
+            if let Some(child) = card.box_.parent() {
+                child.add_css_class("card-child");
+            }
+        }
+        let nav_flow = Rc::clone(&ctx.navigate);
+        flow.connect_child_activated(move |_, ch| {
+            let idx = ch.index();
+            if idx >= 0 {
+                if let Some(&key) = card_keys.get(idx as usize) {
+                    nav_flow(key);
                 }
+            }
+        });
+        root_box.append(&flow);
+
+        let profile_state = Rc::new(RefCell::new(None));
+        let gpu_status = Rc::new(RefCell::new(None));
+        let charge_limit = Rc::new(Cell::new(None));
+        let toggling_bat = Rc::new(Cell::new(false));
+        let setup_action = Rc::new(RefCell::new(None));
+        let last_caps = Rc::new(RefCell::new(None));
+        let last_daemon = Rc::new(RefCell::new(None));
+
+        // Wire quick pills
+        {
+            let ps = Rc::clone(&profile_state);
+            let hub = Rc::clone(&ctx.hub);
+            pill_prof.btn.connect_clicked(move |_| {
+                let cur = *ps.borrow();
+                let next = match cur {
+                    Some(Profile::Quiet) => Profile::Balanced,
+                    Some(Profile::Balanced) => Profile::Performance,
+                    Some(Profile::Performance) => Profile::Quiet,
+                    None => Profile::Balanced,
+                };
+                hub.send(GuiCommand::SetProfile(next));
             });
-            prof_flow.insert(&btn, -1);
-            profile_btns.push((prof, btn));
         }
-        hero.append(&prof_flow);
-        root_box.append(&hero);
+        {
+            let nav = Rc::clone(&ctx.navigate);
+            pill_gpu.btn.connect_clicked(move |_| nav("gpu"));
+        }
+        {
+            let lim_c = Rc::clone(&charge_limit);
+            let tog_c = Rc::clone(&toggling_bat);
+            let hub = Rc::clone(&ctx.hub);
+            let nav = Rc::clone(&ctx.navigate);
+            pill_bat.btn.connect_clicked(move |_| {
+                if tog_c.get() {
+                    return;
+                }
+                let Some(cur) = lim_c.get() else {
+                    nav("battery");
+                    return;
+                };
+                let target = if cur < 95 { 100 } else { 80 };
+                tog_c.set(true);
+                lim_c.set(Some(target));
+                hub.send(GuiCommand::SetChargeLimit(target));
+            });
+        }
+        {
+            let nav = Rc::clone(&ctx.navigate);
+            pill_therm.btn.connect_clicked(move |_| nav("fanmon"));
+        }
 
-        // 6 Clickable KPI cards
-        let kpi_flow = gtk4::FlowBox::new();
-        kpi_flow.set_selection_mode(gtk4::SelectionMode::None);
-        kpi_flow.set_homogeneous(true);
-        kpi_flow.set_min_children_per_line(1);
-        kpi_flow.set_max_children_per_line(3);
-        kpi_flow.set_column_spacing(10);
-        kpi_flow.set_row_spacing(10);
+        // Wire readiness setup card
+        {
+            let act_r = Rc::clone(&setup_action);
+            let hub = Rc::clone(&ctx.hub);
+            let nav = Rc::clone(&ctx.navigate);
+            setup_btn.connect_clicked(glib::clone!(
+                #[weak]
+                setup_btn,
+                move |_| {
+                    let act = *act_r.borrow();
+                    match act {
+                        Some(SetupAction::OpenAbout) => nav("about"),
+                        Some(SetupAction::StartDaemon) => {
+                            setup_btn.set_sensitive(false);
+                            hub.send(GuiCommand::ControlAsusiusd(ServiceAction::Start));
+                        }
+                        None => {}
+                    }
+                }
+            ));
+        }
+        {
+            dismiss_btn.connect_clicked(glib::clone!(
+                #[weak]
+                setup_card,
+                move |_| {
+                    let mut p = load_prefs();
+                    p.dismissed_setup = true;
+                    let _ = save_prefs(&p);
+                    setup_card.set_visible(false);
+                }
+            ));
+        }
 
-        let wrap_click = |card: gtk4::Box, target: &'static str, nav: &Rc<dyn Fn(&str)>| {
-            let btn = gtk4::Button::new();
-            btn.add_css_class("flat");
-            btn.set_child(Some(&card));
-            let nav_c = Rc::clone(nav);
-            btn.connect_clicked(move |_| nav_c(target));
-            btn
-        };
+        let temp_unit = load_prefs().temp_unit;
 
-        let (cpu_card, cpu_val, cpu_sub) = kpi_card("CPU", "–", "Loading…");
-        let cpu_meter = Meter::new(140, 6);
-        cpu_card.append(cpu_meter.widget());
-        kpi_flow.insert(&wrap_click(cpu_card, "cpu", &ctx.navigate), -1);
-
-        let (mem_card, mem_val, mem_sub) = kpi_card("Memory", "–", "Loading…");
-        let mem_meter = Meter::new(140, 6);
-        mem_card.append(mem_meter.widget());
-        kpi_flow.insert(&wrap_click(mem_card, "memory", &ctx.navigate), -1);
-
-        let (dgpu_card, dgpu_val, dgpu_sub) = kpi_card("Discrete GPU", "–", "Checking power…");
-        kpi_flow.insert(&wrap_click(dgpu_card, "dgpu", &ctx.navigate), -1);
-
-        let (igpu_card, igpu_val, igpu_sub) = kpi_card("Integrated GPU", "–", "Checking…");
-        kpi_flow.insert(&wrap_click(igpu_card, "igpu", &ctx.navigate), -1);
-
-        let (fan_card, fan_val, fan_sub) = kpi_card("Fans & Thermals", "–", "Loading…");
-        kpi_flow.insert(&wrap_click(fan_card, "fanmon", &ctx.navigate), -1);
-
-        let (bat_card, bat_val, bat_sub) = kpi_card("Battery & Power", "–", "Loading…");
-        kpi_flow.insert(&wrap_click(bat_card, "battery", &ctx.navigate), -1);
-
-        root_box.append(&kpi_flow);
-
-        // Two live 60s Charts side-by-side
-        let charts_flow = gtk4::FlowBox::new();
-        charts_flow.set_selection_mode(gtk4::SelectionMode::None);
-        charts_flow.set_homogeneous(true);
-        charts_flow.set_min_children_per_line(1);
-        charts_flow.set_max_children_per_line(2);
-        charts_flow.set_column_spacing(12);
-        charts_flow.set_row_spacing(12);
-
-        let util_chart = Chart::new(
-            ChartConfig::default(),
-            vec![
-                ChartSeriesSpec::new("CPU %", "primary", true, false),
-                ChartSeriesSpec::new("Memory %", "sage", false, true),
-            ],
-            340,
-            175,
-        );
-        let c1_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        c1_box.add_css_class("monitor-panel");
-        let c1_hdr = gtk4::Label::new(Some("CPU & Memory Utilisation (60 s)"));
-        c1_hdr.add_css_class("heading");
-        c1_hdr.set_xalign(0.0);
-        c1_box.append(&c1_hdr);
-        c1_box.append(util_chart.widget());
-        charts_flow.insert(&c1_box, -1);
-
-        let temp_chart = Chart::new(
-            ChartConfig {
-                y_fixed: None,
-                y_floor: Some(25.0),
-                min_span: 20.0,
-                unit_suffix: "°".into(),
-                ..ChartConfig::default()
-            },
-            vec![
-                ChartSeriesSpec::new("CPU Temp", "gold", true, false),
-                ChartSeriesSpec::new("dGPU Temp", "rose", false, true),
-            ],
-            340,
-            175,
-        );
-        let c2_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        c2_box.add_css_class("monitor-panel");
-        let c2_hdr = gtk4::Label::new(Some("Thermals (60 s)"));
-        c2_hdr.add_css_class("heading");
-        c2_hdr.set_xalign(0.0);
-        c2_box.append(&c2_hdr);
-        c2_box.append(temp_chart.widget());
-        charts_flow.insert(&c2_box, -1);
-
-        root_box.append(&charts_flow);
-
-        Self {
+        let mut page = Self {
             root: monitor_scroll_page(&root_box),
-            profile_btns,
-            quiet_sync,
-            cpu_val,
-            cpu_sub,
-            mem_val,
-            mem_sub,
-            dgpu_val,
-            dgpu_sub,
-            igpu_val,
-            igpu_sub,
-            fan_val,
-            fan_sub,
-            bat_val,
-            bat_sub,
-            cpu_meter,
-            mem_meter,
-            util_chart,
-            temp_chart,
-            daemon_pill,
-            scenario_pill,
-            gamemode_pill,
-            fx_pill,
-            host_label,
+            ctx,
+            caption_lbl,
+            pill_prof,
+            pill_gpu,
+            pill_bat,
+            pill_therm,
+            setup_card,
+            setup_icon,
+            setup_title,
+            setup_body,
+            setup_btn,
+            setup_action,
+            cpu_card,
+            mem_card,
+            dgpu_card,
+            igpu_card,
+            fan_cpu_card,
+            fan_gpu_card,
+            disk_card,
+            net_card,
+            bat_card,
+            profile_state,
+            gpu_status,
+            charge_limit,
+            toggling_bat,
+            last_caps,
+            last_daemon,
+            last_static: None,
+            last_snap: None,
+            battery_health_pct: None,
+            temp_unit,
+            fake_mode,
+        };
+        page.sync_temp_labels();
+        page.sync_charts_from_store();
+        page
+    }
+
+    fn sync_temp_labels(&self) {
+        let u = if self.temp_unit == "F" { "°F" } else { "°C" };
+        self.cpu_card.set_mini_cap(0, &format!("{u} pkg"));
+        self.dgpu_card.set_mini_cap(0, u);
+        self.fan_cpu_card.set_mini_cap(0, &format!("{u} cpu"));
+        self.fan_gpu_card.set_mini_cap(0, &format!("{u} gpu"));
+        self.disk_card.set_mini_cap(1, u);
+    }
+
+    fn fmt_temp_num(&self, c: Option<f64>) -> String {
+        match c {
+            Some(v) if v.is_finite() => format!("{:.0}", temp_value(v, &self.temp_unit)),
+            _ => "–".into(),
         }
+    }
+
+    fn fmt_temp_full(&self, c: Option<f64>) -> String {
+        let u = if self.temp_unit == "F" { "°F" } else { "°C" };
+        match c {
+            Some(v) if v.is_finite() => format!("{:.0} {u}", temp_value(v, &self.temp_unit)),
+            _ => "–".into(),
+        }
+    }
+
+    fn sync_charts_from_store(&mut self) {
+        let arc = self.ctx.hub.telemetry_store();
+        let Ok(store) = arc.lock() else {
+            return;
+        };
+        self.sync_charts_with_store(&store);
+    }
+
+    fn sync_charts_with_store(&self, store: &SharedTelemetryStore) {
+        self.cpu_card.chart.sync_from_rings(&[&store.cpu_total]);
+        self.mem_card.chart.sync_from_rings(&[&store.mem_used_gib]);
+        self.dgpu_card.chart.sync_from_rings(&[&store.dgpu_util]);
+        self.igpu_card.chart.sync_from_rings(&[&store.igpu_util]);
+        self.fan_cpu_card.chart.sync_from_rings(&[&store.fan_cpu]);
+        self.fan_gpu_card.chart.sync_from_rings(&[&store.fan_gpu]);
+        self.disk_card
+            .chart
+            .sync_from_rings(&[&store.disk_read_total, &store.disk_write_total]);
+        self.net_card
+            .chart
+            .sync_from_rings(&[&store.net_rx_total, &store.net_tx_total]);
+        self.bat_card.chart.sync_from_rings(&[&store.battery_watts]);
+    }
+
+    fn update_pills(&self) {
+        let prof = *self.profile_state.borrow();
+        if let Some(p) = prof {
+            let (title, icon) = profile_display_info(Some(p.as_str()));
+            self.pill_prof.icon.set_icon_name(Some(icon));
+            self.pill_prof.label.set_text(title);
+            self.pill_prof
+                .btn
+                .set_tooltip_text(Some(&format!("{title} profile — click to cycle mode")));
+            self.pill_prof.set_visible(true);
+        } else {
+            self.pill_prof.set_visible(false);
+        }
+
+        let gpu = self.gpu_status.borrow();
+        if let Some(ref gs) = *gpu {
+            self.pill_gpu.label.set_text(gpu_mode_pill_label(gs.mode));
+            self.pill_gpu.set_visible(true);
+        } else {
+            self.pill_gpu.set_visible(false);
+        }
+        drop(gpu);
+
+        if let Some(lim) = self.charge_limit.get() {
+            self.pill_bat
+                .label
+                .set_text(&format!("Charge limit {lim}%"));
+            self.pill_bat.set_visible(true);
+        } else {
+            self.pill_bat.set_visible(false);
+        }
+
+        if let Some(ref snap) = self.last_snap {
+            let cpu_t = snap.fans.cpu_temp_c.or(snap.cpu.temp_c);
+            let cpu_r = snap
+                .fans
+                .cpu_fan_rpm
+                .or_else(|| snap.fans.rpms.get("cpu_fan").copied())
+                .or_else(|| snap.fans.rpms.values().next().copied());
+            if cpu_t.is_some() || cpu_r.is_some() {
+                let mut txt = self.fmt_temp_full(cpu_t);
+                if let Some(r) = cpu_r {
+                    txt.push_str(&format!(" · {r} rpm"));
+                }
+                self.pill_therm.label.set_text(&txt);
+                self.pill_therm.set_visible(true);
+            } else {
+                self.pill_therm.set_visible(false);
+            }
+        }
+    }
+
+    fn sync_setup_card(&self) {
+        if self.fake_mode || load_prefs().dismissed_setup {
+            self.setup_card.set_visible(false);
+            *self.setup_action.borrow_mut() = None;
+            return;
+        }
+        let caps = self.last_caps.borrow();
+        if let Some(ref map) = *caps {
+            let hw_keys = [
+                Capability::Profile,
+                Capability::FanCurves,
+                Capability::KbdRgb,
+                Capability::KbdBrightness,
+            ];
+            let any_hw = hw_keys
+                .iter()
+                .any(|k| map.get(k).is_some_and(|s| s.available));
+            if !any_hw {
+                self.setup_icon
+                    .set_icon_name(Some("dialog-information-symbolic"));
+                self.setup_title
+                    .set_text("ASUS hardware controls unavailable");
+                self.setup_body.set_text(
+                    "No ASUS firmware features responded (check that asusd is running if you are on a supported ASUS laptop). Monitoring, display, and updates still work normally.",
+                );
+                self.setup_btn.set_label("View support matrix");
+                self.setup_btn.set_sensitive(true);
+                *self.setup_action.borrow_mut() = Some(SetupAction::OpenAbout);
+                self.setup_card.set_visible(true);
+                return;
+            }
+        }
+        drop(caps);
+
+        let ds = self.last_daemon.borrow();
+        if let Some(ref st) = *ds {
+            if !st.running {
+                self.setup_icon
+                    .set_icon_name(Some("dialog-information-symbolic"));
+                self.setup_title
+                    .set_text("Background service is not running");
+                self.setup_body.set_text(
+                    "Start asusiusd to enable automation rules, profile persistence, and keyboard software effects.",
+                );
+                self.setup_btn.set_label("Start service");
+                self.setup_btn.set_sensitive(true);
+                *self.setup_action.borrow_mut() = Some(SetupAction::StartDaemon);
+                self.setup_card.set_visible(true);
+                return;
+            }
+        }
+        self.setup_card.set_visible(false);
+        *self.setup_action.borrow_mut() = None;
+    }
+
+    fn render_telemetry(&mut self, snap: &TelemetrySnapshot) {
+        // Header uptime caption
+        let cap_txt = if snap.uptime_s > 0.0 {
+            format!(
+                "Live readings, last two minutes · up {}",
+                fmt_duration(snap.uptime_s)
+            )
+        } else {
+            "Live readings, last two minutes".to_string()
+        };
+        if self.caption_lbl.text() != cap_txt {
+            self.caption_lbl.set_text(&cap_txt);
+        }
+
+        if let Some(lim) = snap.battery.charge_limit {
+            if !self.toggling_bat.get() {
+                self.charge_limit.set(Some(lim));
+            }
+        }
+
+        let store_arc = self.ctx.hub.telemetry_store();
+        let store_guard = store_arc.lock().ok();
+        if let Some(ref store) = store_guard {
+            self.sync_charts_with_store(store);
+        }
+        let latest_t = store_guard.as_ref().map(|s| s.latest_mono_t).unwrap_or(0.0);
+
+        // 1. CPU
+        self.cpu_card
+            .set_value(&format!("{:.0}", snap.cpu.total_pct), "%");
+        self.cpu_card
+            .set_mini(0, &self.fmt_temp_num(snap.cpu.temp_c));
+        self.cpu_card.set_mini(
+            1,
+            &snap
+                .cpu
+                .avg_mhz
+                .map(|m| format!("{:.2}", m / 1000.0))
+                .unwrap_or_else(|| "–".into()),
+        );
+        let n_threads = self
+            .last_static
+            .as_ref()
+            .map(|s| s.cpu_cores_logical)
+            .filter(|&n| n > 0)
+            .unwrap_or(snap.cpu.per_core.len() as u32);
+        let cpu_max = store_guard
+            .as_ref()
+            .and_then(|s| ring_window_stats(&s.cpu_total, latest_t, WINDOW_S))
+            .map(|(_, hi)| hi);
+        let mut cpu_foot = format!(
+            "load {:.2} · {n_threads} thread{}",
+            snap.cpu.load_1,
+            if n_threads == 1 { "" } else { "s" }
+        );
+        if let Some(m) = cpu_max {
+            cpu_foot.push_str(&format!(" · max {m:.0} %"));
+        }
+        self.cpu_card.set_foot(&cpu_foot);
+
+        // 2. Memory
+        let total = snap.mem.total_bytes;
+        let used = snap.mem.used_bytes;
+        if total > 0 {
+            let total_gib = (total as f64) / GIB;
+            self.mem_card
+                .chart
+                .set_y_fixed(Some((0.0, total_gib.max(1.0))));
+            self.mem_card.set_value(
+                &format!("{:.1}", (used as f64) / GIB),
+                &format!("GiB of {:.1}", total_gib),
+            );
+            let cache_tot = snap
+                .mem
+                .cached_bytes
+                .saturating_add(snap.mem.buffers_bytes)
+                .saturating_add(snap.mem.sreclaimable_bytes);
+            self.mem_card.set_foot(&format!(
+                "{:.0} % in use · cache {}",
+                snap.mem.used_pct(),
+                fmt_bytes(cache_tot)
+            ));
+        } else {
+            self.mem_card.set_value("–", "GiB");
+            self.mem_card.set_foot("");
+        }
+        self.mem_card.set_mini(
+            0,
+            &if snap.mem.swap_total_bytes > 0 {
+                format!("{:.1}", (snap.mem.swap_used_bytes as f64) / GIB)
+            } else {
+                "off".into()
+            },
+        );
+        self.mem_card.set_mini(
+            1,
+            &format!("{:.1}", (snap.mem.available_bytes as f64) / GIB),
+        );
+
+        // 3. dGPU
+        self.render_dgpu_card(snap);
+
+        // 4. iGPU
+        if let Some(child) = self.igpu_card.box_.parent() {
+            child.set_visible(snap.igpu.present || !snap.dgpu.present);
+        }
+        let ig_title = self
+            .last_static
+            .as_ref()
+            .and_then(|s| s.igpu_name.as_deref())
+            .or(snap.igpu.name.as_deref());
+        let ig_fallback = gpu_vendor_title(ig_title, "Intel graphics");
+        let ig_label = ig_title.unwrap_or(&ig_fallback).replace(" Graphics", "");
+        self.igpu_card.title.set_text(&ig_label);
+        self.igpu_card
+            .title
+            .set_tooltip_text(Some(ig_title.unwrap_or(&ig_fallback)));
+        if snap.igpu.present {
+            let util = snap.igpu.render_busy_pct.or(snap.igpu.awake_pct);
+            self.igpu_card.set_value(
+                &util
+                    .map(|u| format!("{u:.0}"))
+                    .unwrap_or_else(|| "–".into()),
+                "%",
+            );
+            self.igpu_card.set_mini(
+                0,
+                &snap
+                    .igpu
+                    .act_mhz
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "–".into()),
+            );
+            self.igpu_card.set_mini(
+                1,
+                &snap
+                    .igpu
+                    .awake_pct
+                    .map(|a| format!("{a:.0}"))
+                    .unwrap_or_else(|| "–".into()),
+            );
+            let mut ig_foot = String::from("render engine busy");
+            if let Some(req) = snap.igpu.req_mhz {
+                ig_foot.push_str(&format!(" · requested {req} MHz"));
+            }
+            self.igpu_card.set_foot(&ig_foot);
+        } else {
+            self.igpu_card.set_value("–", "");
+            self.igpu_card.set_mini(0, "–");
+            self.igpu_card.set_mini(1, "–");
+            self.igpu_card.set_foot("No integrated GPU detected.");
+        }
+
+        // 5 & 6. CPU Fan & GPU Fan
+        let cpu_rpm = snap
+            .fans
+            .cpu_fan_rpm
+            .or_else(|| snap.fans.rpms.get("cpu_fan").copied())
+            .or_else(|| snap.fans.rpms.values().next().copied());
+        let gpu_rpm = snap
+            .fans
+            .gpu_fan_rpm
+            .or_else(|| snap.fans.rpms.get("gpu_fan").copied())
+            .or_else(|| snap.fans.rpms.values().nth(1).copied());
+        self.fan_cpu_card.set_mini(
+            0,
+            &self.fmt_temp_num(snap.fans.cpu_temp_c.or(snap.cpu.temp_c)),
+        );
+        let gpu_t_for_fan = if snap.dgpu.active {
+            snap.fans.dgpu_temp_c.or(snap.dgpu.temp_c)
+        } else {
+            None
+        };
+        self.fan_gpu_card
+            .set_mini(0, &self.fmt_temp_num(gpu_t_for_fan));
+
+        self.fan_cpu_card.set_value(
+            &cpu_rpm.map(|r| r.to_string()).unwrap_or_else(|| "–".into()),
+            "rpm",
+        );
+        let cpu_fan_foot = store_guard
+            .as_ref()
+            .and_then(|s| ring_window_stats(&s.fan_cpu, latest_t, WINDOW_S))
+            .map(|(lo, hi)| format!("min {lo:.0} · max {hi:.0} rpm"))
+            .unwrap_or_else(|| "No fan sensor".into());
+        self.fan_cpu_card.set_foot(&cpu_fan_foot);
+
+        self.fan_gpu_card.set_value(
+            &gpu_rpm.map(|r| r.to_string()).unwrap_or_else(|| "–".into()),
+            "rpm",
+        );
+        let gpu_fan_foot = store_guard
+            .as_ref()
+            .and_then(|s| ring_window_stats(&s.fan_gpu, latest_t, WINDOW_S))
+            .map(|(lo, hi)| format!("min {lo:.0} · max {hi:.0} rpm"))
+            .unwrap_or_else(|| "No fan sensor".into());
+        self.fan_gpu_card.set_foot(&gpu_fan_foot);
+
+        // 7. Storage
+        let tot_r: f64 = snap.disks.iter().map(|d| d.read_bps).sum();
+        let tot_w: f64 = snap.disks.iter().map(|d| d.write_bps).sum();
+        let (r_val, r_unit) = split_rate(tot_r);
+        self.disk_card.set_value(&r_val, &r_unit);
+        self.disk_card.set_mini(0, &fmt_rate_bps(tot_w));
+        let main_disk = snap.disks.first();
+        self.disk_card.set_mini(
+            1,
+            &self.fmt_temp_num(main_disk.and_then(|d| d.temp_c).or(snap.fans.nvme_temp_c)),
+        );
+        let disk_foot = match main_disk {
+            Some(d) => format!("read · {} busy {:.0}%", d.name, d.busy_pct),
+            None => "read · no disks".into(),
+        };
+        self.disk_card.set_foot(&disk_foot);
+
+        // 8. Network
+        let tot_rx: f64 = snap
+            .net
+            .iter()
+            .filter(|n| !n.is_virtual)
+            .map(|n| n.rx_bps)
+            .sum();
+        let tot_tx: f64 = snap
+            .net
+            .iter()
+            .filter(|n| !n.is_virtual)
+            .map(|n| n.tx_bps)
+            .sum();
+        let (rx_val, rx_unit) = split_rate(tot_rx);
+        self.net_card.set_value(&rx_val, &rx_unit);
+        self.net_card.set_mini(0, &fmt_rate_bps(tot_tx));
+        let up_ifaces: Vec<&str> = snap
+            .net
+            .iter()
+            .filter(|n| !n.is_virtual && n.link_up)
+            .map(|n| n.iface.as_str())
+            .collect();
+        let net_foot = if up_ifaces.is_empty() {
+            "down · no physical link up".to_string()
+        } else {
+            format!("down · {}", up_ifaces.join(", "))
+        };
+        self.net_card.set_foot(&net_foot);
+
+        // 9. Battery
+        if !snap.battery.present {
+            self.bat_card.set_value("–", "");
+            self.bat_card.set_mini(0, "–");
+            self.bat_card.set_mini(1, "–");
+            self.bat_card.set_badge(None, "");
+            self.bat_card.set_foot("No battery");
+        } else {
+            self.bat_card.set_value(
+                &snap
+                    .battery
+                    .power_w
+                    .map(|w| format!("{w:.1}"))
+                    .unwrap_or_else(|| "–".into()),
+                "W",
+            );
+            self.bat_card.set_mini(
+                0,
+                &snap
+                    .battery
+                    .percent
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "–".into()),
+            );
+            self.bat_card.set_mini(
+                1,
+                &self
+                    .battery_health_pct
+                    .map(|h| format!("{h:.0}"))
+                    .unwrap_or_else(|| "–".into()),
+            );
+            let st_raw = snap.battery.status.as_deref().unwrap_or("");
+            let st_low = st_raw.to_ascii_lowercase();
+            let foot = match st_low.as_str() {
+                "discharging" => "draw from battery",
+                "charging" => "charging rate",
+                "full" | "fully-charged" => "full, on AC",
+                "not charging" => "held at limit, on AC",
+                _ => st_raw,
+            };
+            self.bat_card.set_foot(foot);
+            if matches!(
+                st_low.as_str(),
+                "charging" | "full" | "fully-charged" | "not charging"
+            ) {
+                self.bat_card.set_badge(Some(st_raw), "gold");
+            } else {
+                self.bat_card.set_badge(None, "");
+            }
+        }
+
+        drop(store_guard);
+        self.update_pills();
+    }
+
+    fn render_dgpu_card(&self, snap: &TelemetrySnapshot) {
+        let raw_name = snap
+            .dgpu
+            .name
+            .as_deref()
+            .or_else(|| {
+                self.last_static
+                    .as_ref()
+                    .and_then(|s| s.dgpu_name.as_deref())
+            })
+            .unwrap_or("NVIDIA graphics");
+        let short_name = raw_name
+            .replace("NVIDIA GeForce ", "GeForce ")
+            .replace(" Laptop GPU", "");
+        self.dgpu_card.title.set_text(&short_name);
+        self.dgpu_card.title.set_tooltip_text(Some(raw_name));
+
+        let rt = snap.dgpu.runtime_status.as_deref().unwrap_or("");
+        let sl = snap.dgpu.state_label.as_deref().unwrap_or("");
+        if sl == "lost" || rt == "error" {
+            self.dgpu_card.set_value("Unavailable", "");
+            self.dgpu_card
+                .set_foot("driver lost the GPU · restart usually recovers it");
+            self.dgpu_card.set_badge(Some("Error"), "gold");
+            self.dgpu_card.set_mini(0, "–");
+            self.dgpu_card.set_mini(1, "–");
+            return;
+        }
+        if !snap.dgpu.present {
+            self.dgpu_card.set_value("–", "");
+            self.dgpu_card.set_foot(&format!(
+                "No readings from {}. Check the driver, then reopen this page.",
+                gpu_vendor_title(Some(raw_name), "NVIDIA graphics")
+            ));
+            self.dgpu_card.set_badge(None, "");
+            self.dgpu_card.set_mini(0, "–");
+            self.dgpu_card.set_mini(1, "–");
+            return;
+        }
+        if !snap.dgpu.active || sl == "suspended" || sl == "sleeping" || sl == "idle-released" {
+            let idle_rel = sl == "idle-released";
+            self.dgpu_card
+                .set_value(if idle_rel { "Idle" } else { "Sleeping" }, "");
+            let pstate = snap.dgpu.power_state.as_deref().unwrap_or("D3");
+            self.dgpu_card.set_foot(if idle_rel {
+                "idle: polling paused so it can sleep"
+            } else {
+                "suspended cleanly, not polled so it stays asleep"
+            });
+            self.dgpu_card
+                .set_badge(Some(if idle_rel { "Idle" } else { pstate }), "");
+            if idle_rel {
+                self.dgpu_card
+                    .set_mini(0, &self.fmt_temp_num(snap.dgpu.temp_c));
+                self.dgpu_card.set_mini(
+                    1,
+                    &snap
+                        .dgpu
+                        .power_w
+                        .map(|w| format!("{w:.1}"))
+                        .unwrap_or_else(|| "–".into()),
+                );
+            } else {
+                self.dgpu_card.set_mini(0, "–");
+                self.dgpu_card.set_mini(1, "–");
+            }
+            return;
+        }
+
+        self.dgpu_card.set_value(
+            &snap
+                .dgpu
+                .util_pct
+                .map(|u| format!("{u:.0}"))
+                .unwrap_or_else(|| "–".into()),
+            "%",
+        );
+        self.dgpu_card
+            .set_mini(0, &self.fmt_temp_num(snap.dgpu.temp_c));
+        self.dgpu_card.set_mini(
+            1,
+            &snap
+                .dgpu
+                .power_w
+                .map(|w| format!("{w:.1}"))
+                .unwrap_or_else(|| "–".into()),
+        );
+        let badge = snap
+            .dgpu
+            .pstate
+            .map(|p| format!("P{p}"))
+            .unwrap_or_else(|| "Awake".into());
+        self.dgpu_card.set_badge(Some(&badge), "gold");
+        let foot = match (snap.dgpu.vram_used_bytes, snap.dgpu.vram_total_bytes) {
+            (Some(u), Some(t)) => format!("VRAM {} of {}", fmt_bytes(u), fmt_bytes(t)),
+            _ => "Awake, but the VRAM reading did not come through.".into(),
+        };
+        self.dgpu_card.set_foot(&foot);
     }
 }
 
@@ -277,131 +1280,88 @@ impl PageWidget for DashboardPage {
         false
     }
 
+    fn on_shown(&mut self) {
+        self.sync_charts_from_store();
+        self.ctx.hub.send(GuiCommand::FetchGpuStatus);
+        self.ctx.hub.send(GuiCommand::FetchCapabilities);
+        self.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
+        self.sync_setup_card();
+        self.update_pills();
+    }
+
     fn on_static_info(&mut self, info: &StaticSystemInfo) {
-        self.host_label.set_text(&format!(
-            "{} · {} ({}C/{}T)",
-            info.hostname, info.cpu_model, info.cpu_cores_physical, info.cpu_cores_logical
-        ));
+        self.last_static = Some(info.clone());
+        if let Some(ref snap) = self.last_snap.clone() {
+            self.render_telemetry(snap);
+        }
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
-        self.cpu_val
-            .set_text(&fmt_percent(Some(snap.cpu.total_pct)));
-        self.cpu_sub.set_text(&format!(
-            "{} · {} · {}",
-            fmt_temp(snap.cpu.temp_c, temp_unit),
-            fmt_watts(snap.cpu.package_power_w),
-            snap.cpu.governor.as_deref().unwrap_or("–")
-        ));
-        self.cpu_meter.set_fraction(
-            (snap.cpu.total_pct / 100.0).clamp(0.0, 1.0),
-            snap.cpu.total_pct >= 85.0,
-        );
-
-        let mem_pct = snap.mem.used_pct();
-        self.mem_val.set_text(&fmt_bytes(snap.mem.used_bytes));
-        self.mem_sub.set_text(&format!(
-            "{mem_pct:.0}% of {} · Swap {}",
-            fmt_bytes(snap.mem.total_bytes),
-            fmt_bytes(snap.mem.swap_used_bytes)
-        ));
-        self.mem_meter
-            .set_fraction((mem_pct / 100.0).clamp(0.0, 1.0), mem_pct >= 85.0);
-
-        let pstate = snap.dgpu.power_state.as_deref().unwrap_or("–");
-        if pstate == "D3cold" || !snap.dgpu.active {
-            self.dgpu_val.set_text(pstate);
-            self.dgpu_sub.set_text("Suspended (0 W draw preserved)");
-        } else {
-            self.dgpu_val.set_text(&fmt_percent(snap.dgpu.util_pct));
-            self.dgpu_sub.set_text(&format!(
-                "{} · {} · {}",
-                fmt_temp(snap.dgpu.temp_c, temp_unit),
-                fmt_watts(snap.dgpu.power_w),
-                snap.dgpu.name.as_deref().unwrap_or("NVIDIA GPU")
-            ));
+        if self.temp_unit != temp_unit {
+            self.temp_unit = temp_unit.to_string();
+            self.sync_temp_labels();
         }
-
-        self.igpu_val
-            .set_text(&fmt_percent(snap.igpu.render_busy_pct));
-        self.igpu_sub.set_text(&format!(
-            "{} · {} MHz",
-            snap.igpu.driver.as_deref().unwrap_or("iGPU"),
-            snap.igpu
-                .act_mhz
-                .map(|m| m.to_string())
-                .unwrap_or_else(|| "–".into())
-        ));
-
-        let cpu_rpm = snap.fans.rpms.values().next().copied();
-        let gpu_rpm = snap.fans.rpms.values().nth(1).copied();
-        self.fan_val.set_text(&fmt_rpm(cpu_rpm));
-        self.fan_sub.set_text(&format!(
-            "2nd fan {} · CPU {}",
-            fmt_rpm(gpu_rpm),
-            fmt_temp(snap.fans.cpu_temp_c, temp_unit)
-        ));
-
-        self.bat_val.set_text(
-            &snap
-                .battery
-                .percent
-                .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "AC".into()),
-        );
-        self.bat_sub.set_text(&format!(
-            "{} · {} · Limit {}",
-            snap.battery.status.as_deref().unwrap_or("AC"),
-            fmt_watts(snap.battery.power_w),
-            snap.battery
-                .charge_limit
-                .map(|l| format!("{l}%"))
-                .unwrap_or_else(|| "–".into())
-        ));
-
-        self.util_chart
-            .push_values(snap.ts, &[snap.cpu.total_pct, mem_pct]);
-        let cpu_t = snap.cpu.temp_c.unwrap_or(f64::NAN);
-        let dgpu_t = snap.dgpu.temp_c.unwrap_or(f64::NAN);
-        self.temp_chart.push_values(snap.ts, &[cpu_t, dgpu_t]);
+        self.last_snap = Some(snap.clone());
+        self.render_telemetry(snap);
     }
 
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
-        if status.running {
-            set_pill_tone(
-                &self.daemon_pill,
-                &format!("Daemon: v{}", status.version),
-                "ok",
-            );
-        } else {
-            set_pill_tone(&self.daemon_pill, "Daemon: offline", "dim");
-        }
-        if let Some(ref sc) = status.active_scenario {
-            set_pill_tone(&self.scenario_pill, &format!("Scenario: {sc}"), "ok");
-        } else {
-            set_pill_tone(&self.scenario_pill, "No active scenario", "dim");
-        }
-        if status.game_mode_active {
-            set_pill_tone(&self.gamemode_pill, "Game Mode active", "warn");
-        } else {
-            set_pill_tone(&self.gamemode_pill, "Game Mode off", "dim");
-        }
-        if let Some(ref fx) = status.effects.effect {
-            set_pill_tone(&self.fx_pill, &format!("FX: {fx}"), "ok");
-        } else {
-            set_pill_tone(&self.fx_pill, "Aura hardware", "dim");
-        }
-
+        *self.last_daemon.borrow_mut() = Some(status.clone());
         if let Some(ref p_str) = status.profile {
             if let Ok(parsed) = Profile::parse(p_str) {
-                self.quiet_sync.set(true);
-                for (prof, btn) in &self.profile_btns {
-                    if *prof == parsed && !btn.is_active() {
-                        btn.set_active(true);
-                    }
-                }
-                self.quiet_sync.set(false);
+                *self.profile_state.borrow_mut() = Some(parsed);
             }
         }
+        if let Some(thr) = status.battery_threshold {
+            if !self.toggling_bat.get() {
+                self.charge_limit.set(Some(thr));
+            }
+        }
+        self.update_pills();
+        self.sync_setup_card();
+    }
+
+    fn on_event(&mut self, ev: &GuiEvent) {
+        match ev {
+            GuiEvent::GpuStatusLoaded(Ok(gs)) => {
+                *self.gpu_status.borrow_mut() = Some(gs.clone());
+                self.update_pills();
+            }
+            GuiEvent::CapabilitiesLoaded { caps, .. } => {
+                *self.last_caps.borrow_mut() = Some(caps.clone());
+                self.sync_setup_card();
+            }
+            GuiEvent::BatteryAnalyticsLoaded { health, .. } => {
+                self.battery_health_pct = health.health_pct;
+                if let Some(ref snap) = self.last_snap.clone() {
+                    self.render_telemetry(snap);
+                }
+            }
+            GuiEvent::ActionOk(_) | GuiEvent::ActionErr(_) => {
+                self.toggling_bat.set(false);
+                self.setup_btn.set_sensitive(true);
+            }
+            GuiEvent::IpcPush(ipc) => {
+                if let Some(p_str) = ipc.data.get("profile").and_then(|v| v.as_str()) {
+                    if let Ok(parsed) = Profile::parse(p_str) {
+                        *self.profile_state.borrow_mut() = Some(parsed);
+                        self.update_pills();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_temp_unit_changed(&mut self, unit: &str) {
+        self.temp_unit = unit.to_string();
+        self.sync_temp_labels();
+        if let Some(ref snap) = self.last_snap.clone() {
+            self.render_telemetry(snap);
+        }
+    }
+
+    fn on_refresh(&mut self) {
+        self.on_shown();
     }
 }
