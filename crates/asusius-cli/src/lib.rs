@@ -16,11 +16,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use asusius_core::analytics::{summarize_samples, AnalyticsStore};
 use asusius_core::config::{config_dir, runtime_dir, state_dir, AppConfig};
 use asusius_core::ipc::{IpcOp, IpcRequest};
-use asusius_core::models::{Capability, Profile};
+use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::QuirkRegistry;
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
 use asusius_sys::apt_preflight::{discover_apt_origins, probe_origins, ProxyConfig};
 use asusius_sys::culprits::detect_dgpu_culprits;
+use asusius_sys::dbus::{DbusTransport, ZbusTransport};
 use asusius_sys::sysfs::SysfsBackend;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
@@ -277,15 +278,19 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             (0, out)
         }
         Command::Capabilities => {
-            let caps = sysfs.probe();
+            let (caps, backends) = probe_capabilities_live(&sysfs);
             let out = if as_json {
                 let mut m = serde_json::Map::new();
                 for (k, v) in caps {
+                    let backend_val = backends
+                        .get(&k)
+                        .map(|s| Value::String(s.clone()))
+                        .unwrap_or(Value::Null);
                     m.insert(
                         k.as_str().into(),
                         json!({
                             "available": v.available,
-                            "backend": if v.available { Value::String("sysfs".into()) } else { Value::Null },
+                            "backend": backend_val,
                             "fallbacks": [],
                             "unavailable": if v.available { json!({}) } else { json!({"sysfs": v.reason}) },
                         }),
@@ -298,7 +303,8 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                     .map(|c| {
                         let st = &caps[c];
                         if st.available {
-                            format!("{:<20} sysfs", c.as_str())
+                            let bk = backends.get(c).map(String::as_str).unwrap_or("sysfs");
+                            format!("{:<20} {bk}", c.as_str())
                         } else {
                             format!("{:<20} UNAVAILABLE ({})", c.as_str(), st.reason)
                         }
@@ -568,17 +574,63 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
     }
 }
 
+pub fn probe_capabilities_live(
+    sysfs: &SysfsBackend,
+) -> (
+    BTreeMap<Capability, CapStatus>,
+    BTreeMap<Capability, String>,
+) {
+    let mut caps = sysfs.probe();
+    let mut backends: BTreeMap<Capability, String> = caps
+        .iter()
+        .filter(|(_, v)| v.available)
+        .map(|(k, _)| (*k, "sysfs".to_string()))
+        .collect();
+    if sysfs.is_fake() {
+        return (caps, backends);
+    }
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        rt.block_on(async {
+            if let Ok(Ok(d)) =
+                tokio::time::timeout(Duration::from_millis(800), ZbusTransport::system()).await
+            {
+                if d.get_gpu_status().await.is_ok() {
+                    caps.insert(Capability::GpuMode, CapStatus::ok());
+                    backends.insert(Capability::GpuMode, "supergfxd".into());
+                }
+                if d.get_kbd_rgb().await.is_ok() {
+                    caps.insert(Capability::KbdRgb, CapStatus::ok());
+                    backends.insert(Capability::KbdRgb, "asusd".into());
+                }
+                if d.get_fan_curves(Profile::Balanced).await.is_ok() {
+                    caps.insert(Capability::FanCurves, CapStatus::ok());
+                    backends.insert(Capability::FanCurves, "asusd".into());
+                }
+                if d.get_platform_attr("panel_overdrive").await.is_ok() {
+                    caps.insert(Capability::FirmwareAttributes, CapStatus::ok());
+                    backends.insert(Capability::FirmwareAttributes, "asusd".into());
+                }
+            }
+        });
+    }
+    (caps, backends)
+}
+
 pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value {
     let dmi = sysfs.read_dmi_safe();
     let reg = QuirkRegistry::embedded().expect("embedded quirks valid");
     let quirk = reg.match_dmi(&dmi);
-    let caps = sysfs.probe();
+    let (caps, backends) = probe_capabilities_live(sysfs);
     let mut cap_map = serde_json::Map::new();
     for (k, v) in caps {
         cap_map.insert(
             k.as_str().into(),
             json!({
                 "available": v.available,
+                "backend": backends.get(&k).cloned(),
                 "reason": redact_hardware_report(&v.reason, ctx),
             }),
         );

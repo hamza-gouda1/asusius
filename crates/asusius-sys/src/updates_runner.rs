@@ -2372,9 +2372,14 @@ impl Default for FakeUpdatesRunner {
                 }],
             },
         ];
+        let checked_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            - 600.0;
         Self {
             report: Mutex::new(UpdatesReport {
-                checked_ts: 1_700_000_000.0,
+                checked_ts,
                 sources,
                 reboot_required: false,
                 reboot_reasons: Vec::new(),
