@@ -25,9 +25,39 @@ pub struct ResolvedApp {
     pub desktop_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct IndexEntry {
+    display_name: String,
+    icon_str: Option<String>,
+    desktop_id: Option<String>,
+}
+
+impl IndexEntry {
+    fn from_dinfo(dinfo: &gio::DesktopAppInfo) -> Self {
+        Self {
+            display_name: dinfo.name().to_string(),
+            icon_str: dinfo
+                .icon()
+                .and_then(|i| gio::prelude::IconExt::to_string(&i).map(|s| s.to_string())),
+            desktop_id: dinfo.id().map(|s| s.to_string()),
+        }
+    }
+
+    fn to_resolved(&self) -> ResolvedApp {
+        ResolvedApp {
+            display_name: self.display_name.clone(),
+            icon: self
+                .icon_str
+                .as_deref()
+                .and_then(|s| gio::Icon::for_string(s).ok()),
+            desktop_id: self.desktop_id.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AppResolver {
-    index: RefCell<Option<HashMap<String, gio::DesktopAppInfo>>>,
+    index: RefCell<Option<HashMap<String, IndexEntry>>>,
     cache: RefCell<HashMap<String, Option<ResolvedApp>>>,
 }
 
@@ -72,27 +102,28 @@ impl AppResolver {
         if self.index.borrow().is_some() {
             return;
         }
-        let mut map: HashMap<String, gio::DesktopAppInfo> = HashMap::new();
+        let mut map: HashMap<String, IndexEntry> = HashMap::new();
         for info in gio::AppInfo::all() {
             let Ok(dinfo) = info.downcast::<gio::DesktopAppInfo>() else {
                 continue;
             };
+            let entry = IndexEntry::from_dinfo(&dinfo);
             if let Some(id) = dinfo.id() {
                 let id_s = id.as_str();
                 map.entry(Self::norm_app_key(id_s))
-                    .or_insert_with(|| dinfo.clone());
+                    .or_insert_with(|| entry.clone());
                 if let Some((_, tail)) = id_s
                     .strip_suffix(".desktop")
                     .unwrap_or(id_s)
                     .rsplit_once('.')
                 {
                     map.entry(Self::norm_app_key(tail))
-                        .or_insert_with(|| dinfo.clone());
+                        .or_insert_with(|| entry.clone());
                 }
             }
             if let Some(wm) = dinfo.startup_wm_class() {
                 map.entry(Self::norm_app_key(wm.as_str()))
-                    .or_insert_with(|| dinfo.clone());
+                    .or_insert_with(|| entry.clone());
             }
             if let Some(exec_raw) = dinfo.string("Exec") {
                 if let Some(bin) = exec_raw.split_whitespace().next() {
@@ -100,7 +131,7 @@ impl AppResolver {
                         let clean = base.trim_matches('"');
                         if !clean.is_empty() {
                             map.entry(Self::norm_app_key(clean))
-                                .or_insert_with(|| dinfo.clone());
+                                .or_insert_with(|| entry.clone());
                         }
                     }
                 }
@@ -108,10 +139,11 @@ impl AppResolver {
             let name = dinfo.name();
             if !name.is_empty() {
                 map.entry(Self::norm_app_key(name.as_str()))
-                    .or_insert_with(|| dinfo.clone());
+                    .or_insert(entry);
             }
         }
         *self.index.borrow_mut() = Some(map);
+        asusius_sys::mem::trim_heap();
     }
 
     fn autostart_lookup(cand: &str) -> Option<gio::DesktopAppInfo> {
@@ -154,7 +186,6 @@ impl AppResolver {
             return hit.clone();
         }
 
-        self.ensure_index();
         let nk = Self::norm_app_key(raw_id);
         let mut found: Option<ResolvedApp> = None;
 
@@ -212,6 +243,7 @@ impl AppResolver {
 
         // 2. Cached DesktopAppInfo index by normalized ID, StartupWMClass, or Exec binary
         if found.is_none() {
+            self.ensure_index();
             if let Some(ref map) = *self.index.borrow() {
                 let mut probe_keys = vec![nk.clone()];
                 if let Some(pn) = proc_name {
@@ -225,12 +257,8 @@ impl AppResolver {
                     }
                 }
                 for k in probe_keys {
-                    if let Some(info) = map.get(&k) {
-                        found = Some(ResolvedApp {
-                            display_name: info.name().to_string(),
-                            icon: info.icon(),
-                            desktop_id: info.id().map(|s| s.to_string()),
-                        });
+                    if let Some(entry) = map.get(&k) {
+                        found = Some(entry.to_resolved());
                         break;
                     }
                 }
@@ -312,6 +340,15 @@ impl AppResolver {
                 .cmp(&b.display_name.to_ascii_lowercase())
         });
         out.dedup_by(|a, b| a.desktop_id == b.desktop_id && a.display_name == b.display_name);
+        asusius_sys::mem::trim_heap();
         out
+    }
+
+    /// Drop cached desktop-entry index entries when parked/inactive to keep RAM lean.
+    pub fn trim_cache(&self) {
+        *self.index.borrow_mut() = None;
+        if self.cache.borrow().len() > 64 {
+            self.cache.borrow_mut().clear();
+        }
     }
 }

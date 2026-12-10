@@ -195,8 +195,12 @@ fn make_value_row(title: &str, subtitle: &str, numeric: bool) -> (adw::ActionRow
     val.add_css_class("dim-label");
     val.set_xalign(1.0);
     val.set_valign(gtk4::Align::Center);
-    val.set_wrap(true);
-    val.set_wrap_mode(pango::WrapMode::WordChar);
+    val.set_wrap(!numeric);
+    if !numeric {
+        val.set_wrap_mode(pango::WrapMode::WordChar);
+    } else {
+        val.set_single_line_mode(true);
+    }
     row.add_suffix(&val);
     (row, val)
 }

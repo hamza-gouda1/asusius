@@ -663,6 +663,7 @@ struct ProcPageInner {
     end_btn: gtk4::Button,
     kill_btn: gtk4::Button,
     collapse_btn: gtk4::Button,
+    kthread_btn: gtk4::ToggleButton,
     search_entry: gtk4::SearchEntry,
     align_id: Option<glib::SourceId>,
     quit_timer: Option<glib::SourceId>,
@@ -683,20 +684,25 @@ impl ProcessesPage {
         outer.set_margin_start(16);
         outer.set_margin_end(16);
 
+        let search_entry = gtk4::SearchEntry::new();
+        search_entry.set_placeholder_text(Some("Filter by name, command or PID"));
+        search_entry.set_width_chars(8);
+        search_entry.set_hexpand(true);
+        search_entry.set_tooltip_text(Some("Filter by name, command or PID"));
+        outer.append(&search_entry);
+
         let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let collapse_btn = gtk4::Button::with_label("Collapse All");
         collapse_btn.set_tooltip_text(Some("Collapse both sections and every app group"));
         bar.append(&collapse_btn);
 
-        let search_entry = gtk4::SearchEntry::new();
-        search_entry.set_placeholder_text(Some("Filter by name, command or PID"));
-        search_entry.set_hexpand(true);
-        search_entry.set_tooltip_text(Some("Filter by name, command or PID"));
-        bar.append(&search_entry);
-
         let kthread_btn = gtk4::ToggleButton::with_label("Show kernel threads");
         kthread_btn.set_tooltip_text(Some("Show kernel threads in the flat Processes list"));
         bar.append(&kthread_btn);
+
+        let bar_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        bar_spacer.set_hexpand(true);
+        bar.append(&bar_spacer);
 
         let details_btn = gtk4::Button::with_label("Details");
         details_btn.set_sensitive(false);
@@ -872,6 +878,8 @@ impl ProcessesPage {
 
         let sw = gtk4::ScrolledWindow::new();
         sw.set_vexpand(true);
+        sw.set_min_content_width(240);
+        sw.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
         sw.add_css_class("proc-frame");
         sw.set_child(Some(&cv));
         outer.append(&sw);
@@ -922,6 +930,7 @@ impl ProcessesPage {
             end_btn: end_btn.clone(),
             kill_btn: kill_btn.clone(),
             collapse_btn: collapse_btn.clone(),
+            kthread_btn: kthread_btn.clone(),
             search_entry: search_entry.clone(),
             align_id: None,
             quit_timer: None,
@@ -2100,11 +2109,13 @@ impl PageWidget for ProcessesPage {
     }
 
     fn on_shown(&mut self) {
-        {
+        let hub = {
             let mut st = self.inner.borrow_mut();
             st.shown = true;
             st.ctx.hub.want_processes.store(true, Ordering::Relaxed);
-        }
+            Rc::clone(&st.ctx.hub)
+        };
+        hub.send(GuiCommand::RefreshProcesses);
         arm_inspector_timer(&self.inner);
         if !self.inner.borrow().last_procs.is_empty() {
             rebuild(&self.inner, true);
@@ -2215,7 +2226,7 @@ impl PageWidget for ProcessesPage {
 
     fn on_breakpoint(&mut self, level: u8) {
         let narrow = level >= 3;
-        let (cols, cv, shown, align_id, collapse_btn, search_entry, details_btn) = {
+        let (cols, cv, shown, align_id, collapse_btn, kthread_btn, search_entry, details_btn) = {
             let st = self.inner.borrow();
             (
                 st.cols.clone(),
@@ -2223,11 +2234,17 @@ impl PageWidget for ProcessesPage {
                 st.shown,
                 st.align_id.is_some(),
                 st.collapse_btn.clone(),
+                st.kthread_btn.clone(),
                 st.search_entry.clone(),
                 st.details_btn.clone(),
             )
         };
         collapse_btn.set_label(if narrow { "Collapse" } else { "Collapse All" });
+        kthread_btn.set_label(if narrow {
+            "Kernel"
+        } else {
+            "Show kernel threads"
+        });
         search_entry.set_placeholder_text(Some(if narrow {
             "Filter processes"
         } else {
@@ -2235,6 +2252,7 @@ impl PageWidget for ProcessesPage {
         }));
         if narrow {
             details_btn.set_icon_name("dialog-information-symbolic");
+            details_btn.set_tooltip_text(Some("Details: inspect the selected process"));
         } else {
             details_btn.set_label("Details");
         }

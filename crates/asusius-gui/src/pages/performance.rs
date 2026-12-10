@@ -341,14 +341,14 @@ impl PerformancePage {
             ("balanced", "Balanced"),
             ("docked-max", "Docked Max"),
         ] {
-            let btn = action_button(lbl, "flat", None);
+            let btn = action_button(lbl, "pill-button", None);
             let hub_s = Rc::clone(&ctx.hub);
             btn.connect_clicked(move |_| {
                 hub_s.send(GuiCommand::ApplyScenario(sid.to_string()));
             });
             scen_flow.append(&btn);
         }
-        let restore_btn = action_button("Restore", "flat", None);
+        let restore_btn = action_button("Restore", "pill-button", None);
         let hub_rs = Rc::clone(&ctx.hub);
         restore_btn.connect_clicked(move |_| hub_rs.send(GuiCommand::RestoreScenario));
         scen_flow.append(&restore_btn);

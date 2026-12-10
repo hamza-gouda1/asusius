@@ -31,14 +31,14 @@ use asusius_sys::disk::{scan_disk, DiskScanResult};
 use asusius_sys::display::{
     select_refresh_mode, DisplayConfigBackend, DisplayState, FakeDisplayConfig, MutterDisplayConfig,
 };
-use asusius_sys::nvml::IpcNvmlProvider;
+use asusius_sys::nvml::{IpcNvmlProvider, NvmlProcessEntry};
 use asusius_sys::procs::{
     inspect_process, set_process_priority_safe, signal_process_safe, ProcEntry, ProcessDetails,
     ProcessWalker,
 };
 use asusius_sys::sampler::{
-    AppMemoryRow, AppMemoryTracker, FakeWorld, FakeWorldMode, MemHistory, MemHistorySlot,
-    StaticSystemInfo, TelemetrySampler, TelemetrySnapshot,
+    AppMemoryRow, AppMemoryTracker, DrmClientEntry, FakeWorld, FakeWorldMode, MemHistory,
+    MemHistorySlot, StaticSystemInfo, TelemetrySampler, TelemetrySnapshot,
 };
 use asusius_sys::services::{
     FakeServicesBackend, ServiceAction, ServiceDetails, ServiceScope, ServiceUnit, ServicesBackend,
@@ -116,6 +116,7 @@ pub enum GuiCommand {
     SetKbdBrightness(u32),
     SetKbdEffect(KbdEffect),
     FetchKbdState,
+    RefreshProcesses,
     ReloadDaemon,
     ControlAsusiusd(ServiceAction),
     FetchDaemonActivity,
@@ -851,6 +852,9 @@ async fn run_bg_loop(
     let mut ipc_backoff_until: f64 = 0.0;
     let mut ipc_backoff_s: f64 = 0.5;
     let mut last_proc_poll: f64 = 0.0;
+    let mut last_dgpu_procs: Vec<NvmlProcessEntry> = Vec::new();
+    let mut last_dgpu_util: Option<f64> = None;
+    let mut last_igpu_clients: Vec<DrmClientEntry> = Vec::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -860,6 +864,21 @@ async fn run_bg_loop(
                 let Ok(cmd) = cmd else { break; };
                 if matches!(cmd, GuiCommand::Shutdown) {
                     break;
+                }
+                if matches!(cmd, GuiCommand::RefreshProcesses) {
+                    let now = now_s();
+                    last_proc_poll = now;
+                    collect_and_send_processes(
+                        &ctx,
+                        &mut walker,
+                        &mut app_tracker,
+                        now,
+                        &last_dgpu_procs,
+                        last_dgpu_util,
+                        &last_igpu_clients,
+                        &ev_tx,
+                    );
+                    continue;
                 }
                 let c = Arc::clone(&ctx);
                 let tx = ev_tx.clone();
@@ -899,135 +918,23 @@ async fn run_bg_loop(
                         });
                     }
                 }
-                let latest_dgpu_procs = snap.dgpu.processes.clone();
-                let latest_dgpu_util = snap.dgpu.util_pct;
-                let latest_igpu_clients = snap.igpu.clients.clone();
+                last_dgpu_procs = snap.dgpu.processes.clone();
+                last_dgpu_util = snap.dgpu.util_pct;
+                last_igpu_clients = snap.igpu.clients.clone();
                 let _ = ev_tx.try_send(GuiEvent::Telemetry(Box::new(snap)));
 
                 if want_processes.load(Ordering::Relaxed) && (now - last_proc_poll) >= 2.0 {
                     last_proc_poll = now;
-                    let mut procs = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
-                        vec![
-                            ProcEntry {
-                                pid: 1001,
-                                ppid: 1,
-                                start: 100,
-                                name: "asusiusd".into(),
-                                cmdline: "asusiusd".into(),
-                                uid: Some(1000),
-                                rss_bytes: 7 * 1024 * 1024,
-                                private_bytes: 5 * 1024 * 1024,
-                                shared_bytes: 2 * 1024 * 1024,
-                                cpu_pct: 0.1,
-                                state: 'S',
-                                threads: 2,
-                                swap_bytes: Some(0),
-                                io_read_bytes: Some(4096),
-                                io_write_bytes: Some(0),
-                                app: Some("Asusius Daemon".into()),
-                                unit: Some("asusiusd.service".into()),
-                                kthread: false,
-                                ..Default::default()
-                            },
-                            ProcEntry {
-                                pid: 1002,
-                                ppid: 1,
-                                start: 110,
-                                name: "gnome-shell".into(),
-                                cmdline: "/usr/bin/gnome-shell".into(),
-                                uid: Some(1000),
-                                rss_bytes: 180 * 1024 * 1024,
-                                private_bytes: 140 * 1024 * 1024,
-                                shared_bytes: 40 * 1024 * 1024,
-                                cpu_pct: 3.2,
-                                state: 'S',
-                                threads: 8,
-                                swap_bytes: Some(0),
-                                io_read_bytes: Some(0),
-                                io_write_bytes: Some(0),
-                                app: Some("GNOME Shell".into()),
-                                unit: Some("org.gnome.Shell@wayland.service".into()),
-                                kthread: false,
-                                ..Default::default()
-                            },
-                            ProcEntry {
-                                pid: 1003,
-                                ppid: 1002,
-                                start: 120,
-                                name: "firefox".into(),
-                                cmdline: "/usr/lib/firefox/firefox".into(),
-                                uid: Some(1000),
-                                rss_bytes: 340 * 1024 * 1024,
-                                private_bytes: 290 * 1024 * 1024,
-                                shared_bytes: 50 * 1024 * 1024,
-                                cpu_pct: 2.1,
-                                state: 'S',
-                                threads: 16,
-                                swap_bytes: Some(0),
-                                io_read_bytes: Some(0),
-                                io_write_bytes: Some(0),
-                                app: Some("Firefox".into()),
-                                unit: Some("app-firefox.scope".into()),
-                                kthread: false,
-                                ..Default::default()
-                            },
-                            ProcEntry {
-                                pid: 1004,
-                                ppid: 1002,
-                                start: 130,
-                                name: "code".into(),
-                                cmdline: "/usr/share/code/code".into(),
-                                uid: Some(1000),
-                                rss_bytes: 290 * 1024 * 1024,
-                                private_bytes: 250 * 1024 * 1024,
-                                shared_bytes: 40 * 1024 * 1024,
-                                cpu_pct: 1.4,
-                                state: 'S',
-                                threads: 12,
-                                swap_bytes: Some(0),
-                                io_read_bytes: Some(0),
-                                io_write_bytes: Some(0),
-                                app: Some("Visual Studio Code".into()),
-                                unit: Some("app-code.scope".into()),
-                                kthread: false,
-                                ..Default::default()
-                            },
-                        ]
-                    } else {
-                        walker.walk(ctx.sysfs.root(), now)
-                    };
-                    if !latest_dgpu_procs.is_empty() || !latest_igpu_clients.is_empty() {
-                        let dgpu_n = latest_dgpu_procs.len();
-                        let mut vram_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
-                        for gp in &latest_dgpu_procs {
-                            if let Some(vb) = gp.vram_bytes {
-                                *vram_by_pid.entry(gp.pid).or_insert(0) += vb;
-                            }
-                        }
-                        let mut igpu_by_pid: BTreeMap<u32, f64> = BTreeMap::new();
-                        for ic in &latest_igpu_clients {
-                            let cur = igpu_by_pid.entry(ic.pid).or_insert(0.0);
-                            if ic.render_pct > *cur {
-                                *cur = ic.render_pct;
-                            }
-                        }
-                        for pr in &mut procs {
-                            if let Some(&vb) = vram_by_pid.get(&pr.pid) {
-                                pr.gpu_mem_bytes = Some(vb);
-                                if dgpu_n == 1 {
-                                    pr.gpu_util_pct = latest_dgpu_util;
-                                }
-                            }
-                            if let Some(&pct) = igpu_by_pid.get(&pr.pid) {
-                                if pr.gpu_util_pct.is_none_or(|v| pct > v) {
-                                    pr.gpu_util_pct = Some(pct);
-                                }
-                            }
-                        }
-                    }
-                    app_tracker.observe(&procs);
-                    let apps = app_tracker.rows().to_vec();
-                    let _ = ev_tx.try_send(GuiEvent::Processes { procs, apps });
+                    collect_and_send_processes(
+                        &ctx,
+                        &mut walker,
+                        &mut app_tracker,
+                        now,
+                        &last_dgpu_procs,
+                        last_dgpu_util,
+                        &last_igpu_clients,
+                        &ev_tx,
+                    );
                 }
 
                 if tick_count.is_multiple_of(2) {
@@ -1131,6 +1038,141 @@ async fn write_armoury_attr(ctx: &BackendCtx, name: &str, value: i64) -> Result<
         .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_and_send_processes(
+    ctx: &BackendCtx,
+    walker: &mut ProcessWalker,
+    app_tracker: &mut AppMemoryTracker,
+    now: f64,
+    latest_dgpu_procs: &[NvmlProcessEntry],
+    latest_dgpu_util: Option<f64>,
+    latest_igpu_clients: &[DrmClientEntry],
+    ev_tx: &async_channel::Sender<GuiEvent>,
+) {
+    let mut procs = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+        vec![
+            ProcEntry {
+                pid: 1001,
+                ppid: 1,
+                start: 100,
+                name: "asusiusd".into(),
+                cmdline: "asusiusd".into(),
+                uid: Some(1000),
+                rss_bytes: 7 * 1024 * 1024,
+                private_bytes: 5 * 1024 * 1024,
+                shared_bytes: 2 * 1024 * 1024,
+                cpu_pct: 0.1,
+                state: 'S',
+                threads: 2,
+                swap_bytes: Some(0),
+                io_read_bytes: Some(4096),
+                io_write_bytes: Some(0),
+                app: Some("Asusius Daemon".into()),
+                unit: Some("asusiusd.service".into()),
+                kthread: false,
+                ..Default::default()
+            },
+            ProcEntry {
+                pid: 1002,
+                ppid: 1,
+                start: 110,
+                name: "gnome-shell".into(),
+                cmdline: "/usr/bin/gnome-shell".into(),
+                uid: Some(1000),
+                rss_bytes: 180 * 1024 * 1024,
+                private_bytes: 140 * 1024 * 1024,
+                shared_bytes: 40 * 1024 * 1024,
+                cpu_pct: 3.2,
+                state: 'S',
+                threads: 8,
+                swap_bytes: Some(0),
+                io_read_bytes: Some(0),
+                io_write_bytes: Some(0),
+                app: Some("GNOME Shell".into()),
+                unit: Some("org.gnome.Shell@wayland.service".into()),
+                kthread: false,
+                ..Default::default()
+            },
+            ProcEntry {
+                pid: 1003,
+                ppid: 1002,
+                start: 120,
+                name: "firefox".into(),
+                cmdline: "/usr/lib/firefox/firefox".into(),
+                uid: Some(1000),
+                rss_bytes: 340 * 1024 * 1024,
+                private_bytes: 290 * 1024 * 1024,
+                shared_bytes: 50 * 1024 * 1024,
+                cpu_pct: 2.1,
+                state: 'S',
+                threads: 16,
+                swap_bytes: Some(0),
+                io_read_bytes: Some(0),
+                io_write_bytes: Some(0),
+                app: Some("Firefox".into()),
+                unit: Some("app-firefox.scope".into()),
+                kthread: false,
+                ..Default::default()
+            },
+            ProcEntry {
+                pid: 1004,
+                ppid: 1002,
+                start: 130,
+                name: "code".into(),
+                cmdline: "/usr/share/code/code".into(),
+                uid: Some(1000),
+                rss_bytes: 290 * 1024 * 1024,
+                private_bytes: 250 * 1024 * 1024,
+                shared_bytes: 40 * 1024 * 1024,
+                cpu_pct: 1.4,
+                state: 'S',
+                threads: 12,
+                swap_bytes: Some(0),
+                io_read_bytes: Some(0),
+                io_write_bytes: Some(0),
+                app: Some("Visual Studio Code".into()),
+                unit: Some("app-code.scope".into()),
+                kthread: false,
+                ..Default::default()
+            },
+        ]
+    } else {
+        walker.walk(ctx.sysfs.root(), now)
+    };
+    if !latest_dgpu_procs.is_empty() || !latest_igpu_clients.is_empty() {
+        let dgpu_n = latest_dgpu_procs.len();
+        let mut vram_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
+        for gp in latest_dgpu_procs {
+            if let Some(vb) = gp.vram_bytes {
+                *vram_by_pid.entry(gp.pid).or_insert(0) += vb;
+            }
+        }
+        let mut igpu_by_pid: BTreeMap<u32, f64> = BTreeMap::new();
+        for ic in latest_igpu_clients {
+            let cur = igpu_by_pid.entry(ic.pid).or_insert(0.0);
+            if ic.render_pct > *cur {
+                *cur = ic.render_pct;
+            }
+        }
+        for pr in &mut procs {
+            if let Some(&vb) = vram_by_pid.get(&pr.pid) {
+                pr.gpu_mem_bytes = Some(vb);
+                if dgpu_n == 1 {
+                    pr.gpu_util_pct = latest_dgpu_util;
+                }
+            }
+            if let Some(&pct) = igpu_by_pid.get(&pr.pid) {
+                if pr.gpu_util_pct.is_none_or(|v| pct > v) {
+                    pr.gpu_util_pct = Some(pct);
+                }
+            }
+        }
+    }
+    app_tracker.observe(&procs);
+    let apps = app_tracker.rows().to_vec();
+    let _ = ev_tx.try_send(GuiEvent::Processes { procs, apps });
+}
+
 async fn handle_command(
     cmd: GuiCommand,
     ctx: &BackendCtx,
@@ -1195,7 +1237,9 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetKbdEffect(fx) => {
-            let res = if let Some(d) = ctx.dbus().await {
+            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                Ok(())
+            } else if let Some(d) = ctx.dbus().await {
                 d.set_kbd_effect(&fx).await.map_err(|e| e.to_string())
             } else {
                 Err("asusd Aura interface unavailable".to_string())
@@ -1208,9 +1252,33 @@ async fn handle_command(
         }
         GuiCommand::FetchKbdState => {
             let bri = ctx.sysfs.get_kbd_brightness().unwrap_or((3, 3));
-            let rgb = match ctx.dbus().await {
-                Some(d) => d.get_kbd_rgb().await.ok(),
-                None => None,
+            let rgb = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                let fx = KbdEffect::default();
+                let supported_modes = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12];
+                let mut builtins = BTreeMap::new();
+                for &m in &supported_modes {
+                    builtins.insert(
+                        m,
+                        KbdEffect {
+                            mode: m,
+                            ..fx.clone()
+                        },
+                    );
+                }
+                Some(KbdRgbState {
+                    mode: fx.mode,
+                    mode_data: fx,
+                    supported_modes,
+                    device_type: 1,
+                    brightness: bri.0,
+                    supported_brightness: vec![0, 1, 2, 3],
+                    builtins,
+                })
+            } else {
+                match ctx.dbus().await {
+                    Some(d) => d.get_kbd_rgb().await.ok(),
+                    None => None,
+                }
             };
             let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
             let _ = ev_tx
@@ -1221,6 +1289,7 @@ async fn handle_command(
                 })
                 .await;
         }
+        GuiCommand::RefreshProcesses => {}
         GuiCommand::ReloadDaemon => {
             if ctx.sock_path.exists() {
                 let res = send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;

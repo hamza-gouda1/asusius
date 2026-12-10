@@ -815,7 +815,12 @@ impl PageWidget for UpdatesPage {
                         if bad_n > 0 {
                             set_pill_tone(pill, &format!("{bad_n} repo unreachable"), "warn");
                         } else {
-                            set_pill_tone(pill, &format!("{total_n} repos OK"), "ok");
+                            let ok_lbl = if total_n == 1 {
+                                "1 repo OK".to_string()
+                            } else {
+                                format!("{total_n} repos OK")
+                            };
+                            set_pill_tone(pill, &ok_lbl, "ok");
                         }
                     }
                 }
@@ -1614,7 +1619,7 @@ fn build_source_group(
         head.append(&pill_label(&n_upd.to_string(), "accent"));
     }
     let sec = src.items.iter().filter(|i| i.security).count();
-    if sec > 0 {
+    if sec > 0 && bp_level < 3 {
         head.append(&pill_label(&format!("{sec} security"), "err"));
     }
 
@@ -1639,6 +1644,8 @@ fn build_source_group(
         let bad_n = rep.preflight.iter().filter(|p| !p.reachable).count();
         let pill = if bad_n > 0 {
             pill_label(&format!("{bad_n} repo unreachable"), "warn")
+        } else if rep.preflight.len() == 1 {
+            pill_label("1 repo OK", "ok")
         } else {
             pill_label(&format!("{} repos OK", rep.preflight.len()), "ok")
         };
@@ -1660,8 +1667,31 @@ fn build_source_group(
         if !tip.is_empty() {
             pill.set_tooltip_text(Some(&tip.join("\n")));
         }
-        head.append(&pill);
+        if bp_level < 3 || bad_n > 0 {
+            head.append(&pill);
+        }
         ui.borrow_mut().apt_probe_pill = Some(pill);
+    }
+    if bp_level >= 3 && (sec > 0 || (src.source == "apt" && !rep.preflight.is_empty())) {
+        let mut extra = Vec::new();
+        if !cap.is_empty() {
+            extra.push(cap);
+        }
+        if sec > 0 {
+            extra.push(format!("{sec} security"));
+        }
+        if src.source == "apt" && !rep.preflight.is_empty() {
+            let bad_n = rep.preflight.iter().filter(|p| !p.reachable).count();
+            if bad_n == 0 {
+                let n = rep.preflight.len();
+                extra.push(if n == 1 {
+                    "1 repo OK".into()
+                } else {
+                    format!("{n} repos OK")
+                });
+            }
+        }
+        g.set_description(Some(&esc(&extra.join(" · "))));
     }
     g.set_header_suffix(Some(&head));
 

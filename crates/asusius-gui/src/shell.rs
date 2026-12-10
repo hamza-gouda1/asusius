@@ -300,12 +300,18 @@ impl QaWindowController {
         }
         drop(st);
         if trimmed {
+            self.state.borrow().app_resolver.trim_cache();
             asusius_sys::mem::trim_heap();
+            glib::idle_add_local_once(asusius_sys::mem::trim_heap);
         }
     }
 
     pub fn close(&self) {
         self.window.close();
+    }
+
+    pub fn window(&self) -> &adw::ApplicationWindow {
+        &self.window
     }
 }
 
@@ -873,25 +879,27 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
 
     if let Some(row) = reveal_row {
         let sb_scroll = state.borrow().sidebar_scroll.clone();
+        let sb_list = state.borrow().sidebar_list.clone();
         glib::idle_add_local_once(move || {
-            if let Some(adj) = sb_scroll.vadjustment().into() {
-                if let Some(bounds) = row.compute_bounds(&sb_scroll) {
-                    let y = f64::from(bounds.y());
-                    let h = f64::from(bounds.height());
-                    let page_h = adj.page_size();
-                    let val = adj.value();
-                    if y < val {
-                        adj.set_value(y);
-                    } else if y + h > val + page_h {
-                        adj.set_value((y + h - page_h).max(0.0));
-                    }
+            let adj = sb_scroll.vadjustment();
+            if let Some(bounds) = row.compute_bounds(&sb_list) {
+                let y = f64::from(bounds.y());
+                let h = f64::from(bounds.height());
+                let page_h = adj.page_size();
+                let val = adj.value();
+                if y < val {
+                    adj.set_value(y);
+                } else if y + h > val + page_h {
+                    adj.set_value((y + h - page_h).max(0.0));
                 }
             }
         });
     }
 
     if evicted {
+        state.borrow().app_resolver.trim_cache();
         asusius_sys::mem::trim_heap();
+        glib::idle_add_local_once(asusius_sys::mem::trim_heap);
     }
 
     if old_key != key {
@@ -929,6 +937,7 @@ fn schedule_park(state: &Rc<RefCell<WindowState>>, key: &str) {
         }
         if parked {
             asusius_sys::mem::trim_heap();
+            glib::idle_add_local_once(asusius_sys::mem::trim_heap);
         }
     });
     state.borrow_mut().park_timers.insert(key.to_string(), id);
