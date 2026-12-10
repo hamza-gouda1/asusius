@@ -304,6 +304,19 @@ impl SeriesRing {
     }
 
     pub fn push(&mut self, t: f64, v: f64) {
+        if !t.is_finite() {
+            return;
+        }
+        if let Some(&last_t) = self.times.back() {
+            if t <= last_t {
+                if (last_t - t).abs() < 1e-6 {
+                    if let Some(last_v) = self.values.back_mut() {
+                        *last_v = v;
+                    }
+                }
+                return;
+            }
+        }
         if self.times.len() >= self.cap {
             self.times.pop_front();
             self.values.pop_front();

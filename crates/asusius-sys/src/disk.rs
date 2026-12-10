@@ -7,19 +7,35 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use jwalk::WalkDir;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub const TOP_FILES_PER_DIR: usize = 8;
+pub const TOP_HOGS_PER_DIR: usize = 20;
 pub const BUCKETS: [&str; 6] = ["code", "docs", "media", "archives", "binaries", "other"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopFile {
     pub name: String,
     pub size: u64,
+    #[serde(default)]
+    pub apparent_size: u64,
+    #[serde(default)]
+    pub mtime: u64,
+    pub bucket: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopHog {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub apparent_size: u64,
+    pub mtime: u64,
     pub bucket: String,
 }
 
@@ -31,9 +47,21 @@ pub struct DirNode {
     pub size: u64,
     pub apparent_size: u64,
     pub file_count: u64,
+    #[serde(default)]
+    pub mtime: u64,
     pub children: Vec<usize>,
     pub top_files: Vec<TopFile>,
+    #[serde(default)]
+    pub top_hogs: Vec<TopHog>,
     pub reclaimable_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskScanProgress {
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub skipped_count: u64,
+    pub mounts_crossed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +70,10 @@ pub struct DiskScanResult {
     pub total_size: u64,
     pub total_apparent_size: u64,
     pub total_files: u64,
+    #[serde(default)]
+    pub skipped_count: u64,
+    #[serde(default)]
+    pub mounts_crossed: u64,
     pub cancelled: bool,
     pub nodes: Vec<DirNode>,
     pub buckets: BTreeMap<String, u64>,
@@ -97,11 +129,14 @@ pub fn reclaimable_tag(path_str: &str) -> Option<&'static str> {
     if low.contains("/containers/storage") {
         return Some("podman");
     }
-    if low.contains("/var/lib/snapd") {
+    if low.contains("/var/lib/snapd") || low.contains("/snap/") || low.ends_with("/snap") {
         return Some("snapd");
     }
-    if low.contains("/flatpak") {
+    if low.contains("/flatpak") || low.contains("/.var/app") {
         return Some("flatpak");
+    }
+    if low.contains("/libvirt/images") || low.contains("/gnome-boxes") {
+        return Some("vm");
     }
     if low.ends_with("/downloads") || low.contains("/downloads/") {
         return Some("downloads");
@@ -133,24 +168,64 @@ pub fn reclaimable_tag(path_str: &str) -> Option<&'static str> {
     None
 }
 
-struct RawFileRecord {
-    parent_dir: PathBuf,
-    name: String,
-    dev: u64,
-    ino: u64,
-    nlink: u64,
-    alloc_bytes: u64,
-    apparent_bytes: u64,
+fn mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-/// Parallel `jwalk` + `rayon` disk scanner preserving mount-boundary, hardlink dedup, and top-8 invariants.
 pub fn scan_disk(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<DiskScanResult> {
+    scan_disk_with_progress(root, cancel, |_| {})
+}
+
+/// Streaming parallel `jwalk` disk scanner:
+/// - Prunes symlinks and cross-mount directories BEFORE descending into `/proc`/`/sys`/`/mnt`
+/// - Streams file stats per directory without holding every file `PathBuf` in memory
+/// - Preserves hardlink dedup, sorted descending `children`, and subtree `top_hogs`
+pub fn scan_disk_with_progress<F>(
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> std::io::Result<DiskScanResult>
+where
+    F: FnMut(DiskScanProgress),
+{
     let root_meta = fs::symlink_metadata(root)?;
     let root_dev = root_meta.dev();
+    let root_mtime = mtime_secs(&root_meta);
 
-    let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()];
-    let mut raw_files: Vec<PathBuf> = Vec::new();
+    let skipped_ctr = Arc::new(AtomicU64::new(0));
+    let mounts_ctr = Arc::new(AtomicU64::new(0));
+
+    let mut nodes: Vec<DirNode> = vec![DirNode {
+        path: root.to_string_lossy().into_owned(),
+        name: root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.to_string_lossy().into_owned()),
+        parent_idx: None,
+        size: 0,
+        apparent_size: 0,
+        file_count: 0,
+        mtime: root_mtime,
+        children: Vec::new(),
+        top_files: Vec::new(),
+        top_hogs: Vec::new(),
+        reclaimable_tag: reclaimable_tag(&root.to_string_lossy()).map(ToString::to_string),
+    }];
+    let mut dir_idx: HashMap<PathBuf, usize> = HashMap::new();
+    dir_idx.insert(root.to_path_buf(), 0);
+
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut buckets: BTreeMap<String, u64> = BUCKETS.iter().map(|&b| (b.to_string(), 0)).collect();
     let mut cancelled = false;
+    let mut files_scanned = 0u64;
+    let mut bytes_scanned = 0u64;
+
+    let skipped_ref = Arc::clone(&skipped_ctr);
+    let mounts_ref = Arc::clone(&mounts_ctr);
 
     for entry_res in WalkDir::new(root)
         .skip_hidden(false)
@@ -158,129 +233,197 @@ pub fn scan_disk(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<Di
         .sort(true)
         .process_read_dir(move |_depth, _path, _state, children| {
             children.retain(|res| match res {
-                Ok(entry) => !entry.file_type().is_symlink(),
-                Err(_) => false,
+                Ok(entry) => {
+                    let ft = entry.file_type();
+                    if ft.is_symlink() {
+                        return false;
+                    }
+                    if ft.is_dir() {
+                        match fs::symlink_metadata(entry.path()) {
+                            Ok(m) if m.dev() == root_dev => true,
+                            Ok(_) => {
+                                mounts_ref.fetch_add(1, Ordering::Relaxed);
+                                false
+                            }
+                            Err(_) => {
+                                skipped_ref.fetch_add(1, Ordering::Relaxed);
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                }
+                Err(_) => {
+                    skipped_ref.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
             });
         })
     {
-        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             cancelled = true;
             break;
         }
-        let Ok(entry) = entry_res else { continue };
+        let Ok(entry) = entry_res else {
+            skipped_ctr.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
         let path = entry.path();
         if path == root {
             continue;
         }
         if entry.file_type().is_dir() {
-            if let Ok(m) = fs::symlink_metadata(&path) {
-                if m.dev() == root_dev {
-                    dirs.push(path);
-                }
+            if dir_idx.contains_key(&path) {
+                continue;
+            }
+            let mtime = fs::symlink_metadata(&path)
+                .map(|m| mtime_secs(&m))
+                .unwrap_or(0);
+            let parent_idx = path.parent().and_then(|p| dir_idx.get(p).copied());
+            let idx = nodes.len();
+            let path_str = path.to_string_lossy().into_owned();
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_str.clone());
+            dir_idx.insert(path, idx);
+            nodes.push(DirNode {
+                reclaimable_tag: reclaimable_tag(&path_str).map(ToString::to_string),
+                path: path_str,
+                name,
+                parent_idx,
+                size: 0,
+                apparent_size: 0,
+                file_count: 0,
+                mtime,
+                children: Vec::new(),
+                top_files: Vec::new(),
+                top_hogs: Vec::new(),
+            });
+            if let Some(pidx) = parent_idx {
+                nodes[pidx].children.push(idx);
             }
         } else if entry.file_type().is_file() {
-            raw_files.push(path);
-        }
-    }
-
-    let file_records: Vec<RawFileRecord> = raw_files
-        .into_par_iter()
-        .filter_map(|p| {
-            let meta = fs::symlink_metadata(&p).ok()?;
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                skipped_ctr.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             if meta.dev() != root_dev {
-                return None;
+                mounts_ctr.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
-            let parent_dir = p.parent()?.to_path_buf();
-            let name = p.file_name()?.to_string_lossy().into_owned();
-            Some(RawFileRecord {
-                parent_dir,
+            if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let Some(&idx) = dir_idx.get(parent) else {
+                continue;
+            };
+            let alloc_bytes = meta.blocks().saturating_mul(512);
+            let apparent_bytes = meta.len();
+            let mtime = mtime_secs(&meta);
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let b = bucket_for_name(&name);
+            *buckets.entry(b.to_string()).or_default() += alloc_bytes;
+
+            files_scanned = files_scanned.saturating_add(1);
+            bytes_scanned = bytes_scanned.saturating_add(alloc_bytes);
+
+            let node = &mut nodes[idx];
+            node.size = node.size.saturating_add(alloc_bytes);
+            node.apparent_size = node.apparent_size.saturating_add(apparent_bytes);
+            node.file_count = node.file_count.saturating_add(1);
+            if mtime > node.mtime {
+                node.mtime = mtime;
+            }
+            node.top_files.push(TopFile {
+                name: name.clone(),
+                size: alloc_bytes,
+                apparent_size: apparent_bytes,
+                mtime,
+                bucket: b.to_string(),
+            });
+            if node.top_files.len() > TOP_FILES_PER_DIR * 4 {
+                node.top_files
+                    .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+                node.top_files.truncate(TOP_FILES_PER_DIR);
+            }
+            let full_path = path.to_string_lossy().into_owned();
+            node.top_hogs.push(TopHog {
+                path: full_path,
                 name,
-                dev: meta.dev(),
-                ino: meta.ino(),
-                nlink: meta.nlink(),
-                alloc_bytes: meta.blocks().saturating_mul(512),
-                apparent_bytes: meta.len(),
-            })
-        })
-        .collect();
+                size: alloc_bytes,
+                apparent_size: apparent_bytes,
+                mtime,
+                bucket: b.to_string(),
+            });
+            if node.top_hogs.len() > TOP_HOGS_PER_DIR * 3 {
+                node.top_hogs
+                    .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+                node.top_hogs.truncate(TOP_HOGS_PER_DIR);
+            }
 
-    dirs.sort();
-    dirs.dedup();
-    let mut dir_idx: HashMap<PathBuf, usize> = HashMap::with_capacity(dirs.len());
-    let mut nodes: Vec<DirNode> = Vec::with_capacity(dirs.len());
-    for (idx, d) in dirs.iter().enumerate() {
-        dir_idx.insert(d.clone(), idx);
-        let parent_idx = if idx == 0 {
-            None
-        } else {
-            d.parent().and_then(|p| dir_idx.get(p).copied())
-        };
-        let path_str = d.to_string_lossy().into_owned();
-        let name = d
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path_str.clone());
-        nodes.push(DirNode {
-            reclaimable_tag: reclaimable_tag(&path_str).map(ToString::to_string),
-            path: path_str,
-            name,
-            parent_idx,
-            size: 0,
-            apparent_size: 0,
-            file_count: 0,
-            children: Vec::new(),
-            top_files: Vec::new(),
-        });
-    }
-    for idx in 1..nodes.len() {
-        if let Some(pidx) = nodes[idx].parent_idx {
-            nodes[pidx].children.push(idx);
+            if files_scanned.is_multiple_of(512) {
+                on_progress(DiskScanProgress {
+                    files_scanned,
+                    bytes_scanned,
+                    skipped_count: skipped_ctr.load(Ordering::Relaxed),
+                    mounts_crossed: mounts_ctr.load(Ordering::Relaxed),
+                });
+            }
         }
-    }
-
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut buckets: BTreeMap<String, u64> = BUCKETS.iter().map(|&b| (b.to_string(), 0)).collect();
-
-    for rec in file_records {
-        let Some(&idx) = dir_idx.get(&rec.parent_dir) else {
-            continue;
-        };
-        if rec.nlink > 1 && !seen_inodes.insert((rec.dev, rec.ino)) {
-            continue;
-        }
-        let b = bucket_for_name(&rec.name);
-        *buckets.entry(b.to_string()).or_default() += rec.alloc_bytes;
-        let node = &mut nodes[idx];
-        node.size = node.size.saturating_add(rec.alloc_bytes);
-        node.apparent_size = node.apparent_size.saturating_add(rec.apparent_bytes);
-        node.file_count = node.file_count.saturating_add(1);
-        node.top_files.push(TopFile {
-            name: rec.name,
-            size: rec.alloc_bytes,
-            bucket: b.to_string(),
-        });
     }
 
     for node in &mut nodes {
         node.top_files
             .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
-        if node.top_files.len() > TOP_FILES_PER_DIR {
-            node.top_files.truncate(TOP_FILES_PER_DIR);
-        }
+        node.top_files.truncate(TOP_FILES_PER_DIR);
+        node.top_hogs
+            .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        node.top_hogs.truncate(TOP_HOGS_PER_DIR);
     }
 
-    // Bottom-up roll-up (because dirs are sorted, parent_idx < child_idx holds).
+    // Bottom-up roll-up (parent_idx < idx holds because WalkDir visits parents before children).
     for idx in (1..nodes.len()).rev() {
         if let Some(pidx) = nodes[idx].parent_idx {
-            let (csz, casz, cfc) = (
+            let (csz, casz, cfc, cmtime) = (
                 nodes[idx].size,
                 nodes[idx].apparent_size,
                 nodes[idx].file_count,
+                nodes[idx].mtime,
             );
+            let child_hogs = nodes[idx].top_hogs.clone();
             nodes[pidx].size = nodes[pidx].size.saturating_add(csz);
             nodes[pidx].apparent_size = nodes[pidx].apparent_size.saturating_add(casz);
             nodes[pidx].file_count = nodes[pidx].file_count.saturating_add(cfc);
+            if cmtime > nodes[pidx].mtime {
+                nodes[pidx].mtime = cmtime;
+            }
+            if !child_hogs.is_empty() {
+                nodes[pidx].top_hogs.extend(child_hogs);
+                nodes[pidx]
+                    .top_hogs
+                    .sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+                nodes[pidx].top_hogs.truncate(TOP_HOGS_PER_DIR);
+            }
         }
+    }
+
+    // Sort every node's children descending by size so UI slices never drop largest folders.
+    let sizes: Vec<u64> = nodes.iter().map(|n| n.size).collect();
+    let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    for node in &mut nodes {
+        node.children.sort_by(|&a, &b| {
+            sizes[b]
+                .cmp(&sizes[a])
+                .then_with(|| names[a].cmp(&names[b]))
+        });
     }
 
     let (total_size, total_apparent_size, total_files) = nodes
@@ -293,6 +436,8 @@ pub fn scan_disk(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<Di
         total_size,
         total_apparent_size,
         total_files,
+        skipped_count: skipped_ctr.load(Ordering::Relaxed),
+        mounts_crossed: mounts_ctr.load(Ordering::Relaxed),
         cancelled,
         nodes,
         buckets,
