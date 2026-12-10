@@ -358,6 +358,7 @@ struct UiRefs {
     hero_icon: gtk4::Image,
     hero_title: gtk4::Label,
     hero_sub: gtk4::Label,
+    btns_box: gtk4::Box,
     spinner: gtk4::Spinner,
     refresh_btn: gtk4::Button,
     check_btn: gtk4::Button,
@@ -447,11 +448,14 @@ impl UpdatesPage {
         titles.append(&hero_sub);
         hero_box.append(&titles);
 
-        let btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        btns.set_valign(gtk4::Align::Center);
+        let btns_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        btns_box.set_valign(gtk4::Align::Center);
+        btns_box.set_halign(gtk4::Align::End);
+        let btns_secondary = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        btns_secondary.set_valign(gtk4::Align::Center);
         let spinner = gtk4::Spinner::new();
         spinner.set_visible(false);
-        btns.append(&spinner);
+        btns_secondary.append(&spinner);
         let check_btn = action_button("Check now", "", Some("system-search-symbolic"));
         check_btn.set_tooltip_text(Some("Check every source using existing package lists"));
         let refresh_btn = action_button("Refresh", "", Some("view-refresh-symbolic"));
@@ -459,11 +463,13 @@ impl UpdatesPage {
             "Refresh package lists and firmware metadata, then check every source again",
         ));
         let all_btn = action_button("Update all", "suggested-action", None);
+        all_btn.set_halign(gtk4::Align::Start);
         all_btn.set_visible(false);
-        btns.append(&check_btn);
-        btns.append(&refresh_btn);
-        btns.append(&all_btn);
-        hero_box.append(&btns);
+        btns_secondary.append(&check_btn);
+        btns_secondary.append(&refresh_btn);
+        btns_box.append(&btns_secondary);
+        btns_box.append(&all_btn);
+        hero_box.append(&btns_box);
         hero_g.add(&hero_box);
 
         // Collapsible Progress Panel
@@ -628,6 +634,7 @@ impl UpdatesPage {
             hero_icon,
             hero_title,
             hero_sub,
+            btns_box,
             spinner,
             refresh_btn: refresh_btn.clone(),
             check_btn: check_btn.clone(),
@@ -872,10 +879,20 @@ impl PageWidget for UpdatesPage {
     fn on_breakpoint(&mut self, level: u8) {
         let changed = {
             let u_ref = self.ui.borrow();
-            u_ref.hero_box.set_orientation(if level >= 3 {
+            u_ref.hero_box.set_orientation(if level >= 2 {
                 gtk4::Orientation::Vertical
             } else {
                 gtk4::Orientation::Horizontal
+            });
+            u_ref.btns_box.set_orientation(if level >= 3 {
+                gtk4::Orientation::Vertical
+            } else {
+                gtk4::Orientation::Horizontal
+            });
+            u_ref.btns_box.set_halign(if level >= 2 {
+                gtk4::Align::Start
+            } else {
+                gtk4::Align::End
             });
             u_ref.hero_icon.set_visible(level < 3);
             let mut st = u_ref.state.borrow_mut();
@@ -1828,7 +1845,7 @@ fn build_source_group(
         if !tip.is_empty() {
             pill.set_tooltip_text(Some(&tip.join("\n")));
         }
-        if bp_level < 3 || bad_n > 0 {
+        if bp_level < 3 {
             head.append(&pill);
         }
         ui.borrow_mut().apt_probe_pill = Some(pill);
@@ -1843,7 +1860,9 @@ fn build_source_group(
         }
         if src.source == "apt" && !rep.preflight.is_empty() {
             let bad_n = rep.preflight.iter().filter(|p| !p.reachable).count();
-            if bad_n == 0 {
+            if bad_n > 0 {
+                extra.push(format!("{bad_n} repo unreachable"));
+            } else {
                 let n = rep.preflight.len();
                 extra.push(if n == 1 {
                     "1 repo OK".into()
@@ -2099,7 +2118,7 @@ fn build_item_row(
         adv_row.set_title("Security advisories");
         let bx = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         bx.set_valign(gtk4::Align::Center);
-        for a in inline_advs.iter().take(4) {
+        for a in inline_advs.iter().take(2) {
             let link = gtk4::LinkButton::with_label(&a.url, &a.id);
             link.add_css_class("pill");
             link.add_css_class("err");
