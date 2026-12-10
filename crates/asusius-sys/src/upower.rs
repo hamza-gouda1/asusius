@@ -53,8 +53,19 @@ impl PowerDeviceKind {
 }
 
 pub fn classify_upower_kind(type_id: u32, object_path: &str) -> PowerDeviceKind {
+    classify_upower_device(type_id, true, object_path)
+}
+
+pub fn classify_upower_device(
+    type_id: u32,
+    power_supply: bool,
+    object_path: &str,
+) -> PowerDeviceKind {
     if object_path == DISPLAY_DEVICE_PATH {
         return PowerDeviceKind::Display;
+    }
+    if !power_supply && type_id == 2 {
+        return PowerDeviceKind::Peripheral;
     }
     match type_id {
         1 => PowerDeviceKind::LinePower,
@@ -183,30 +194,32 @@ impl UPowerDbus {
         kind: &str,
         timespan: u32,
         resolution: u32,
-    ) -> Vec<HistoryPoint> {
-        let Ok(proxy) = zbus::Proxy::new(conn, UPOWER_BUS, device_path, UPOWER_DEVICE_IFACE).await
-        else {
-            return Vec::new();
-        };
+    ) -> Result<Vec<HistoryPoint>> {
+        let proxy = zbus::Proxy::new(conn, UPOWER_BUS, device_path, UPOWER_DEVICE_IFACE)
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
         let res = timespan.clamp(MIN_RESOLUTION_S, MAX_TIMESPAN_S);
         let pts_target = resolution.max(10);
-        let Ok(rows) = proxy
-            .call::<_, _, Vec<(u32, f64, u32)>>("GetHistory", &(kind, res, pts_target))
+        let rows: Vec<(u32, f64, u32)> = proxy
+            .call("GetHistory", &(kind, res, pts_target))
             .await
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
         let mut pts: Vec<HistoryPoint> = rows
             .into_iter()
-            .filter(|(_, val, _)| val.is_finite())
-            .map(|(ts, value, state)| HistoryPoint {
-                ts: f64::from(ts),
-                value,
-                state,
+            .filter(|(_, val, _)| val.is_finite() && *val >= 0.0)
+            .map(|(ts, mut value, state)| {
+                if kind == "rate" && state == 1 {
+                    value = -value.abs();
+                }
+                HistoryPoint {
+                    ts: f64::from(ts),
+                    value,
+                    state,
+                }
             })
             .collect();
         pts.sort_by(|a, b| a.ts.partial_cmp(&b.ts).unwrap_or(std::cmp::Ordering::Equal));
-        pts
+        Ok(pts)
     }
 }
 
@@ -250,8 +263,9 @@ impl UPowerBackend for UPowerDbus {
                 };
                 let type_id = Self::prop_u32(&props, "Type").unwrap_or(0);
                 let state_id = Self::prop_u32(&props, "State").unwrap_or(0);
+                let power_supply = Self::prop_bool(&props, "PowerSupply");
                 out.push(PowerDevice {
-                    kind: classify_upower_kind(type_id, &path),
+                    kind: classify_upower_device(type_id, power_supply, &path),
                     object_path: path,
                     native_path: Self::prop_str(&props, "NativePath"),
                     model: Self::prop_str(&props, "Model"),
@@ -259,14 +273,15 @@ impl UPowerBackend for UPowerDbus {
                     serial: Self::prop_str(&props, "Serial"),
                     is_present: Self::prop_bool(&props, "IsPresent"),
                     is_rechargeable: Self::prop_bool(&props, "IsRechargeable"),
-                    power_supply: Self::prop_bool(&props, "PowerSupply"),
-                    percentage: Self::prop_f64(&props, "Percentage"),
+                    power_supply,
+                    percentage: Self::prop_f64(&props, "Percentage").filter(|&v| v >= 0.0),
                     state: upower_state_text(state_id).into(),
-                    energy_wh: Self::prop_f64(&props, "Energy"),
-                    energy_full_wh: Self::prop_f64(&props, "EnergyFull"),
-                    energy_full_design_wh: Self::prop_f64(&props, "EnergyFullDesign"),
-                    energy_rate_w: Self::prop_f64(&props, "EnergyRate"),
-                    voltage_v: Self::prop_f64(&props, "Voltage"),
+                    energy_wh: Self::prop_f64(&props, "Energy").filter(|&v| v >= 0.0),
+                    energy_full_wh: Self::prop_f64(&props, "EnergyFull").filter(|&v| v >= 0.0),
+                    energy_full_design_wh: Self::prop_f64(&props, "EnergyFullDesign")
+                        .filter(|&v| v >= 0.0),
+                    energy_rate_w: Self::prop_f64(&props, "EnergyRate").filter(|&v| v >= 0.0),
+                    voltage_v: Self::prop_f64(&props, "Voltage").filter(|&v| v >= 0.0),
                     time_to_empty_s: Self::prop_i64(&props, "TimeToEmpty").filter(|&t| t > 0),
                     time_to_full_s: Self::prop_i64(&props, "TimeToFull").filter(|&t| t > 0),
                 });
@@ -286,11 +301,14 @@ impl UPowerBackend for UPowerDbus {
             })?;
             let span = range.timespan_secs();
             let res = range.resolution_pts();
-            let (percent, watts, voltage) = tokio::join!(
+            let (percent_res, watts_res, voltage_res) = tokio::join!(
                 Self::fetch_series(&conn, device_path, "charge", span, res),
                 Self::fetch_series(&conn, device_path, "rate", span, res),
                 Self::fetch_series(&conn, device_path, "voltage", span, res),
             );
+            let percent = percent_res?;
+            let watts = watts_res.unwrap_or_default();
+            let voltage = voltage_res.unwrap_or_default();
             Ok(PowerHistorySeries {
                 percent,
                 watts,

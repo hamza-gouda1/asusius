@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+#![deny(clippy::all)]
+
+//! Cached PCI vendor/device lookup against `/usr/share/misc/pci.ids` and `/usr/share/hwdata/pci.ids`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::sync::OnceLock;
+
+const PCI_IDS_PATHS: [&str; 3] = [
+    "/usr/share/misc/pci.ids",
+    "/usr/share/hwdata/pci.ids",
+    "/usr/share/pci.ids",
+];
+
+static PCI_DB: OnceLock<HashMap<(u16, Option<u16>), String>> = OnceLock::new();
+
+pub fn parse_pci_id_hex(raw: &str) -> Option<u16> {
+    let s = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    u16::from_str_radix(s, 16).ok()
+}
+
+pub fn parse_pci_ids_text(text: &str) -> HashMap<(u16, Option<u16>), String> {
+    let mut map = HashMap::new();
+    let mut cur_vendor: Option<u16> = None;
+    for raw_line in text.lines() {
+        if raw_line.is_empty() || raw_line.starts_with('#') {
+            continue;
+        }
+        if raw_line.starts_with("\t\t") {
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix('\t') {
+            if let Some(vid) = cur_vendor {
+                if let Some((did_s, name)) = rest.split_once(char::is_whitespace) {
+                    if let Ok(did) = u16::from_str_radix(did_s.trim(), 16) {
+                        let clean = name.trim();
+                        if !clean.is_empty() {
+                            map.insert((vid, Some(did)), clean.to_string());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((vid_s, name)) = raw_line.split_once(char::is_whitespace) {
+            if vid_s.len() == 4 && vid_s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Ok(vid) = u16::from_str_radix(vid_s, 16) {
+                    cur_vendor = Some(vid);
+                    let clean = name.trim();
+                    if !clean.is_empty() {
+                        map.insert((vid, None), clean.to_string());
+                    }
+                    continue;
+                }
+            }
+        }
+        cur_vendor = None;
+    }
+    map
+}
+
+fn load_pci_db() -> &'static HashMap<(u16, Option<u16>), String> {
+    PCI_DB.get_or_init(|| {
+        for p in PCI_IDS_PATHS {
+            if let Ok(txt) = fs::read_to_string(p) {
+                if !txt.is_empty() {
+                    return parse_pci_ids_text(&txt);
+                }
+            }
+        }
+        HashMap::new()
+    })
+}
+
+/// Clean marketing/brackets from `pci.ids` names, e.g. `"NVIDIA Corporation GB207M [GeForce RTX 5050 Max-Q]"`.
+pub fn format_pci_gpu_name(vendor_name: Option<&str>, dev_name: Option<&str>) -> Option<String> {
+    let raw = dev_name?;
+    if let (Some(l), Some(r)) = (raw.find('['), raw.rfind(']')) {
+        if r > l + 1 {
+            let inner = raw[l + 1..r].trim();
+            if !inner.is_empty() {
+                if let Some(v) = vendor_name {
+                    let short_v = v
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(v)
+                        .trim_end_matches(',');
+                    if !inner
+                        .to_ascii_lowercase()
+                        .contains(&short_v.to_ascii_lowercase())
+                    {
+                        return Some(format!("{short_v} {inner}"));
+                    }
+                }
+                return Some(inner.to_string());
+            }
+        }
+    }
+    if let Some(v) = vendor_name {
+        let short_v = v
+            .split_whitespace()
+            .next()
+            .unwrap_or(v)
+            .trim_end_matches(',');
+        if !raw
+            .to_ascii_lowercase()
+            .contains(&short_v.to_ascii_lowercase())
+        {
+            return Some(format!("{short_v} {raw}"));
+        }
+    }
+    Some(raw.to_string())
+}
+
+pub fn lookup_pci_device_name(vendor_hex: &str, device_hex: &str) -> Option<String> {
+    let vid = parse_pci_id_hex(vendor_hex)?;
+    let did = parse_pci_id_hex(device_hex)?;
+    let db = load_pci_db();
+    let vname = db.get(&(vid, None)).map(String::as_str);
+    let dname = db.get(&(vid, Some(did))).map(String::as_str);
+    format_pci_gpu_name(vname, dname)
+}

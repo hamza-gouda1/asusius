@@ -11,6 +11,7 @@ pub mod disk;
 pub mod display;
 pub mod mem;
 pub mod nvml;
+pub mod pci;
 pub mod procs;
 pub mod sampler;
 pub mod services;
