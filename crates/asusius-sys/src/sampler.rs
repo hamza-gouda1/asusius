@@ -113,7 +113,13 @@ pub struct CpuSample {
     #[serde(default)]
     pub throttle_events: u64,
     #[serde(default)]
+    pub core_throttle_events: u64,
+    #[serde(default)]
+    pub package_throttle_events: u64,
+    #[serde(default)]
     pub throttle_time_ms: u64,
+    #[serde(default)]
+    pub throttle_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -320,6 +326,24 @@ pub struct DiskSample {
     pub wwn: Option<String>,
     #[serde(default)]
     pub scheduler: Option<String>,
+    #[serde(default)]
+    pub firmware_rev: Option<String>,
+    #[serde(default)]
+    pub nvme_state: Option<String>,
+    #[serde(default)]
+    pub nvme_transport: Option<String>,
+    #[serde(default)]
+    pub temp_max_c: Option<f64>,
+    #[serde(default)]
+    pub temp_crit_c: Option<f64>,
+    #[serde(default)]
+    pub smart_percentage_used: Option<u8>,
+    #[serde(default)]
+    pub smart_available_spare: Option<u8>,
+    #[serde(default)]
+    pub smart_media_errors: Option<u64>,
+    #[serde(default)]
+    pub smart_power_on_hours: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -690,9 +714,11 @@ pub struct TelemetrySampler {
     prev_cpu_total: Option<RawCpuCounters>,
     prev_cpu_cores: Vec<RawCpuCounters>,
     prev_ctxt_intr: Option<(f64, u64, u64)>,
+    prev_throttle_events: Option<u64>,
     prev_rapl: Option<(f64, u64)>,
     prev_vmstat: Option<(f64, u64, u64)>,
     prev_disks: HashMap<String, DiskCounters>,
+    cached_nvme_smart: HashMap<String, (f64, NvmeSmartSummary)>,
     prev_net: HashMap<String, NetCounters>,
     prev_rc6_ms: Option<(f64, u64)>,
     prev_drm_engines: HashMap<(u32, String), (f64, u64)>,
@@ -724,9 +750,11 @@ impl TelemetrySampler {
             prev_cpu_total: None,
             prev_cpu_cores: Vec::new(),
             prev_ctxt_intr: None,
+            prev_throttle_events: None,
             prev_rapl: None,
             prev_vmstat: None,
             prev_disks: HashMap::new(),
+            cached_nvme_smart: HashMap::new(),
             prev_net: HashMap::new(),
             prev_rc6_ms: None,
             prev_drm_engines: HashMap::new(),
@@ -1075,9 +1103,11 @@ impl TelemetrySampler {
         let mut per_core = Vec::with_capacity(cur_cores.len());
         let mut mhz_sum = 0.0;
         let mut mhz_n = 0usize;
-        let mut throttle_events = 0u64;
+        let mut core_throttle_events = 0u64;
+        let mut package_throttle_events = 0u64;
         let mut throttle_time_ms = 0u64;
-        let mut seen_pkg_throttle = BTreeSet::new();
+        let mut seen_core_throttle: BTreeSet<(i64, usize)> = BTreeSet::new();
+        let mut seen_pkg_throttle: BTreeSet<i64> = BTreeSet::new();
 
         for (idx, cur) in cur_cores.iter().enumerate() {
             let (t, u, s, w) = self
@@ -1103,16 +1133,20 @@ impl TelemetrySampler {
             let ctemp = phys_id.and_then(|cid| core_temps.get(&cid).copied());
 
             let tt_dir = cdir.join("thermal_throttle");
-            if let Some(cnt) = read_i64(&tt_dir.join("core_throttle_count")) {
-                throttle_events = throttle_events.saturating_add(cnt.max(0) as u64);
-            }
-            if let Some(ms) = read_i64(&tt_dir.join("core_throttle_total_time_ms")) {
-                throttle_time_ms = throttle_time_ms.saturating_add(ms.max(0) as u64);
-            }
             let pkg_id = read_i64(&cdir.join("topology/physical_package_id")).unwrap_or(0);
+            let core_dedup_key = (pkg_id, phys_id.unwrap_or(idx));
+            if seen_core_throttle.insert(core_dedup_key) {
+                if let Some(cnt) = read_i64(&tt_dir.join("core_throttle_count")) {
+                    core_throttle_events = core_throttle_events.saturating_add(cnt.max(0) as u64);
+                }
+                if let Some(ms) = read_i64(&tt_dir.join("core_throttle_total_time_ms")) {
+                    throttle_time_ms = throttle_time_ms.saturating_add(ms.max(0) as u64);
+                }
+            }
             if seen_pkg_throttle.insert(pkg_id) {
                 if let Some(cnt) = read_i64(&tt_dir.join("package_throttle_count")) {
-                    throttle_events = throttle_events.saturating_add(cnt.max(0) as u64);
+                    package_throttle_events =
+                        package_throttle_events.saturating_add(cnt.max(0) as u64);
                 }
                 if let Some(ms) = read_i64(&tt_dir.join("package_throttle_total_time_ms")) {
                     throttle_time_ms = throttle_time_ms.saturating_add(ms.max(0) as u64);
@@ -1214,6 +1248,12 @@ impl TelemetrySampler {
             Err(_) => None,
         };
 
+        let throttle_events = core_throttle_events.saturating_add(package_throttle_events);
+        let throttle_active = match self.prev_throttle_events.replace(throttle_events) {
+            Some(prev) => throttle_events > prev,
+            None => false,
+        };
+
         CpuSample {
             total_pct,
             user_pct,
@@ -1240,7 +1280,10 @@ impl TelemetrySampler {
             interrupts_s,
             rapl_root_only,
             throttle_events,
+            core_throttle_events,
+            package_throttle_events,
             throttle_time_ms,
+            throttle_active,
         }
     }
 
@@ -1937,7 +1980,15 @@ impl TelemetrySampler {
                 let r = s.find(']')?;
                 (r > l + 1).then(|| s[l + 1..r].to_string())
             });
-            let temp_c = read_disk_hwmon_temp(&bdir);
+            let (temp_c, temp_max_c, temp_crit_c) = read_disk_hwmon_temps(&bdir);
+            let firmware_rev = read_trimmed(&bdir.join("device/firmware_rev"));
+            let nvme_state = read_trimmed(&bdir.join("device/state"));
+            let nvme_transport = read_trimmed(&bdir.join("device/transport"));
+            let smart = if root == Path::new("/") && name.starts_with("nvme") {
+                self.read_nvme_smart_cached(name, dt)
+            } else {
+                None
+            };
             out.push(DiskSample {
                 name: name.into(),
                 model,
@@ -1956,6 +2007,15 @@ impl TelemetrySampler {
                 serial,
                 wwn,
                 scheduler,
+                firmware_rev,
+                nvme_state,
+                nvme_transport,
+                temp_max_c,
+                temp_crit_c,
+                smart_percentage_used: smart.as_ref().and_then(|s| s.percentage_used),
+                smart_available_spare: smart.as_ref().and_then(|s| s.available_spare),
+                smart_media_errors: smart.as_ref().and_then(|s| s.media_errors),
+                smart_power_on_hours: smart.as_ref().and_then(|s| s.power_on_hours),
             });
         }
         self.prev_disks.retain(|k, _| seen.contains(k));
@@ -2127,17 +2187,97 @@ fn read_pci_hwmon_temp(pci_dir: &Path) -> Option<f64> {
     None
 }
 
-fn read_disk_hwmon_temp(block_dir: &Path) -> Option<f64> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NvmeSmartSummary {
+    pub percentage_used: Option<u8>,
+    pub available_spare: Option<u8>,
+    pub media_errors: Option<u64>,
+    pub power_on_hours: Option<u64>,
+}
+
+pub fn parse_nvme_smart_json(raw: &str) -> Option<NvmeSmartSummary> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let percentage_used = v
+        .get("percent_used")
+        .or_else(|| v.get("percentage_used"))
+        .and_then(|x| x.as_u64())
+        .map(|x| x.min(255) as u8);
+    let available_spare = v
+        .get("avail_spare")
+        .or_else(|| v.get("available_spare"))
+        .and_then(|x| x.as_u64())
+        .map(|x| x.min(100) as u8);
+    let media_errors = v.get("media_errors").and_then(|x| x.as_u64());
+    let power_on_hours = v.get("power_on_hours").and_then(|x| x.as_u64());
+    if percentage_used.is_none()
+        && available_spare.is_none()
+        && media_errors.is_none()
+        && power_on_hours.is_none()
+    {
+        return None;
+    }
+    Some(NvmeSmartSummary {
+        percentage_used,
+        available_spare,
+        media_errors,
+        power_on_hours,
+    })
+}
+
+impl TelemetrySampler {
+    fn read_nvme_smart_cached(&mut self, name: &str, dt: f64) -> Option<NvmeSmartSummary> {
+        let age = self
+            .cached_nvme_smart
+            .get(name)
+            .map(|(rem, _)| *rem - dt)
+            .unwrap_or(-1.0);
+        if age > 0.0 {
+            if let Some((_, s)) = self.cached_nvme_smart.get_mut(name) {
+                // Decrement remaining TTL cleanly without cloning strings.
+                let summary = s.clone();
+                self.cached_nvme_smart.get_mut(name).unwrap().0 = age;
+                return Some(summary);
+            }
+        }
+        let dev = format!("/dev/{name}");
+        let res = std::process::Command::new("nvme")
+            .args(["smart-log", &dev, "-o", "json"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|txt| parse_nvme_smart_json(&txt));
+        if let Some(ref summary) = res {
+            self.cached_nvme_smart
+                .insert(name.to_string(), (120.0, summary.clone()));
+        } else {
+            self.cached_nvme_smart
+                .insert(name.to_string(), (120.0, NvmeSmartSummary::default()));
+        }
+        res.filter(|s| {
+            s.percentage_used.is_some()
+                || s.available_spare.is_some()
+                || s.media_errors.is_some()
+                || s.power_on_hours.is_some()
+        })
+    }
+}
+
+fn read_disk_hwmon_temps(block_dir: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
     for rel in ["device/hwmon", "device/device/hwmon"] {
         if let Ok(rd) = fs::read_dir(block_dir.join(rel)) {
             for ent in rd.flatten() {
-                if let Some(mdeg) = read_i64(&ent.path().join("temp1_input")) {
-                    return Some((mdeg as f64) / 1000.0);
+                let p = ent.path();
+                if let Some(mdeg) = read_i64(&p.join("temp1_input")) {
+                    let cur = Some((mdeg as f64) / 1000.0);
+                    let max = read_i64(&p.join("temp1_max")).map(|m| (m as f64) / 1000.0);
+                    let crit = read_i64(&p.join("temp1_crit")).map(|m| (m as f64) / 1000.0);
+                    return (cur, max, crit);
                 }
             }
         }
     }
-    None
+    (None, None, None)
 }
 
 fn parse_cpu_list_set(spec: &str) -> BTreeSet<usize> {
@@ -2598,6 +2738,11 @@ impl FakeWorld {
                 total_read_bytes: 120 * gib,
                 total_written_bytes: 45 * gib,
                 scheduler: Some("none".into()),
+                firmware_rev: Some("731100WD".into()),
+                nvme_state: Some("live".into()),
+                nvme_transport: Some("pcie".into()),
+                temp_max_c: Some(81.8),
+                temp_crit_c: Some(84.8),
                 ..Default::default()
             }],
             mounts: vec![MountSample {

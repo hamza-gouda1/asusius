@@ -749,6 +749,7 @@ pub async fn run_daemon(
     let mut ext_rx = shutdown_rx;
     let mut house_tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_fx_status = rgb.status().clone();
+    let mut last_dgpu_active = shared_status.lock().await.dgpu_active;
     let mut prev_cfg_snapshot = cfg.lock().await.clone();
 
     loop {
@@ -845,6 +846,15 @@ pub async fn run_daemon(
                     )).await;
                 }
                 cur_st.effects = fx;
+                if cur_st.dgpu_active != last_dgpu_active {
+                    last_dgpu_active = cur_st.dgpu_active;
+                    hub.broadcast(&IpcEvent::new(
+                        IpcEventKind::CulpritsChanged,
+                        now,
+                        json!({"dgpu_active": cur_st.dgpu_active}),
+                    ))
+                    .await;
+                }
                 let changed = tracker.maybe_write(&cur_st, false);
                 *shared_status.lock().await = cur_st;
                 if changed {
@@ -1017,6 +1027,15 @@ pub async fn run_daemon(
                     }
                 }
 
+                if cur_st.dgpu_active != last_dgpu_active {
+                    last_dgpu_active = cur_st.dgpu_active;
+                    hub.broadcast(&IpcEvent::new(
+                        IpcEventKind::CulpritsChanged,
+                        now,
+                        json!({"dgpu_active": cur_st.dgpu_active}),
+                    ))
+                    .await;
+                }
                 let changed = tracker.maybe_write(&cur_st, false);
                 *shared_status.lock().await = cur_st;
                 if changed {
