@@ -19,8 +19,11 @@ pub enum IpcOp {
     Status,
     SetProfile,
     ApplyScenario,
+    RestoreScenario,
     GetCulprits,
     GetAnalytics,
+    DgpuSample,
+    AutomationDryRun,
     Reload,
     Ping,
 }

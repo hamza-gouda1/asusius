@@ -335,6 +335,7 @@ fn proc_node(pid: u32, ppid: u32, app: Option<&str>) -> ProcEntry {
         app: app.map(ToString::to_string),
         unit: None,
         kthread: false,
+        ..Default::default()
     }
 }
 
@@ -512,6 +513,7 @@ macro_rules! update_filter_matrix {
                     excluded_repos: ex_repos,
                     skip_unreachable_repos: $skip_unreach,
                     dry_run: true,
+                    ..Default::default()
                 };
                 assert_eq!(filter_selected_items(&rep, &sel).len() == 1, $want_kept);
             }
@@ -1012,6 +1014,7 @@ fn app_memory_tracker_identity_break_and_reset_clear_baselines() {
         app: Some("editor".into()),
         unit: Some("app-gnome-editor-100.scope".into()),
         kthread: false,
+        ..Default::default()
     }];
     let p2_restarted = vec![ProcEntry {
         pid: 200,
@@ -1030,6 +1033,7 @@ fn app_memory_tracker_identity_break_and_reset_clear_baselines() {
         app: Some("editor".into()),
         unit: Some("app-gnome-editor-200.scope".into()),
         kthread: false,
+        ..Default::default()
     }];
     let mut tr = asusius_sys::sampler::AppMemoryTracker::new(9999, None);
     tr.observe(&p1);

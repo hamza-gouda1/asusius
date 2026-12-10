@@ -41,6 +41,7 @@ fn make_proc(pid: u32, name: &str, cmdline: &str, kthread: bool) -> ProcEntry {
         app: None,
         unit: None,
         kthread,
+        ..Default::default()
     }
 }
 
@@ -274,15 +275,15 @@ fn make_router(root: &Path, st_dir: &Path) -> Arc<DaemonRouter> {
     let status = Arc::new(tokio::sync::Mutex::new(collect_status(
         &sysfs, None, false, false, true, 1.0,
     )));
-    Arc::new(DaemonRouter {
+    Arc::new(DaemonRouter::new(
         sysfs,
-        cfg_path: st_dir.join("missing.json"),
-        st_dir: st_dir.to_path_buf(),
-        hub: SubscriberHub::new(),
+        st_dir.join("missing.json"),
+        st_dir.to_path_buf(),
+        SubscriberHub::new(),
         status,
-        cfg: Arc::new(tokio::sync::Mutex::new(Default::default())),
-        wake_notify: Arc::new(tokio::sync::Notify::new()),
-    })
+        Arc::new(tokio::sync::Mutex::new(Default::default())),
+        Arc::new(tokio::sync::Notify::new()),
+    ))
 }
 
 macro_rules! router_op_ok_case {
@@ -484,6 +485,7 @@ macro_rules! status_transition_case {
                 no_new_privs: false,
                 effects: Default::default(),
                 updated_ts: 100.0,
+                ..Default::default()
             };
             assert!(tr.maybe_write(&st, false));
             st.updated_ts = 101.0;
@@ -1200,6 +1202,7 @@ macro_rules! st_force_case {
                 no_new_privs: false,
                 effects: Default::default(),
                 updated_ts: 100.0,
+                ..Default::default()
             };
             assert!(tr.maybe_write(&st, false));
             st.updated_ts = 100.0 + $dt;
@@ -1354,15 +1357,15 @@ macro_rules! router_config_reload_case {
             let status = Arc::new(tokio::sync::Mutex::new(collect_status(
                 &sysfs, None, false, false, true, 1.0,
             )));
-            let router = DaemonRouter {
+            let router = DaemonRouter::new(
                 sysfs,
                 cfg_path,
-                st_dir: td.path().to_path_buf(),
-                hub: SubscriberHub::new(),
+                td.path().to_path_buf(),
+                SubscriberHub::new(),
                 status,
-                cfg: Arc::new(tokio::sync::Mutex::new(Default::default())),
-                wake_notify: Arc::new(tokio::sync::Notify::new()),
-            };
+                Arc::new(tokio::sync::Mutex::new(Default::default())),
+                Arc::new(tokio::sync::Notify::new()),
+            );
             let resp = router
                 .handle_request(IpcRequest {
                     v: IPC_VERSION,

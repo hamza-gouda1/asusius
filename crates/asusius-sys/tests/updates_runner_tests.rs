@@ -147,6 +147,7 @@ fn selection_filtering_waiting_and_version_diffs() {
         excluded_repos: BTreeSet::new(),
         skip_unreachable_repos: true,
         dry_run: true,
+        ..Default::default()
     };
     let selected = filter_selected_items(&report, &sel);
     assert_eq!(selected.len(), 1);

@@ -52,6 +52,7 @@ fn sample_procs() -> Vec<ProcEntry> {
             app: Some("org.example.Alpha".into()),
             unit: Some("app-alpha.scope".into()),
             kthread: false,
+            ..Default::default()
         },
         ProcEntry {
             pid: 200,
@@ -70,6 +71,7 @@ fn sample_procs() -> Vec<ProcEntry> {
             app: Some("org.example.Beta".into()),
             unit: None,
             kthread: false,
+            ..Default::default()
         },
         ProcEntry {
             pid: 2,
@@ -88,6 +90,7 @@ fn sample_procs() -> Vec<ProcEntry> {
             app: None,
             unit: None,
             kthread: true,
+            ..Default::default()
         },
         ProcEntry {
             pid: 350,
@@ -106,6 +109,7 @@ fn sample_procs() -> Vec<ProcEntry> {
             app: None,
             unit: None,
             kthread: false,
+            ..Default::default()
         },
     ]
 }

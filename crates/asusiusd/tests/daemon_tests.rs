@@ -234,6 +234,7 @@ fn status_tracker_writes_on_transition_skips_unchanged_until_heartbeat() {
         no_new_privs: false,
         effects: Default::default(),
         updated_ts: 100.0,
+        ..Default::default()
     };
     assert!(tracker.maybe_write(&st, false));
     st.updated_ts = 101.0;
@@ -280,6 +281,7 @@ async fn game_mode_debounce_snapshot_restore_sleep_and_crash_recovery() {
         app: None,
         unit: None,
         kthread: false,
+        ..Default::default()
     };
 
     let mut gm = GameModeController::new(&st_dir);
@@ -526,6 +528,7 @@ macro_rules! gm_no_match_sys_daemons {
                 app: None,
                 unit: None,
                 kthread: false,
+                ..Default::default()
             }];
             assert!(asusiusd::game_mode::find_running_game(&procs, &cfg).is_none());
         }

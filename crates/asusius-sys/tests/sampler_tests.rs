@@ -40,6 +40,7 @@ impl NvmlProvider for CountingNvml {
             dec_util_pct: Some(3.0),
             power_limit_w: Some(100.0),
             processes: Vec::new(),
+            ..Default::default()
         })
     }
 }
@@ -420,6 +421,7 @@ fn mk_proc(
         app: app.map(ToString::to_string),
         unit: unit.map(ToString::to_string),
         kthread: false,
+        ..Default::default()
     }
 }
 

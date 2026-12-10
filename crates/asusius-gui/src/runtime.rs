@@ -11,11 +11,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::{summarize_samples, AnalyticsSummary};
+use asusius_core::automation::{parse_rules_from_values, AutomationRule};
 use asusius_core::config::{config_path, runtime_dir, state_dir, write_json_atomic, AppConfig};
-use asusius_core::ipc::{IpcOp, IpcRequest, IpcResponse};
+use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
     CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuMode, GpuStatus,
     KbdEffect, KbdRgbState, PowerLimit, Profile, RepoProbeResult, UpdateItem,
@@ -30,8 +31,11 @@ use asusius_sys::disk::{scan_disk, DiskScanResult};
 use asusius_sys::display::{
     select_refresh_mode, DisplayConfigBackend, DisplayState, FakeDisplayConfig, MutterDisplayConfig,
 };
-use asusius_sys::nvml::NoopNvml;
-use asusius_sys::procs::{ProcEntry, ProcessWalker};
+use asusius_sys::nvml::IpcNvmlProvider;
+use asusius_sys::procs::{
+    inspect_process, set_process_priority_safe, signal_process_safe, ProcEntry, ProcessDetails,
+    ProcessWalker,
+};
 use asusius_sys::sampler::{
     AppMemoryRow, AppMemoryTracker, FakeWorld, FakeWorldMode, MemHistory, MemHistorySlot,
     StaticSystemInfo, TelemetrySampler, TelemetrySnapshot,
@@ -42,9 +46,9 @@ use asusius_sys::services::{
 };
 use asusius_sys::sysfs::{write_via_helper_async, BatteryHealthSummary, SysfsBackend};
 use asusius_sys::updates_runner::{
-    default_updates_history_path, diff_package_versions, ApplySelection, FakeUpdatesRunner,
-    SystemUpdatesRunner, UpdateProgress, UpdateRunRecord, UpdatesHistoryStore, UpdatesReport,
-    UpdatesRunner, VersionDiff,
+    default_updates_history_path, diff_package_versions, write_updates_cache, ApplySelection,
+    FakeUpdatesRunner, SystemUpdatesRunner, UpdateProgress, UpdateRunRecord, UpdatesHistoryStore,
+    UpdatesReport, UpdatesRunner, VersionDiff,
 };
 use asusius_sys::upower::{
     FakeUPower, HistoryPoint, HistoryRange, LocalVoltageStore, PowerDevice, PowerHistorySeries,
@@ -53,6 +57,8 @@ use asusius_sys::upower::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+
+use crate::chartmath::SeriesRing;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DaemonEffectsInfo {
@@ -95,6 +101,10 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub effects: DaemonEffectsInfo,
     #[serde(default)]
+    pub active_rules: Vec<String>,
+    #[serde(default)]
+    pub automation_holders: BTreeMap<String, String>,
+    #[serde(default)]
     pub updated_ts: f64,
 }
 
@@ -115,7 +125,17 @@ pub enum GuiCommand {
     },
     SignalProcess {
         pid: u32,
+        starttime: u64,
         force_kill: bool,
+    },
+    InspectProcess {
+        pid: u32,
+        expected_start: Option<u64>,
+    },
+    SetProcessPriority {
+        pid: u32,
+        starttime: u64,
+        nice: i32,
     },
     FetchServices(ServiceScope),
     ServiceAction {
@@ -133,7 +153,13 @@ pub enum GuiCommand {
         connector: String,
         hz: f64,
     },
+    FetchPanelOverdrive,
+    SetPanelOverdrive(bool),
     FetchUPowerHistory(HistoryRange),
+    FetchUPowerDeviceHistory {
+        range: HistoryRange,
+        device_path: Option<String>,
+    },
     FetchBatteryAnalytics,
     FetchGpuStatus,
     SetGpuMode(GpuMode),
@@ -154,7 +180,18 @@ pub enum GuiCommand {
     },
     ApplyScenario(String),
     RestoreScenario,
+    AutomationDryRun {
+        rule: Option<serde_json::Value>,
+    },
+    CheckExtensionStatus,
+    EnableExtension,
+    RebootSystem,
     CheckUpdates,
+    RefreshUpdates {
+        refresh_metadata: bool,
+        skip_unreachable: bool,
+    },
+    CancelUpdates,
     ProbeAptRepos,
     FetchChangelog(UpdateItem),
     ApplyUpdates {
@@ -174,7 +211,9 @@ pub enum GuiEvent {
         procs: Vec<ProcEntry>,
         apps: Vec<AppMemoryRow>,
     },
+    ProcessDetailsLoaded(Box<ProcessDetails>),
     DaemonStatus(Box<DaemonStatus>),
+    IpcPush(IpcEvent),
     ServicesLoaded {
         scope: ServiceScope,
         units: Result<Vec<ServiceUnit>, String>,
@@ -186,6 +225,7 @@ pub enum GuiEvent {
     DgpuCulpritsLoaded(Box<DgpuCulpritReport>),
     DiskScanDone(Result<DiskScanResult, String>),
     DisplayStateLoaded(Result<DisplayState, String>),
+    PanelOverdriveLoaded(Result<bool, String>),
     UPowerLoaded {
         devices: Vec<PowerDevice>,
         series: PowerHistorySeries,
@@ -212,6 +252,13 @@ pub enum GuiEvent {
         config: Box<AppConfig>,
     },
     DaemonActivityLoaded(Vec<String>),
+    AutomationDryRunLoaded(Result<serde_json::Value, String>),
+    ExtensionStatusLoaded {
+        installed: bool,
+        enabled: bool,
+        state: String,
+        detail: String,
+    },
     UpdatesChecked(Result<UpdatesReport, String>),
     PreflightDone(Vec<RepoProbeResult>),
     ChangelogLoaded(Result<ChangelogEntry, String>),
@@ -230,13 +277,253 @@ pub enum GuiEvent {
     ActionErr(String),
 }
 
+const TELEMETRY_RING_CAP: usize = 320;
+
+fn push_opt_ring(ring: &mut SeriesRing, t: f64, val: Option<f64>) {
+    if let Some(v) = val.filter(|x| x.is_finite()) {
+        ring.push(t, v);
+    }
+}
+
+/// Shared continuous 300s telemetry rings populated by the background loop so monitor
+/// pages read uninterrupted history on mount and across page switches.
+#[derive(Debug)]
+pub struct SharedTelemetryStore {
+    pub cpu_total: SeriesRing,
+    pub cpu_user: SeriesRing,
+    pub cpu_sys: SeriesRing,
+    pub cpu_iowait: SeriesRing,
+    pub cpu_mhz: SeriesRing,
+    pub cpu_temp: SeriesRing,
+    pub cores: BTreeMap<u32, SeriesRing>,
+
+    pub mem_used: SeriesRing,
+    pub mem_anon: SeriesRing,
+    pub mem_file: SeriesRing,
+    pub mem_slab: SeriesRing,
+    pub mem_shmem: SeriesRing,
+    pub mem_psi_some: SeriesRing,
+    pub mem_psi_full: SeriesRing,
+    pub mem_swap_in_bps: SeriesRing,
+    pub mem_swap_out_bps: SeriesRing,
+
+    pub dgpu_util: SeriesRing,
+    pub dgpu_vram_pct: SeriesRing,
+    pub dgpu_gr_mhz: SeriesRing,
+    pub dgpu_mem_mhz: SeriesRing,
+    pub dgpu_temp: SeriesRing,
+    pub dgpu_power: SeriesRing,
+    pub dgpu_enc: SeriesRing,
+    pub dgpu_dec: SeriesRing,
+
+    pub igpu_util: SeriesRing,
+    pub igpu_act_mhz: SeriesRing,
+    pub igpu_temp: SeriesRing,
+
+    pub fan_cpu: SeriesRing,
+    pub fan_gpu: SeriesRing,
+    pub temp_cpu: SeriesRing,
+    pub temp_gpu: SeriesRing,
+    pub temp_pkg: SeriesRing,
+    pub temp_ssd: SeriesRing,
+
+    pub disk_read: BTreeMap<String, SeriesRing>,
+    pub disk_write: BTreeMap<String, SeriesRing>,
+    pub disk_busy: BTreeMap<String, SeriesRing>,
+
+    pub net_rx: BTreeMap<String, SeriesRing>,
+    pub net_tx: BTreeMap<String, SeriesRing>,
+
+    pub battery_watts: SeriesRing,
+
+    pub latest: Option<TelemetrySnapshot>,
+    pub latest_mono_t: f64,
+}
+
+impl Default for SharedTelemetryStore {
+    fn default() -> Self {
+        Self {
+            cpu_total: SeriesRing::new(TELEMETRY_RING_CAP),
+            cpu_user: SeriesRing::new(TELEMETRY_RING_CAP),
+            cpu_sys: SeriesRing::new(TELEMETRY_RING_CAP),
+            cpu_iowait: SeriesRing::new(TELEMETRY_RING_CAP),
+            cpu_mhz: SeriesRing::new(TELEMETRY_RING_CAP),
+            cpu_temp: SeriesRing::new(TELEMETRY_RING_CAP),
+            cores: BTreeMap::new(),
+            mem_used: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_anon: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_file: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_slab: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_shmem: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_psi_some: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_psi_full: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_swap_in_bps: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_swap_out_bps: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_util: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_vram_pct: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_gr_mhz: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_mem_mhz: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_temp: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_power: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_enc: SeriesRing::new(TELEMETRY_RING_CAP),
+            dgpu_dec: SeriesRing::new(TELEMETRY_RING_CAP),
+            igpu_util: SeriesRing::new(TELEMETRY_RING_CAP),
+            igpu_act_mhz: SeriesRing::new(TELEMETRY_RING_CAP),
+            igpu_temp: SeriesRing::new(TELEMETRY_RING_CAP),
+            fan_cpu: SeriesRing::new(TELEMETRY_RING_CAP),
+            fan_gpu: SeriesRing::new(TELEMETRY_RING_CAP),
+            temp_cpu: SeriesRing::new(TELEMETRY_RING_CAP),
+            temp_gpu: SeriesRing::new(TELEMETRY_RING_CAP),
+            temp_pkg: SeriesRing::new(TELEMETRY_RING_CAP),
+            temp_ssd: SeriesRing::new(TELEMETRY_RING_CAP),
+            disk_read: BTreeMap::new(),
+            disk_write: BTreeMap::new(),
+            disk_busy: BTreeMap::new(),
+            net_rx: BTreeMap::new(),
+            net_tx: BTreeMap::new(),
+            battery_watts: SeriesRing::new(TELEMETRY_RING_CAP),
+            latest: None,
+            latest_mono_t: 0.0,
+        }
+    }
+}
+
+impl SharedTelemetryStore {
+    pub fn record(&mut self, t: f64, snap: &TelemetrySnapshot) {
+        if !t.is_finite() {
+            return;
+        }
+        self.latest_mono_t = t;
+        self.latest = Some(snap.clone());
+
+        self.cpu_total.push(t, snap.cpu.total_pct);
+        self.cpu_user.push(t, snap.cpu.user_pct);
+        self.cpu_sys.push(t, snap.cpu.sys_pct);
+        self.cpu_iowait.push(t, snap.cpu.iowait_pct);
+        push_opt_ring(&mut self.cpu_mhz, t, snap.cpu.avg_mhz.map(|m| m / 1000.0));
+        push_opt_ring(&mut self.cpu_temp, t, snap.cpu.temp_c);
+        for (i, c) in snap.cpu.per_core.iter().enumerate() {
+            let ring = self
+                .cores
+                .entry(i as u32)
+                .or_insert_with(|| SeriesRing::new(90));
+            ring.push(t, c.total_pct);
+        }
+
+        let tot = snap.mem.total_bytes.max(1) as f64;
+        self.mem_used
+            .push(t, (snap.mem.used_bytes as f64) / tot * 100.0);
+        let anon_b = if snap.mem.anon_bytes > 0 {
+            snap.mem.anon_bytes
+        } else {
+            snap.mem.active_anon_bytes
+        };
+        let file_b = if snap.mem.file_bytes > 0 {
+            snap.mem.file_bytes
+        } else {
+            snap.mem.active_file_bytes
+        };
+        self.mem_anon.push(t, (anon_b as f64) / tot * 100.0);
+        self.mem_file.push(t, (file_b as f64) / tot * 100.0);
+        self.mem_slab
+            .push(t, (snap.mem.slab_bytes as f64) / tot * 100.0);
+        self.mem_shmem
+            .push(t, (snap.mem.shmem_bytes as f64) / tot * 100.0);
+        push_opt_ring(&mut self.mem_psi_some, t, snap.mem.psi_some_avg10);
+        push_opt_ring(&mut self.mem_psi_full, t, snap.mem.psi_full_avg10);
+        push_opt_ring(&mut self.mem_swap_in_bps, t, snap.mem.swap_in_bps);
+        push_opt_ring(&mut self.mem_swap_out_bps, t, snap.mem.swap_out_bps);
+
+        if snap.dgpu.present {
+            push_opt_ring(&mut self.dgpu_util, t, snap.dgpu.util_pct);
+            let vram_pct = match (snap.dgpu.vram_used_bytes, snap.dgpu.vram_total_bytes) {
+                (Some(u), Some(vt)) if vt > 0 => Some((u as f64) / (vt as f64) * 100.0),
+                _ => snap.dgpu.mem_util_pct,
+            };
+            push_opt_ring(&mut self.dgpu_vram_pct, t, vram_pct);
+            push_opt_ring(&mut self.dgpu_gr_mhz, t, snap.dgpu.gr_mhz.map(f64::from));
+            push_opt_ring(&mut self.dgpu_mem_mhz, t, snap.dgpu.mem_mhz.map(f64::from));
+            push_opt_ring(&mut self.dgpu_temp, t, snap.dgpu.temp_c);
+            push_opt_ring(&mut self.dgpu_power, t, snap.dgpu.power_w);
+            push_opt_ring(&mut self.dgpu_enc, t, snap.dgpu.enc_util_pct);
+            push_opt_ring(&mut self.dgpu_dec, t, snap.dgpu.dec_util_pct);
+        }
+
+        if snap.igpu.present {
+            push_opt_ring(
+                &mut self.igpu_util,
+                t,
+                snap.igpu.render_busy_pct.or(snap.igpu.awake_pct),
+            );
+            push_opt_ring(&mut self.igpu_act_mhz, t, snap.igpu.act_mhz.map(f64::from));
+            push_opt_ring(&mut self.igpu_temp, t, snap.igpu.temp_c);
+        }
+
+        let cpu_rpm = snap
+            .fans
+            .cpu_fan_rpm
+            .or_else(|| snap.fans.rpms.get("cpu_fan").copied())
+            .or_else(|| snap.fans.rpms.values().next().copied());
+        let gpu_rpm = snap
+            .fans
+            .gpu_fan_rpm
+            .or_else(|| snap.fans.rpms.get("gpu_fan").copied())
+            .or_else(|| snap.fans.rpms.values().nth(1).copied());
+        push_opt_ring(&mut self.fan_cpu, t, cpu_rpm.map(f64::from));
+        push_opt_ring(&mut self.fan_gpu, t, gpu_rpm.map(f64::from));
+        push_opt_ring(
+            &mut self.temp_cpu,
+            t,
+            snap.fans.cpu_temp_c.or(snap.cpu.temp_c),
+        );
+        push_opt_ring(
+            &mut self.temp_gpu,
+            t,
+            snap.fans.dgpu_temp_c.or(snap.dgpu.temp_c),
+        );
+        push_opt_ring(&mut self.temp_pkg, t, snap.cpu.temp_c);
+        push_opt_ring(&mut self.temp_ssd, t, snap.fans.nvme_temp_c);
+
+        for d in &snap.disks {
+            self.disk_read
+                .entry(d.name.clone())
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
+                .push(t, d.read_bps / (1024.0 * 1024.0));
+            self.disk_write
+                .entry(d.name.clone())
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
+                .push(t, d.write_bps / (1024.0 * 1024.0));
+            self.disk_busy
+                .entry(d.name.clone())
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
+                .push(t, d.busy_pct);
+        }
+
+        for n in &snap.net {
+            self.net_rx
+                .entry(n.iface.clone())
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
+                .push(t, n.rx_bps);
+            self.net_tx
+                .entry(n.iface.clone())
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
+                .push(t, n.tx_bps);
+        }
+
+        push_opt_ring(&mut self.battery_watts, t, snap.battery.power_w);
+    }
+}
+
 pub struct GuiBackendHub {
     cmd_tx: async_channel::Sender<GuiCommand>,
     pub want_processes: Arc<AtomicBool>,
     pub want_vmstat: Arc<AtomicBool>,
     pub sample_hz: Arc<AtomicU8>,
+    sampling_paused: Arc<AtomicBool>,
     disk_scan_cancel: Arc<AtomicBool>,
+    updates_cancel: Arc<AtomicBool>,
     mem_history: Arc<std::sync::Mutex<MemHistory>>,
+    telemetry_store: Arc<std::sync::Mutex<SharedTelemetryStore>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -246,14 +533,20 @@ impl GuiBackendHub {
         let want_processes = Arc::new(AtomicBool::new(false));
         let want_vmstat = Arc::new(AtomicBool::new(false));
         let sample_hz = Arc::new(AtomicU8::new(1));
+        let sampling_paused = Arc::new(AtomicBool::new(false));
         let disk_scan_cancel = Arc::new(AtomicBool::new(false));
+        let updates_cancel = Arc::new(AtomicBool::new(false));
         let mem_history = Arc::new(std::sync::Mutex::new(MemHistory::default()));
+        let telemetry_store = Arc::new(std::sync::Mutex::new(SharedTelemetryStore::default()));
 
         let wp = Arc::clone(&want_processes);
         let wv = Arc::clone(&want_vmstat);
         let hz = Arc::clone(&sample_hz);
+        let sp = Arc::clone(&sampling_paused);
         let dsc = Arc::clone(&disk_scan_cancel);
+        let uc = Arc::clone(&updates_cancel);
         let mh = Arc::clone(&mem_history);
+        let ts = Arc::clone(&telemetry_store);
 
         let join = std::thread::Builder::new()
             .name("asusius-bg".into())
@@ -264,7 +557,7 @@ impl GuiBackendHub {
                 else {
                     return;
                 };
-                rt.block_on(run_bg_loop(ev_tx, cmd_rx, wp, wv, hz, dsc, mh));
+                rt.block_on(run_bg_loop(ev_tx, cmd_rx, wp, wv, hz, sp, dsc, uc, mh, ts));
             })
             .ok();
 
@@ -273,8 +566,11 @@ impl GuiBackendHub {
             want_processes,
             want_vmstat,
             sample_hz,
+            sampling_paused,
             disk_scan_cancel,
+            updates_cancel,
             mem_history,
+            telemetry_store,
             join,
         }
     }
@@ -282,6 +578,9 @@ impl GuiBackendHub {
     pub fn send(&self, cmd: GuiCommand) {
         if matches!(cmd, GuiCommand::CancelDiskScan) {
             self.disk_scan_cancel.store(true, Ordering::SeqCst);
+        }
+        if matches!(cmd, GuiCommand::CancelUpdates) {
+            self.updates_cancel.store(true, Ordering::SeqCst);
         }
         let _ = self.cmd_tx.try_send(cmd);
     }
@@ -291,6 +590,21 @@ impl GuiBackendHub {
         self.want_vmstat.store(want_vmstat, Ordering::Relaxed);
         self.sample_hz
             .store(sample_hz.clamp(1, 2), Ordering::Relaxed);
+    }
+
+    pub fn set_sampling_paused(&self, paused: bool) {
+        self.sampling_paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn telemetry_store(&self) -> Arc<std::sync::Mutex<SharedTelemetryStore>> {
+        Arc::clone(&self.telemetry_store)
+    }
+
+    pub fn latest_telemetry(&self) -> Option<TelemetrySnapshot> {
+        self.telemetry_store
+            .lock()
+            .ok()
+            .and_then(|s| s.latest.clone())
     }
 
     pub fn mem_history_snapshot(&self) -> Vec<MemHistorySlot> {
@@ -304,6 +618,7 @@ impl GuiBackendHub {
 impl Drop for GuiBackendHub {
     fn drop(&mut self) {
         self.disk_scan_cancel.store(true, Ordering::SeqCst);
+        self.updates_cancel.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.try_send(GuiCommand::Shutdown);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -343,6 +658,8 @@ struct BackendCtx {
     updates_real: SystemUpdatesRunner,
     updates_fake: FakeUpdatesRunner,
     disk_scan_cancel: Arc<AtomicBool>,
+    updates_cancel: Arc<AtomicBool>,
+    fake_gpu_status: std::sync::Mutex<GpuStatus>,
 }
 
 impl BackendCtx {
@@ -357,19 +674,71 @@ impl BackendCtx {
     }
 }
 
+async fn subscribe_ipc_loop(sock_path: PathBuf, ev_tx: async_channel::Sender<GuiEvent>) {
+    let mut backoff_s = 0.5_f64;
+    loop {
+        if !sock_path.exists() {
+            tokio::time::sleep(Duration::from_secs_f64(backoff_s)).await;
+            backoff_s = (backoff_s * 1.5).min(8.0);
+            continue;
+        }
+        match UnixStream::connect(&sock_path).await {
+            Ok(stream) => {
+                backoff_s = 0.5;
+                let (rd, mut wr) = stream.into_split();
+                let req = IpcRequest {
+                    v: 1,
+                    id: "gui-sub".into(),
+                    op: IpcOp::Subscribe,
+                    params: serde_json::json!({}),
+                };
+                if let Ok(line) = serde_json::to_string(&req) {
+                    let msg = format!("{line}\n");
+                    if wr.write_all(msg.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+                        tokio::time::sleep(Duration::from_secs_f64(backoff_s)).await;
+                        continue;
+                    }
+                }
+                let mut lines = BufReader::new(rd).lines();
+                // First line is the Subscribe ack.
+                let _ = lines.next_line().await;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(ev) = serde_json::from_str::<IpcEvent>(&line) {
+                        let _ = ev_tx.try_send(GuiEvent::IpcPush(ev));
+                    }
+                }
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs_f64(backoff_s)).await;
+                backoff_s = (backoff_s * 2.0).min(8.0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_bg_loop(
     ev_tx: async_channel::Sender<GuiEvent>,
     cmd_rx: async_channel::Receiver<GuiCommand>,
     want_processes: Arc<AtomicBool>,
     want_vmstat: Arc<AtomicBool>,
     sample_hz: Arc<AtomicU8>,
+    sampling_paused: Arc<AtomicBool>,
     disk_scan_cancel: Arc<AtomicBool>,
+    updates_cancel: Arc<AtomicBool>,
     mem_history: Arc<std::sync::Mutex<MemHistory>>,
+    telemetry_store: Arc<std::sync::Mutex<SharedTelemetryStore>>,
 ) {
     let sysfs = SysfsBackend::from_env();
     let use_fake_world = std::env::var_os("ASUSIUS_FAKE_WORLD").is_some();
     let mut fake_world = use_fake_world.then(|| FakeWorld::new(FakeWorldMode::Normal));
-    let mut sampler = TelemetrySampler::with_nvml(sysfs.clone(), Box::new(NoopNvml), None);
+    let sock_path = runtime_dir().join("ipc.sock");
+    let allow_smi_fallback = !use_fake_world && !sysfs.is_fake();
+    let mut sampler = TelemetrySampler::with_nvml(
+        sysfs.clone(),
+        Box::new(IpcNvmlProvider::new(sock_path.clone(), allow_smi_fallback)),
+        None,
+    );
     let mut walker = ProcessWalker::new();
     let mut app_tracker =
         AppMemoryTracker::new(std::process::id(), Some(crate::theme::APP_ID.to_string()));
@@ -387,8 +756,7 @@ async fn run_bg_loop(
         }
     }
 
-    let sock_path = runtime_dir().join("ipc.sock");
-    let ctx = BackendCtx {
+    let ctx = Arc::new(BackendCtx {
         services_real: SystemdDbusServices::with_sysfs_root(sysfs.root().to_path_buf()),
         services_fake: FakeServicesBackend::default(),
         display_real: MutterDisplayConfig,
@@ -402,33 +770,65 @@ async fn run_bg_loop(
         sock_path: sock_path.clone(),
         use_fake_world,
         disk_scan_cancel,
+        updates_cancel,
+        fake_gpu_status: std::sync::Mutex::new(GpuStatus {
+            mode: GpuMode::Hybrid,
+            supported: vec![GpuMode::Integrated, GpuMode::Hybrid, GpuMode::AsusMuxDgpu],
+            pending_mode: None,
+            pending_action: None,
+            dgpu_power: Some("suspended".into()),
+        }),
+    });
+
+    let sub_task = if !use_fake_world && !sysfs.is_fake() {
+        Some(tokio::spawn(subscribe_ipc_loop(
+            sock_path.clone(),
+            ev_tx.clone(),
+        )))
+    } else {
+        None
     };
 
+    let mono_start = Instant::now();
     let mut tick_count: u64 = 0;
     let mut ipc_backoff_until: f64 = 0.0;
     let mut ipc_backoff_s: f64 = 0.5;
     let mut last_proc_poll: f64 = 0.0;
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let hz = sample_hz.load(Ordering::Relaxed).max(1);
-        let sleep_dur = Duration::from_millis(if hz >= 2 { 500 } else { 1000 });
-
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Ok(cmd) = cmd else { break; };
                 if matches!(cmd, GuiCommand::Shutdown) {
                     break;
                 }
-                handle_command(cmd, &ctx, &ev_tx).await;
+                let c = Arc::clone(&ctx);
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    handle_command(cmd, &c, &tx).await;
+                });
             }
-            _ = tokio::time::sleep(sleep_dur) => {
+            _ = ticker.tick() => {
                 tick_count = tick_count.saturating_add(1);
+                if sampling_paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let hz = sample_hz.load(Ordering::Relaxed).max(1);
+                if hz == 1 && !tick_count.is_multiple_of(2) {
+                    continue;
+                }
                 let now = now_s();
+                let mono_t = mono_start.elapsed().as_secs_f64();
                 let vmstat = want_vmstat.load(Ordering::Relaxed);
                 let snap = match &mut fake_world {
                     Some(fw) => fw.advance(now),
-                    None => sampler.sample(now, vmstat, tick_count % 2 == 1),
+                    None => sampler.sample(now, vmstat, tick_count % 4 == 2),
                 };
+                if let Ok(mut store) = telemetry_store.lock() {
+                    store.record(mono_t, &snap);
+                }
                 if hz == 1 || tick_count.is_multiple_of(2) {
                     if let Ok(mut mh) = mem_history.lock() {
                         mh.push(MemHistorySlot {
@@ -442,11 +842,14 @@ async fn run_bg_loop(
                         });
                     }
                 }
+                let latest_dgpu_procs = snap.dgpu.processes.clone();
+                let latest_dgpu_util = snap.dgpu.util_pct;
+                let latest_igpu_clients = snap.igpu.clients.clone();
                 let _ = ev_tx.try_send(GuiEvent::Telemetry(Box::new(snap)));
 
                 if want_processes.load(Ordering::Relaxed) && (now - last_proc_poll) >= 2.0 {
                     last_proc_poll = now;
-                    let procs = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                    let mut procs = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
                         vec![
                             ProcEntry {
                                 pid: 1001,
@@ -456,6 +859,8 @@ async fn run_bg_loop(
                                 cmdline: "asusiusd".into(),
                                 uid: Some(1000),
                                 rss_bytes: 7 * 1024 * 1024,
+                                private_bytes: 5 * 1024 * 1024,
+                                shared_bytes: 2 * 1024 * 1024,
                                 cpu_pct: 0.1,
                                 state: 'S',
                                 threads: 2,
@@ -465,6 +870,7 @@ async fn run_bg_loop(
                                 app: Some("Asusius Daemon".into()),
                                 unit: Some("asusiusd.service".into()),
                                 kthread: false,
+                                ..Default::default()
                             },
                             ProcEntry {
                                 pid: 1002,
@@ -474,6 +880,8 @@ async fn run_bg_loop(
                                 cmdline: "/usr/bin/gnome-shell".into(),
                                 uid: Some(1000),
                                 rss_bytes: 180 * 1024 * 1024,
+                                private_bytes: 140 * 1024 * 1024,
+                                shared_bytes: 40 * 1024 * 1024,
                                 cpu_pct: 3.2,
                                 state: 'S',
                                 threads: 8,
@@ -483,6 +891,7 @@ async fn run_bg_loop(
                                 app: Some("GNOME Shell".into()),
                                 unit: Some("org.gnome.Shell@wayland.service".into()),
                                 kthread: false,
+                                ..Default::default()
                             },
                             ProcEntry {
                                 pid: 1003,
@@ -492,6 +901,8 @@ async fn run_bg_loop(
                                 cmdline: "/usr/lib/firefox/firefox".into(),
                                 uid: Some(1000),
                                 rss_bytes: 340 * 1024 * 1024,
+                                private_bytes: 290 * 1024 * 1024,
+                                shared_bytes: 50 * 1024 * 1024,
                                 cpu_pct: 2.1,
                                 state: 'S',
                                 threads: 16,
@@ -501,6 +912,7 @@ async fn run_bg_loop(
                                 app: Some("Firefox".into()),
                                 unit: Some("app-firefox.scope".into()),
                                 kthread: false,
+                                ..Default::default()
                             },
                             ProcEntry {
                                 pid: 1004,
@@ -510,6 +922,8 @@ async fn run_bg_loop(
                                 cmdline: "/usr/share/code/code".into(),
                                 uid: Some(1000),
                                 rss_bytes: 290 * 1024 * 1024,
+                                private_bytes: 250 * 1024 * 1024,
+                                shared_bytes: 40 * 1024 * 1024,
                                 cpu_pct: 1.4,
                                 state: 'S',
                                 threads: 12,
@@ -519,11 +933,41 @@ async fn run_bg_loop(
                                 app: Some("Visual Studio Code".into()),
                                 unit: Some("app-code.scope".into()),
                                 kthread: false,
+                                ..Default::default()
                             },
                         ]
                     } else {
                         walker.walk(ctx.sysfs.root(), now)
                     };
+                    if !latest_dgpu_procs.is_empty() || !latest_igpu_clients.is_empty() {
+                        let dgpu_n = latest_dgpu_procs.len();
+                        let mut vram_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
+                        for gp in &latest_dgpu_procs {
+                            if let Some(vb) = gp.vram_bytes {
+                                *vram_by_pid.entry(gp.pid).or_insert(0) += vb;
+                            }
+                        }
+                        let mut igpu_by_pid: BTreeMap<u32, f64> = BTreeMap::new();
+                        for ic in &latest_igpu_clients {
+                            let cur = igpu_by_pid.entry(ic.pid).or_insert(0.0);
+                            if ic.render_pct > *cur {
+                                *cur = ic.render_pct;
+                            }
+                        }
+                        for pr in &mut procs {
+                            if let Some(&vb) = vram_by_pid.get(&pr.pid) {
+                                pr.gpu_mem_bytes = Some(vb);
+                                if dgpu_n == 1 {
+                                    pr.gpu_util_pct = latest_dgpu_util;
+                                }
+                            }
+                            if let Some(&pct) = igpu_by_pid.get(&pr.pid) {
+                                if pr.gpu_util_pct.is_none_or(|v| pct > v) {
+                                    pr.gpu_util_pct = Some(pct);
+                                }
+                            }
+                        }
+                    }
                     app_tracker.observe(&procs);
                     let apps = app_tracker.rows().to_vec();
                     let _ = ev_tx.try_send(GuiEvent::Processes { procs, apps });
@@ -551,6 +995,9 @@ async fn run_bg_loop(
                 }
             }
         }
+    }
+    if let Some(t) = sub_task {
+        t.abort();
     }
 }
 
@@ -814,28 +1261,46 @@ async fn handle_command(
                 }
             }
         }
-        GuiCommand::SignalProcess { pid, force_kill } => {
-            if let Err(msg) = validate_signal_target(pid, std::process::id()) {
-                let _ = ev_tx.send(GuiEvent::ActionErr(msg)).await;
-                return;
+        GuiCommand::SignalProcess {
+            pid,
+            starttime,
+            force_kill,
+        } => {
+            let res = signal_process_safe(
+                ctx.sysfs.root(),
+                pid,
+                Some(starttime),
+                force_kill,
+                ctx.use_fake_world || ctx.sysfs.is_fake(),
+            );
+            notify_res(ev_tx, res).await;
+        }
+        GuiCommand::InspectProcess {
+            pid,
+            expected_start,
+        } => {
+            let root = ctx.sysfs.root().to_path_buf();
+            let details =
+                tokio::task::spawn_blocking(move || inspect_process(&root, pid, expected_start))
+                    .await;
+            if let Ok(det) = details {
+                let _ = ev_tx
+                    .send(GuiEvent::ProcessDetailsLoaded(Box::new(det)))
+                    .await;
             }
-            let Some(target) = rustix::process::Pid::from_raw(pid as i32) else {
-                let _ = ev_tx.send(GuiEvent::ActionErr("Invalid PID".into())).await;
-                return;
-            };
-            let sig = if force_kill {
-                rustix::process::Signal::KILL
-            } else {
-                rustix::process::Signal::TERM
-            };
-            let res = rustix::process::kill_process(target, sig)
-                .map(|()| {
-                    format!(
-                        "Sent {} to PID {pid}",
-                        if force_kill { "SIGKILL" } else { "SIGTERM" }
-                    )
-                })
-                .map_err(|e| format!("Failed to signal PID {pid}: {e}"));
+        }
+        GuiCommand::SetProcessPriority {
+            pid,
+            starttime,
+            nice,
+        } => {
+            let is_fake = ctx.use_fake_world || ctx.sysfs.is_fake();
+            let root = ctx.sysfs.root().to_path_buf();
+            let res = tokio::task::spawn_blocking(move || {
+                set_process_priority_safe(&root, pid, Some(starttime), nice, is_fake)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
             notify_res(ev_tx, res).await;
         }
         GuiCommand::FetchServices(scope) => {
@@ -902,12 +1367,29 @@ async fn handle_command(
                 }
             } else if ctx.sock_path.exists() {
                 match send_ipc_op(&ctx.sock_path, IpcOp::GetCulprits, serde_json::json!({})).await {
-                    Ok(val) => serde_json::from_value::<DgpuCulpritReport>(val)
-                        .unwrap_or_else(|_| detect_dgpu_culprits_with(&ctx.sysfs, &NoopNvml)),
-                    Err(_) => detect_dgpu_culprits_with(&ctx.sysfs, &NoopNvml),
+                    Ok(val) => {
+                        serde_json::from_value::<DgpuCulpritReport>(val).unwrap_or_else(|_| {
+                            let prov = IpcNvmlProvider::new(
+                                ctx.sock_path.clone(),
+                                !ctx.use_fake_world && !ctx.sysfs.is_fake(),
+                            );
+                            detect_dgpu_culprits_with(&ctx.sysfs, &prov)
+                        })
+                    }
+                    Err(_) => {
+                        let prov = IpcNvmlProvider::new(
+                            ctx.sock_path.clone(),
+                            !ctx.use_fake_world && !ctx.sysfs.is_fake(),
+                        );
+                        detect_dgpu_culprits_with(&ctx.sysfs, &prov)
+                    }
                 }
             } else {
-                detect_dgpu_culprits_with(&ctx.sysfs, &NoopNvml)
+                let prov = IpcNvmlProvider::new(
+                    ctx.sock_path.clone(),
+                    !ctx.use_fake_world && !ctx.sysfs.is_fake(),
+                );
+                detect_dgpu_culprits_with(&ctx.sysfs, &prov)
             };
             let _ = ev_tx
                 .send(GuiEvent::DgpuCulpritsLoaded(Box::new(rep)))
@@ -978,63 +1460,66 @@ async fn handle_command(
                 ))
                 .await;
         }
-        GuiCommand::FetchUPowerHistory(range) => {
-            let dev_res = if ctx.use_fake_world {
-                ctx.upower_fake.enumerate_devices().await
+        GuiCommand::FetchPanelOverdrive => {
+            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                Ok(false)
+            } else if let Some(d) = ctx.dbus().await {
+                match d.get_platform_attr("panel_overdrive").await {
+                    Ok(v) => Ok(v != 0),
+                    Err(_) => ctx
+                        .sysfs
+                        .get_attributes()
+                        .ok()
+                        .and_then(|attrs| {
+                            attrs
+                                .into_iter()
+                                .find(|a| a.name == "panel_overdrive")
+                                .and_then(|a| a.current)
+                        })
+                        .map(|v| v != 0)
+                        .ok_or_else(|| "panel_overdrive attribute unavailable".to_string()),
+                }
             } else {
-                ctx.upower_real.enumerate_devices().await
-            };
-            match dev_res {
-                Ok(devices) => {
-                    let bat_path = devices
-                        .iter()
-                        .find(|d| d.power_supply && d.is_rechargeable)
-                        .map(|d| d.object_path.clone())
-                        .unwrap_or_else(|| "/org/freedesktop/UPower/devices/DisplayDevice".into());
-                    let hist_res = if ctx.use_fake_world {
-                        ctx.upower_fake.get_history(&bat_path, range).await
-                    } else {
-                        ctx.upower_real.get_history(&bat_path, range).await
-                    };
-                    let (mut series, err) = match hist_res {
-                        Ok(s) => (s, None),
-                        Err(e) => (PowerHistorySeries::default(), Some(e.to_string())),
-                    };
-                    if series.voltage.is_empty() && !ctx.use_fake_world {
-                        let vstore = LocalVoltageStore::default();
-                        let now = now_s();
-                        let min_ts = now - f64::from(range.timespan_secs());
-                        series.voltage = vstore
-                            .read_all(None, Some(now))
+                ctx.sysfs
+                    .get_attributes()
+                    .ok()
+                    .and_then(|attrs| {
+                        attrs
                             .into_iter()
-                            .filter(|v| v.ts >= min_ts)
-                            .map(|v| HistoryPoint {
-                                ts: v.ts,
-                                value: v.voltage_v,
-                                state: v.state,
-                            })
-                            .collect();
-                    }
-                    let _ = ev_tx
-                        .send(GuiEvent::UPowerLoaded {
-                            devices,
-                            series,
-                            range,
-                            err,
-                        })
-                        .await;
-                }
-                Err(e) => {
-                    let _ = ev_tx
-                        .send(GuiEvent::UPowerLoaded {
-                            devices: Vec::new(),
-                            series: PowerHistorySeries::default(),
-                            range,
-                            err: Some(e.to_string()),
-                        })
-                        .await;
-                }
-            }
+                            .find(|a| a.name == "panel_overdrive")
+                            .and_then(|a| a.current)
+                    })
+                    .map(|v| v != 0)
+                    .ok_or_else(|| "panel_overdrive attribute unavailable".to_string())
+            };
+            let _ = ev_tx.send(GuiEvent::PanelOverdriveLoaded(res)).await;
+        }
+        GuiCommand::SetPanelOverdrive(on) => {
+            let want = if on { 1 } else { 0 };
+            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                Ok(())
+            } else {
+                write_armoury_attr(ctx, "panel_overdrive", want).await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::PanelOverdriveLoaded(res.clone().map(|()| on)))
+                .await;
+            notify_res(
+                ev_tx,
+                res.map(|()| {
+                    format!(
+                        "Panel overdrive {}",
+                        if on { "enabled" } else { "disabled" }
+                    )
+                }),
+            )
+            .await;
+        }
+        GuiCommand::FetchUPowerHistory(range) => {
+            Box::pin(handle_upower_history(ctx, ev_tx, range, None)).await;
+        }
+        GuiCommand::FetchUPowerDeviceHistory { range, device_path } => {
+            Box::pin(handle_upower_history(ctx, ev_tx, range, device_path)).await;
         }
         GuiCommand::FetchBatteryAnalytics => {
             let health = ctx.sysfs.read_battery_health_summary();
@@ -1052,7 +1537,12 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::FetchGpuStatus => {
-            let res = if let Some(d) = ctx.dbus().await {
+            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                ctx.fake_gpu_status
+                    .lock()
+                    .map(|g| g.clone())
+                    .map_err(|_| "lock error".to_string())
+            } else if let Some(d) = ctx.dbus().await {
                 d.get_gpu_status().await.map_err(|e| e.to_string())
             } else {
                 Err("supergfxd unavailable".into())
@@ -1060,7 +1550,20 @@ async fn handle_command(
             let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(res)).await;
         }
         GuiCommand::SetGpuMode(mode) => {
-            let res = if let Some(d) = ctx.dbus().await {
+            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                if let Ok(mut g) = ctx.fake_gpu_status.lock() {
+                    let prev = g.mode;
+                    g.mode = mode;
+                    if prev != mode {
+                        g.pending_mode = Some(mode);
+                        g.pending_action = Some(asusius_core::models::GpuAction::Logout);
+                    } else {
+                        g.pending_mode = None;
+                        g.pending_action = None;
+                    }
+                }
+                Ok(format!("GPU mode set to {} (fake world)", mode.as_str()))
+            } else if let Some(d) = ctx.dbus().await {
                 d.set_gpu_mode(mode)
                     .await
                     .map(|act| format!("GPU mode set to {} ({act:?})", mode.as_str()))
@@ -1069,7 +1572,12 @@ async fn handle_command(
                 Err("supergfxd unavailable".into())
             };
             notify_res(ev_tx, res).await;
-            if let Some(d) = ctx.dbus().await {
+            if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                let st_opt = ctx.fake_gpu_status.lock().ok().map(|g| g.clone());
+                if let Some(st) = st_opt {
+                    let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(Ok(st))).await;
+                }
+            } else if let Some(d) = ctx.dbus().await {
                 if let Ok(st) = d.get_gpu_status().await {
                     let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(Ok(st))).await;
                 }
@@ -1187,11 +1695,11 @@ async fn handle_command(
             let res = if ctx.sock_path.exists() {
                 send_ipc_op(
                     &ctx.sock_path,
-                    IpcOp::ApplyScenario,
-                    serde_json::json!({ "id": "balanced" }),
+                    IpcOp::RestoreScenario,
+                    serde_json::json!({}),
                 )
                 .await
-                .map(|_| "Restored Balanced scenario".to_string())
+                .map(|_| "Restored previous settings".to_string())
             } else {
                 ctx.sysfs
                     .set_profile(Profile::Balanced)
@@ -1200,15 +1708,117 @@ async fn handle_command(
             };
             notify_res(ev_tx, res).await;
         }
+        GuiCommand::AutomationDryRun { rule } => {
+            let res = if ctx.sock_path.exists() {
+                let params = match rule {
+                    Some(r) => serde_json::json!({ "rule": r }),
+                    None => serde_json::json!({}),
+                };
+                send_ipc_op(&ctx.sock_path, IpcOp::AutomationDryRun, params).await
+            } else {
+                let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+                let parsed =
+                    parse_rules_from_values(&cfg.automation.rules).map_err(|e| e.to_string());
+                match parsed {
+                    Ok(rules) => {
+                        let matched: Vec<String> = rules
+                            .iter()
+                            .filter(|r| r.enabled)
+                            .map(|r| r.id.clone())
+                            .collect();
+                        let actions: Vec<serde_json::Value> = rule
+                            .as_ref()
+                            .and_then(|v| AutomationRule::from_value(v, 0).ok())
+                            .map(|r| {
+                                r.actions
+                                    .iter()
+                                    .map(|a| {
+                                        serde_json::json!({
+                                            "action": a.describe(),
+                                            "ok": true,
+                                            "detail": "daemon offline (config validation only)"
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(serde_json::json!({
+                            "matched": matched,
+                            "winners": {},
+                            "actions": actions,
+                        }))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            let _ = ev_tx.send(GuiEvent::AutomationDryRunLoaded(res)).await;
+        }
+        GuiCommand::CheckExtensionStatus => {
+            let (installed, enabled, state, detail) =
+                run_extension_status(ctx.use_fake_world).await;
+            let _ = ev_tx
+                .send(GuiEvent::ExtensionStatusLoaded {
+                    installed,
+                    enabled,
+                    state,
+                    detail,
+                })
+                .await;
+        }
+        GuiCommand::EnableExtension => {
+            let res = run_extension_enable(ctx.use_fake_world).await;
+            notify_res(ev_tx, res).await;
+            let (installed, enabled, state, detail) =
+                run_extension_status(ctx.use_fake_world).await;
+            let _ = ev_tx
+                .send(GuiEvent::ExtensionStatusLoaded {
+                    installed,
+                    enabled,
+                    state,
+                    detail,
+                })
+                .await;
+        }
+        GuiCommand::RebootSystem => {
+            let res = reboot_system_interactive(ctx.use_fake_world || ctx.sysfs.is_fake()).await;
+            notify_res(ev_tx, res).await;
+        }
         GuiCommand::CheckUpdates => {
             let res = if ctx.use_fake_world {
                 ctx.updates_fake.check(ctx.sysfs.root()).await
             } else {
-                ctx.updates_real.check(ctx.sysfs.root()).await
+                let r = ctx.updates_real.check(ctx.sysfs.root()).await;
+                if let Ok(ref rep) = r {
+                    let _ = write_updates_cache(rep);
+                }
+                r
             };
             let _ = ev_tx
                 .send(GuiEvent::UpdatesChecked(res.map_err(|e| e.to_string())))
                 .await;
+        }
+        GuiCommand::RefreshUpdates {
+            refresh_metadata,
+            skip_unreachable,
+        } => {
+            let res = if ctx.use_fake_world {
+                ctx.updates_fake.check(ctx.sysfs.root()).await
+            } else {
+                let r = ctx
+                    .updates_real
+                    .check_with_options(ctx.sysfs.root(), refresh_metadata, skip_unreachable)
+                    .await;
+                if let Ok(ref rep) = r {
+                    let _ = write_updates_cache(rep);
+                }
+                r
+            };
+            let _ = ev_tx
+                .send(GuiEvent::UpdatesChecked(res.map_err(|e| e.to_string())))
+                .await;
+        }
+        GuiCommand::CancelUpdates => {
+            ctx.updates_cancel.store(true, Ordering::SeqCst);
         }
         GuiCommand::ProbeAptRepos => {
             let origins = discover_apt_origins(ctx.sysfs.root());
@@ -1231,12 +1841,13 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::ApplyUpdates { report, selection } => {
+            ctx.updates_cancel.store(false, Ordering::SeqCst);
             let _ = ev_tx
                 .send(GuiEvent::UpdateProgress(UpdateProgress {
                     source: "all".into(),
                     stage: "applying".into(),
-                    fraction: 0.25,
-                    line: "Applying selected updates…".into(),
+                    fraction: 0.05,
+                    line: "Preparing updates…".into(),
                 }))
                 .await;
             let before_map: BTreeMap<String, String> = report
@@ -1244,11 +1855,35 @@ async fn handle_command(
                 .into_iter()
                 .filter_map(|i| i.current.as_ref().map(|c| (i.id.clone(), c.clone())))
                 .collect();
+            let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<UpdateProgress>();
+            let ev_fwd = ev_tx.clone();
+            let fwd_task = tokio::spawn(async move {
+                while let Some(prog) = prx.recv().await {
+                    let _ = ev_fwd.send(GuiEvent::UpdateProgress(prog)).await;
+                }
+            });
             let res = if ctx.use_fake_world {
-                ctx.updates_fake.apply(&report, &selection).await
+                let r = ctx.updates_fake.apply(&report, &selection).await;
+                let _ = ptx.send(UpdateProgress {
+                    source: "all".into(),
+                    stage: "done".into(),
+                    fraction: 1.0,
+                    line: "Simulated updates complete".into(),
+                });
+                r
             } else {
-                ctx.updates_real.apply(&report, &selection).await
+                ctx.updates_real
+                    .apply_with_progress(
+                        &report,
+                        &selection,
+                        Some(ctx.updates_cancel.as_ref()),
+                        move |prog| {
+                            let _ = ptx.send(prog);
+                        },
+                    )
+                    .await
             };
+            let _ = fwd_task.await;
             match res {
                 Ok(rec) => {
                     let after_map: BTreeMap<String, String> = rec
@@ -1268,11 +1903,19 @@ async fn handle_command(
                     };
                     let store = UpdatesHistoryStore::new(default_updates_history_path());
                     let _ = store.append(&rec);
+                    let all_ok = rec
+                        .items
+                        .iter()
+                        .all(|i| i.error.is_none() && i.status != "error" && i.status != "failed");
                     let _ = ev_tx
                         .send(GuiEvent::UpdatesApplied {
                             diffs,
-                            ok: true,
-                            summary: format!("Updated {} item(s)", rec.items.len()),
+                            ok: all_ok,
+                            summary: if all_ok {
+                                format!("Updated {} item(s)", rec.items.len())
+                            } else {
+                                format!("{} item(s) had errors", rec.items.len())
+                            },
                         })
                         .await;
                     let hist = store.read(None, None);
@@ -1296,6 +1939,14 @@ async fn handle_command(
         }
         GuiCommand::FetchCapabilities => {
             let (dmi, caps) = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+                let mut fc = BTreeMap::new();
+                fc.insert(Capability::Profile, CapStatus::ok());
+                fc.insert(Capability::BatteryThreshold, CapStatus::ok());
+                fc.insert(Capability::KbdBrightness, CapStatus::ok());
+                fc.insert(Capability::KbdRgb, CapStatus::ok());
+                fc.insert(Capability::GpuMode, CapStatus::ok());
+                fc.insert(Capability::FanCurves, CapStatus::ok());
+                fc.insert(Capability::FirmwareAttributes, CapStatus::ok());
                 (
                     DmiInfo {
                         sys_vendor: "ASUSTeK COMPUTER INC.".into(),
@@ -1304,7 +1955,7 @@ async fn handle_command(
                         bios_version: "306".into(),
                         ..DmiInfo::default()
                     },
-                    BTreeMap::new(),
+                    fc,
                 )
             } else {
                 let dmi = ctx.sysfs.read_dmi_safe();
@@ -1319,6 +1970,9 @@ async fn handle_command(
                     if d.get_fan_curves(Profile::Balanced).await.is_ok() {
                         caps.insert(Capability::FanCurves, CapStatus::ok());
                     }
+                    if d.get_platform_attr("panel_overdrive").await.is_ok() {
+                        caps.insert(Capability::FirmwareAttributes, CapStatus::ok());
+                    }
                 }
                 (dmi, caps)
             };
@@ -1326,4 +1980,153 @@ async fn handle_command(
         }
         GuiCommand::Shutdown => {}
     }
+}
+
+async fn handle_upower_history(
+    ctx: &BackendCtx,
+    ev_tx: &async_channel::Sender<GuiEvent>,
+    range: HistoryRange,
+    requested_dev: Option<String>,
+) {
+    let dev_res = if ctx.use_fake_world {
+        ctx.upower_fake.enumerate_devices().await
+    } else {
+        ctx.upower_real.enumerate_devices().await
+    };
+    match dev_res {
+        Ok(devices) => {
+            if !ctx.use_fake_world {
+                let summary = ctx.sysfs.read_battery_health_summary();
+                if let Some(v) = summary.voltage_v.filter(|&vv| vv > 0.0) {
+                    let st_code = match summary.status.as_deref() {
+                        Some("Charging") => 1,
+                        Some("Discharging") => 2,
+                        Some("Full") => 4,
+                        _ => 0,
+                    };
+                    let _ =
+                        LocalVoltageStore::default().record(asusius_sys::upower::VoltageSample {
+                            ts: now_s(),
+                            device: "BAT".into(),
+                            voltage_v: v,
+                            state: st_code,
+                        });
+                }
+            }
+            let bat_path = requested_dev.unwrap_or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| d.power_supply && d.is_rechargeable)
+                    .map(|d| d.object_path.clone())
+                    .unwrap_or_else(|| "/org/freedesktop/UPower/devices/DisplayDevice".into())
+            });
+            let hist_res = if ctx.use_fake_world {
+                ctx.upower_fake.get_history(&bat_path, range).await
+            } else {
+                ctx.upower_real.get_history(&bat_path, range).await
+            };
+            let (mut series, err) = match hist_res {
+                Ok(s) => (s, None),
+                Err(e) => (PowerHistorySeries::default(), Some(e.to_string())),
+            };
+            if series.voltage.is_empty() && !ctx.use_fake_world {
+                let vstore = LocalVoltageStore::default();
+                let now = now_s();
+                let min_ts = now - f64::from(range.timespan_secs());
+                series.voltage = vstore
+                    .read_all(None, Some(now))
+                    .into_iter()
+                    .filter(|v| v.ts >= min_ts)
+                    .map(|v| HistoryPoint {
+                        ts: v.ts,
+                        value: v.voltage_v,
+                        state: v.state,
+                    })
+                    .collect();
+            }
+            let _ = ev_tx
+                .send(GuiEvent::UPowerLoaded {
+                    devices,
+                    series,
+                    range,
+                    err,
+                })
+                .await;
+        }
+        Err(e) => {
+            let _ = ev_tx
+                .send(GuiEvent::UPowerLoaded {
+                    devices: Vec::new(),
+                    series: PowerHistorySeries::default(),
+                    range,
+                    err: Some(e.to_string()),
+                })
+                .await;
+        }
+    }
+}
+
+async fn run_extension_status(fake: bool) -> (bool, bool, String, String) {
+    if fake {
+        return (true, true, "ACTIVE".into(), "Fake world: active".into());
+    }
+    let out = tokio::process::Command::new("gnome-extensions")
+        .args(["info", "asusius-quick@hamza-gouda"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    match out {
+        Ok(o) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout).to_string();
+            let enabled = txt
+                .lines()
+                .any(|l| l.trim().starts_with("Enabled:") && l.contains("Yes"))
+                || txt
+                    .lines()
+                    .any(|l| l.trim().starts_with("State:") && l.contains("ACTIVE"));
+            let state = txt
+                .lines()
+                .find(|l| l.trim().starts_with("State:"))
+                .map(|l| l.trim().trim_start_matches("State:").trim().to_string())
+                .unwrap_or_else(|| if enabled { "ACTIVE" } else { "INACTIVE" }.into());
+            (true, enabled, state, txt.trim().to_string())
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            (false, false, "NOT_INSTALLED".into(), err)
+        }
+        Err(e) => (false, false, "UNAVAILABLE".into(), e.to_string()),
+    }
+}
+
+async fn run_extension_enable(fake: bool) -> Result<String, String> {
+    if fake {
+        return Ok("GNOME extension enabled (fake world)".into());
+    }
+    let out = tokio::process::Command::new("gnome-extensions")
+        .args(["enable", "asusius-quick@hamza-gouda"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("gnome-extensions failed: {e}"))?;
+    if out.status.success() {
+        Ok("Asusius Quick Settings extension enabled".into())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if msg.is_empty() {
+            format!("gnome-extensions enable exited {}", out.status)
+        } else {
+            msg
+        })
+    }
+}
+
+async fn reboot_system_interactive(fake: bool) -> Result<String, String> {
+    if fake {
+        return Ok("Reboot simulated (fake mode)".into());
+    }
+    asusius_sys::dbus::reboot_system_interactive()
+        .await
+        .map(|()| "System restart initiated".to_string())
+        .map_err(|e| e.to_string())
 }

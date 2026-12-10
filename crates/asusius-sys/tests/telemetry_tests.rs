@@ -117,6 +117,7 @@ fn culprit_detector_correlates_nvml_and_proc_fd_devices_and_sanitizes_names() {
             pid: 4242,
             kind: "G".into(),
             vram_bytes: Some(512 << 20),
+            ..Default::default()
         }],
         ..Default::default()
     });

@@ -672,6 +672,17 @@ impl RgbRunner {
         &self.status
     }
 
+    pub fn saved_effect(&self) -> Option<&KbdEffect> {
+        self.saved_effect.as_ref()
+    }
+
+    pub fn set_saved_effect(&mut self, eff: KbdEffect) {
+        if self.saved_effect.is_some() {
+            self.saved_effect = Some(eff.clone());
+            self.saved_static = Some(eff);
+        }
+    }
+
     pub fn mark_started(&self, active_effect: &str, saved: Option<KbdEffect>) -> bool {
         let state = KbdRecoveryState {
             version: 1,

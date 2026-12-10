@@ -5,33 +5,45 @@
 #![deny(clippy::all)]
 
 pub mod analytics_sampler;
+pub mod automation_engine;
 pub mod game_mode;
 pub mod ipc_server;
 pub mod rgb;
 pub mod scheduler;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::summarize_samples;
-use asusius_core::config::{config_dir, runtime_dir, state_dir, write_json_atomic, AppConfig};
+use asusius_core::automation::{parse_rules_from_values, AutomationRule};
+use asusius_core::config::{
+    config_dir, runtime_dir, state_dir, write_json_atomic, AppConfig, EffectsConfig,
+};
 use asusius_core::ipc::{IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::Profile;
-use asusius_sys::culprits::detect_dgpu_culprits;
-use asusius_sys::dbus::{DbusTransport, ZbusTransport};
-use asusius_sys::nvml::DynamicNvml;
-use asusius_sys::procs::ProcessWalker;
-use asusius_sys::subproc::local_minutes_of_day;
+use asusius_sys::culprits::detect_dgpu_culprits_with;
+use asusius_sys::dbus::{DbusTransport, MockDbusTransport, ZbusTransport};
+use asusius_sys::nvml::{DgpuStateMachine, DgpuStateOutput, NvmlProvider, NvmlSnapshot};
+use asusius_sys::procs::{ProcEntry, ProcessWalker};
+use asusius_sys::subproc::{local_minutes_of_day, local_weekday_and_minutes};
 use asusius_sys::sysfs::{read_trimmed, SysfsBackend};
+use asusius_sys::updates_runner::{write_updates_cache, SystemUpdatesRunner, UpdatesReport};
+use asusius_sys::upower::{upower_state_text, LocalVoltageStore, VoltageSample};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{watch, Mutex, Notify};
 
 use crate::analytics_sampler::AnalyticsSampler;
+use crate::automation_engine::{
+    append_automation_log, dry_run_rule, evaluate_rules, AutomationEngine, LiveAutomationSink,
+    WorldState,
+};
 use crate::game_mode::{GameModeController, GameModeTransition};
 use crate::ipc_server::{bind_locked_ipc_socket, serve_client, IpcCommandHandler, SubscriberHub};
 use crate::rgb::{effect_max_fps, EffectsStatus, RgbInputs, RgbRunner};
@@ -39,7 +51,7 @@ use crate::scheduler::UpdateScheduler;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub running: bool,
     pub pid: u32,
@@ -52,6 +64,10 @@ pub struct DaemonStatus {
     pub no_new_privs: bool,
     #[serde(default)]
     pub effects: EffectsStatus,
+    #[serde(default)]
+    pub active_rules: Vec<String>,
+    #[serde(default)]
+    pub automation_holders: BTreeMap<String, String>,
     pub updated_ts: f64,
 }
 
@@ -84,6 +100,8 @@ type StatusSig = (
     Option<String>,
     Option<String>,
     bool,
+    Vec<String>,
+    BTreeMap<String, String>,
 );
 
 fn status_sig(s: &DaemonStatus) -> StatusSig {
@@ -98,6 +116,8 @@ fn status_sig(s: &DaemonStatus) -> StatusSig {
         s.effects.effect.clone(),
         s.effects.error.clone(),
         s.effects.backlight_off,
+        s.active_rules.clone(),
+        s.automation_holders.clone(),
     )
 }
 
@@ -210,6 +230,8 @@ pub fn collect_status(
         dgpu_active,
         no_new_privs,
         effects: EffectsStatus::default(),
+        active_rules: Vec::new(),
+        automation_holders: BTreeMap::new(),
         updated_ts: now_s,
     }
 }
@@ -256,6 +278,14 @@ impl CpuTotalSampler {
     }
 }
 
+struct SnapNvml(Option<NvmlSnapshot>);
+
+impl NvmlProvider for SnapNvml {
+    fn query_active(&self, _pci_addr: &str) -> Option<NvmlSnapshot> {
+        self.0.clone()
+    }
+}
+
 pub struct DaemonRouter {
     pub sysfs: SysfsBackend,
     pub cfg_path: PathBuf,
@@ -264,6 +294,131 @@ pub struct DaemonRouter {
     pub status: Arc<Mutex<DaemonStatus>>,
     pub cfg: Arc<Mutex<AppConfig>>,
     pub wake_notify: Arc<Notify>,
+    pub dbus: Arc<dyn DbusTransport>,
+    pub dgpu_sm: Arc<Mutex<DgpuStateMachine>>,
+    pub gm: Arc<Mutex<GameModeController>>,
+    pub auto_eng: Arc<Mutex<AutomationEngine>>,
+    pub effect_override: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl DaemonRouter {
+    pub fn new(
+        sysfs: SysfsBackend,
+        cfg_path: PathBuf,
+        st_dir: PathBuf,
+        hub: SubscriberHub,
+        status: Arc<Mutex<DaemonStatus>>,
+        cfg: Arc<Mutex<AppConfig>>,
+        wake_notify: Arc<Notify>,
+    ) -> Self {
+        let gm = GameModeController::new(&st_dir);
+        let dgpu_sm = DgpuStateMachine::with_probes(!sysfs.is_fake());
+        Self {
+            sysfs,
+            cfg_path,
+            st_dir,
+            hub,
+            status,
+            cfg,
+            wake_notify,
+            dbus: Arc::new(MockDbusTransport::default()),
+            dgpu_sm: Arc::new(Mutex::new(dgpu_sm)),
+            gm: Arc::new(Mutex::new(gm)),
+            auto_eng: Arc::new(Mutex::new(AutomationEngine::default())),
+            effect_override: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_runtime(
+        sysfs: SysfsBackend,
+        cfg_path: PathBuf,
+        st_dir: PathBuf,
+        hub: SubscriberHub,
+        status: Arc<Mutex<DaemonStatus>>,
+        cfg: Arc<Mutex<AppConfig>>,
+        wake_notify: Arc<Notify>,
+        dbus: Arc<dyn DbusTransport>,
+        dgpu_sm: Arc<Mutex<DgpuStateMachine>>,
+        gm: Arc<Mutex<GameModeController>>,
+        auto_eng: Arc<Mutex<AutomationEngine>>,
+        effect_override: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            sysfs,
+            cfg_path,
+            st_dir,
+            hub,
+            status,
+            cfg,
+            wake_notify,
+            dbus,
+            dgpu_sm,
+            gm,
+            auto_eng,
+            effect_override,
+        }
+    }
+}
+
+fn collect_world_state(
+    sysfs: &SysfsBackend,
+    profile: Option<String>,
+    procs: &[ProcEntry],
+    now_s: f64,
+) -> WorldState {
+    let now_i = now_s as i64;
+    let (weekday, local_minutes) = local_weekday_and_minutes(now_i);
+    let mut apps = BTreeSet::new();
+    for p in procs {
+        if p.kthread {
+            continue;
+        }
+        let n = p.name.trim().to_ascii_lowercase();
+        if !n.is_empty() {
+            apps.insert(n);
+        }
+        if let Some(first) = p.cmdline.split_whitespace().next() {
+            if let Some(base) = Path::new(first).file_name().and_then(|s| s.to_str()) {
+                let b = base.trim().to_ascii_lowercase();
+                if !b.is_empty() {
+                    apps.insert(b);
+                }
+            }
+        }
+    }
+    WorldState {
+        now_unix_s: now_i,
+        local_minutes,
+        weekday,
+        on_ac: sysfs.on_ac(),
+        battery: sysfs.read_battery_snapshot().0,
+        apps,
+        profile: profile.or_else(|| sysfs.get_profile().ok().map(|p| p.as_str().to_string())),
+    }
+}
+
+fn sync_automation_from_cfg(eng: &mut AutomationEngine, cfg: &AppConfig) {
+    eng.dry_run = cfg.automation.dry_run;
+    eng.sync_ppd = cfg.automation.sync_ppd;
+    match parse_rules_from_values(&cfg.automation.rules) {
+        Ok(rules) => eng.set_rules(rules),
+        Err(e) => eprintln!("asusiusd: ignoring invalid automation rules: {e}"),
+    }
+}
+
+fn effective_effects(
+    cfg: &EffectsConfig,
+    ov: &std::sync::Mutex<Option<String>>,
+) -> (EffectsConfig, bool) {
+    let over = ov.lock().ok().and_then(|g| g.clone());
+    if let Some(name) = over {
+        let mut c = cfg.clone();
+        c.active = Some(name);
+        (c, true)
+    } else {
+        (cfg.clone(), false)
+    }
 }
 
 impl IpcCommandHandler for DaemonRouter {
@@ -314,14 +469,24 @@ impl IpcCommandHandler for DaemonRouter {
                             format!("unknown scenario {id:?}"),
                         );
                     };
-                    if let Err(e) = self.sysfs.set_profile(sc.profile) {
-                        return IpcResponse::err(req.id, "backend", e.to_string());
+                    let now = now_unix_s();
+                    {
+                        let mut gm = self.gm.lock().await;
+                        gm.apply_manual_scenario(&sc, &self.sysfs, self.dbus.as_ref(), now)
+                            .await;
                     }
                     self.wake_notify.notify_one();
+                    self.hub
+                        .broadcast(&IpcEvent::new(
+                            IpcEventKind::ProfileChanged,
+                            now,
+                            json!({"profile": sc.profile.as_str()}),
+                        ))
+                        .await;
                     let ev = IpcEvent::new(
                         IpcEventKind::ScenarioChanged,
-                        now_unix_s(),
-                        json!({"scenario": sc.id, "profile": sc.profile.as_str()}),
+                        now,
+                        json!({"active": true, "scenario": sc.id, "profile": sc.profile.as_str()}),
                     );
                     self.hub.broadcast(&ev).await;
                     IpcResponse::ok(
@@ -329,9 +494,97 @@ impl IpcCommandHandler for DaemonRouter {
                         json!({"ok": true, "scenario": sc.id, "profile": sc.profile.as_str()}),
                     )
                 }
+                IpcOp::RestoreScenario => {
+                    let now = now_unix_s();
+                    let tr = {
+                        let mut gm = self.gm.lock().await;
+                        gm.restore_manual_scenario(&self.sysfs, self.dbus.as_ref())
+                            .await
+                    };
+                    let restored = match tr {
+                        GameModeTransition::Restored(id) => Some(id),
+                        _ => None,
+                    };
+                    self.wake_notify.notify_one();
+                    self.hub
+                        .broadcast(&IpcEvent::new(
+                            IpcEventKind::ScenarioChanged,
+                            now,
+                            json!({"active": false, "restored": restored}),
+                        ))
+                        .await;
+                    IpcResponse::ok(req.id, json!({"ok": true, "restored": restored}))
+                }
+                IpcOp::DgpuSample => {
+                    let now = now_unix_s();
+                    let dev = self
+                        .sysfs
+                        .display_devices()
+                        .into_iter()
+                        .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"));
+                    let out = match dev {
+                        Some(d) => {
+                            let mut sm = self.dgpu_sm.lock().await;
+                            sm.sample(&d.dir, &d.addr, now)
+                        }
+                        None => DgpuStateOutput {
+                            state_label: "absent".into(),
+                            ..Default::default()
+                        },
+                    };
+                    IpcResponse::ok(req.id, serde_json::to_value(out).unwrap_or_default())
+                }
                 IpcOp::GetCulprits => {
-                    let rep = detect_dgpu_culprits(&self.sysfs);
+                    let now = now_unix_s();
+                    let dev = self
+                        .sysfs
+                        .display_devices()
+                        .into_iter()
+                        .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"));
+                    let snap = if let Some(d) = dev {
+                        let mut sm = self.dgpu_sm.lock().await;
+                        sm.sample(&d.dir, &d.addr, now).snapshot
+                    } else {
+                        None
+                    };
+                    let rep = detect_dgpu_culprits_with(&self.sysfs, &SnapNvml(snap));
                     IpcResponse::ok(req.id, serde_json::to_value(rep).unwrap_or_default())
+                }
+                IpcOp::AutomationDryRun => {
+                    let now = now_unix_s();
+                    let cur_cfg = self.cfg.lock().await.clone();
+                    let st_prof = self.status.lock().await.profile.clone();
+                    let mut walker = ProcessWalker::new();
+                    let procs = walker.walk(self.sysfs.root(), now);
+                    let world = collect_world_state(&self.sysfs, st_prof, &procs, now);
+                    let rules = match parse_rules_from_values(&cur_cfg.automation.rules) {
+                        Ok(r) => r,
+                        Err(e) => return IpcResponse::err(req.id, "config_error", e.to_string()),
+                    };
+                    let mut eval = evaluate_rules(&rules, &world);
+                    if let Some(rule_val) = req.params.get("rule") {
+                        match AutomationRule::from_value(rule_val, 0) {
+                            Ok(single) => {
+                                let updated_kbd = Arc::new(std::sync::Mutex::new(None));
+                                let sink = LiveAutomationSink {
+                                    sysfs: &self.sysfs,
+                                    dbus: self.dbus.as_ref(),
+                                    effect_override: &self.effect_override,
+                                    saved_kbd_under_fx: None,
+                                    updated_kbd,
+                                    wake_notify: None,
+                                };
+                                let actions = dry_run_rule(&single, &sink).await;
+                                if let Some(obj) = eval.as_object_mut() {
+                                    obj.insert("actions".into(), serde_json::Value::Array(actions));
+                                }
+                            }
+                            Err(e) => {
+                                return IpcResponse::err(req.id, "invalid_params", e.to_string());
+                            }
+                        }
+                    }
+                    IpcResponse::ok(req.id, eval)
                 }
                 IpcOp::GetAnalytics => {
                     let store = asusius_core::analytics::AnalyticsStore::new(
@@ -343,6 +596,10 @@ impl IpcCommandHandler for DaemonRouter {
                 }
                 IpcOp::Reload => match AppConfig::load(Some(&self.cfg_path)) {
                     Ok(loaded) => {
+                        {
+                            let mut eng = self.auto_eng.lock().await;
+                            sync_automation_from_cfg(&mut eng, &loaded);
+                        }
                         *self.cfg.lock().await = loaded;
                         self.wake_notify.notify_one();
                         IpcResponse::ok(req.id, json!({"reloaded": true}))
@@ -381,7 +638,7 @@ pub async fn run_daemon(
             AppConfig::default()
         }
     };
-    let cfg = Arc::new(Mutex::new(init_cfg));
+    let cfg = Arc::new(Mutex::new(init_cfg.clone()));
     let mut cfg_watcher = ConfigWatcher::new(cfg_path.to_path_buf());
     let hub = SubscriberHub::new();
     let wake_notify = Arc::new(Notify::new());
@@ -400,8 +657,18 @@ pub async fn run_daemon(
         }
     };
 
-    let mut gm = GameModeController::new(st_dir);
-    let _ = gm.recover_on_startup(&sysfs, dbus.as_ref()).await;
+    let mut init_gm = GameModeController::new(st_dir);
+    let _ = init_gm.recover_on_startup(&sysfs, dbus.as_ref()).await;
+    let no_new_privs = init_gm.no_new_privs;
+    let gm = Arc::new(Mutex::new(init_gm));
+
+    let mut init_auto =
+        AutomationEngine::new(init_cfg.automation.dry_run, init_cfg.automation.sync_ppd);
+    sync_automation_from_cfg(&mut init_auto, &init_cfg);
+    let auto_eng = Arc::new(Mutex::new(init_auto));
+
+    let dgpu_sm = Arc::new(Mutex::new(DgpuStateMachine::with_probes(!sysfs.is_fake())));
+    let effect_override = Arc::new(std::sync::Mutex::new(None::<String>));
 
     let mut rgb = RgbRunner::new(st_dir);
     let _ = rgb.recover_if_dirty(dbus.as_ref()).await;
@@ -412,21 +679,30 @@ pub async fn run_daemon(
     let mut walker = ProcessWalker::new();
     let mut cpu_sampler = CpuTotalSampler::new();
     let allow_subproc = !sysfs.is_fake();
+    let updates_busy = Arc::new(AtomicBool::new(false));
+    let mut last_auto_poll_mono = -1000.0_f64;
+    let mut last_volt_ts = -1000.0_f64;
+    let mono_start = std::time::Instant::now();
 
-    let init_status = collect_status(&sysfs, None, false, gm.no_new_privs, true, now_unix_s())
+    let init_status = collect_status(&sysfs, None, false, no_new_privs, true, now_unix_s())
         .with_effects(rgb.status().clone());
     tracker.maybe_write(&init_status, true);
     let shared_status = Arc::new(Mutex::new(init_status));
 
-    let router: Arc<dyn IpcCommandHandler> = Arc::new(DaemonRouter {
-        sysfs: sysfs.clone(),
-        cfg_path: cfg_path.to_path_buf(),
-        st_dir: st_dir.to_path_buf(),
-        hub: hub.clone(),
-        status: shared_status.clone(),
-        cfg: cfg.clone(),
-        wake_notify: wake_notify.clone(),
-    });
+    let router: Arc<dyn IpcCommandHandler> = Arc::new(DaemonRouter::with_runtime(
+        sysfs.clone(),
+        cfg_path.to_path_buf(),
+        st_dir.to_path_buf(),
+        hub.clone(),
+        shared_status.clone(),
+        cfg.clone(),
+        wake_notify.clone(),
+        dbus.clone(),
+        dgpu_sm.clone(),
+        gm.clone(),
+        auto_eng.clone(),
+        effect_override.clone(),
+    ));
 
     let accept_hub = hub.clone();
     let accept_router = router.clone();
@@ -478,13 +754,13 @@ pub async fn run_daemon(
     loop {
         let rgb_active = {
             let g = cfg.lock().await;
-            let has_fx = g
-                .effects
+            let (eff_cfg, _) = effective_effects(&g.effects, &effect_override);
+            let has_fx = eff_cfg
                 .active
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && s != "off");
             if has_fx || rgb.is_flash_active(now_unix_s()) {
-                let ms = (1000.0 / effect_max_fps(&g.effects))
+                let ms = (1000.0 / effect_max_fps(&eff_cfg))
                     .round()
                     .clamp(16.0, 1000.0) as u64;
                 Some(Duration::from_millis(ms))
@@ -496,7 +772,7 @@ pub async fn run_daemon(
         tokio::select! {
             Some(going) = sleep_rx.recv() => {
                 if going {
-                    let tr = gm.handle_prepare_for_sleep(true, &sysfs, dbus.as_ref()).await;
+                    let tr = gm.lock().await.handle_prepare_for_sleep(true, &sysfs, dbus.as_ref()).await;
                     if matches!(tr, GameModeTransition::Restored(_)) {
                         hub.broadcast(&IpcEvent::new(
                             IpcEventKind::ScenarioChanged,
@@ -519,10 +795,12 @@ pub async fn run_daemon(
                 let prev = cfg.lock().await.clone();
                 if let Ok(loaded) = AppConfig::load(Some(cfg_path)) {
                     prev_cfg_snapshot = loaded.clone();
+                    sync_automation_from_cfg(&mut *auto_eng.lock().await, &loaded);
                     *cfg.lock().await = loaded.clone();
                     let _ = cfg_watcher.poll_if_changed(&loaded);
                 } else if let Some(reloaded) = cfg_watcher.poll_if_changed(&prev) {
                     prev_cfg_snapshot = reloaded.clone();
+                    sync_automation_from_cfg(&mut *auto_eng.lock().await, &reloaded);
                     *cfg.lock().await = reloaded;
                 }
                 rgb.invalidate_cache();
@@ -535,17 +813,29 @@ pub async fn run_daemon(
                     prev_cfg_snapshot = cur_cfg.clone();
                     rgb.invalidate_cache();
                 }
+                let (gm_active, gm_sc) = {
+                    let g = gm.lock().await;
+                    (g.is_active(), g.active_scenario_id().map(ToString::to_string))
+                };
+                let (active_rules, automation_holders) = {
+                    let eng = auto_eng.lock().await;
+                    (eng.active_ids(), eng.holders())
+                };
                 let mut cur_st = collect_status(
                     &sysfs,
-                    gm.active_scenario_id(),
-                    gm.is_active(),
-                    gm.no_new_privs,
+                    gm_sc.as_deref(),
+                    gm_active,
+                    no_new_privs,
                     true,
                     now,
                 );
-                let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &cur_cfg, &cur_st, now, &mut cpu_sampler).await;
-                let _ = rgb.step_with_inputs(&cur_cfg.effects, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
-                let fx = rgb.status().clone();
+                cur_st.active_rules = active_rules;
+                cur_st.automation_holders = automation_holders;
+                let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
+                let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
+                let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
+                let mut fx = rgb.status().clone();
+                fx.is_override = fx.is_override || is_ov;
                 if fx != last_fx_status {
                     last_fx_status = fx.clone();
                     hub.broadcast(&IpcEvent::new(
@@ -569,10 +859,12 @@ pub async fn run_daemon(
             } => {
                 let now = now_unix_s();
                 let cur_cfg = cfg.lock().await.clone();
+                let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
                 let mut cur_st = shared_status.lock().await.clone();
-                let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &cur_cfg, &cur_st, now, &mut cpu_sampler).await;
-                let _ = rgb.step_with_inputs(&cur_cfg.effects, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
-                let fx = rgb.status().clone();
+                let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
+                let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
+                let mut fx = rgb.status().clone();
+                fx.is_override = fx.is_override || is_ov;
                 if fx != last_fx_status {
                     last_fx_status = fx.clone();
                     hub.broadcast(&IpcEvent::new(
@@ -588,8 +880,10 @@ pub async fn run_daemon(
             }
             _ = house_tick.tick() => {
                 let now = now_unix_s();
+                let now_mono = mono_start.elapsed().as_secs_f64();
                 let cur_prev = cfg.lock().await.clone();
                 if let Some(reloaded) = cfg_watcher.poll_if_changed(&cur_prev) {
+                    sync_automation_from_cfg(&mut *auto_eng.lock().await, &reloaded);
                     *cfg.lock().await = reloaded;
                     rgb.invalidate_cache();
                 }
@@ -599,39 +893,69 @@ pub async fn run_daemon(
                     rgb.invalidate_cache();
                 }
                 let scens = cur_cfg.all_scenarios();
-                let procs = if cur_cfg.game_mode.enabled {
+                let need_auto_procs = {
+                    let eng = auto_eng.lock().await;
+                    cur_cfg.automation.enabled
+                        && eng.rules().iter().any(|r| r.enabled && matches!(r.trigger, asusius_core::automation::RuleTrigger::App { .. }))
+                };
+                let procs = if cur_cfg.game_mode.enabled || need_auto_procs {
                     walker.walk(sysfs.root(), now)
                 } else {
                     Vec::new()
                 };
-                let tr = gm.step(
-                    &cur_cfg.game_mode,
-                    &scens,
-                    &procs,
-                    &sysfs,
-                    dbus.as_ref(),
-                    now,
-                ).await;
+                let (tr, gm_active, gm_sc) = {
+                    let mut g = gm.lock().await;
+                    let tr = g.step(&cur_cfg.game_mode, &scens, &procs, &sysfs, dbus.as_ref(), now).await;
+                    (tr, g.is_active(), g.active_scenario_id().map(ToString::to_string))
+                };
                 if matches!(tr, GameModeTransition::Activated(_) | GameModeTransition::Restored(_)) {
                     let ev = IpcEvent::new(
                         IpcEventKind::ScenarioChanged,
                         now,
-                        json!({"active": gm.is_active(), "scenario": gm.active_scenario_id()}),
+                        json!({"active": gm_active, "scenario": gm_sc}),
                     );
                     hub.broadcast(&ev).await;
                 }
 
                 let mut cur_st = collect_status(
                     &sysfs,
-                    gm.active_scenario_id(),
-                    gm.is_active(),
-                    gm.no_new_privs,
+                    gm_sc.as_deref(),
+                    gm_active,
+                    no_new_privs,
                     true,
                     now,
                 );
-                let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &cur_cfg, &cur_st, now, &mut cpu_sampler).await;
-                let _ = rgb.step_with_inputs(&cur_cfg.effects, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
-                let fx = rgb.status().clone();
+
+                if cur_cfg.automation.enabled && (now_mono - last_auto_poll_mono) >= cur_cfg.automation.poll_s.clamp(0.5, 60.0) {
+                    last_auto_poll_mono = now_mono;
+                    let world = collect_world_state(&sysfs, cur_st.profile.clone(), &procs, now);
+                    let updated_kbd = Arc::new(std::sync::Mutex::new(None));
+                    let sink = LiveAutomationSink {
+                        sysfs: &sysfs,
+                        dbus: dbus.as_ref(),
+                        effect_override: &effect_override,
+                        saved_kbd_under_fx: rgb.saved_effect().cloned(),
+                        updated_kbd: updated_kbd.clone(),
+                        wake_notify: Some(&wake_notify),
+                    };
+                    let step_out = auto_eng.lock().await.step(&world, now_mono, &sink).await;
+                    if let Ok(Some(eff)) = updated_kbd.lock().map(|g| g.clone()) {
+                        rgb.set_saved_effect(eff);
+                    }
+                    let _ = append_automation_log(st_dir, &step_out.log);
+                    cur_st.active_rules = step_out.active;
+                    cur_st.automation_holders = step_out.holders;
+                } else {
+                    let eng = auto_eng.lock().await;
+                    cur_st.active_rules = eng.active_ids();
+                    cur_st.automation_holders = eng.holders();
+                }
+
+                let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
+                let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
+                let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
+                let mut fx = rgb.status().clone();
+                fx.is_override = fx.is_override || is_ov;
                 if fx != last_fx_status {
                     last_fx_status = fx.clone();
                     hub.broadcast(&IpcEvent::new(
@@ -642,13 +966,54 @@ pub async fn run_daemon(
                 }
                 cur_st.effects = fx;
 
-                let _ = analytics.maybe_sample(&sysfs, &DynamicNvml, gm.active_scenario_id(), now);
+                {
+                    let mut sm = dgpu_sm.lock().await;
+                    let _ = analytics.maybe_sample_with_sm(&sysfs, &mut sm, gm_sc.as_deref(), now);
+                }
+                record_battery_voltage_if_due(&sysfs, st_dir, now, &mut last_volt_ts);
 
                 if scheduler.is_due_time_only(&cur_cfg.updates, now) {
                     let metered = dbus.is_metered().await.unwrap_or(false);
-                    if scheduler.is_due(&cur_cfg.updates, now, metered) {
+                    if scheduler.is_due(&cur_cfg.updates, now, metered)
+                        && !sysfs.is_fake()
+                        && updates_busy
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
                         scheduler.record_run(now, false);
-                        hub.broadcast(&IpcEvent::new(IpcEventKind::UpdatesChanged, now, json!({"due": true}))).await;
+                        let busy = updates_busy.clone();
+                        let hub_bg = hub.clone();
+                        let st_dir_bg = st_dir.to_path_buf();
+                        let skip_unreach = cur_cfg.updates.skip_unreachable;
+                        let notify_on = cur_cfg.updates.notify;
+                        tokio::spawn(async move {
+                            let runner = SystemUpdatesRunner::default();
+                            if let Ok(rep) = runner
+                                .check_with_options(Path::new("/"), false, skip_unreach)
+                                .await
+                            {
+                                let _ = write_updates_cache(&rep);
+                                let cnt = rep.update_count();
+                                let sec = rep.security_count();
+                                if notify_on && cnt > 0 {
+                                    maybe_notify_updates(&st_dir_bg, &rep).await;
+                                }
+                                let ts = now_unix_s();
+                                hub_bg
+                                    .broadcast(&IpcEvent::new(
+                                        IpcEventKind::UpdatesChanged,
+                                        ts,
+                                        json!({
+                                            "due": false,
+                                            "count": cnt,
+                                            "security_count": sec,
+                                            "ts": ts,
+                                        }),
+                                    ))
+                                    .await;
+                            }
+                            busy.store(false, Ordering::SeqCst);
+                        });
                     }
                 }
 
@@ -698,22 +1063,137 @@ pub async fn run_daemon(
     ))
     .await;
     rgb.shutdown_and_restore(dbus.as_ref()).await;
-    let _ = gm.restore_on_shutdown(&sysfs, dbus.as_ref()).await;
-    let final_st = collect_status(&sysfs, None, false, gm.no_new_privs, false, now_unix_s());
+    {
+        let updated_kbd = Arc::new(std::sync::Mutex::new(None));
+        let sink = LiveAutomationSink {
+            sysfs: &sysfs,
+            dbus: dbus.as_ref(),
+            effect_override: &effect_override,
+            saved_kbd_under_fx: None,
+            updated_kbd,
+            wake_notify: None,
+        };
+        let shut_log = auto_eng
+            .lock()
+            .await
+            .shutdown(now_unix_s() as i64, &sink)
+            .await;
+        let _ = append_automation_log(st_dir, &shut_log);
+    }
+    let _ = gm
+        .lock()
+        .await
+        .restore_on_shutdown(&sysfs, dbus.as_ref())
+        .await;
+    let final_st = collect_status(&sysfs, None, false, no_new_privs, false, now_unix_s());
     tracker.maybe_write(&final_st, true);
     let _ = std::fs::remove_file(&sock_path);
     Ok(())
 }
 
+fn record_battery_voltage_if_due(
+    sysfs: &SysfsBackend,
+    st_dir: &Path,
+    now_s: f64,
+    last_volt_ts: &mut f64,
+) {
+    if sysfs.is_fake() || (now_s - *last_volt_ts) < 60.0 {
+        return;
+    }
+    *last_volt_ts = now_s;
+    let summary = sysfs.read_battery_health_summary();
+    let Some(v) = summary.voltage_v else {
+        return;
+    };
+    let state_code = match summary.status.as_deref() {
+        Some("Charging") => 1,
+        Some("Discharging") => 2,
+        Some("Full") => 4,
+        _ => 0,
+    };
+    let _ = upower_state_text(state_code);
+    let store = LocalVoltageStore::new(st_dir.join("voltage.jsonl"));
+    let _ = store.record(VoltageSample {
+        ts: now_s,
+        device: "BAT".into(),
+        voltage_v: v,
+        state: state_code,
+    });
+}
+
+async fn maybe_notify_updates(st_dir: &Path, report: &UpdatesReport) {
+    let items: Vec<String> = report
+        .items()
+        .into_iter()
+        .filter(|i| i.apply_method != "reboot")
+        .map(|i| format!("{}={}", i.id, i.available.as_deref().unwrap_or("")))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let marker = st_dir.join("updates-notified.json");
+    if let Ok(raw) = std::fs::read_to_string(&marker) {
+        if let Ok(prev) = serde_json::from_str::<Vec<String>>(&raw) {
+            if prev == items {
+                return;
+            }
+        }
+    }
+    let _ = write_json_atomic(&marker, &items, false);
+    let count = report.update_count();
+    let sec = report.security_count();
+    let summary = if sec > 0 {
+        format!("{count} updates available ({sec} security)")
+    } else {
+        format!("{count} updates available")
+    };
+    let body = report
+        .items()
+        .into_iter()
+        .take(5)
+        .map(|i| i.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Ok(conn) = zbus::Connection::session().await {
+        if let Ok(proxy) = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+        )
+        .await
+        {
+            let hints: BTreeMap<&str, zbus::Variant<'_>> = BTreeMap::new();
+            let actions: Vec<&str> = Vec::new();
+            let _ = proxy
+                .call::<_, _, u32>(
+                    "Notify",
+                    &(
+                        "Asusius",
+                        0u32,
+                        "software-update-available-symbolic",
+                        summary.as_str(),
+                        body.as_str(),
+                        actions,
+                        hints,
+                        6000i32,
+                    ),
+                )
+                .await;
+        }
+    }
+}
+
 async fn collect_rgb_inputs(
     sysfs: &SysfsBackend,
     dbus: &dyn DbusTransport,
-    cfg: &AppConfig,
+    cfg: &EffectsConfig,
     cur_st: &DaemonStatus,
     now_s: f64,
     cpu_sampler: &mut CpuTotalSampler,
+    dgpu_sm: &Arc<Mutex<DgpuStateMachine>>,
 ) -> RgbInputs {
-    let active = cfg.effects.active.as_deref().unwrap_or("off");
+    let active = cfg.active.as_deref().unwrap_or("off");
     let mut inputs = RgbInputs::default();
     if active == "profile" {
         if let Some(p) = cur_st
@@ -727,7 +1207,7 @@ async fn collect_rgb_inputs(
         }
     } else if active == "temperature" {
         inputs.cpu_temp_c = sysfs.read_cpu_temp_c();
-        let src = crate::rgb::param_get(&cfg.effects, "temperature", "source")
+        let src = crate::rgb::param_get(cfg, "temperature", "source")
             .and_then(|v| v.as_str())
             .unwrap_or("max");
         if src != "cpu" && cur_st.dgpu_active && !sysfs.is_fake() {
@@ -736,8 +1216,8 @@ async fn collect_rgb_inputs(
                 .into_iter()
                 .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"))
             {
-                use asusius_sys::nvml::NvmlProvider;
-                if let Some(snap) = DynamicNvml.query_active(&dev.addr) {
+                let mut sm = dgpu_sm.lock().await;
+                if let Some(snap) = sm.sample(&dev.dir, &dev.addr, now_s).snapshot {
                     inputs.gpu_temp_c = snap.temp_c;
                 }
             }

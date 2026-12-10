@@ -187,6 +187,92 @@ impl SnapdClient {
         let path = format!("/v2/changes/{change_id}");
         self.request("POST", &path, Some(&body), true).await
     }
+
+    pub async fn get_change(&self, change_id: &str) -> Result<Value> {
+        let path = format!("/v2/changes/{change_id}");
+        self.request("GET", &path, None, false).await
+    }
+
+    pub async fn wait_change<F>(
+        &self,
+        change_id: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<()>
+    where
+        F: FnMut(f64, &str),
+    {
+        use std::sync::atomic::Ordering;
+        if change_id.is_empty() {
+            return Ok(());
+        }
+        for _ in 0..720 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = self.abort_change(change_id).await;
+                return Err(AsusiusError::Backend("snap refresh cancelled".into()));
+            }
+            let doc = self.get_change(change_id).await?;
+            if let Some(err) = snapd_error(&doc) {
+                return Err(AsusiusError::Backend(err));
+            }
+            let res = doc.get("result");
+            let ready = res
+                .and_then(|r| r.get("ready"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let status = res
+                .and_then(|r| r.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tasks = res
+                .and_then(|r| r.get("tasks"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut done_sum = 0.0_f64;
+            let mut total_sum = 0.0_f64;
+            let mut summary = String::new();
+            for t in &tasks {
+                let p = t.get("progress");
+                let d = p
+                    .and_then(|x| x.get("done"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0);
+                let tot = p
+                    .and_then(|x| x.get("total"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(1.0);
+                done_sum += d;
+                total_sum += tot.max(1.0);
+                if summary.is_empty() && t.get("status").and_then(|x| x.as_str()) == Some("Doing") {
+                    summary = t
+                        .get("summary")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+            let frac = if total_sum > 0.0 {
+                (done_sum / total_sum).clamp(0.0, 1.0)
+            } else if ready {
+                1.0
+            } else {
+                0.0
+            };
+            on_progress(frac, &summary);
+            if ready {
+                if let Some(err_msg) = res.and_then(|r| r.get("err")).and_then(|v| v.as_str()) {
+                    return Err(AsusiusError::Backend(err_msg.to_string()));
+                }
+                if matches!(status, "Error" | "Abort" | "Hold") {
+                    return Err(AsusiusError::Backend(format!("snapd change {status}")));
+                }
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(AsusiusError::Backend("snapd refresh timed out".into()))
+    }
 }
 
 pub fn snapd_error(doc: &Value) -> Option<String> {

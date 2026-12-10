@@ -226,6 +226,32 @@ impl GameModeController {
         GameModeTransition::Unchanged
     }
 
+    pub async fn apply_manual_scenario(
+        &mut self,
+        sc: &PowerScenario,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+        now_s: f64,
+    ) -> GameModeTransition {
+        if let Some(prev) = self.active.take() {
+            self.apply_restore(&prev, sysfs, dbus).await;
+            let _ = fs::remove_file(&self.snapshot_path);
+        }
+        let snap = self.capture_snapshot(sc, "manual", None, now_s, sysfs);
+        let _ = write_json_atomic(&self.snapshot_path, &snap, true);
+        self.apply_scenario(sc, sysfs, dbus).await;
+        self.active = Some(snap);
+        GameModeTransition::Activated(sc.id.clone())
+    }
+
+    pub async fn restore_manual_scenario(
+        &mut self,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) -> GameModeTransition {
+        self.restore_on_shutdown(sysfs, dbus).await
+    }
+
     fn capture_snapshot(
         &self,
         sc: &PowerScenario,
@@ -269,6 +295,9 @@ impl GameModeController {
         dbus: &dyn DbusTransport,
     ) {
         if dbus.set_profile(profile).await.is_ok() {
+            if sysfs.is_fake() {
+                let _ = sysfs.set_profile(profile);
+            }
             return;
         }
         if let Err(e) = sysfs.set_profile(profile) {
@@ -291,7 +320,8 @@ impl GameModeController {
             let _ = sysfs.set_kbd_brightness(bri);
         }
         if let Some(lim) = sc.charge_limit {
-            if dbus.set_battery_threshold(lim).await.is_err() {
+            let ok_dbus = dbus.set_battery_threshold(lim).await.is_ok();
+            if sysfs.is_fake() || !ok_dbus {
                 let _ = sysfs.set_battery_threshold(lim);
             }
         }
@@ -313,7 +343,8 @@ impl GameModeController {
             let _ = sysfs.set_kbd_brightness(bri);
         }
         if let Some(lim) = snap.prev_charge_limit {
-            if dbus.set_battery_threshold(lim).await.is_err() {
+            let ok_dbus = dbus.set_battery_threshold(lim).await.is_ok();
+            if sysfs.is_fake() || !ok_dbus {
                 let _ = sysfs.set_battery_threshold(lim);
             }
         }

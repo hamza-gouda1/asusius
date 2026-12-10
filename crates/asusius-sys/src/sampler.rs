@@ -11,7 +11,8 @@ use std::path::Path;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::nvml::{NvmlProcessEntry, NvmlProvider, NvmlSession, NvmlSnapshot};
+use crate::nvml::{DgpuStateMachine, NvmlProcessEntry, NvmlProvider, NvmlSession, NvmlSnapshot};
+use crate::pci::lookup_pci_device_name;
 use crate::procs::ProcEntry;
 use crate::sysfs::{read_i64, read_trimmed, SysfsBackend};
 
@@ -26,6 +27,16 @@ pub struct CacheLevelInfo {
     pub kind: String,
     pub size_kb: u64,
     pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CpuPolicyGroup {
+    pub policy: String,
+    pub cpus: String,
+    pub governor: Option<String>,
+    pub epp: Option<String>,
+    pub min_mhz: Option<u32>,
+    pub max_mhz: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -43,6 +54,8 @@ pub struct StaticSystemInfo {
     pub dgpu_driver: Option<String>,
     pub dgpu_pci_addr: Option<String>,
     pub dgpu_vram_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub dgpu_max_gr_mhz: Option<u32>,
     pub hostname: String,
     pub kernel: String,
     pub os_name: String,
@@ -55,6 +68,10 @@ pub struct CpuCoreTick {
     pub sys_pct: f64,
     pub iowait_pct: f64,
     pub mhz: Option<f64>,
+    #[serde(default)]
+    pub core_type: Option<String>,
+    #[serde(default)]
+    pub temp_c: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -73,6 +90,38 @@ pub struct CpuSample {
     pub load_1: f64,
     pub load_5: f64,
     pub load_15: f64,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub pstate_status: Option<String>,
+    #[serde(default)]
+    pub min_mhz: Option<f64>,
+    #[serde(default)]
+    pub max_mhz: Option<f64>,
+    #[serde(default)]
+    pub policy_groups: Vec<CpuPolicyGroup>,
+    #[serde(default)]
+    pub runnable_threads: Option<u32>,
+    #[serde(default)]
+    pub total_threads: Option<u32>,
+    #[serde(default)]
+    pub ctx_switches_s: Option<f64>,
+    #[serde(default)]
+    pub interrupts_s: Option<f64>,
+    #[serde(default)]
+    pub rapl_root_only: bool,
+    #[serde(default)]
+    pub throttle_events: u64,
+    #[serde(default)]
+    pub throttle_time_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ZramDeviceSample {
+    pub name: String,
+    pub orig_bytes: u64,
+    pub compr_bytes: u64,
+    pub mem_used_total: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -82,6 +131,30 @@ pub struct MemSample {
     pub used_bytes: u64,
     pub active_anon_bytes: u64,
     pub active_file_bytes: u64,
+    #[serde(default)]
+    pub anon_bytes: u64,
+    #[serde(default)]
+    pub file_bytes: u64,
+    #[serde(default)]
+    pub shmem_bytes: u64,
+    #[serde(default)]
+    pub sreclaimable_bytes: u64,
+    #[serde(default)]
+    pub sunreclaim_bytes: u64,
+    #[serde(default)]
+    pub dirty_bytes: u64,
+    #[serde(default)]
+    pub writeback_bytes: u64,
+    #[serde(default)]
+    pub committed_as_bytes: u64,
+    #[serde(default)]
+    pub commit_limit_bytes: u64,
+    #[serde(default)]
+    pub page_tables_bytes: u64,
+    #[serde(default)]
+    pub kernel_stack_bytes: u64,
+    #[serde(default)]
+    pub swap_cached_bytes: u64,
     pub buffers_bytes: u64,
     pub cached_bytes: u64,
     pub slab_bytes: u64,
@@ -89,12 +162,24 @@ pub struct MemSample {
     pub swap_used_bytes: u64,
     pub swap_in_pages_s: Option<f64>,
     pub swap_out_pages_s: Option<f64>,
+    #[serde(default)]
+    pub swap_in_bps: Option<f64>,
+    #[serde(default)]
+    pub swap_out_bps: Option<f64>,
     pub psi_some_avg10: Option<f64>,
     pub psi_full_avg10: Option<f64>,
     pub zram_orig_bytes: Option<u64>,
     pub zram_compr_bytes: Option<u64>,
+    #[serde(default)]
+    pub zram_devices: Vec<ZramDeviceSample>,
     pub zswap_stored_bytes: Option<u64>,
     pub zswap_pool_bytes: Option<u64>,
+    #[serde(default)]
+    pub zswap_meminfo_bytes: Option<u64>,
+    #[serde(default)]
+    pub zswap_swapped_bytes: Option<u64>,
+    #[serde(default)]
+    pub dimm_temp_c: Option<f64>,
 }
 
 impl MemSample {
@@ -113,6 +198,8 @@ pub struct DgpuSample {
     pub pci_addr: Option<String>,
     pub runtime_status: Option<String>,
     pub power_state: Option<String>,
+    #[serde(default)]
+    pub state_label: Option<String>,
     pub active: bool,
     pub name: Option<String>,
     pub driver_version: Option<String>,
@@ -124,6 +211,20 @@ pub struct DgpuSample {
     pub vram_total_bytes: Option<u64>,
     pub gr_mhz: Option<u32>,
     pub mem_mhz: Option<u32>,
+    #[serde(default)]
+    pub max_gr_mhz: Option<u32>,
+    #[serde(default)]
+    pub fan_pct: Option<u32>,
+    #[serde(default)]
+    pub pcie_gen: Option<u32>,
+    #[serde(default)]
+    pub pcie_width: Option<u32>,
+    #[serde(default)]
+    pub pcie_max_gen: Option<u32>,
+    #[serde(default)]
+    pub pcie_max_width: Option<u32>,
+    #[serde(default)]
+    pub source: Option<String>,
     pub temp_c: Option<f64>,
     pub power_w: Option<f64>,
     pub power_limit_w: Option<f64>,
@@ -142,6 +243,8 @@ pub struct DrmClientEntry {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct IgpuSample {
     pub present: bool,
+    #[serde(default)]
+    pub name: Option<String>,
     pub pci_addr: Option<String>,
     pub driver: Option<String>,
     pub act_mhz: Option<u32>,
@@ -150,7 +253,17 @@ pub struct IgpuSample {
     pub max_mhz: Option<u32>,
     pub render_busy_pct: Option<f64>,
     pub awake_pct: Option<f64>,
+    #[serde(default)]
+    pub rc6_pct: Option<f64>,
     pub temp_c: Option<f64>,
+    #[serde(default)]
+    pub engines: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub throttling: Vec<String>,
+    #[serde(default)]
+    pub pcie_link: Option<String>,
+    #[serde(default)]
+    pub client_count: usize,
     pub clients: Vec<DrmClientEntry>,
 }
 
@@ -165,6 +278,12 @@ pub struct TempReading {
 pub struct FansSensorsSample {
     pub rpms: BTreeMap<String, u32>,
     pub session_peaks: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub cpu_fan_rpm: Option<u32>,
+    #[serde(default)]
+    pub gpu_fan_rpm: Option<u32>,
+    #[serde(default)]
+    pub mid_fan_rpm: Option<u32>,
     pub cpu_temp_c: Option<f64>,
     pub dgpu_temp_c: Option<f64>,
     pub nvme_temp_c: Option<f64>,
@@ -178,9 +297,29 @@ pub struct DiskSample {
     pub model: Option<String>,
     pub read_bps: f64,
     pub write_bps: f64,
+    #[serde(default)]
+    pub read_iops: f64,
+    #[serde(default)]
+    pub write_iops: f64,
+    #[serde(default)]
+    pub await_ms: Option<f64>,
     pub busy_pct: f64,
     pub queue_depth: u64,
     pub temp_c: Option<f64>,
+    #[serde(default)]
+    pub capacity_bytes: Option<u64>,
+    #[serde(default)]
+    pub rotational: Option<bool>,
+    #[serde(default)]
+    pub total_read_bytes: u64,
+    #[serde(default)]
+    pub total_written_bytes: u64,
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub wwn: Option<String>,
+    #[serde(default)]
+    pub scheduler: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -197,9 +336,21 @@ pub struct MountSample {
 pub struct NetSample {
     pub iface: String,
     pub is_wireless: bool,
+    #[serde(default)]
+    pub is_virtual: bool,
+    #[serde(default)]
+    pub kind: String,
     pub link_up: bool,
     pub rx_bps: f64,
     pub tx_bps: f64,
+    #[serde(default)]
+    pub rx_total_bytes: u64,
+    #[serde(default)]
+    pub tx_total_bytes: u64,
+    #[serde(default)]
+    pub speed_mbps: Option<u32>,
+    #[serde(default)]
+    pub quality_70: Option<u32>,
     pub signal_dbm: Option<i32>,
 }
 
@@ -400,7 +551,16 @@ impl AppMemoryTracker {
         let mut rows = Vec::with_capacity(grouped.len());
         let mut partial_cov = false;
         for (app_id, members) in &grouped {
-            let size_bytes: u64 = members.iter().map(|p| p.rss_bytes).sum();
+            let size_bytes: u64 = members
+                .iter()
+                .map(|p| {
+                    if p.private_bytes > 0 {
+                        p.private_bytes
+                    } else {
+                        p.rss_bytes
+                    }
+                })
+                .sum();
             let member_ids: BTreeSet<(u32, u64)> =
                 members.iter().map(|p| (p.pid, p.start)).collect();
             let launched = members.iter().any(|p| {
@@ -512,7 +672,10 @@ impl RawCpuCounters {
 struct DiskCounters {
     sectors_r: u64,
     sectors_w: u64,
+    reads_completed: u64,
+    writes_completed: u64,
     io_ms: u64,
+    weighted_io_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -526,12 +689,20 @@ pub struct TelemetrySampler {
     prev_ts: Option<f64>,
     prev_cpu_total: Option<RawCpuCounters>,
     prev_cpu_cores: Vec<RawCpuCounters>,
+    prev_ctxt_intr: Option<(f64, u64, u64)>,
     prev_rapl: Option<(f64, u64)>,
     prev_vmstat: Option<(f64, u64, u64)>,
     prev_disks: HashMap<String, DiskCounters>,
     prev_net: HashMap<String, NetCounters>,
     prev_rc6_ms: Option<(f64, u64)>,
-    prev_drm_render: HashMap<u32, (f64, u64)>,
+    prev_drm_engines: HashMap<(u32, String), (f64, u64)>,
+    cached_drm_fds: Vec<(u32, Vec<std::path::PathBuf>)>,
+    last_drm_fd_scan: f64,
+    cached_governor: Option<String>,
+    cached_epp: Option<String>,
+    cached_turbo_enabled: Option<bool>,
+    cached_policy_groups: Vec<CpuPolicyGroup>,
+    dgpu_sm: DgpuStateMachine,
     fan_peaks: BTreeMap<String, u32>,
     nvml: Box<dyn NvmlProvider>,
     nvml_session_shutdown_cb: Option<Box<dyn Fn() + Send + Sync>>,
@@ -552,12 +723,20 @@ impl TelemetrySampler {
             prev_ts: None,
             prev_cpu_total: None,
             prev_cpu_cores: Vec::new(),
+            prev_ctxt_intr: None,
             prev_rapl: None,
             prev_vmstat: None,
             prev_disks: HashMap::new(),
             prev_net: HashMap::new(),
             prev_rc6_ms: None,
-            prev_drm_render: HashMap::new(),
+            prev_drm_engines: HashMap::new(),
+            cached_drm_fds: Vec::new(),
+            last_drm_fd_scan: -100.0,
+            cached_governor: None,
+            cached_epp: None,
+            cached_turbo_enabled: None,
+            cached_policy_groups: Vec::new(),
+            dgpu_sm: DgpuStateMachine::new(),
             fan_peaks: BTreeMap::new(),
             nvml,
             nvml_session_shutdown_cb: shutdown_cb,
@@ -617,6 +796,15 @@ impl TelemetrySampler {
         let hostname = read_trimmed(&root.join("proc/sys/kernel/hostname")).unwrap_or_default();
         let kernel = read_trimmed(&root.join("proc/sys/kernel/osrelease")).unwrap_or_default();
 
+        let igpu_name = igpu.map(|d| {
+            lookup_pci_device_name(&d.vendor, &d.device)
+                .unwrap_or_else(|| format!("{} GPU", d.driver.as_deref().unwrap_or("Integrated")))
+        });
+        let dgpu_name = dgpu.map(|d| {
+            lookup_pci_device_name(&d.vendor, &d.device)
+                .unwrap_or_else(|| format!("NVIDIA Discrete GPU ({})", d.addr))
+        });
+
         StaticSystemInfo {
             cpu_model,
             cpu_cores_physical: physical,
@@ -624,13 +812,14 @@ impl TelemetrySampler {
             cpu_caches,
             mem_total_bytes: mem_total,
             swap_total_bytes: swap_total,
-            igpu_name: igpu.map(|d| format!("{} GPU", d.driver.as_deref().unwrap_or("Integrated"))),
+            igpu_name,
             igpu_driver: igpu.and_then(|d| d.driver.clone()),
             igpu_pci_addr: igpu.map(|d| d.addr.clone()),
-            dgpu_name: dgpu.map(|d| format!("NVIDIA Discrete GPU ({})", d.addr)),
+            dgpu_name,
             dgpu_driver: dgpu.and_then(|d| d.driver.clone()),
             dgpu_pci_addr: dgpu.map(|d| d.addr.clone()),
             dgpu_vram_total_bytes: None,
+            dgpu_max_gr_mhz: None,
             hostname,
             kernel,
             os_name,
@@ -653,9 +842,16 @@ impl TelemetrySampler {
             .unwrap_or(0.0);
 
         let fans = self.sample_fans_sensors(&root);
-        let cpu = self.sample_cpu(&root, now_s, dt, want_policy, fans.cpu_temp_c);
-        let mem = self.sample_mem(&root, now_s, dt, want_vmstat);
-        let dgpu = self.sample_dgpu();
+        let cpu = self.sample_cpu(
+            &root,
+            now_s,
+            dt,
+            want_policy,
+            fans.cpu_temp_c,
+            &fans.readings,
+        );
+        let mem = self.sample_mem(&root, now_s, dt, want_vmstat, fans.memory_temp_c);
+        let dgpu = self.sample_dgpu(now_s);
         let igpu = self.sample_igpu(&root, now_s, dt);
         let disks = self.sample_disks(&root, dt);
         let mounts = self.sample_mounts(&root);
@@ -697,41 +893,67 @@ impl TelemetrySampler {
     }
 
     fn read_cpu_caches(&self) -> Vec<CacheLevelInfo> {
-        let base = self.sysfs.root().join("sys/devices/system/cpu/cpu0/cache");
-        let Ok(rd) = fs::read_dir(base) else {
+        let cpu_base = self.sysfs.root().join("sys/devices/system/cpu");
+        let Ok(cpu_rd) = fs::read_dir(&cpu_base) else {
             return Vec::new();
         };
+        let mut cpu_dirs: Vec<std::path::PathBuf> = cpu_rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.strip_prefix("cpu")
+                        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
+            .collect();
+        cpu_dirs.sort();
+        let mut seen_shared = BTreeSet::<(u32, String, String, u64)>::new();
         let mut by_key = BTreeMap::<(u32, String), CacheLevelInfo>::new();
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if !p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("index"))
-            {
-                continue;
-            }
-            let Some(level) = read_i64(&p.join("level")).map(|v| v as u32) else {
+        for cdir in cpu_dirs {
+            let Ok(rd) = fs::read_dir(cdir.join("cache")) else {
                 continue;
             };
-            let kind = read_trimmed(&p.join("type")).unwrap_or_default();
-            let raw_size = read_trimmed(&p.join("size")).unwrap_or_default();
-            let kb = parse_size_kb(&raw_size).unwrap_or(0);
-            if kb == 0 {
-                continue;
-            }
-            by_key
-                .entry((level, kind.clone()))
-                .and_modify(|e| {
-                    e.count += 1;
-                    e.size_kb += kb;
-                })
-                .or_insert(CacheLevelInfo {
-                    level,
-                    kind,
-                    size_kb: kb,
-                    count: 1,
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("index"))
+                {
+                    continue;
+                }
+                let Some(level) = read_i64(&p.join("level")).map(|v| v as u32) else {
+                    continue;
+                };
+                let kind = read_trimmed(&p.join("type")).unwrap_or_default();
+                let raw_size = read_trimmed(&p.join("size")).unwrap_or_default();
+                let kb = parse_size_kb(&raw_size).unwrap_or(0);
+                if kb == 0 {
+                    continue;
+                }
+                let shared = read_trimmed(&p.join("shared_cpu_list")).unwrap_or_else(|| {
+                    cdir.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
                 });
+                if !seen_shared.insert((level, kind.clone(), shared, kb)) {
+                    continue;
+                }
+                by_key
+                    .entry((level, kind.clone()))
+                    .and_modify(|e| {
+                        e.count += 1;
+                        e.size_kb += kb;
+                    })
+                    .or_insert(CacheLevelInfo {
+                        level,
+                        kind,
+                        size_kb: kb,
+                        count: 1,
+                    });
+            }
         }
         by_key.into_values().collect()
     }
@@ -786,10 +1008,13 @@ impl TelemetrySampler {
         _dt: f64,
         want_policy: bool,
         temp_c: Option<f64>,
+        readings: &[TempReading],
     ) -> CpuSample {
         let stat_txt = fs::read_to_string(root.join("proc/stat")).unwrap_or_default();
         let mut cur_tot = None;
         let mut cur_cores = Vec::new();
+        let mut ctxt_total = 0u64;
+        let mut intr_total = 0u64;
         for line in stat_txt.lines() {
             if line.starts_with("cpu ") {
                 cur_tot = Self::parse_stat_line(line);
@@ -799,6 +1024,14 @@ impl TelemetrySampler {
                         cur_cores.push(c);
                     }
                 }
+            } else if let Some(rest) = line.strip_prefix("ctxt ") {
+                ctxt_total = rest.trim().parse::<u64>().unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("intr ") {
+                intr_total = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
             }
         }
         let (total_pct, user_pct, sys_pct, iowait_pct) = match (cur_tot, self.prev_cpu_total) {
@@ -809,29 +1042,91 @@ impl TelemetrySampler {
             self.prev_cpu_total = Some(c);
         }
 
+        let (ctx_switches_s, interrupts_s) = match self
+            .prev_ctxt_intr
+            .replace((now_s, ctxt_total, intr_total))
+        {
+            Some((pt, pc, pi)) if (now_s - pt) > 0.05 && ctxt_total >= pc && intr_total >= pi => {
+                let el = now_s - pt;
+                (
+                    Some((ctxt_total - pc) as f64 / el),
+                    Some((intr_total - pi) as f64 / el),
+                )
+            }
+            _ => (None, None),
+        };
+
+        // Map P-core / E-core types from Intel hybrid PMU cpulist if exposed
+        let p_cpus = parse_cpu_list_set(
+            &read_trimmed(&root.join("sys/devices/cpu_core/cpus")).unwrap_or_default(),
+        );
+        let e_cpus = parse_cpu_list_set(
+            &read_trimmed(&root.join("sys/devices/cpu_atom/cpus")).unwrap_or_default(),
+        );
+        let core_temps: HashMap<usize, f64> = readings
+            .iter()
+            .filter_map(|r| {
+                let rest = r.label.strip_prefix("Core ")?;
+                let cid = rest.trim().parse::<usize>().ok()?;
+                Some((cid, r.temp_c))
+            })
+            .collect();
+
         let mut per_core = Vec::with_capacity(cur_cores.len());
         let mut mhz_sum = 0.0;
         let mut mhz_n = 0usize;
+        let mut throttle_events = 0u64;
+        let mut throttle_time_ms = 0u64;
+        let mut seen_pkg_throttle = BTreeSet::new();
+
         for (idx, cur) in cur_cores.iter().enumerate() {
             let (t, u, s, w) = self
                 .prev_cpu_cores
                 .get(idx)
                 .map(|&prev| cur.delta_pct(prev))
                 .unwrap_or((0.0, 0.0, 0.0, 0.0));
-            let mhz = read_i64(&root.join(format!(
-                "sys/devices/system/cpu/cpu{idx}/cpufreq/scaling_cur_freq"
-            )))
-            .map(|khz| (khz as f64) / 1000.0);
+            let cdir = root.join(format!("sys/devices/system/cpu/cpu{idx}"));
+            let mhz =
+                read_i64(&cdir.join("cpufreq/scaling_cur_freq")).map(|khz| (khz as f64) / 1000.0);
             if let Some(m) = mhz {
                 mhz_sum += m;
                 mhz_n += 1;
             }
+            let core_type = if p_cpus.contains(&idx) {
+                Some("P".into())
+            } else if e_cpus.contains(&idx) {
+                Some("E".into())
+            } else {
+                None
+            };
+            let phys_id = read_i64(&cdir.join("topology/core_id")).map(|v| v as usize);
+            let ctemp = phys_id.and_then(|cid| core_temps.get(&cid).copied());
+
+            let tt_dir = cdir.join("thermal_throttle");
+            if let Some(cnt) = read_i64(&tt_dir.join("core_throttle_count")) {
+                throttle_events = throttle_events.saturating_add(cnt.max(0) as u64);
+            }
+            if let Some(ms) = read_i64(&tt_dir.join("core_throttle_total_time_ms")) {
+                throttle_time_ms = throttle_time_ms.saturating_add(ms.max(0) as u64);
+            }
+            let pkg_id = read_i64(&cdir.join("topology/physical_package_id")).unwrap_or(0);
+            if seen_pkg_throttle.insert(pkg_id) {
+                if let Some(cnt) = read_i64(&tt_dir.join("package_throttle_count")) {
+                    throttle_events = throttle_events.saturating_add(cnt.max(0) as u64);
+                }
+                if let Some(ms) = read_i64(&tt_dir.join("package_throttle_total_time_ms")) {
+                    throttle_time_ms = throttle_time_ms.saturating_add(ms.max(0) as u64);
+                }
+            }
+
             per_core.push(CpuCoreTick {
                 total_pct: t,
                 user_pct: u,
                 sys_pct: s,
                 iowait_pct: w,
                 mhz,
+                core_type,
+                temp_c: ctemp,
             });
         }
         self.prev_cpu_cores = cur_cores;
@@ -841,45 +1136,83 @@ impl TelemetrySampler {
             None
         };
 
-        let (load_1, load_5, load_15) = read_trimmed(&root.join("proc/loadavg"))
-            .map(|s| {
-                let mut it = s.split_whitespace().filter_map(|x| x.parse::<f64>().ok());
-                (
-                    it.next().unwrap_or(0.0),
-                    it.next().unwrap_or(0.0),
-                    it.next().unwrap_or(0.0),
-                )
-            })
-            .unwrap_or((0.0, 0.0, 0.0));
+        let mut load_1 = 0.0;
+        let mut load_5 = 0.0;
+        let mut load_15 = 0.0;
+        let mut runnable_threads = None;
+        let mut total_threads = None;
+        if let Some(s) = read_trimmed(&root.join("proc/loadavg")) {
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            load_1 = parts.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            load_5 = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            load_15 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            if let Some(rt) = parts.get(3).and_then(|x| x.split_once('/')) {
+                runnable_threads = rt.0.parse::<u32>().ok();
+                total_threads = rt.1.parse::<u32>().ok();
+            }
+        }
 
-        let governor = if want_policy {
-            read_trimmed(&root.join("sys/devices/system/cpu/cpufreq/policy0/scaling_governor"))
-        } else {
-            None
-        };
-        let epp = if want_policy {
-            self.sysfs.get_cpu_epp()
-        } else {
-            None
-        };
-        let turbo_enabled = if want_policy {
-            self.sysfs.get_turbo_boost()
-        } else {
-            None
-        };
+        if want_policy || self.cached_governor.is_none() {
+            if let Some(g) =
+                read_trimmed(&root.join("sys/devices/system/cpu/cpufreq/policy0/scaling_governor"))
+            {
+                self.cached_governor = Some(g);
+            }
+            if let Some(e) = self.sysfs.get_cpu_epp() {
+                self.cached_epp = Some(e);
+            }
+            if let Some(t) = self.sysfs.get_turbo_boost() {
+                self.cached_turbo_enabled = Some(t);
+            }
+            self.cached_policy_groups = read_policy_groups(root);
+        }
+
+        let driver =
+            read_trimmed(&root.join("sys/devices/system/cpu/cpufreq/policy0/scaling_driver"));
+        let pstate_status = read_trimmed(&root.join("sys/devices/system/cpu/intel_pstate/status"));
+        let min_mhz =
+            read_i64(&root.join("sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq"))
+                .map(|k| (k as f64) / 1000.0);
+        let max_mhz = self
+            .cached_policy_groups
+            .iter()
+            .filter_map(|g| g.max_mhz.map(f64::from))
+            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))))
+            .or_else(|| {
+                read_i64(&root.join("sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq"))
+                    .map(|k| (k as f64) / 1000.0)
+            });
 
         let rapl_path = root.join("sys/class/powercap/intel-rapl:0/energy_uj");
-        let package_power_w = read_i64(&rapl_path).and_then(|uj| {
-            let u = uj.max(0) as u64;
-            let prev = self.prev_rapl.replace((now_s, u));
-            if let Some((pt, pu)) = prev {
-                let el = now_s - pt;
-                if el > 0.05 && u >= pu {
-                    return Some(((u - pu) as f64) / (el * 1_000_000.0));
+        let max_range_uj =
+            read_i64(&root.join("sys/class/powercap/intel-rapl:0/max_energy_range_uj"))
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+        let mut rapl_root_only = false;
+        let package_power_w = match fs::read_to_string(&rapl_path) {
+            Ok(txt) => txt.trim().parse::<u64>().ok().and_then(|u| {
+                let prev = self.prev_rapl.replace((now_s, u));
+                if let Some((pt, pu)) = prev {
+                    let el = now_s - pt;
+                    if el > 0.05 {
+                        let du = if u >= pu {
+                            u - pu
+                        } else if max_range_uj > pu {
+                            (max_range_uj - pu) + u
+                        } else {
+                            return None;
+                        };
+                        return Some((du as f64) / (el * 1_000_000.0));
+                    }
                 }
+                None
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                rapl_root_only = true;
+                None
             }
-            None
-        });
+            Err(_) => None,
+        };
 
         CpuSample {
             total_pct,
@@ -888,18 +1221,37 @@ impl TelemetrySampler {
             iowait_pct,
             per_core,
             avg_mhz,
-            governor,
-            epp,
-            turbo_enabled,
+            governor: self.cached_governor.clone(),
+            epp: self.cached_epp.clone(),
+            turbo_enabled: self.cached_turbo_enabled,
             package_power_w,
             temp_c,
             load_1,
             load_5,
             load_15,
+            driver,
+            pstate_status,
+            min_mhz,
+            max_mhz,
+            policy_groups: self.cached_policy_groups.clone(),
+            runnable_threads,
+            total_threads,
+            ctx_switches_s,
+            interrupts_s,
+            rapl_root_only,
+            throttle_events,
+            throttle_time_ms,
         }
     }
 
-    fn sample_mem(&mut self, root: &Path, now_s: f64, _dt: f64, want_vmstat: bool) -> MemSample {
+    fn sample_mem(
+        &mut self,
+        root: &Path,
+        now_s: f64,
+        _dt: f64,
+        want_vmstat: bool,
+        dimm_temp_c: Option<f64>,
+    ) -> MemSample {
         let mut map = HashMap::<String, u64>::new();
         let mem_txt = fs::read_to_string(root.join("proc/meminfo")).unwrap_or_default();
         for line in mem_txt.lines() {
@@ -918,6 +1270,7 @@ impl TelemetrySampler {
         let avail = get("MemAvailable");
         let swap_total = get("SwapTotal");
         let swap_free = get("SwapFree");
+        let page_size = (rustix::param::page_size() as f64).max(4096.0);
 
         let psi = fs::read_to_string(root.join("proc/pressure/memory")).unwrap_or_default();
         let (psi_some, psi_full) = parse_psi(&psi);
@@ -952,24 +1305,83 @@ impl TelemetrySampler {
             (None, None)
         };
 
-        let (zram_orig_bytes, zram_compr_bytes) =
-            read_trimmed(&root.join("sys/block/zram0/mm_stat"))
-                .map(|s| {
-                    let mut nums = s.split_whitespace().filter_map(|t| t.parse::<u64>().ok());
-                    (nums.next(), nums.next())
+        let mut zram_devices = Vec::new();
+        let mut zram_orig_tot = 0u64;
+        let mut zram_compr_tot = 0u64;
+        if let Ok(rd) = fs::read_dir(root.join("sys/block")) {
+            let mut zdirs: Vec<std::path::PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("zram"))
                 })
-                .unwrap_or((None, None));
+                .collect();
+            zdirs.sort();
+            for zd in zdirs {
+                if let Some(s) = read_trimmed(&zd.join("mm_stat")) {
+                    let nums: Vec<u64> = s
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<u64>().ok())
+                        .collect();
+                    if nums.len() >= 2 {
+                        let orig = nums[0];
+                        let compr = nums[1];
+                        let mem_used = nums.get(2).copied().unwrap_or(compr);
+                        if orig > 0 || compr > 0 {
+                            zram_orig_tot = zram_orig_tot.saturating_add(orig);
+                            zram_compr_tot = zram_compr_tot.saturating_add(compr);
+                            zram_devices.push(ZramDeviceSample {
+                                name: zd
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                orig_bytes: orig,
+                                compr_bytes: compr,
+                                mem_used_total: mem_used,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let zram_orig_bytes = (!zram_devices.is_empty()).then_some(zram_orig_tot);
+        let zram_compr_bytes = (!zram_devices.is_empty()).then_some(zram_compr_tot);
+
+        let zswap_meminfo_bytes = map.get("Zswap").copied();
+        let zswap_swapped_bytes = map.get("Zswapped").copied();
         let zswap_stored_bytes = read_i64(&root.join("sys/kernel/debug/zswap/stored_pages"))
-            .map(|p| (p.max(0) as u64) * 4096);
-        let zswap_pool_bytes =
-            read_i64(&root.join("sys/kernel/debug/zswap/pool_total_size")).map(|b| b.max(0) as u64);
+            .map(|p| (p.max(0) as u64) * 4096)
+            .or(zswap_swapped_bytes);
+        let zswap_pool_bytes = read_i64(&root.join("sys/kernel/debug/zswap/pool_total_size"))
+            .map(|b| b.max(0) as u64)
+            .or(zswap_meminfo_bytes);
+
+        let active_anon = get("Active(anon)");
+        let inactive_anon = get("Inactive(anon)");
+        let active_file = get("Active(file)");
+        let inactive_file = get("Inactive(file)");
 
         MemSample {
             total_bytes: total,
             available_bytes: avail,
             used_bytes: total.saturating_sub(avail),
-            active_anon_bytes: get("Active(anon)"),
-            active_file_bytes: get("Active(file)"),
+            active_anon_bytes: active_anon,
+            active_file_bytes: active_file,
+            anon_bytes: active_anon.saturating_add(inactive_anon),
+            file_bytes: active_file.saturating_add(inactive_file),
+            shmem_bytes: get("Shmem"),
+            sreclaimable_bytes: get("SReclaimable"),
+            sunreclaim_bytes: get("SUnreclaim"),
+            dirty_bytes: get("Dirty"),
+            writeback_bytes: get("Writeback"),
+            committed_as_bytes: get("Committed_AS"),
+            commit_limit_bytes: get("CommitLimit"),
+            page_tables_bytes: get("PageTables"),
+            kernel_stack_bytes: get("KernelStack"),
+            swap_cached_bytes: get("SwapCached"),
             buffers_bytes: get("Buffers"),
             cached_bytes: get("Cached"),
             slab_bytes: get("Slab"),
@@ -977,16 +1389,22 @@ impl TelemetrySampler {
             swap_used_bytes: swap_total.saturating_sub(swap_free),
             swap_in_pages_s,
             swap_out_pages_s,
+            swap_in_bps: swap_in_pages_s.map(|p| p * page_size),
+            swap_out_bps: swap_out_pages_s.map(|p| p * page_size),
             psi_some_avg10: psi_some,
             psi_full_avg10: psi_full,
             zram_orig_bytes,
             zram_compr_bytes,
+            zram_devices,
             zswap_stored_bytes,
             zswap_pool_bytes,
+            zswap_meminfo_bytes,
+            zswap_swapped_bytes,
+            dimm_temp_c,
         }
     }
 
-    fn sample_dgpu(&mut self) -> DgpuSample {
+    fn sample_dgpu(&mut self, now_s: f64) -> DgpuSample {
         let Some(dev) = self
             .sysfs
             .display_devices()
@@ -998,18 +1416,30 @@ impl TelemetrySampler {
             }
             return DgpuSample::default();
         };
+        let pci_name = lookup_pci_device_name(&dev.vendor, &dev.device);
         let (rt, pstate) = SysfsBackend::runtime_state(&dev.dir);
         let active = rt.as_deref() == Some("active");
         if !active {
             if let Some(cb) = &self.nvml_session_shutdown_cb {
                 cb();
             }
+            self.dgpu_sm.shutdown_if_open();
+            let state_label: String = match rt.as_deref() {
+                Some("suspended") => "suspended",
+                Some("error") => "lost",
+                Some("unsupported") => "unsupported",
+                other => other.unwrap_or("sleeping"),
+            }
+            .to_string();
             return DgpuSample {
                 present: true,
                 pci_addr: Some(dev.addr),
                 runtime_status: rt,
                 power_state: pstate,
+                state_label: Some(state_label),
                 active: false,
+                name: pci_name,
+                driver_version: None,
                 ..Default::default()
             };
         }
@@ -1020,8 +1450,13 @@ impl TelemetrySampler {
                 pci_addr: Some(dev.addr),
                 runtime_status: rt,
                 power_state: pstate,
+                state_label: Some(match s.source.as_deref() {
+                    Some("idle-released") => "idle-released".into(),
+                    Some("cached") => "cached".into(),
+                    _ => "active".into(),
+                }),
                 active: true,
-                name: s.name,
+                name: s.name.or(pci_name),
                 driver_version: s.driver_version,
                 util_pct: s.util_pct,
                 mem_util_pct: s.mem_util_pct,
@@ -1031,20 +1466,32 @@ impl TelemetrySampler {
                 vram_total_bytes: s.vram_total_bytes,
                 gr_mhz: s.gr_mhz,
                 mem_mhz: s.mem_mhz,
+                max_gr_mhz: s.max_gr_mhz,
+                fan_pct: s.fan_pct,
+                pcie_gen: s.pcie_gen,
+                pcie_width: s.pcie_width,
+                pcie_max_gen: s.pcie_max_gen,
+                pcie_max_width: s.pcie_max_width,
+                source: s.source,
                 temp_c: s.temp_c,
                 power_w: s.power_w,
                 power_limit_w: s.power_limit_w,
                 pstate: s.pstate,
                 processes: s.processes,
             },
-            None => DgpuSample {
-                present: true,
-                pci_addr: Some(dev.addr),
-                runtime_status: rt,
-                power_state: pstate,
-                active: true,
-                ..Default::default()
-            },
+            None => {
+                let _ = now_s;
+                DgpuSample {
+                    present: true,
+                    pci_addr: Some(dev.addr),
+                    runtime_status: rt,
+                    power_state: pstate,
+                    state_label: Some("active".into()),
+                    active: true,
+                    name: pci_name,
+                    ..Default::default()
+                }
+            }
         }
     }
 
@@ -1054,6 +1501,10 @@ impl TelemetrySampler {
         }) else {
             return IgpuSample::default();
         };
+        let igpu_name = lookup_pci_device_name(&dev.vendor, &dev.device);
+        let is_xe = dev.driver.as_deref() == Some("xe");
+        let is_amd = dev.vendor.eq_ignore_ascii_case("0x1002");
+
         let drm_dir = dev.dir.join("drm");
         let card_dir = fs::read_dir(&drm_dir).ok().and_then(|rd| {
             rd.flatten().map(|e| e.path()).find(|p| {
@@ -1063,43 +1514,108 @@ impl TelemetrySampler {
             })
         });
 
-        let (act_mhz, req_mhz, min_mhz, max_mhz, awake_pct) = if let Some(ref cdir) = card_dir {
-            let act = read_i64(&cdir.join("gt_act_freq_mhz")).map(|v| v as u32);
-            let req = read_i64(&cdir.join("gt_cur_freq_mhz")).map(|v| v as u32);
-            let min = read_i64(&cdir.join("gt_min_freq_mhz")).map(|v| v as u32);
-            let max = read_i64(&cdir.join("gt_max_freq_mhz")).map(|v| v as u32);
-            let awake = read_i64(&cdir.join("gt/gt0/rc6_residency_ms")).and_then(|ms| {
-                let u = ms.max(0) as u64;
-                let prev = self.prev_rc6_ms.replace((now_s, u));
-                if let Some((pt, pms)) = prev {
-                    let el_ms = (now_s - pt) * 1000.0;
-                    if el_ms > 50.0 && u >= pms {
-                        let rc6_pct = ((u - pms) as f64 / el_ms * 100.0).clamp(0.0, 100.0);
-                        return Some((100.0 - rc6_pct).clamp(0.0, 100.0));
+        let mut act_mhz = None;
+        let mut req_mhz = None;
+        let mut min_mhz = None;
+        let mut max_mhz = None;
+        let mut rc6_pct = None;
+        let mut awake_pct = None;
+        let mut throttling = Vec::new();
+
+        if let Some(ref cdir) = card_dir {
+            if is_xe {
+                let f0 = dev.dir.join("tile0/gt0/freq0");
+                act_mhz = read_i64(&f0.join("act_freq")).map(|v| v as u32);
+                req_mhz = read_i64(&f0.join("cur_freq")).map(|v| v as u32);
+                min_mhz = read_i64(&f0.join("min_freq")).map(|v| v as u32);
+                max_mhz = read_i64(&f0.join("max_freq")).map(|v| v as u32);
+                if let Some(ms) = read_i64(&dev.dir.join("tile0/gt0/gtidle/idle_residency_ms")) {
+                    let u = ms.max(0) as u64;
+                    if let Some((pt, pms)) = self.prev_rc6_ms.replace((now_s, u)) {
+                        let el_ms = (now_s - pt) * 1000.0;
+                        if el_ms > 50.0 && u >= pms {
+                            let r = ((u - pms) as f64 / el_ms * 100.0).clamp(0.0, 100.0);
+                            rc6_pct = Some(r);
+                            awake_pct = Some((100.0 - r).clamp(0.0, 100.0));
+                        }
                     }
                 }
-                None
-            });
-            (act, req, min, max, awake)
-        } else {
-            (None, None, None, None, None)
+            } else if !is_amd {
+                act_mhz = read_i64(&cdir.join("gt_act_freq_mhz"))
+                    .or_else(|| read_i64(&cdir.join("gt/gt0/rps_act_freq_mhz")))
+                    .map(|v| v as u32);
+                req_mhz = read_i64(&cdir.join("gt_cur_freq_mhz"))
+                    .or_else(|| read_i64(&cdir.join("gt/gt0/rps_cur_freq_mhz")))
+                    .map(|v| v as u32);
+                min_mhz = read_i64(&cdir.join("gt_min_freq_mhz"))
+                    .or_else(|| read_i64(&cdir.join("gt/gt0/rps_min_freq_mhz")))
+                    .map(|v| v as u32);
+                max_mhz = read_i64(&cdir.join("gt_max_freq_mhz"))
+                    .or_else(|| read_i64(&cdir.join("gt/gt0/rps_max_freq_mhz")))
+                    .map(|v| v as u32);
+                if let Some(ms) = read_i64(&cdir.join("gt/gt0/rc6_residency_ms")) {
+                    let u = ms.max(0) as u64;
+                    if let Some((pt, pms)) = self.prev_rc6_ms.replace((now_s, u)) {
+                        let el_ms = (now_s - pt) * 1000.0;
+                        if el_ms > 50.0 && u >= pms {
+                            let r = ((u - pms) as f64 / el_ms * 100.0).clamp(0.0, 100.0);
+                            rc6_pct = Some(r);
+                            awake_pct = Some((100.0 - r).clamp(0.0, 100.0));
+                        }
+                    }
+                }
+                for (flag, lbl) in [
+                    ("throttle_reason_pl1", "PL1"),
+                    ("throttle_reason_pl2", "PL2"),
+                    ("throttle_reason_thermal", "Thermal"),
+                    ("throttle_reason_prochot", "PROCHOT"),
+                ] {
+                    if read_i64(&cdir.join("gt/gt0").join(flag)).is_some_and(|v| v > 0) {
+                        throttling.push(lbl.into());
+                    }
+                }
+            }
+        }
+
+        let temp_c = read_pci_hwmon_temp(&dev.dir);
+        let pcie_link = match (
+            read_trimmed(&dev.dir.join("current_link_speed")),
+            read_trimmed(&dev.dir.join("current_link_width")),
+        ) {
+            (Some(spd), Some(wid)) if !spd.is_empty() && !wid.is_empty() => {
+                Some(format!("{spd} x{wid}"))
+            }
+            _ => None,
         };
 
-        let clients = self.sample_drm_fdinfo(root, now_s);
-        let render_busy_pct = if clients.is_empty() {
-            None
-        } else {
-            Some(
-                clients
-                    .iter()
-                    .map(|c| c.render_pct)
-                    .sum::<f64>()
-                    .clamp(0.0, 100.0),
-            )
-        };
+        let (clients, engines, client_count) = self.sample_drm_fdinfo(root, &dev.addr, now_s);
+        let render_busy_pct = engines
+            .get("Render")
+            .copied()
+            .or_else(|| {
+                if is_amd {
+                    read_i64(&dev.dir.join("gpu_busy_percent")).map(|v| v.clamp(0, 100) as f64)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if clients.is_empty() {
+                    None
+                } else {
+                    Some(
+                        clients
+                            .iter()
+                            .map(|c| c.render_pct)
+                            .sum::<f64>()
+                            .clamp(0.0, 100.0),
+                    )
+                }
+            });
 
         IgpuSample {
             present: true,
+            name: igpu_name,
             pci_addr: Some(dev.addr),
             driver: dev.driver,
             act_mhz,
@@ -1108,75 +1624,156 @@ impl TelemetrySampler {
             max_mhz,
             render_busy_pct,
             awake_pct,
-            temp_c: None,
+            rc6_pct,
+            temp_c,
+            engines,
+            throttling,
+            pcie_link,
+            client_count,
             clients,
         }
     }
 
-    fn sample_drm_fdinfo(&mut self, root: &Path, now_s: f64) -> Vec<DrmClientEntry> {
-        let Ok(rd) = fs::read_dir(root.join("proc")) else {
-            return Vec::new();
-        };
-        let pids: Vec<u32> = rd
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            .collect();
-        let raw_clients: Vec<(u32, String, u64)> = pids
-            .into_par_iter()
-            .filter_map(|pid| {
-                let fdinfo_dir = root.join(format!("proc/{pid}/fdinfo"));
-                let rd = fs::read_dir(fdinfo_dir).ok()?;
-                let mut total_render_ns = 0u64;
-                let mut found = false;
-                for ent in rd.flatten() {
-                    let Ok(txt) = fs::read_to_string(ent.path()) else {
+    fn sample_drm_fdinfo(
+        &mut self,
+        root: &Path,
+        igpu_pci: &str,
+        now_s: f64,
+    ) -> (Vec<DrmClientEntry>, BTreeMap<String, f64>, usize) {
+        const RESCAN_S: f64 = 10.0;
+        if (now_s - self.last_drm_fd_scan) >= RESCAN_S || self.cached_drm_fds.is_empty() {
+            self.last_drm_fd_scan = now_s;
+            let pids: Vec<u32> = fs::read_dir(root.join("proc"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                .collect();
+            self.cached_drm_fds = pids
+                .into_par_iter()
+                .filter_map(|pid| {
+                    let fdinfo_dir = root.join(format!("proc/{pid}/fdinfo"));
+                    let rd = fs::read_dir(fdinfo_dir).ok()?;
+                    let mut paths = Vec::new();
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if let Ok(txt) = fs::read_to_string(&p) {
+                            if txt.contains("drm-driver:") {
+                                paths.push(p);
+                            }
+                        }
+                    }
+                    if paths.is_empty() {
+                        None
+                    } else {
+                        Some((pid, paths))
+                    }
+                })
+                .collect();
+        }
+
+        // Deduplicate by (pid, drm-client-id) taking max per engine, and filter to igpu_pci.
+        let per_pid: Vec<(u32, String, BTreeMap<String, u64>, usize)> = self
+            .cached_drm_fds
+            .par_iter()
+            .filter_map(|(pid, paths)| {
+                let mut by_client: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
+                for (fd_idx, p) in paths.iter().enumerate() {
+                    let Ok(txt) = fs::read_to_string(p) else {
                         continue;
                     };
                     if !txt.contains("drm-driver:") {
                         continue;
                     }
-                    found = true;
+                    let mut pdev: Option<&str> = None;
+                    let mut client_id: Option<String> = None;
+                    let mut engs: BTreeMap<String, u64> = BTreeMap::new();
                     for line in txt.lines() {
-                        if let Some(rest) = line.strip_prefix("drm-engine-render:") {
-                            let val = rest
-                                .trim()
-                                .strip_suffix("ns")
-                                .unwrap_or(rest)
-                                .trim()
-                                .parse::<u64>()
-                                .unwrap_or(0);
-                            total_render_ns = total_render_ns.saturating_add(val);
+                        if let Some(rest) = line.strip_prefix("drm-pdev:") {
+                            pdev = Some(rest.trim());
+                        } else if let Some(rest) = line.strip_prefix("drm-client-id:") {
+                            client_id = Some(rest.trim().to_string());
+                        } else if let Some(rest) = line.strip_prefix("drm-engine-") {
+                            if let Some((ename, val_s)) = rest.split_once(':') {
+                                let ns = val_s
+                                    .trim()
+                                    .strip_suffix("ns")
+                                    .unwrap_or(val_s)
+                                    .trim()
+                                    .parse::<u64>()
+                                    .unwrap_or(0);
+                                let canon = canonical_drm_engine(ename.trim());
+                                let entry = engs.entry(canon.to_string()).or_insert(0);
+                                *entry = (*entry).max(ns);
+                            }
                         }
                     }
+                    if let Some(pd) = pdev {
+                        if pd != igpu_pci {
+                            continue;
+                        }
+                    }
+                    let cid = client_id.unwrap_or_else(|| format!("fd-{fd_idx}"));
+                    let slot = by_client.entry(cid).or_default();
+                    for (eng, ns) in engs {
+                        let e = slot.entry(eng).or_insert(0);
+                        *e = (*e).max(ns);
+                    }
                 }
-                if !found {
+                if by_client.is_empty() {
                     return None;
+                }
+                let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+                for map in by_client.values() {
+                    for (eng, &ns) in map {
+                        *totals.entry(eng.clone()).or_insert(0) += ns;
+                    }
                 }
                 let comm = read_trimmed(&root.join(format!("proc/{pid}/comm")))
                     .unwrap_or_else(|| format!("pid:{pid}"));
-                Some((pid, comm, total_render_ns))
+                Some((*pid, comm, totals, by_client.len()))
             })
             .collect();
 
         let mut seen = BTreeSet::new();
-        let mut out = Vec::with_capacity(raw_clients.len());
-        for (pid, comm, render_ns) in raw_clients {
-            seen.insert(pid);
-            let pct = match self.prev_drm_render.insert(pid, (now_s, render_ns)) {
-                Some((pt, pns)) if (now_s - pt) > 0.05 && render_ns >= pns => {
-                    let el_ns = (now_s - pt) * 1e9;
-                    ((render_ns - pns) as f64 / el_ns * 100.0).clamp(0.0, 100.0)
+        let mut out = Vec::with_capacity(per_pid.len());
+        let mut engine_totals: BTreeMap<String, f64> = BTreeMap::new();
+        let mut total_clients = 0usize;
+
+        for (pid, comm, totals, c_count) in per_pid {
+            total_clients += c_count;
+            let mut pid_render_ns = 0u64;
+            let mut pid_render_pct = 0.0;
+            for (eng, ns) in totals {
+                seen.insert((pid, eng.clone()));
+                let pct = match self
+                    .prev_drm_engines
+                    .insert((pid, eng.clone()), (now_s, ns))
+                {
+                    Some((pt, pns)) if (now_s - pt) > 0.05 && ns >= pns => {
+                        let el_ns = (now_s - pt) * 1e9;
+                        ((ns - pns) as f64 / el_ns * 100.0).clamp(0.0, 100.0)
+                    }
+                    _ => 0.0,
+                };
+                *engine_totals.entry(eng.clone()).or_insert(0.0) += pct;
+                if eng == "Render" {
+                    pid_render_ns = ns;
+                    pid_render_pct = pct;
                 }
-                _ => 0.0,
-            };
+            }
             out.push(DrmClientEntry {
                 pid,
                 comm,
-                render_ns,
-                render_pct: pct,
+                render_ns: pid_render_ns,
+                render_pct: pid_render_pct,
             });
         }
-        self.prev_drm_render.retain(|pid, _| seen.contains(pid));
+        self.prev_drm_engines.retain(|k, _| seen.contains(k));
+        for v in engine_totals.values_mut() {
+            *v = (*v).clamp(0.0, 100.0);
+        }
         out.sort_by(|a, b| {
             b.render_pct
                 .partial_cmp(&a.render_pct)
@@ -1184,11 +1781,12 @@ impl TelemetrySampler {
                 .then_with(|| a.pid.cmp(&b.pid))
         });
         out.truncate(12);
-        out
+        (out, engine_totals, total_clients)
     }
 
     fn sample_fans_sensors(&mut self, root: &Path) -> FansSensorsSample {
         let rpms = self.sysfs.read_fan_rpms();
+        let (cpu_f, gpu_f, mid_f) = self.sysfs.read_fan_roles();
         for (name, &rpm) in &rpms {
             let entry = self.fan_peaks.entry(name.clone()).or_insert(0);
             if rpm > *entry {
@@ -1204,7 +1802,21 @@ impl TelemetrySampler {
             dirs.sort();
             for d in dirs {
                 let src = read_trimmed(&d.join("name")).unwrap_or_default();
-                for idx in 1..=8 {
+                let mut indices = Vec::new();
+                if let Ok(hd) = fs::read_dir(&d) {
+                    for ent in hd.flatten() {
+                        let fname = ent.file_name().to_string_lossy().into_owned();
+                        if let Some(num) = fname
+                            .strip_prefix("temp")
+                            .and_then(|s| s.strip_suffix("_input"))
+                            .and_then(|s| s.parse::<u32>().ok())
+                        {
+                            indices.push(num);
+                        }
+                    }
+                }
+                indices.sort_unstable();
+                for idx in indices {
                     let inp = d.join(format!("temp{idx}_input"));
                     if let Some(mdeg) = read_i64(&inp) {
                         let temp_c = (mdeg as f64) / 1000.0;
@@ -1213,6 +1825,7 @@ impl TelemetrySampler {
                         if src == "nvme" && nvme_temp_c.is_none() {
                             nvme_temp_c = Some(temp_c);
                         } else if (src.contains("spd")
+                            || src.contains("jc42")
                             || label.to_ascii_lowercase().contains("dimm"))
                             && memory_temp_c.is_none()
                         {
@@ -1230,6 +1843,9 @@ impl TelemetrySampler {
         FansSensorsSample {
             rpms,
             session_peaks: self.fan_peaks.clone(),
+            cpu_fan_rpm: cpu_f.map(|x| x.1),
+            gpu_fan_rpm: gpu_f.map(|x| x.1),
+            mid_fan_rpm: mid_f.map(|x| x.1),
             cpu_temp_c,
             dgpu_temp_c: None,
             nvme_temp_c,
@@ -1269,34 +1885,77 @@ impl TelemetrySampler {
             if !Self::is_whole_disk_name(name) {
                 continue;
             }
+            let reads_completed = f[3].parse::<u64>().unwrap_or(0);
             let sectors_r = f[5].parse::<u64>().unwrap_or(0);
+            let writes_completed = f[7].parse::<u64>().unwrap_or(0);
             let sectors_w = f[9].parse::<u64>().unwrap_or(0);
             let in_flight = f[11].parse::<u64>().unwrap_or(0);
             let io_ms = f[12].parse::<u64>().unwrap_or(0);
+            let weighted_io_ms = f[13].parse::<u64>().unwrap_or(0);
             let cur = DiskCounters {
                 sectors_r,
                 sectors_w,
+                reads_completed,
+                writes_completed,
                 io_ms,
+                weighted_io_ms,
             };
-            let (read_bps, write_bps, busy_pct) = match self.prev_disks.insert(name.into(), cur) {
-                Some(prev) if dt > 0.0 => (
-                    (cur.sectors_r.saturating_sub(prev.sectors_r) as f64) * 512.0 / dt,
-                    (cur.sectors_w.saturating_sub(prev.sectors_w) as f64) * 512.0 / dt,
-                    ((cur.io_ms.saturating_sub(prev.io_ms) as f64) / (dt * 1000.0) * 100.0)
-                        .clamp(0.0, 100.0),
-                ),
-                _ => (0.0, 0.0, 0.0),
-            };
+            let (read_bps, write_bps, read_iops, write_iops, busy_pct, await_ms) =
+                match self.prev_disks.insert(name.into(), cur) {
+                    Some(prev) if dt > 0.0 => {
+                        let dr_ops = cur.reads_completed.saturating_sub(prev.reads_completed);
+                        let dw_ops = cur.writes_completed.saturating_sub(prev.writes_completed);
+                        let d_ops = dr_ops.saturating_add(dw_ops);
+                        let dw_ms = cur.weighted_io_ms.saturating_sub(prev.weighted_io_ms);
+                        let await_v = if d_ops > 0 {
+                            Some((dw_ms as f64) / (d_ops as f64))
+                        } else {
+                            None
+                        };
+                        (
+                            (cur.sectors_r.saturating_sub(prev.sectors_r) as f64) * 512.0 / dt,
+                            (cur.sectors_w.saturating_sub(prev.sectors_w) as f64) * 512.0 / dt,
+                            (dr_ops as f64) / dt,
+                            (dw_ops as f64) / dt,
+                            ((cur.io_ms.saturating_sub(prev.io_ms) as f64) / (dt * 1000.0) * 100.0)
+                                .clamp(0.0, 100.0),
+                            await_v,
+                        )
+                    }
+                    _ => (0.0, 0.0, 0.0, 0.0, 0.0, None),
+                };
             seen.insert(name.to_string());
-            let model = read_trimmed(&root.join(format!("sys/class/block/{name}/device/model")));
+            let bdir = root.join(format!("sys/class/block/{name}"));
+            let model = read_trimmed(&bdir.join("device/model"));
+            let capacity_bytes = read_i64(&bdir.join("size")).map(|s| (s.max(0) as u64) * 512);
+            let rotational = read_i64(&bdir.join("queue/rotational")).map(|r| r != 0);
+            let serial = read_trimmed(&bdir.join("device/serial"));
+            let wwn = read_trimmed(&bdir.join("wwid"))
+                .or_else(|| read_trimmed(&bdir.join("device/wwid")));
+            let scheduler = read_trimmed(&bdir.join("queue/scheduler")).and_then(|s| {
+                let l = s.find('[')?;
+                let r = s.find(']')?;
+                (r > l + 1).then(|| s[l + 1..r].to_string())
+            });
+            let temp_c = read_disk_hwmon_temp(&bdir);
             out.push(DiskSample {
                 name: name.into(),
                 model,
                 read_bps,
                 write_bps,
+                read_iops,
+                write_iops,
+                await_ms,
                 busy_pct,
                 queue_depth: in_flight,
-                temp_c: None,
+                temp_c,
+                capacity_bytes,
+                rotational,
+                total_read_bytes: sectors_r.saturating_mul(512),
+                total_written_bytes: sectors_w.saturating_mul(512),
+                serial,
+                wwn,
+                scheduler,
             });
         }
         self.prev_disks.retain(|k, _| seen.contains(k));
@@ -1313,13 +1972,21 @@ impl TelemetrySampler {
                 continue;
             }
             let source = f[0];
-            let mount_point = f[1];
+            let mount_point = unescape_mount_str(f[1]);
             let fs_type = f[2];
-            if !source.starts_with("/dev/") || !seen_mp.insert(mount_point.to_string()) {
+            if !source.starts_with("/dev/")
+                || source.starts_with("/dev/loop")
+                || matches!(
+                    fs_type,
+                    "squashfs" | "overlay" | "iso9660" | "tmpfs" | "devtmpfs"
+                )
+                || mount_point.starts_with("/snap/")
+                || !seen_mp.insert(mount_point.clone())
+            {
                 continue;
             }
             let probe_path = if root == Path::new("/") {
-                Path::new(mount_point).to_path_buf()
+                Path::new(&mount_point).to_path_buf()
             } else {
                 root.to_path_buf()
             };
@@ -1339,7 +2006,7 @@ impl TelemetrySampler {
             };
             out.push(MountSample {
                 source: source.into(),
-                mount_point: mount_point.into(),
+                mount_point,
                 fs_type: fs_type.into(),
                 total_bytes,
                 used_bytes,
@@ -1351,16 +2018,19 @@ impl TelemetrySampler {
 
     fn sample_net(&mut self, root: &Path, dt: f64) -> Vec<NetSample> {
         let wireless_txt = fs::read_to_string(root.join("proc/net/wireless")).unwrap_or_default();
-        let mut wireless_sig = HashMap::<String, i32>::new();
+        let mut wireless_sig = HashMap::<String, (Option<i32>, Option<u32>)>::new();
         for line in wireless_txt.lines().skip(2) {
             if let Some((iface, rest)) = line.split_once(':') {
                 let fields: Vec<&str> = rest.split_whitespace().collect();
-                if let Some(level) = fields
+                let qual = fields
+                    .get(1)
+                    .and_then(|s| s.trim_end_matches('.').parse::<f64>().ok())
+                    .map(|q| q.round().clamp(0.0, 70.0) as u32);
+                let level = fields
                     .get(2)
                     .and_then(|s| s.trim_end_matches('.').parse::<f64>().ok())
-                {
-                    wireless_sig.insert(iface.trim().to_string(), level.round() as i32);
-                }
+                    .map(|l| l.round() as i32);
+                wireless_sig.insert(iface.trim().to_string(), (level, qual));
             }
         }
         let dev_txt = fs::read_to_string(root.join("proc/net/dev")).unwrap_or_default();
@@ -1393,20 +2063,34 @@ impl TelemetrySampler {
                 _ => (0.0, 0.0),
             };
             seen.insert(iface.to_string());
-            let oper = read_trimmed(&root.join(format!("sys/class/net/{iface}/operstate")))
-                .unwrap_or_default();
+            let ndir = root.join(format!("sys/class/net/{iface}"));
+            let oper = read_trimmed(&ndir.join("operstate")).unwrap_or_default();
             let link_up = oper.eq_ignore_ascii_case("up") || wireless_sig.contains_key(iface);
-            let sig = wireless_sig.get(iface).copied();
-            let is_wireless = sig.is_some()
-                || root
-                    .join(format!("sys/class/net/{iface}/wireless"))
-                    .is_dir();
+            let (mut sig, qual) = wireless_sig.get(iface).copied().unwrap_or((None, None));
+            let is_wireless = sig.is_some() || ndir.join("wireless").is_dir();
+            if is_wireless && link_up && sig.is_none() && root == Path::new("/") {
+                sig = iw_link_signal_dbm(iface);
+            }
+            let (is_virtual, kind) = classify_net_iface(&ndir, iface, is_wireless);
+            let speed_mbps = if !is_wireless && !is_virtual && link_up {
+                read_i64(&ndir.join("speed"))
+                    .filter(|&s| s > 0)
+                    .map(|s| s as u32)
+            } else {
+                None
+            };
             out.push(NetSample {
                 iface: iface.into(),
                 is_wireless,
+                is_virtual,
+                kind,
                 link_up,
                 rx_bps,
                 tx_bps,
+                rx_total_bytes: cur.rx_bytes,
+                tx_total_bytes: cur.tx_bytes,
+                speed_mbps,
+                quality_70: qual,
                 signal_dbm: sig,
             });
         }
@@ -1414,6 +2098,157 @@ impl TelemetrySampler {
         self.prev_net.retain(|k, _| seen.contains(k));
         out
     }
+}
+
+fn canonical_drm_engine(raw: &str) -> &'static str {
+    let low = raw.to_ascii_lowercase();
+    if low == "render" || low == "rcs" {
+        "Render"
+    } else if low == "blitter" || low == "copy" || low == "bcs" {
+        "Blitter"
+    } else if low == "video" || low == "vcs" {
+        "Video"
+    } else if low == "video-enhance" || low == "vecs" {
+        "VideoEnhance"
+    } else if low == "compute" || low == "ccs" {
+        "Compute"
+    } else {
+        "Other"
+    }
+}
+
+fn read_pci_hwmon_temp(pci_dir: &Path) -> Option<f64> {
+    let rd = fs::read_dir(pci_dir.join("hwmon")).ok()?;
+    for ent in rd.flatten() {
+        if let Some(mdeg) = read_i64(&ent.path().join("temp1_input")) {
+            return Some((mdeg as f64) / 1000.0);
+        }
+    }
+    None
+}
+
+fn read_disk_hwmon_temp(block_dir: &Path) -> Option<f64> {
+    for rel in ["device/hwmon", "device/device/hwmon"] {
+        if let Ok(rd) = fs::read_dir(block_dir.join(rel)) {
+            for ent in rd.flatten() {
+                if let Some(mdeg) = read_i64(&ent.path().join("temp1_input")) {
+                    return Some((mdeg as f64) / 1000.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_cpu_list_set(spec: &str) -> BTreeSet<usize> {
+    let mut set = BTreeSet::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                for i in lo..=hi.min(lo + 1024) {
+                    set.insert(i);
+                }
+            }
+        } else if let Ok(v) = p.parse::<usize>() {
+            set.insert(v);
+        }
+    }
+    set
+}
+
+fn read_policy_groups(root: &Path) -> Vec<CpuPolicyGroup> {
+    let base = root.join("sys/devices/system/cpu/cpufreq");
+    let Ok(rd) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("policy"))
+        })
+        .collect();
+    dirs.sort();
+    dirs.into_iter()
+        .map(|p| CpuPolicyGroup {
+            policy: p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            cpus: read_trimmed(&p.join("related_cpus"))
+                .or_else(|| read_trimmed(&p.join("affected_cpus")))
+                .unwrap_or_default(),
+            governor: read_trimmed(&p.join("scaling_governor")),
+            epp: read_trimmed(&p.join("energy_performance_preference")),
+            min_mhz: read_i64(&p.join("cpuinfo_min_freq")).map(|k| (k / 1000).max(0) as u32),
+            max_mhz: read_i64(&p.join("cpuinfo_max_freq")).map(|k| (k / 1000).max(0) as u32),
+        })
+        .collect()
+}
+
+pub fn unescape_mount_str(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+pub fn classify_net_iface(ndir: &Path, iface: &str, is_wireless: bool) -> (bool, String) {
+    let low = iface.to_ascii_lowercase();
+    if low.starts_with("docker")
+        || low.starts_with("br-")
+        || low.starts_with("virbr")
+        || ndir.join("bridge").is_dir()
+    {
+        return (true, "bridge".into());
+    }
+    if low.starts_with("veth") {
+        return (true, "veth".into());
+    }
+    if low.starts_with("tun")
+        || low.starts_with("tap")
+        || low.starts_with("wg")
+        || ndir.join("tun_flags").exists()
+    {
+        return (true, "vpn".into());
+    }
+    if !ndir.join("device").exists() {
+        return (true, "virtual".into());
+    }
+    if is_wireless {
+        (false, "wifi".into())
+    } else {
+        (false, "ethernet".into())
+    }
+}
+
+fn iw_link_signal_dbm(iface: &str) -> Option<i32> {
+    let out = std::process::Command::new("iw")
+        .args(["dev", iface, "link"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    for line in txt.lines() {
+        if let Some(rest) = line.trim().strip_prefix("signal:") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(dbm) = tok.parse::<i32>() {
+                    return Some(dbm);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_size_kb(raw: &str) -> Option<u64> {
@@ -1511,6 +2346,7 @@ impl FakeWorld {
             dgpu_driver: Some("nvidia".into()),
             dgpu_pci_addr: Some("0000:01:00.0".into()),
             dgpu_vram_total_bytes: Some(8 * gib),
+            dgpu_max_gr_mhz: Some(2550),
             hostname: "asus-tuf-f16".into(),
             kernel: "6.8.0-generic".into(),
             os_name: "Ubuntu 24.04 LTS".into(),
@@ -1536,6 +2372,8 @@ impl FakeWorld {
                 sys_pct: pct * 0.23,
                 iowait_pct: pct * 0.05,
                 mhz: Some(2200.0 + pct * 28.0),
+                core_type: Some(if c < 16 { "P".into() } else { "E".into() }),
+                temp_c: Some(temp_c - 4.0 + (c % 4) as f64),
             });
         }
         let dgpu_active = matches!(
@@ -1548,6 +2386,7 @@ impl FakeWorld {
                 pci_addr: Some("0000:01:00.0".into()),
                 runtime_status: Some("active".into()),
                 power_state: Some("D0".into()),
+                state_label: Some("active".into()),
                 active: true,
                 name: Some("NVIDIA GeForce RTX 5050 Laptop GPU".into()),
                 driver_version: Some("570.124.04".into()),
@@ -1559,6 +2398,13 @@ impl FakeWorld {
                 vram_total_bytes: Some(8_589_934_592),
                 gr_mhz: Some(1950),
                 mem_mhz: Some(8001),
+                max_gr_mhz: Some(2550),
+                fan_pct: Some(52),
+                pcie_gen: Some(4),
+                pcie_width: Some(8),
+                pcie_max_gen: Some(4),
+                pcie_max_width: Some(8),
+                source: Some("nvml".into()),
                 temp_c: Some(66.0 + 6.0 * phase),
                 power_w: Some(48.0 + 25.0 * phase),
                 power_limit_w: Some(100.0),
@@ -1567,6 +2413,7 @@ impl FakeWorld {
                     pid: 4210,
                     kind: "G".into(),
                     vram_bytes: Some(1_150_000_000),
+                    name: Some("cyberpunk2077".into()),
                 }],
             }
         } else {
@@ -1575,7 +2422,9 @@ impl FakeWorld {
                 pci_addr: Some("0000:01:00.0".into()),
                 runtime_status: Some("suspended".into()),
                 power_state: Some("D3cold".into()),
+                state_label: Some("suspended".into()),
                 active: false,
+                name: Some("NVIDIA GeForce RTX 5050 Laptop GPU".into()),
                 ..Default::default()
             }
         };
@@ -1623,6 +2472,15 @@ impl FakeWorld {
                 load_1: 1.8 + phase,
                 load_5: 1.5,
                 load_15: 1.2,
+                driver: Some("intel_pstate".into()),
+                pstate_status: Some("active".into()),
+                min_mhz: Some(800.0),
+                max_mhz: Some(5200.0),
+                runnable_threads: Some(3),
+                total_threads: Some(980),
+                ctx_switches_s: Some(14_200.0),
+                interrupts_s: Some(6_800.0),
+                ..Default::default()
             },
             mem: MemSample {
                 total_bytes: total_mem,
@@ -1630,6 +2488,11 @@ impl FakeWorld {
                 used_bytes: used_mem,
                 active_anon_bytes: used_mem / 2,
                 active_file_bytes: 2 * gib,
+                anon_bytes: used_mem / 2,
+                file_bytes: 3 * gib,
+                shmem_bytes: 256 * 1024 * 1024,
+                sreclaimable_bytes: 384 * 1024 * 1024,
+                sunreclaim_bytes: 128 * 1024 * 1024,
                 buffers_bytes: 256 * 1024 * 1024,
                 cached_bytes: 3 * gib,
                 slab_bytes: 512 * 1024 * 1024,
@@ -1641,6 +2504,12 @@ impl FakeWorld {
                 } else {
                     0.0
                 }),
+                swap_in_bps: Some(0.0),
+                swap_out_bps: Some(if self.mode == FakeWorldMode::HighLoad {
+                    45.0 * 4096.0
+                } else {
+                    0.0
+                }),
                 psi_some_avg10: Some(if self.mode == FakeWorldMode::HighLoad {
                     2.4
                 } else {
@@ -1649,12 +2518,19 @@ impl FakeWorld {
                 psi_full_avg10: Some(0.0),
                 zram_orig_bytes: Some(256 * 1024 * 1024),
                 zram_compr_bytes: Some(64 * 1024 * 1024),
-                zswap_stored_bytes: None,
-                zswap_pool_bytes: None,
+                zram_devices: vec![ZramDeviceSample {
+                    name: "zram0".into(),
+                    orig_bytes: 256 * 1024 * 1024,
+                    compr_bytes: 64 * 1024 * 1024,
+                    mem_used_total: 68 * 1024 * 1024,
+                }],
+                dimm_temp_c: Some(41.0),
+                ..Default::default()
             },
             dgpu,
             igpu: IgpuSample {
                 present: true,
+                name: Some("Intel UHD Graphics (Raptor Lake-S)".into()),
                 pci_addr: Some("0000:00:02.0".into()),
                 driver: Some("i915".into()),
                 act_mhz: Some(450),
@@ -1663,17 +2539,28 @@ impl FakeWorld {
                 max_mhz: Some(1500),
                 render_busy_pct: Some(18.0 + 20.0 * phase),
                 awake_pct: Some(35.0),
+                rc6_pct: Some(65.0),
                 temp_c: Some(48.0),
+                engines: BTreeMap::from([
+                    ("Render".into(), 18.0 + 20.0 * phase),
+                    ("Blitter".into(), 3.2),
+                    ("Video".into(), 1.5),
+                ]),
+                client_count: 1,
                 clients: vec![DrmClientEntry {
                     pid: 1460,
                     comm: "gnome-shell".into(),
                     render_ns: 1_000_000 * self.tick,
                     render_pct: 6.2,
                 }],
+                ..Default::default()
             },
             fans: FansSensorsSample {
                 rpms,
                 session_peaks: peaks,
+                cpu_fan_rpm: Some(rpm_cpu),
+                gpu_fan_rpm: Some(rpm_gpu),
+                mid_fan_rpm: None,
                 cpu_temp_c: Some(temp_c),
                 dgpu_temp_c: if dgpu_active {
                     Some(66.0 + 6.0 * phase)
@@ -1700,9 +2587,18 @@ impl FakeWorld {
                 model: Some("WD PC SN5000S".into()),
                 read_bps: 12_000_000.0 * phase,
                 write_bps: 4_000_000.0 * phase,
+                read_iops: 320.0 * phase,
+                write_iops: 90.0 * phase,
+                await_ms: Some(0.45),
                 busy_pct: 12.0 * phase,
                 queue_depth: 1,
                 temp_c: Some(38.0 + 4.0 * phase),
+                capacity_bytes: Some(512 * gib),
+                rotational: Some(false),
+                total_read_bytes: 120 * gib,
+                total_written_bytes: 45 * gib,
+                scheduler: Some("none".into()),
+                ..Default::default()
             }],
             mounts: vec![MountSample {
                 source: "/dev/nvme0n1p5".into(),
@@ -1715,10 +2611,16 @@ impl FakeWorld {
             net: vec![NetSample {
                 iface: "wlp0s20f3".into(),
                 is_wireless: true,
+                is_virtual: false,
+                kind: "wifi".into(),
                 link_up: true,
                 rx_bps: 250_000.0 * (0.2 + phase),
                 tx_bps: 42_000.0 * (0.2 + phase),
+                rx_total_bytes: 4_200_000_000,
+                tx_total_bytes: 680_000_000,
+                quality_70: Some(58),
                 signal_dbm: Some(-56),
+                ..Default::default()
             }],
             battery: BatterySample {
                 present: true,

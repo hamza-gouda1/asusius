@@ -381,6 +381,7 @@ fn show_proc_inspector(p: &ProcEntry, ctx: &PageContext) {
     let term_btn = action_button("Terminate (SIGTERM)", "", None);
     term_btn.set_sensitive(allowed);
     let pid_t = p.pid;
+    let start_t = p.start;
     let name_t = p.name.clone();
     let ctx_t = ctx.clone();
     let dlg_t = dlg.clone();
@@ -396,6 +397,7 @@ fn show_proc_inspector(p: &ProcEntry, ctx: &PageContext) {
             move || {
                 hub.send(GuiCommand::SignalProcess {
                     pid: pid_t,
+                    starttime: start_t,
                     force_kill: false,
                 });
                 d.close();
@@ -406,6 +408,7 @@ fn show_proc_inspector(p: &ProcEntry, ctx: &PageContext) {
     let kill_btn = action_button("Force Kill (SIGKILL)", "destructive-action", None);
     kill_btn.set_sensitive(allowed);
     let pid_k = p.pid;
+    let start_k = p.start;
     let name_k = p.name.clone();
     let ctx_k = ctx.clone();
     let dlg_k = dlg.clone();
@@ -421,6 +424,7 @@ fn show_proc_inspector(p: &ProcEntry, ctx: &PageContext) {
             move || {
                 hub.send(GuiCommand::SignalProcess {
                     pid: pid_k,
+                    starttime: start_k,
                     force_kill: true,
                 });
                 d.close();

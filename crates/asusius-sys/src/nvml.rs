@@ -54,11 +54,13 @@ struct NvmlProcessInfo {
     compute_instance_id: c_uint,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NvmlProcessEntry {
     pub pid: u32,
     pub kind: String,
     pub vram_bytes: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -73,6 +75,22 @@ pub struct NvmlSnapshot {
     pub power_w: Option<f64>,
     pub gr_mhz: Option<u32>,
     pub mem_mhz: Option<u32>,
+    #[serde(default)]
+    pub max_gr_mhz: Option<u32>,
+    #[serde(default)]
+    pub fan_pct: Option<u32>,
+    #[serde(default)]
+    pub pcie_gen: Option<u32>,
+    #[serde(default)]
+    pub pcie_width: Option<u32>,
+    #[serde(default)]
+    pub pcie_max_gen: Option<u32>,
+    #[serde(default)]
+    pub pcie_max_width: Option<u32>,
+    #[serde(default)]
+    pub throttling_reasons: Option<u64>,
+    #[serde(default)]
+    pub source: Option<String>,
     pub pstate: Option<u32>,
     pub enc_util_pct: Option<f64>,
     pub dec_util_pct: Option<f64>,
@@ -290,6 +308,43 @@ unsafe fn query_open_nvml(lib: &libloading::Library, pci_addr: &str) -> Option<N
             snap.mem_mhz = Some(v);
         }
     }
+    if let Ok(get_max_clk) = lib.get::<FnClockQuery>(b"nvmlDeviceGetMaxClockInfo\0") {
+        let mut v: c_uint = 0;
+        if get_max_clk(handle, CLOCK_GRAPHICS, &mut v) == NVML_SUCCESS {
+            snap.max_gr_mhz = Some(v);
+        }
+    }
+    if let Ok(get_fan) = lib.get::<FnUintQuery>(b"nvmlDeviceGetFanSpeed\0") {
+        let mut v: c_uint = 0;
+        if get_fan(handle, &mut v) == NVML_SUCCESS {
+            snap.fan_pct = Some(v);
+        }
+    }
+    if let Ok(get_pg) = lib.get::<FnUintQuery>(b"nvmlDeviceGetCurrPcieLinkGeneration\0") {
+        let mut v: c_uint = 0;
+        if get_pg(handle, &mut v) == NVML_SUCCESS {
+            snap.pcie_gen = Some(v);
+        }
+    }
+    if let Ok(get_pw) = lib.get::<FnUintQuery>(b"nvmlDeviceGetCurrPcieLinkWidth\0") {
+        let mut v: c_uint = 0;
+        if get_pw(handle, &mut v) == NVML_SUCCESS {
+            snap.pcie_width = Some(v);
+        }
+    }
+    if let Ok(get_mpg) = lib.get::<FnUintQuery>(b"nvmlDeviceGetMaxPcieLinkGeneration\0") {
+        let mut v: c_uint = 0;
+        if get_mpg(handle, &mut v) == NVML_SUCCESS {
+            snap.pcie_max_gen = Some(v);
+        }
+    }
+    if let Ok(get_mpw) = lib.get::<FnUintQuery>(b"nvmlDeviceGetMaxPcieLinkWidth\0") {
+        let mut v: c_uint = 0;
+        if get_mpw(handle, &mut v) == NVML_SUCCESS {
+            snap.pcie_max_width = Some(v);
+        }
+    }
+    snap.source = Some("nvml".into());
     if let Ok(get_temp) = lib.get::<FnTempQuery>(b"nvmlDeviceGetTemperature\0") {
         let mut t: c_uint = 0;
         if get_temp(handle, 0, &mut t) == NVML_SUCCESS {
@@ -379,6 +434,10 @@ unsafe fn read_nvml_procs(
                     } else {
                         Some(p.used_gpu_memory)
                     },
+                    name: std::fs::read_to_string(format!("/proc/{}/comm", p.pid))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
                 })
                 .collect();
         }
@@ -387,5 +446,411 @@ unsafe fn read_nvml_procs(
             continue;
         }
         return Vec::new();
+    }
+}
+
+pub const DGPU_IDLE_SAMPLES: u32 = 3;
+pub const DGPU_IDLE_BACKOFF_S: f64 = 30.0;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DgpuStateOutput {
+    pub state_label: String,
+    pub runtime_status: Option<String>,
+    pub power_state: Option<String>,
+    pub active: bool,
+    pub snapshot: Option<NvmlSnapshot>,
+}
+
+/// D3cold-safe dGPU state machine (`idle-released`, `lost`, `unsupported`, cached static fields)
+/// matching `f532e93:telemetry/gpu_nvidia.py`.
+pub struct DgpuStateMachine {
+    session: NvmlSession,
+    smi_fallback: NvidiaSmiFallbackProvider,
+    allow_real_probes: bool,
+    idle_streak: u32,
+    idle_released_until: f64,
+    cached_name: Option<String>,
+    cached_driver: Option<String>,
+    cached_vram_total: Option<u64>,
+    cached_max_gr_mhz: Option<u32>,
+}
+
+impl Default for DgpuStateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DgpuStateMachine {
+    pub fn new() -> Self {
+        Self::with_probes(true)
+    }
+
+    pub fn with_probes(allow_real_probes: bool) -> Self {
+        Self {
+            session: NvmlSession::new(),
+            smi_fallback: NvidiaSmiFallbackProvider::default(),
+            allow_real_probes,
+            idle_streak: 0,
+            idle_released_until: 0.0,
+            cached_name: None,
+            cached_driver: None,
+            cached_vram_total: None,
+            cached_max_gr_mhz: None,
+        }
+    }
+
+    pub fn shutdown_if_open(&self) {
+        self.session.shutdown_if_open();
+    }
+
+    pub fn sample(&mut self, pci_dir: &Path, pci_addr: &str, now_s: f64) -> DgpuStateOutput {
+        let (rt, pstate) = SysfsBackend::runtime_state(pci_dir);
+        match rt.as_deref() {
+            Some("suspended") => {
+                self.idle_streak = 0;
+                self.idle_released_until = 0.0;
+                self.session.shutdown_if_open();
+                return DgpuStateOutput {
+                    state_label: "suspended".into(),
+                    runtime_status: rt,
+                    power_state: pstate,
+                    active: false,
+                    snapshot: self.cached_shell_snapshot(),
+                };
+            }
+            Some("error") => {
+                self.idle_streak = 0;
+                self.session.shutdown_if_open();
+                return DgpuStateOutput {
+                    state_label: "lost".into(),
+                    runtime_status: rt,
+                    power_state: pstate,
+                    active: false,
+                    snapshot: self.cached_shell_snapshot(),
+                };
+            }
+            Some("unsupported") => {
+                self.idle_streak = 0;
+                self.session.shutdown_if_open();
+                return DgpuStateOutput {
+                    state_label: "unsupported".into(),
+                    runtime_status: rt,
+                    power_state: pstate,
+                    active: false,
+                    snapshot: self.cached_shell_snapshot(),
+                };
+            }
+            Some("active") => {}
+            _ => {
+                self.session.shutdown_if_open();
+                return DgpuStateOutput {
+                    state_label: rt.clone().unwrap_or_else(|| "unknown".into()),
+                    runtime_status: rt,
+                    power_state: pstate,
+                    active: false,
+                    snapshot: self.cached_shell_snapshot(),
+                };
+            }
+        }
+
+        if now_s < self.idle_released_until {
+            self.session.shutdown_if_open();
+            let mut snap = self.cached_shell_snapshot().unwrap_or_default();
+            snap.source = Some("idle-released".into());
+            return DgpuStateOutput {
+                state_label: "idle-released".into(),
+                runtime_status: rt,
+                power_state: pstate,
+                active: true,
+                snapshot: Some(snap),
+            };
+        }
+
+        if !self.allow_real_probes {
+            return DgpuStateOutput {
+                state_label: "active".into(),
+                runtime_status: rt,
+                power_state: pstate,
+                active: true,
+                snapshot: self.cached_shell_snapshot(),
+            };
+        }
+
+        let snap = self
+            .session
+            .query_active(pci_addr)
+            .or_else(|| self.smi_fallback.query_active(pci_addr));
+
+        if let Some(mut s) = snap {
+            if let Some(ref n) = s.name {
+                self.cached_name = Some(n.clone());
+            } else {
+                s.name = self.cached_name.clone();
+            }
+            if let Some(ref d) = s.driver_version {
+                self.cached_driver = Some(d.clone());
+            } else {
+                s.driver_version = self.cached_driver.clone();
+            }
+            if let Some(vt) = s.vram_total_bytes {
+                self.cached_vram_total = Some(vt);
+            } else {
+                s.vram_total_bytes = self.cached_vram_total;
+            }
+            if let Some(mg) = s.max_gr_mhz {
+                self.cached_max_gr_mhz = Some(mg);
+            } else {
+                s.max_gr_mhz = self.cached_max_gr_mhz;
+            }
+
+            let is_idle = s.processes.is_empty() && s.util_pct.unwrap_or(0.0) < 1.0;
+            if is_idle {
+                self.idle_streak = self.idle_streak.saturating_add(1);
+                if self.idle_streak >= DGPU_IDLE_SAMPLES {
+                    self.idle_streak = 0;
+                    self.idle_released_until = now_s + DGPU_IDLE_BACKOFF_S;
+                    self.session.shutdown_if_open();
+                    s.source = Some("idle-released".into());
+                    return DgpuStateOutput {
+                        state_label: "idle-released".into(),
+                        runtime_status: rt,
+                        power_state: pstate,
+                        active: true,
+                        snapshot: Some(s),
+                    };
+                }
+            } else {
+                self.idle_streak = 0;
+            }
+            DgpuStateOutput {
+                state_label: "active".into(),
+                runtime_status: rt,
+                power_state: pstate,
+                active: true,
+                snapshot: Some(s),
+            }
+        } else {
+            self.session.shutdown_if_open();
+            DgpuStateOutput {
+                state_label: "active".into(),
+                runtime_status: rt,
+                power_state: pstate,
+                active: true,
+                snapshot: self.cached_shell_snapshot(),
+            }
+        }
+    }
+
+    fn cached_shell_snapshot(&self) -> Option<NvmlSnapshot> {
+        if self.cached_name.is_none()
+            && self.cached_driver.is_none()
+            && self.cached_vram_total.is_none()
+            && self.cached_max_gr_mhz.is_none()
+        {
+            return None;
+        }
+        Some(NvmlSnapshot {
+            name: self.cached_name.clone(),
+            driver_version: self.cached_driver.clone(),
+            vram_total_bytes: self.cached_vram_total,
+            max_gr_mhz: self.cached_max_gr_mhz,
+            source: Some("cached".into()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Rate-limited `nvidia-smi` fallback provider (never `dlopen`s `libnvidia-ml.so.1`).
+pub struct NvidiaSmiFallbackProvider {
+    min_interval_s: f64,
+    last_call: Mutex<Option<(std::time::Instant, Option<NvmlSnapshot>)>>,
+}
+
+impl Default for NvidiaSmiFallbackProvider {
+    fn default() -> Self {
+        Self {
+            min_interval_s: 2.0,
+            last_call: Mutex::new(None),
+        }
+    }
+}
+
+pub fn parse_nvidia_smi_csv(csv_line: &str) -> Option<NvmlSnapshot> {
+    let cols: Vec<&str> = csv_line.trim().split(',').map(str::trim).collect();
+    if cols.len() < 11 {
+        return None;
+    }
+    let fopt = |idx: usize| -> Option<f64> {
+        let s = cols.get(idx)?.trim();
+        if s.is_empty() || s.contains("N/A") || s.contains("Not Supported") {
+            None
+        } else {
+            s.parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+    };
+    let uopt = |idx: usize| -> Option<u32> { fopt(idx).map(|v| v.round().max(0.0) as u32) };
+    let sopt = |idx: usize| -> Option<String> {
+        let s = cols.get(idx)?.trim();
+        if s.is_empty() || s.contains("N/A") {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    };
+    let pstate = cols
+        .get(10)
+        .and_then(|s| s.trim().strip_prefix('P'))
+        .and_then(|n| n.parse::<u32>().ok());
+    Some(NvmlSnapshot {
+        name: sopt(0),
+        driver_version: sopt(1),
+        util_pct: fopt(2),
+        mem_util_pct: fopt(3),
+        vram_used_bytes: fopt(4).map(|mib| (mib * 1024.0 * 1024.0).round() as u64),
+        vram_total_bytes: fopt(5).map(|mib| (mib * 1024.0 * 1024.0).round() as u64),
+        temp_c: fopt(6),
+        power_w: fopt(7),
+        power_limit_w: fopt(8),
+        gr_mhz: uopt(9),
+        pstate,
+        mem_mhz: uopt(11),
+        max_gr_mhz: uopt(12),
+        fan_pct: uopt(13),
+        pcie_gen: uopt(14),
+        pcie_width: uopt(15),
+        source: Some("nvidia-smi".into()),
+        ..Default::default()
+    })
+}
+
+impl NvmlProvider for NvidiaSmiFallbackProvider {
+    fn query_active(&self, pci_addr: &str) -> Option<NvmlSnapshot> {
+        let now = std::time::Instant::now();
+        if let Ok(guard) = self.last_call.lock() {
+            if let Some((prev_t, ref cached)) = *guard {
+                if now.duration_since(prev_t).as_secs_f64() < self.min_interval_s {
+                    return cached.clone();
+                }
+            }
+        }
+        let out = std::process::Command::new("nvidia-smi")
+            .args([
+                "-i",
+                pci_addr,
+                "--query-gpu=name,driver_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics,pstate,clocks.current.memory,clocks.max.graphics,fan.speed,pcie.link.gen.current,pcie.link.width.current",
+                "--format=csv,noheader,nounits",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok();
+        let mut snap = out
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.lines().next().and_then(parse_nvidia_smi_csv));
+        if let Some(ref mut s) = snap {
+            if let Ok(po) = std::process::Command::new("nvidia-smi")
+                .args([
+                    "-i",
+                    pci_addr,
+                    "--query-compute-apps=pid,process_name,used_gpu_memory",
+                    "--format=csv,noheader,nounits",
+                ])
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                if po.status.success() {
+                    if let Ok(txt) = String::from_utf8(po.stdout) {
+                        for line in txt.lines() {
+                            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                            if cols.len() >= 3 {
+                                if let Ok(pid) = cols[0].parse::<u32>() {
+                                    let vram = cols[2]
+                                        .parse::<f64>()
+                                        .ok()
+                                        .map(|m| (m * 1024.0 * 1024.0).round() as u64);
+                                    s.processes.push(NvmlProcessEntry {
+                                        pid,
+                                        kind: "C".into(),
+                                        vram_bytes: vram,
+                                        name: Some(cols[1].to_string()).filter(|n| !n.is_empty()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.last_call.lock() {
+            *guard = Some((now, snap.clone()));
+        }
+        snap
+    }
+}
+
+/// Safe IPC NVML proxy for `asusius-gui`: queries `asusiusd` (`IpcOp::DgpuSample`) so
+/// `asusius-gui` NEVER loads `libnvidia-ml.so.1`, falling back to rate-limited `nvidia-smi`
+/// only when `asusiusd` is offline and PCI `runtime_status == "active"`.
+pub struct IpcNvmlProvider {
+    sock_path: std::path::PathBuf,
+    allow_smi_fallback: bool,
+    smi_fallback: NvidiaSmiFallbackProvider,
+}
+
+impl IpcNvmlProvider {
+    pub fn new(sock_path: std::path::PathBuf, allow_smi_fallback: bool) -> Self {
+        Self {
+            sock_path,
+            allow_smi_fallback,
+            smi_fallback: NvidiaSmiFallbackProvider::default(),
+        }
+    }
+
+    fn query_daemon_sync(&self) -> std::result::Result<Option<NvmlSnapshot>, ()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        if !self.sock_path.exists() {
+            return Err(());
+        }
+        let mut stream = UnixStream::connect(&self.sock_path).map_err(|_| ())?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(350)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(350)));
+        let req = asusius_core::ipc::IpcRequest {
+            v: asusius_core::ipc::IPC_VERSION,
+            id: "gui-dgpu".into(),
+            op: asusius_core::ipc::IpcOp::DgpuSample,
+            params: serde_json::json!({}),
+        };
+        let line = serde_json::to_string(&req).map_err(|_| ())?;
+        stream.write_all(line.as_bytes()).map_err(|_| ())?;
+        stream.write_all(b"\n").map_err(|_| ())?;
+        stream.flush().map_err(|_| ())?;
+        let mut first = String::new();
+        BufReader::new(stream)
+            .read_line(&mut first)
+            .map_err(|_| ())?;
+        let resp: asusius_core::ipc::IpcResponse = serde_json::from_str(&first).map_err(|_| ())?;
+        if !resp.ok {
+            return Err(());
+        }
+        let data = resp.data.ok_or(())?;
+        let out: DgpuStateOutput = serde_json::from_value(data).map_err(|_| ())?;
+        Ok(out.snapshot)
+    }
+}
+
+impl NvmlProvider for IpcNvmlProvider {
+    fn query_active(&self, pci_addr: &str) -> Option<NvmlSnapshot> {
+        match self.query_daemon_sync() {
+            Ok(snap) => snap,
+            Err(()) => {
+                if self.allow_smi_fallback {
+                    self.smi_fallback.query_active(pci_addr)
+                } else {
+                    None
+                }
+            }
+        }
     }
 }

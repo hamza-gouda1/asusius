@@ -4,29 +4,43 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use asusius_core::config::{prepare_private_dir, FAKE_ROOT_ENV, STATE_DIR_ENV};
+use asusius_core::config::{
+    cache_dir, prepare_private_dir, write_json_atomic, FAKE_ROOT_ENV, STATE_DIR_ENV,
+};
 use asusius_core::models::{ChangelogEntry, RepoProbeResult, SourceResult, UpdateItem};
 use asusius_core::{AsusiusError, Result};
+use futures_util::StreamExt;
 use rustix::fs::{flock, FlockOperation};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
 
 use crate::apt_preflight::{
     discover_apt_origins, probe_origins, ProxyConfig, DEFAULT_PREFLIGHT_TIMEOUT,
 };
-use crate::changelog::build_changelog_entry;
+use crate::changelog::{build_changelog_entry, is_valid_package_name};
 use crate::snapd::SnapdClient;
 
 pub const HISTORY_MAX_BYTES: usize = 1 << 20;
 pub const HISTORY_MAX_RECORDS: usize = 500;
+
+const PK_BUS: &str = "org.freedesktop.PackageKit";
+const PK_PATH: &str = "/org/freedesktop/PackageKit";
+const PK_TX_IFACE: &str = "org.freedesktop.PackageKit.Transaction";
+const PK_TX_FLAG_ONLY_TRUSTED: u64 = 1 << 1;
+const PK_EXIT_SUCCESS: u32 = 1;
+const PK_EXIT_CANCELLED: u32 = 3;
 
 pub type UpdatesFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -77,7 +91,7 @@ pub fn item_is_waiting(item: &UpdateItem) -> bool {
         .get("blocker")
         .and_then(|b| b.get("blocker"))
         .and_then(|v| v.as_str())
-        .is_some_and(|s| matches!(s, "held" | "phased" | "rollout"))
+        .is_some_and(|s| matches!(s, "held" | "held-dependency" | "phased" | "rollout"))
 }
 
 pub fn item_repo(item: &UpdateItem) -> Option<&str> {
@@ -108,6 +122,27 @@ impl UpdatesReport {
             .filter(|i| i.apply_method != "reboot" && !item_is_waiting(i))
             .count()
     }
+
+    pub fn security_count(&self) -> usize {
+        self.items()
+            .into_iter()
+            .filter(|i| i.security && i.apply_method != "reboot" && !item_is_waiting(i))
+            .count()
+    }
+}
+
+pub fn updates_cache_path() -> PathBuf {
+    cache_dir().join("updates.json")
+}
+
+pub fn read_updates_cache() -> Option<UpdatesReport> {
+    let p = updates_cache_path();
+    let txt = fs::read_to_string(p).ok()?;
+    serde_json::from_str::<UpdatesReport>(&txt).ok()
+}
+
+pub fn write_updates_cache(report: &UpdatesReport) -> Result<()> {
+    write_json_atomic(&updates_cache_path(), report, false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -116,6 +151,8 @@ pub struct ApplySelection {
     pub excluded_repos: BTreeSet<String>,
     pub skip_unreachable_repos: bool,
     pub dry_run: bool,
+    #[serde(default)]
+    pub install_with_deps_ids: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,7 +238,9 @@ pub struct UpdateRunItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateRunRecord {
+    #[serde(alias = "start")]
     pub started_ts: f64,
+    #[serde(alias = "end")]
     pub finished_ts: f64,
     #[serde(default = "default_manual")]
     pub trigger: String,
@@ -397,6 +436,763 @@ impl UpdatesHistoryStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Package classification & parsers (f532e93 parity)
+// ---------------------------------------------------------------------------
+
+const REBOOT_PKGS: [&str; 8] = [
+    "libc6",
+    "systemd",
+    "dbus",
+    "dbus-broker",
+    "linux-firmware",
+    "intel-microcode",
+    "amd64-microcode",
+    "udev",
+];
+
+pub fn classify_package_kind(name: &str) -> (&'static str, bool) {
+    let low = name.to_ascii_lowercase();
+    if low == "linux"
+        || low.starts_with("linux-image")
+        || low.starts_with("linux-headers")
+        || low.starts_with("linux-modules")
+        || low.starts_with("linux-generic")
+        || low.starts_with("linux-signed")
+        || low.starts_with("linux-tools")
+        || low.starts_with("linux-hwe")
+        || low.starts_with("linux-lowlatency")
+        || low.starts_with("linux-oem")
+        || low.contains("liquorix")
+        || low.contains("xanmod")
+    {
+        return ("kernel", true);
+    }
+    if low.contains("nvidia") {
+        return ("driver", true);
+    }
+    if REBOOT_PKGS.contains(&low.as_str()) || low.starts_with("libnvidia") {
+        return ("system", true);
+    }
+    ("package", false)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AptBlockerFacts {
+    pub kept_back: bool,
+    pub dpkg_hold: bool,
+    pub phased_pct: Option<u32>,
+    pub new_packages: Vec<String>,
+    pub held_involved: Vec<String>,
+    pub removals: Vec<String>,
+    pub broken: bool,
+}
+
+pub fn classify_apt_blocker(name: &str, f: &AptBlockerFacts) -> Option<serde_json::Value> {
+    if !f.kept_back {
+        return None;
+    }
+    let join_names = |xs: &[String]| -> String {
+        if xs.len() <= 6 {
+            xs.join(", ")
+        } else {
+            format!("{} and {} more", xs[..6].join(", "), xs.len() - 6)
+        }
+    };
+    let nv = name.contains("nvidia");
+    let nv_note = " NVIDIA driver packages: updating while the old kernel module is loaded breaks CUDA and nvidia-smi until restart.";
+
+    if f.dpkg_hold {
+        let mut reason = format!(
+            "You put {name} on hold (apt-mark hold), so apt, PackageKit and GNOME Software leave it at the installed version."
+        );
+        if !f.new_packages.is_empty() {
+            reason.push_str(&format!(
+                " Updating it would also install {}.",
+                join_names(&f.new_packages)
+            ));
+        }
+        if !f.held_involved.is_empty() {
+            reason.push_str(&format!(
+                " It also needs held {}.",
+                join_names(&f.held_involved)
+            ));
+        }
+        if nv {
+            reason.push_str(nv_note);
+        }
+        let mut unhold = vec![name.to_string()];
+        unhold.extend(f.held_involved.clone());
+        return Some(serde_json::json!({
+            "blocker": "held",
+            "title": "Held by you",
+            "reason": reason,
+            "command": format!("sudo apt-mark unhold {} && sudo apt full-upgrade", unhold.join(" ")),
+            "fixable": false,
+        }));
+    }
+    if !f.held_involved.is_empty() {
+        let mut reason = format!(
+            "It needs a newer {}, which you hold (apt-mark hold); apt will not change a held package.",
+            join_names(&f.held_involved)
+        );
+        if nv || f.held_involved.iter().any(|h| h.contains("nvidia")) {
+            reason.push_str(nv_note);
+        }
+        return Some(serde_json::json!({
+            "blocker": "held-dependency",
+            "title": "Blocked by a hold",
+            "reason": reason,
+            "command": format!("sudo apt-mark unhold {} && sudo apt full-upgrade", f.held_involved.join(" ")),
+            "fixable": false,
+        }));
+    }
+    if !f.removals.is_empty() {
+        return Some(serde_json::json!({
+            "blocker": "conflict",
+            "title": "Would remove packages",
+            "reason": format!(
+                "Installing it would remove {}. Asusius never removes packages; review this in a terminal.",
+                join_names(&f.removals)
+            ),
+            "command": "sudo apt full-upgrade",
+            "fixable": false,
+        }));
+    }
+    if let Some(pct) = f.phased_pct {
+        if pct < 100 {
+            return Some(serde_json::json!({
+                "blocker": "phased",
+                "title": "Phased rollout",
+                "reason": format!(
+                    "Ubuntu is releasing this version gradually ({pct} % of machines so far). It installs automatically when this laptop's turn comes."
+                ),
+                "command": "sudo apt -o APT::Get::Always-Include-Phased-Updates=true full-upgrade",
+                "fixable": false,
+            }));
+        }
+    }
+    if f.broken {
+        return Some(serde_json::json!({
+            "blocker": "conflict",
+            "title": "Would remove packages",
+            "reason": "apt cannot find a consistent way to install it (dependency conflict).",
+            "command": "sudo apt full-upgrade",
+            "fixable": false,
+        }));
+    }
+    if !f.new_packages.is_empty() {
+        return Some(serde_json::json!({
+            "blocker": "needs-new",
+            "title": "Needs new packages",
+            "reason": format!(
+                "It needs packages that are not installed yet: {}. A safe upgrade stays behind until those are installed.",
+                join_names(&f.new_packages)
+            ),
+            "command": "sudo apt full-upgrade",
+            "fixable": true,
+        }));
+    }
+    Some(serde_json::json!({
+        "blocker": "unknown",
+        "title": "Kept back by apt",
+        "reason": "apt keeps it back without a specific reason reported here.",
+        "command": "sudo apt full-upgrade",
+        "fixable": false,
+    }))
+}
+
+pub fn parse_dpkg_holds(status_text: &str) -> BTreeSet<String> {
+    let mut held = BTreeSet::new();
+    let mut cur_pkg: Option<String> = None;
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Package: ") {
+            cur_pkg = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Status: ") {
+            if let Some(ref pkg) = cur_pkg {
+                let mut cols = rest.split_whitespace();
+                if cols.next() == Some("hold") {
+                    held.insert(pkg.clone());
+                }
+            }
+        } else if line.trim().is_empty() {
+            cur_pkg = None;
+        }
+    }
+    held
+}
+
+/// Parse `apt-get -s -o Debug::NoLocking=1 dist-upgrade` output into candidate `UpdateItem`s.
+pub fn parse_apt_sim_output(
+    sim_text: &str,
+    holds: &BTreeSet<String>,
+    safe_upgrade_names: Option<&BTreeSet<String>>,
+) -> Vec<UpdateItem> {
+    let mut items = Vec::new();
+    let mut kept_back = BTreeSet::new();
+    let mut in_kept = false;
+    let mut in_new = false;
+    let mut new_pkgs = Vec::new();
+
+    for line in sim_text.lines() {
+        let trimmed = line.trim();
+        if line.starts_with("The following packages have been kept back:") {
+            in_kept = true;
+            in_new = false;
+            continue;
+        }
+        if line.starts_with("The following NEW packages will be installed:") {
+            in_new = true;
+            in_kept = false;
+            continue;
+        }
+        if in_kept {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                for tok in trimmed.split_whitespace() {
+                    kept_back.insert(tok.to_string());
+                }
+                continue;
+            }
+            in_kept = false;
+        }
+        if in_new {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                for tok in trimmed.split_whitespace() {
+                    new_pkgs.push(tok.to_string());
+                }
+                continue;
+            }
+            in_new = false;
+        }
+        if let Some(rest) = line.strip_prefix("Inst ") {
+            if let Some(item) = parse_apt_inst_line(rest, holds, safe_upgrade_names, &new_pkgs) {
+                items.push(item);
+            }
+        }
+    }
+    for item in &mut items {
+        if kept_back.contains(&item.name) || holds.contains(&item.name) {
+            item.extra.insert("held".into(), serde_json::json!(true));
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+fn parse_apt_inst_line(
+    rest: &str,
+    holds: &BTreeSet<String>,
+    safe_upgrade_names: Option<&BTreeSet<String>>,
+    new_pkgs_hint: &[String],
+) -> Option<UpdateItem> {
+    // Examples:
+    //   openssl [3.0.13-0ubuntu3.4] (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
+    //   foo (1.2-1 Ubuntu:24.04/noble [all])
+    let mut parts = rest.splitn(2, ' ');
+    let name = parts.next()?.trim().to_string();
+    let tail = parts.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    let mut current: Option<String> = None;
+    let after_cur = if let Some(stripped) = tail.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        current = Some(stripped[..end].trim().to_string());
+        stripped[end + 1..].trim()
+    } else {
+        tail
+    };
+
+    let paren_start = after_cur.find('(')?;
+    let paren_end = after_cur.rfind(')')?;
+    if paren_end <= paren_start {
+        return None;
+    }
+    let inside = after_cur[paren_start + 1..paren_end].trim();
+    // inside: "<available> <origin> [<arch>]"
+    let mut arch = "amd64".to_string();
+    let before_arch = if let (Some(lb), Some(rb)) = (inside.rfind('['), inside.rfind(']')) {
+        if rb > lb {
+            arch = inside[lb + 1..rb].trim().to_string();
+            inside[..lb].trim()
+        } else {
+            inside
+        }
+    } else {
+        inside
+    };
+    let mut av_orig = before_arch.splitn(2, char::is_whitespace);
+    let available = av_orig.next()?.trim().to_string();
+    let origin = av_orig.next().unwrap_or("").trim().to_string();
+    let security = origin.to_ascii_lowercase().contains("security");
+    let (kind, needs_reboot) = classify_package_kind(&name);
+
+    let is_hold = holds.contains(&name);
+    let not_in_safe = safe_upgrade_names.is_some_and(|s| !s.contains(&name));
+    let kept_back = is_hold || (current.is_some() && not_in_safe);
+    let mut extra = BTreeMap::new();
+    extra.insert("arch".into(), serde_json::json!(arch));
+    if !origin.is_empty() {
+        extra.insert("origin".into(), serde_json::json!(origin));
+    }
+    if is_hold {
+        extra.insert("held".into(), serde_json::json!(true));
+    }
+    if kept_back {
+        let facts = AptBlockerFacts {
+            kept_back: true,
+            dpkg_hold: is_hold,
+            new_packages: if not_in_safe {
+                new_pkgs_hint.to_vec()
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        if let Some(bl) = classify_apt_blocker(&name, &facts) {
+            extra.insert("blocker".into(), bl);
+        }
+    }
+
+    // If current is None and package wasn't installed, it's a new dependency; skip as standalone update
+    current.as_ref()?;
+
+    Some(UpdateItem {
+        id: format!("apt:{name}:{arch}"),
+        source: "apt".into(),
+        name,
+        current,
+        available: Some(available),
+        size: None,
+        security,
+        description: String::new(),
+        needs_reboot,
+        apply_method: if not_in_safe && !is_hold {
+            "packagekit-deps".into()
+        } else {
+            "packagekit".into()
+        },
+        kind: kind.into(),
+        extra,
+    })
+}
+
+pub fn parse_apt_policy_phased(policy_text: &str) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    let mut cur_pkg: Option<String> = None;
+    for line in policy_text.lines() {
+        if !line.starts_with(' ') && line.ends_with(':') {
+            cur_pkg = Some(line.trim_end_matches(':').trim().to_string());
+        } else if let Some(ref pkg) = cur_pkg {
+            if let Some(idx) = line.find("phased ") {
+                let tail = &line[idx + 7..];
+                let num_s: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(pct) = num_s.parse::<u32>() {
+                    out.insert(pkg.clone(), pct);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_flatpak_size(text: &str) -> Option<u64> {
+    let norm = text.trim().replace('\u{00a0}', " ").replace(',', ".");
+    if norm.is_empty() {
+        return None;
+    }
+    let mut parts = norm.split_whitespace();
+    let val: f64 = parts.next()?.parse().ok()?;
+    let unit = parts.next().unwrap_or("b").to_ascii_lowercase();
+    let mult = match unit.as_str() {
+        "b" | "bytes" => 1.0,
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        _ => 1.0,
+    };
+    Some((val * mult).round().max(0.0) as u64)
+}
+
+pub fn parse_flatpak_list(text: &str) -> HashMap<(String, String, String), String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() >= 5 {
+            out.insert(
+                (f[0].to_string(), f[2].to_string(), f[4].to_string()),
+                f[1].to_string(),
+            );
+        }
+    }
+    out
+}
+
+pub fn parse_flatpak_remote_ls(
+    text: &str,
+    installation: &str,
+    installed: &HashMap<(String, String, String), String>,
+) -> Vec<UpdateItem> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 5 || f[0].is_empty() || f[0].eq_ignore_ascii_case("application id") {
+            continue;
+        }
+        let app = f[0].trim();
+        let ver = f[1].trim();
+        let branch = f[2].trim();
+        let arch = f[3].trim();
+        let origin = f[4].trim();
+        let size = f.get(5).and_then(|s| parse_flatpak_size(s));
+        let runtime = app.contains(".Platform")
+            || app.contains(".Sdk")
+            || (app.matches('.').count() >= 3
+                && [
+                    ".GL.",
+                    ".VAAPI.",
+                    ".Locale",
+                    ".Debug",
+                    ".codecs",
+                    ".Extension",
+                ]
+                .iter()
+                .any(|m| app.contains(m)));
+        let mut extra = BTreeMap::new();
+        extra.insert("installation".into(), serde_json::json!(installation));
+        extra.insert("branch".into(), serde_json::json!(branch));
+        extra.insert("arch".into(), serde_json::json!(arch));
+        extra.insert("origin".into(), serde_json::json!(origin));
+        extra.insert(
+            "ref".into(),
+            serde_json::json!(format!("{app}/{arch}/{branch}")),
+        );
+        let cur = installed
+            .get(&(
+                app.to_string(),
+                branch.to_string(),
+                installation.to_string(),
+            ))
+            .filter(|s| !s.is_empty())
+            .cloned();
+        out.push(UpdateItem {
+            id: format!("flatpak:{installation}:{app}/{arch}/{branch}"),
+            source: "flatpak".into(),
+            name: app.to_string(),
+            current: cur,
+            available: (!ver.is_empty()).then(|| ver.to_string()),
+            size,
+            security: false,
+            description: if installation == "user" {
+                format!("{origin} · {branch} · per-user")
+            } else {
+                format!("{origin} · {branch}")
+            },
+            needs_reboot: false,
+            apply_method: format!("flatpak-{installation}"),
+            kind: if runtime { "runtime" } else { "app" }.into(),
+            extra,
+        });
+    }
+    out
+}
+
+pub fn parse_fwupd_json(json_text: &str) -> Result<Vec<UpdateItem>> {
+    let doc: serde_json::Value = serde_json::from_str(json_text)
+        .map_err(|e| AsusiusError::Backend(format!("fwupdmgr JSON: {e}")))?;
+    let mut out = Vec::new();
+    let Some(devs) = doc.get("Devices").and_then(|v| v.as_array()) else {
+        return Ok(out);
+    };
+    for dev in devs {
+        let dev_id = dev
+            .get("DeviceId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let dev_name = dev
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Firmware device")
+            .trim();
+        let cur_ver = dev
+            .get("Version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(releases) = dev.get("Releases").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(rel) = releases.first() else {
+            continue;
+        };
+        let avail_ver = rel
+            .get("Version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let summary = rel
+            .get("Summary")
+            .or_else(|| rel.get("Description"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let size = rel.get("Size").and_then(|v| v.as_u64()).filter(|&n| n > 0);
+        let urgency = rel
+            .get("Urgency")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let flags_str = dev
+            .get("Flags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let is_bios = dev_name.to_ascii_lowercase().contains("bios")
+            || dev_name.to_ascii_lowercase().contains("uefi")
+            || dev_name.to_ascii_lowercase().contains("system firmware");
+        let is_ec = dev_name
+            .to_ascii_lowercase()
+            .contains("embedded controller");
+        let needs_reboot = flags_str.contains("needs-reboot") || is_bios || is_ec;
+
+        let mut extra = BTreeMap::new();
+        extra.insert("device_id".into(), serde_json::json!(dev_id));
+        if is_bios {
+            extra.insert("bios".into(), serde_json::json!(true));
+        }
+        if is_ec {
+            extra.insert("ec".into(), serde_json::json!(true));
+        }
+        if is_bios || is_ec || flags_str.contains("require-ac") {
+            extra.insert("require_ac".into(), serde_json::json!(true));
+            extra.insert("min_battery_pct".into(), serde_json::json!(30));
+        }
+        if let Some(notes) = rel.get("Description").and_then(|v| v.as_str()) {
+            extra.insert("release_notes".into(), serde_json::json!(notes));
+        }
+        if let Some(uri) = rel.get("Uri").and_then(|v| v.as_str()) {
+            extra.insert("origin".into(), serde_json::json!(uri));
+        }
+        out.push(UpdateItem {
+            id: format!("fwupd:{dev_id}"),
+            source: "fwupd".into(),
+            name: dev_name.to_string(),
+            current: cur_ver,
+            available: avail_ver,
+            size,
+            security: urgency == "critical" || urgency == "high",
+            description: summary,
+            needs_reboot,
+            apply_method: "fwupd".into(),
+            kind: "firmware".into(),
+            extra,
+        });
+    }
+    Ok(out)
+}
+
+pub fn check_system_source(root: &Path, running_kernel: Option<&str>) -> SourceResult {
+    let mut items = Vec::new();
+    let running = running_kernel
+        .map(ToString::to_string)
+        .or_else(|| {
+            fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
+                .ok()
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_default();
+
+    let need_reboot =
+        root.join("var/run/reboot-required").exists() || root.join("run/reboot-required").exists();
+    let pkgs_raw = fs::read_to_string(root.join("var/run/reboot-required.pkgs"))
+        .or_else(|_| fs::read_to_string(root.join("run/reboot-required.pkgs")))
+        .unwrap_or_default();
+    let pkgs: Vec<String> = pkgs_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    if need_reboot {
+        let mut extra = BTreeMap::new();
+        extra.insert("packages".into(), serde_json::json!(pkgs));
+        let desc = if pkgs.is_empty() {
+            "Installed updates ask for a restart.".to_string()
+        } else {
+            let preview: Vec<&str> = pkgs.iter().take(8).map(String::as_str).collect();
+            format!(
+                "Installed updates ask for a restart: {}",
+                preview.join(", ")
+            )
+        };
+        items.push(UpdateItem {
+            id: "system:reboot-required".into(),
+            source: "system".into(),
+            name: "Restart required".into(),
+            current: (!running.is_empty()).then(|| running.clone()),
+            available: None,
+            size: None,
+            security: false,
+            description: desc,
+            needs_reboot: true,
+            apply_method: "reboot".into(),
+            kind: "reboot".into(),
+            extra,
+        });
+    }
+
+    // Check installed kernels under /boot/vmlinuz-*
+    let mut installed_kernels = Vec::new();
+    if let Ok(rd) = fs::read_dir(root.join("boot")) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if let Some(ver) = name.strip_prefix("vmlinuz-") {
+                if !ver.is_empty() {
+                    installed_kernels.push(ver.to_string());
+                }
+            }
+        }
+    }
+    installed_kernels.sort();
+    if let Some(latest_k) = installed_kernels.last() {
+        if !running.is_empty() && latest_k != &running && !installed_kernels.contains(&running) {
+            items.push(UpdateItem {
+                id: "system:kernel".into(),
+                source: "system".into(),
+                name: "Linux kernel".into(),
+                current: Some(running.clone()),
+                available: Some(latest_k.clone()),
+                size: None,
+                security: false,
+                description: format!("Running {running}; installed {latest_k} (restart to load)."),
+                needs_reboot: true,
+                apply_method: "reboot".into(),
+                kind: "kernel".into(),
+                extra: BTreeMap::new(),
+            });
+        }
+    }
+
+    // Check loaded NVIDIA kernel module vs nvidia-smi if mismatch
+    if let Ok(loaded_nv) = fs::read_to_string(root.join("sys/module/nvidia/version")) {
+        let loaded = loaded_nv.trim().to_string();
+        if !loaded.is_empty() {
+            if let Ok(drv_txt) = fs::read_to_string(root.join("proc/driver/nvidia/version")) {
+                if let Some(first) = drv_txt.lines().next() {
+                    if let Some(tok) = first.split_whitespace().find(|t| {
+                        t.contains('.') && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    }) {
+                        if tok != loaded {
+                            items.push(UpdateItem {
+                                id: "system:nvidia".into(),
+                                source: "system".into(),
+                                name: "NVIDIA driver".into(),
+                                current: Some(loaded),
+                                available: Some(tok.to_string()),
+                                size: None,
+                                security: false,
+                                description: "Loaded NVIDIA kernel module differs from installed driver; restart to load.".into(),
+                                needs_reboot: true,
+                                apply_method: "reboot".into(),
+                                kind: "driver".into(),
+                                extra: BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut info = BTreeMap::new();
+    info.insert("running_kernel".into(), serde_json::json!(running));
+    SourceResult {
+        source: "system".into(),
+        available: true,
+        reason: String::new(),
+        error: String::new(),
+        items,
+        info,
+        duration_s: 0.0,
+    }
+}
+
+pub fn parse_pacman_qu(text: &str) -> Vec<UpdateItem> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 && parts[2] == "->" {
+            let name = parts[0];
+            let (kind, reboot) = classify_package_kind(name);
+            out.push(UpdateItem {
+                id: format!("pacman:{name}"),
+                source: "pacman".into(),
+                name: name.into(),
+                current: Some(parts[1].into()),
+                available: Some(parts[3].into()),
+                size: None,
+                security: false,
+                description: String::new(),
+                needs_reboot: reboot,
+                apply_method: "packagekit".into(),
+                kind: kind.into(),
+                extra: BTreeMap::new(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn parse_dnf_check_update(text: &str) -> Vec<UpdateItem> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 && parts[0].contains('.') {
+            if let Some((name, arch)) = parts[0].rsplit_once('.') {
+                let (kind, reboot) = classify_package_kind(name);
+                let mut extra = BTreeMap::new();
+                extra.insert("arch".into(), serde_json::json!(arch));
+                extra.insert("origin".into(), serde_json::json!(parts[2]));
+                out.push(UpdateItem {
+                    id: format!("dnf:{name}:{arch}"),
+                    source: "dnf".into(),
+                    name: name.into(),
+                    current: None,
+                    available: Some(parts[1].into()),
+                    size: None,
+                    security: false,
+                    description: String::new(),
+                    needs_reboot: reboot,
+                    apply_method: "packagekit".into(),
+                    kind: kind.into(),
+                    extra,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// UpdatesRunner trait & SystemUpdatesRunner implementation
+// ---------------------------------------------------------------------------
+
 pub trait UpdatesRunner: Send + Sync {
     fn check(&self, sys_root: &Path) -> UpdatesFuture<'_, Result<UpdatesReport>>;
     fn apply<'a>(
@@ -415,41 +1211,683 @@ pub struct SystemUpdatesRunner {
     snapd: SnapdClient,
 }
 
+impl SystemUpdatesRunner {
+    pub async fn check_with_options(
+        &self,
+        sys_root: &Path,
+        refresh_metadata: bool,
+        skip_unreachable: bool,
+    ) -> Result<UpdatesReport> {
+        let root = sys_root.to_path_buf();
+        let is_fake = root != Path::new("/");
+
+        let origins = discover_apt_origins(&root);
+        let proxy = ProxyConfig::from_root_and_env(&root);
+        let preflight = if origins.is_empty() || is_fake {
+            Vec::new()
+        } else {
+            probe_origins(&origins, &proxy, DEFAULT_PREFLIGHT_TIMEOUT).await
+        };
+
+        let mut sources = Vec::new();
+        if !is_fake {
+            if refresh_metadata {
+                let _ = self
+                    .refresh_metadata_best_effort(skip_unreachable, &preflight)
+                    .await;
+            }
+            let (apt_res, snap_res, flatpak_res, fwupd_res) = tokio::join!(
+                self.check_apt_or_distro(&root),
+                self.snapd.check(),
+                self.check_flatpak(),
+                self.check_fwupd(),
+            );
+            sources.push(apt_res);
+            if snap_res.available || !snap_res.error.is_empty() {
+                sources.push(snap_res);
+            }
+            if flatpak_res.available || !flatpak_res.error.is_empty() {
+                sources.push(flatpak_res);
+            }
+            if fwupd_res.available || !fwupd_res.error.is_empty() {
+                sources.push(fwupd_res);
+            }
+        }
+        let sys_res = check_system_source(&root, None);
+        sources.push(sys_res);
+
+        let mut reboot_reasons = Vec::new();
+        let reboot_required = root.join("var/run/reboot-required").exists()
+            || root.join("run/reboot-required").exists()
+            || sources
+                .iter()
+                .flat_map(|s| s.items.iter())
+                .any(|i| i.source == "system" && i.needs_reboot);
+        if reboot_required {
+            for s in &sources {
+                for it in &s.items {
+                    if it.source == "system" && it.needs_reboot {
+                        reboot_reasons.push(it.name.clone());
+                    }
+                }
+            }
+            if reboot_reasons.is_empty() {
+                reboot_reasons.push("kernel or core system library update".into());
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        Ok(UpdatesReport {
+            checked_ts: now,
+            sources,
+            reboot_required,
+            reboot_reasons,
+            preflight,
+            fake: is_fake,
+        })
+    }
+
+    async fn refresh_metadata_best_effort(
+        &self,
+        _skip_unreachable: bool,
+        _preflight: &[RepoProbeResult],
+    ) -> Result<()> {
+        if let Ok(conn) = zbus::Connection::system().await {
+            if let Ok(pk) = zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS).await {
+                if let Ok(tx_path) = pk
+                    .call::<_, _, zbus::OwnedObjectPath>("CreateTransaction", &())
+                    .await
+                {
+                    if let Ok(tx) =
+                        zbus::Proxy::new(&conn, PK_BUS, tx_path.as_str(), PK_TX_IFACE).await
+                    {
+                        let _ = tx
+                            .call::<_, _, ()>("SetHints", &(vec!["interactive=true"],))
+                            .await;
+                        let flags = zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH;
+                        let _ = tx
+                            .call_with_flags::<_, _, ()>("RefreshCache", flags, &(false,))
+                            .await;
+                    }
+                }
+            }
+        }
+        let _ = Command::new("fwupdmgr")
+            .args(["refresh", "--no-wait"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        Ok(())
+    }
+
+    async fn check_apt_or_distro(&self, root: &Path) -> SourceResult {
+        let t0 = std::time::Instant::now();
+        if which_bin("apt-get").is_some() {
+            let status_txt =
+                fs::read_to_string(root.join("var/lib/dpkg/status")).unwrap_or_default();
+            let holds = parse_dpkg_holds(&status_txt);
+
+            let safe_out = Command::new("apt-get")
+                .args(["-s", "-o", "Debug::NoLocking=1", "upgrade"])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
+            let dist_out = Command::new("apt-get")
+                .args(["-s", "-o", "Debug::NoLocking=1", "dist-upgrade"])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
+
+            let mut safe_names = BTreeSet::new();
+            if let Ok(ref s) = safe_out {
+                if s.status.success() {
+                    let stxt = String::from_utf8_lossy(&s.stdout);
+                    for it in parse_apt_sim_output(&stxt, &holds, None) {
+                        safe_names.insert(it.name);
+                    }
+                }
+            }
+
+            let mut res = SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::new(),
+                duration_s: 0.0,
+            };
+            res.info.insert(
+                "method".into(),
+                serde_json::json!("apt-get -s dist-upgrade"),
+            );
+            if let Ok(meta) = fs::metadata(root.join("var/cache/apt/pkgcache.bin"))
+                .or_else(|_| fs::metadata(root.join("var/lib/apt/periodic/update-success-stamp")))
+            {
+                if let Ok(mod_t) = meta.modified() {
+                    if let Ok(dur) = mod_t.duration_since(UNIX_EPOCH) {
+                        res.info
+                            .insert("lists_mtime".into(), serde_json::json!(dur.as_secs_f64()));
+                    }
+                }
+            }
+
+            match dist_out {
+                Ok(out) if out.status.success() => {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let mut items = parse_apt_sim_output(
+                        &txt,
+                        &holds,
+                        if safe_names.is_empty() {
+                            None
+                        } else {
+                            Some(&safe_names)
+                        },
+                    );
+                    if !items.is_empty() {
+                        let pkg_names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+                        let mut policy_cmd = Command::new("apt-cache");
+                        policy_cmd.arg("policy").args(&pkg_names);
+                        policy_cmd
+                            .env("LC_ALL", "C.UTF-8")
+                            .stdin(std::process::Stdio::null());
+                        if let Ok(pol) = policy_cmd.output().await {
+                            if pol.status.success() {
+                                let phased =
+                                    parse_apt_policy_phased(&String::from_utf8_lossy(&pol.stdout));
+                                for it in &mut items {
+                                    if let Some(&pct) = phased.get(&it.name) {
+                                        if pct < 100 {
+                                            it.extra
+                                                .insert("phased".into(), serde_json::json!(true));
+                                            let bl = classify_apt_blocker(
+                                                &it.name,
+                                                &AptBlockerFacts {
+                                                    kept_back: true,
+                                                    phased_pct: Some(pct),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            if let Some(b) = bl {
+                                                it.extra.insert("blocker".into(), b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Fetch short descriptions & download sizes via apt-cache show
+                        let mut show_cmd = Command::new("apt-cache");
+                        show_cmd.arg("show").args(&pkg_names);
+                        show_cmd
+                            .env("LC_ALL", "C.UTF-8")
+                            .stdin(std::process::Stdio::null());
+                        if let Ok(sh) = show_cmd.output().await {
+                            if sh.status.success() {
+                                let meta_map =
+                                    parse_apt_show_meta(&String::from_utf8_lossy(&sh.stdout));
+                                for it in &mut items {
+                                    if let Some((desc, size)) = meta_map.get(&(
+                                        it.name.clone(),
+                                        it.available.clone().unwrap_or_default(),
+                                    )) {
+                                        if !desc.is_empty() {
+                                            it.description = desc.clone();
+                                        }
+                                        if it.size.is_none() {
+                                            it.size = *size;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    res.items = items;
+                }
+                Ok(out) => {
+                    res.error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                }
+                Err(e) => {
+                    res.error = e.to_string();
+                }
+            }
+            res.duration_s = t0.elapsed().as_secs_f64();
+            return res;
+        }
+
+        if let Some(cmd) = which_bin("dnf5").or_else(|| which_bin("dnf")) {
+            let sub = if cmd.ends_with("dnf5") {
+                "check-upgrade"
+            } else {
+                "check-update"
+            };
+            let out = Command::new(&cmd)
+                .args([sub, "-q"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
+            let mut res = SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([(
+                    "method".into(),
+                    serde_json::json!(format!("{cmd} {sub}")),
+                )]),
+                duration_s: t0.elapsed().as_secs_f64(),
+            };
+            if let Ok(o) = out {
+                if o.status.code() == Some(100) {
+                    res.items = parse_dnf_check_update(&String::from_utf8_lossy(&o.stdout));
+                } else if !o.status.success() {
+                    res.error = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                }
+            }
+            return res;
+        }
+
+        if which_bin("pacman").is_some() {
+            let out = Command::new("pacman")
+                .args(["-Qu"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
+            let mut res = SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([("method".into(), serde_json::json!("pacman -Qu"))]),
+                duration_s: t0.elapsed().as_secs_f64(),
+            };
+            if let Ok(o) = out {
+                res.items = parse_pacman_qu(&String::from_utf8_lossy(&o.stdout));
+            }
+            return res;
+        }
+
+        SourceResult {
+            source: "apt".into(),
+            available: false,
+            reason: "no supported system package manager found".into(),
+            error: String::new(),
+            items: Vec::new(),
+            info: BTreeMap::new(),
+            duration_s: t0.elapsed().as_secs_f64(),
+        }
+    }
+
+    async fn check_flatpak(&self) -> SourceResult {
+        let t0 = std::time::Instant::now();
+        if which_bin("flatpak").is_none() {
+            return SourceResult {
+                source: "flatpak".into(),
+                available: false,
+                reason: "flatpak is not installed".into(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::new(),
+                duration_s: t0.elapsed().as_secs_f64(),
+            };
+        }
+        let mut installed = HashMap::new();
+        let mut errors = Vec::new();
+        if let Ok(o) = Command::new("flatpak")
+            .args([
+                "list",
+                "--columns=application,version,branch,arch,installation",
+            ])
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+        {
+            if o.status.success() {
+                installed = parse_flatpak_list(&String::from_utf8_lossy(&o.stdout));
+            } else {
+                errors.push(String::from_utf8_lossy(&o.stderr).trim().to_string());
+            }
+        }
+        let mut items = Vec::new();
+        for inst in ["system", "user"] {
+            if inst == "user" && !installed.keys().any(|k| k.2 == "user") {
+                continue;
+            }
+            if let Ok(o) = Command::new("flatpak")
+                .args([
+                    "remote-ls",
+                    &format!("--{inst}"),
+                    "--updates",
+                    "--cached",
+                    "--columns=application,version,branch,arch,origin,download-size",
+                ])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+            {
+                if o.status.success() {
+                    items.extend(parse_flatpak_remote_ls(
+                        &String::from_utf8_lossy(&o.stdout),
+                        inst,
+                        &installed,
+                    ));
+                } else {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    if !err.is_empty() {
+                        errors.push(format!("{inst}: {err}"));
+                    }
+                }
+            }
+        }
+        SourceResult {
+            source: "flatpak".into(),
+            available: true,
+            reason: String::new(),
+            error: errors.join("; "),
+            items,
+            info: BTreeMap::from([
+                ("installed".into(), serde_json::json!(installed.len())),
+                (
+                    "method".into(),
+                    serde_json::json!("flatpak remote-ls --cached"),
+                ),
+            ]),
+            duration_s: t0.elapsed().as_secs_f64(),
+        }
+    }
+
+    async fn check_fwupd(&self) -> SourceResult {
+        let t0 = std::time::Instant::now();
+        if which_bin("fwupdmgr").is_none() {
+            return SourceResult {
+                source: "fwupd".into(),
+                available: false,
+                reason: "fwupdmgr is not installed".into(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::new(),
+                duration_s: t0.elapsed().as_secs_f64(),
+            };
+        }
+        let out = Command::new("fwupdmgr")
+            .args(["get-updates", "--json"])
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        let mut res = SourceResult {
+            source: "fwupd".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: Vec::new(),
+            info: BTreeMap::from([(
+                "method".into(),
+                serde_json::json!("fwupdmgr get-updates --json"),
+            )]),
+            duration_s: t0.elapsed().as_secs_f64(),
+        };
+        match out {
+            Ok(o) => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                if stdout.trim_start().starts_with('{') {
+                    match parse_fwupd_json(&stdout) {
+                        Ok(items) => res.items = items,
+                        Err(e) => res.error = e.to_string(),
+                    }
+                } else if !o.status.success() && o.status.code() != Some(2) {
+                    res.error = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                }
+            }
+            Err(e) => res.error = e.to_string(),
+        }
+        res.duration_s = t0.elapsed().as_secs_f64();
+        res
+    }
+
+    pub async fn apply_with_progress<F>(
+        &self,
+        report: &UpdatesReport,
+        selection: &ApplySelection,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<UpdateRunRecord>
+    where
+        F: FnMut(UpdateProgress) + Send,
+    {
+        let selected = filter_selected_items(report, selection);
+        let started_ts = now_unix_s();
+        if selection.dry_run {
+            let items = selected
+                .into_iter()
+                .map(|i| UpdateRunItem {
+                    id: i.id.clone(),
+                    source: i.source.clone(),
+                    name: i.name.clone(),
+                    old_version: i.current.clone(),
+                    new_version: i.available.clone(),
+                    status: "dry_run".into(),
+                    error: None,
+                })
+                .collect();
+            return Ok(UpdateRunRecord {
+                started_ts,
+                finished_ts: started_ts,
+                trigger: "manual".into(),
+                reboot_required: false,
+                items,
+                diffs: Vec::new(),
+            });
+        }
+
+        let before_versions = capture_installed_versions(&selected).await;
+        let mut run_items: Vec<UpdateRunItem> = Vec::with_capacity(selected.len());
+        let mut errors_by_id: HashMap<String, String> = HashMap::new();
+
+        // 1. APT / PackageKit
+        let apt_items: Vec<&UpdateItem> = selected
+            .iter()
+            .copied()
+            .filter(|i| i.source == "apt" || i.apply_method.starts_with("packagekit"))
+            .collect();
+        if !apt_items.is_empty() {
+            on_progress(UpdateProgress {
+                source: "apt".into(),
+                stage: "Preparing PackageKit transaction".into(),
+                fraction: 0.05,
+                line: format!("Resolving {} package(s)…", apt_items.len()),
+            });
+            if let Err(e) = apply_packagekit_items(
+                &apt_items,
+                &selection.install_with_deps_ids,
+                cancel,
+                &mut on_progress,
+            )
+            .await
+            {
+                let msg = e.to_string();
+                for it in &apt_items {
+                    errors_by_id.insert(it.id.clone(), msg.clone());
+                }
+            }
+        }
+
+        // 2. Snap
+        let snap_items: Vec<&UpdateItem> = selected
+            .iter()
+            .copied()
+            .filter(|i| i.source == "snap")
+            .collect();
+        if !snap_items.is_empty() {
+            let snap_names: Vec<String> = snap_items.iter().map(|i| i.name.clone()).collect();
+            on_progress(UpdateProgress {
+                source: "snap".into(),
+                stage: "Refreshing snaps".into(),
+                fraction: 0.3,
+                line: format!("snapd refresh: {}", snap_names.join(", ")),
+            });
+            match self.snapd.start_refresh(&snap_names).await {
+                Ok(change_id) => {
+                    if let Err(e) = self
+                        .snapd
+                        .wait_change(&change_id, cancel, |frac, msg| {
+                            on_progress(UpdateProgress {
+                                source: "snap".into(),
+                                stage: "Refreshing snaps".into(),
+                                fraction: 0.3 + frac * 0.25,
+                                line: msg.to_string(),
+                            });
+                        })
+                        .await
+                    {
+                        let msg = e.to_string();
+                        for it in &snap_items {
+                            errors_by_id.insert(it.id.clone(), msg.clone());
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for it in &snap_items {
+                        errors_by_id.insert(it.id.clone(), msg.clone());
+                    }
+                }
+            }
+        }
+
+        // 3. Flatpak (system & user)
+        for inst in ["user", "system"] {
+            let fp_items: Vec<&UpdateItem> = selected
+                .iter()
+                .copied()
+                .filter(|i| i.source == "flatpak" && i.apply_method == format!("flatpak-{inst}"))
+                .collect();
+            if fp_items.is_empty() {
+                continue;
+            }
+            let refs: Vec<String> = fp_items
+                .iter()
+                .filter_map(|i| {
+                    i.extra
+                        .get("ref")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                })
+                .collect();
+            on_progress(UpdateProgress {
+                source: "flatpak".into(),
+                stage: format!("Updating Flatpak ({inst})"),
+                fraction: 0.6,
+                line: format!("flatpak update --{inst} {}", refs.join(" ")),
+            });
+            let mut cmd = Command::new("flatpak");
+            cmd.args(["update", "-y", "--noninteractive", &format!("--{inst}")]);
+            cmd.args(&refs);
+            if let Err(e) = stream_command_progress(cmd, "flatpak", cancel, &mut on_progress).await
+            {
+                let msg = e.to_string();
+                for it in &fp_items {
+                    errors_by_id.insert(it.id.clone(), msg.clone());
+                }
+            }
+        }
+
+        // 4. Firmware (fwupdmgr)
+        let fw_items: Vec<&UpdateItem> = selected
+            .iter()
+            .copied()
+            .filter(|i| i.source == "fwupd")
+            .collect();
+        for it in &fw_items {
+            let dev_id = it
+                .extra
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            on_progress(UpdateProgress {
+                source: "fwupd".into(),
+                stage: format!("Installing firmware {}", it.name),
+                fraction: 0.8,
+                line: format!("fwupdmgr update {dev_id}"),
+            });
+            let mut cmd = Command::new("fwupdmgr");
+            cmd.args(["update", "-y", "--no-reboot-check"]);
+            if !dev_id.is_empty() {
+                cmd.arg(dev_id);
+            }
+            if let Err(e) = stream_command_progress(cmd, "fwupd", cancel, &mut on_progress).await {
+                errors_by_id.insert(it.id.clone(), e.to_string());
+            }
+        }
+
+        // Post-apply verifier readback (verify.py parity)
+        on_progress(UpdateProgress {
+            source: "verify".into(),
+            stage: "Verifying installed versions".into(),
+            fraction: 0.95,
+            line: "Re-querying package databases…".into(),
+        });
+        let after_versions = capture_installed_versions(&selected).await;
+        let diffs = diff_package_versions(&before_versions, &after_versions);
+
+        for it in &selected {
+            let err = errors_by_id.get(&it.id).cloned();
+            let after = after_versions.get(&it.id).cloned();
+            let status = if err.is_some() {
+                "failed"
+            } else if it.needs_reboot {
+                "restart"
+            } else if after.as_deref() != it.current.as_deref() || after == it.available {
+                "installed"
+            } else if it.source == "fwupd" && !errors_by_id.contains_key(&it.id) {
+                if it.needs_reboot {
+                    "restart"
+                } else {
+                    "installed"
+                }
+            } else {
+                "pending"
+            };
+            run_items.push(UpdateRunItem {
+                id: it.id.clone(),
+                source: it.source.clone(),
+                name: it.name.clone(),
+                old_version: it.current.clone(),
+                new_version: after.or_else(|| it.available.clone()),
+                status: status.into(),
+                error: err,
+            });
+        }
+
+        let finished_ts = now_unix_s();
+        let rec = UpdateRunRecord {
+            started_ts,
+            finished_ts,
+            trigger: "manual".into(),
+            reboot_required: run_items.iter().any(|r| {
+                r.status == "restart" || (r.status == "installed" && r.name.starts_with("linux-"))
+            }),
+            items: run_items,
+            diffs,
+        };
+        let _ = UpdatesHistoryStore::default().append(&rec);
+        Ok(rec)
+    }
+}
+
 impl UpdatesRunner for SystemUpdatesRunner {
     fn check(&self, sys_root: &Path) -> UpdatesFuture<'_, Result<UpdatesReport>> {
         let root = sys_root.to_path_buf();
-        Box::pin(async move {
-            let origins = discover_apt_origins(&root);
-            let proxy = ProxyConfig::from_root_and_env(&root);
-            let preflight = if origins.is_empty() {
-                Vec::new()
-            } else {
-                probe_origins(&origins, &proxy, DEFAULT_PREFLIGHT_TIMEOUT).await
-            };
-            let mut sources = Vec::new();
-            let snap_src = self.snapd.check().await;
-            if snap_src.available || !snap_src.error.is_empty() {
-                sources.push(snap_src);
-            }
-            let reboot_required = root.join("var/run/reboot-required").exists()
-                || root.join("run/reboot-required").exists();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            Ok(UpdatesReport {
-                checked_ts: now,
-                sources,
-                reboot_required,
-                reboot_reasons: if reboot_required {
-                    vec!["kernel or core system library update".into()]
-                } else {
-                    Vec::new()
-                },
-                preflight,
-                fake: root != Path::new("/"),
-            })
-        })
+        Box::pin(async move { self.check_with_options(&root, false, true).await })
     }
 
     fn apply<'a>(
@@ -458,98 +1896,8 @@ impl UpdatesRunner for SystemUpdatesRunner {
         selection: &'a ApplySelection,
     ) -> UpdatesFuture<'a, Result<UpdateRunRecord>> {
         Box::pin(async move {
-            let selected = filter_selected_items(report, selection);
-            let started_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            if selection.dry_run {
-                let items = selected
-                    .into_iter()
-                    .map(|i| UpdateRunItem {
-                        id: i.id.clone(),
-                        source: i.source.clone(),
-                        name: i.name.clone(),
-                        old_version: i.current.clone(),
-                        new_version: i.available.clone(),
-                        status: "dry_run".into(),
-                        error: None,
-                    })
-                    .collect();
-                return Ok(UpdateRunRecord {
-                    started_ts,
-                    finished_ts: started_ts,
-                    trigger: "manual".into(),
-                    reboot_required: false,
-                    items,
-                    diffs: Vec::new(),
-                });
-            }
-            let mut run_items = Vec::with_capacity(selected.len());
-            let snap_names: Vec<String> = selected
-                .iter()
-                .filter(|i| i.source == "snap")
-                .map(|i| i.name.clone())
-                .collect();
-            if !snap_names.is_empty() {
-                match self.snapd.start_refresh(&snap_names).await {
-                    Ok(_) => {
-                        for i in selected.iter().filter(|i| i.source == "snap") {
-                            run_items.push(UpdateRunItem {
-                                id: i.id.clone(),
-                                source: i.source.clone(),
-                                name: i.name.clone(),
-                                old_version: i.current.clone(),
-                                new_version: i.available.clone(),
-                                status: "installed".into(),
-                                error: None,
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        for i in selected.iter().filter(|i| i.source == "snap") {
-                            run_items.push(UpdateRunItem {
-                                id: i.id.clone(),
-                                source: i.source.clone(),
-                                name: i.name.clone(),
-                                old_version: i.current.clone(),
-                                new_version: i.available.clone(),
-                                status: "failed".into(),
-                                error: Some(msg.clone()),
-                            });
-                        }
-                    }
-                }
-            }
-            for i in selected.into_iter().filter(|i| i.source != "snap") {
-                run_items.push(UpdateRunItem {
-                    id: i.id.clone(),
-                    source: i.source.clone(),
-                    name: i.name.clone(),
-                    old_version: i.current.clone(),
-                    new_version: i.available.clone(),
-                    status: "pending".into(),
-                    error: Some(
-                        "packagekit/flatpak/fwupd interactive transaction deferred to helper"
-                            .into(),
-                    ),
-                });
-            }
-            let finished_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(started_ts);
-            Ok(UpdateRunRecord {
-                started_ts,
-                finished_ts,
-                trigger: "manual".into(),
-                reboot_required: run_items
-                    .iter()
-                    .any(|it| it.status == "installed" && it.name.starts_with("linux-")),
-                items: run_items,
-                diffs: Vec::new(),
-            })
+            self.apply_with_progress(report, selection, None, |_| {})
+                .await
         })
     }
 
@@ -558,17 +1906,54 @@ impl UpdatesRunner for SystemUpdatesRunner {
         item: &'a UpdateItem,
     ) -> UpdatesFuture<'a, Result<ChangelogEntry>> {
         Box::pin(async move {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let raw = format!(
-                "{} ({} -> {})\n  * Updated package release from {}",
-                item.name,
-                item.current.as_deref().unwrap_or("?"),
-                item.available.as_deref().unwrap_or("?"),
-                item_repo(item).unwrap_or(&item.source),
-            );
+            let mut raw = String::new();
+            if item.source == "apt" && is_valid_package_name(&item.name) {
+                if let Ok(Ok(out)) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    Command::new("apt-get")
+                        .args(["changelog", &item.name])
+                        .env("LC_ALL", "C.UTF-8")
+                        .stdin(std::process::Stdio::null())
+                        .output(),
+                )
+                .await
+                {
+                    if out.status.success() {
+                        let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                        if !s.trim().is_empty() {
+                            raw = s;
+                        }
+                    }
+                }
+                if raw.is_empty() {
+                    if let Ok(out) = Command::new("apt-cache")
+                        .args(["show", &item.name])
+                        .env("LC_ALL", "C.UTF-8")
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .await
+                    {
+                        if out.status.success() {
+                            raw = format!(
+                                "Online changelog unavailable for {}.\n\n{}",
+                                item.name,
+                                String::from_utf8_lossy(&out.stdout)
+                            );
+                        }
+                    }
+                }
+            } else if let Some(notes) = item.extra.get("release_notes").and_then(|v| v.as_str()) {
+                raw = notes.to_string();
+            } else if !item.description.is_empty() {
+                raw = item.description.clone();
+            }
+            if raw.trim().is_empty() {
+                raw = format!("No online changelog available for {}.", item.name);
+            }
             Ok(build_changelog_entry(
                 &item.name,
                 &item.source,
@@ -580,6 +1965,335 @@ impl UpdatesRunner for SystemUpdatesRunner {
         })
     }
 }
+
+fn now_unix_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn which_bin(name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn parse_apt_show_meta(txt: &str) -> HashMap<(String, String), (String, Option<u64>)> {
+    let mut out = HashMap::new();
+    let mut pkg = String::new();
+    let mut ver = String::new();
+    let mut desc = String::new();
+    let mut size: Option<u64> = None;
+    for line in txt.lines() {
+        if line.trim().is_empty() {
+            if !pkg.is_empty() && !ver.is_empty() {
+                out.insert((pkg.clone(), ver.clone()), (desc.clone(), size));
+            }
+            pkg.clear();
+            ver.clear();
+            desc.clear();
+            size = None;
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Package: ") {
+            pkg = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Version: ") {
+            ver = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Size: ") {
+            size = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line
+            .strip_prefix("Description-en: ")
+            .or_else(|| line.strip_prefix("Description: "))
+        {
+            desc = v.trim().to_string();
+        }
+    }
+    if !pkg.is_empty() && !ver.is_empty() {
+        out.insert((pkg, ver), (desc, size));
+    }
+    out
+}
+
+async fn capture_installed_versions(items: &[&UpdateItem]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let apt_names: Vec<String> = items
+        .iter()
+        .filter(|i| i.source == "apt")
+        .map(|i| i.name.clone())
+        .collect();
+    if !apt_names.is_empty() {
+        let mut cmd = Command::new("dpkg-query");
+        cmd.args(["-W", "-f=${Package}:${Architecture}\t${Version}\n"]);
+        cmd.args(&apt_names);
+        if let Ok(out) = cmd.stdin(std::process::Stdio::null()).output().await {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some((pa, ver)) = line.split_once('\t') {
+                    map.insert(format!("apt:{pa}"), ver.trim().to_string());
+                }
+            }
+        }
+    }
+    if items.iter().any(|i| i.source == "flatpak") {
+        if let Ok(out) = Command::new("flatpak")
+            .args([
+                "list",
+                "--columns=application,version,branch,arch,installation",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let f: Vec<&str> = line.split('\t').collect();
+                if f.len() >= 5 {
+                    let id = format!("flatpak:{}:{}/{}/{}", f[4], f[0], f[3], f[2]);
+                    map.insert(id, f[1].to_string());
+                }
+            }
+        }
+    }
+    if items.iter().any(|i| i.source == "snap") {
+        if let Ok(doc) = SnapdClient::default()
+            .request("GET", "/v2/snaps", None, false)
+            .await
+        {
+            if let Some(arr) = doc.get("result").and_then(|v| v.as_array()) {
+                for s in arr {
+                    if let (Some(n), Some(v)) = (
+                        s.get("name").and_then(|x| x.as_str()),
+                        s.get("version").and_then(|x| x.as_str()),
+                    ) {
+                        map.insert(format!("snap:{n}"), v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+async fn stream_command_progress<F>(
+    mut cmd: Command,
+    source: &str,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AsusiusError::Backend(format!("{source} spawn failed: {e}")))?;
+    let stdout = child.stdout.take();
+    let mut lines = stdout.map(|s| BufReader::new(s).lines());
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill().await;
+            return Err(AsusiusError::Backend(format!("{source} cancelled")));
+        }
+        if let Some(ref mut rd) = lines {
+            tokio::select! {
+                res = rd.next_line() => {
+                    match res {
+                        Ok(Some(line)) => {
+                            on_progress(UpdateProgress {
+                                source: source.into(),
+                                stage: format!("Running {source}"),
+                                fraction: 0.7,
+                                line,
+                            });
+                        }
+                        _ => {
+                            lines = None;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        } else {
+            break;
+        }
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| AsusiusError::Backend(format!("{source} wait failed: {e}")))?;
+    if !status.success() {
+        return Err(AsusiusError::Backend(format!(
+            "{source} exited with status {}",
+            status.code().unwrap_or(-1)
+        )));
+    }
+    Ok(())
+}
+
+async fn apply_packagekit_items<F>(
+    items: &[&UpdateItem],
+    install_with_deps_ids: &BTreeSet<String>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
+    let conn = zbus::Connection::system()
+        .await
+        .map_err(|e| AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}")))?;
+    let pk = zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS)
+        .await
+        .map_err(|e| AsusiusError::Backend(format!("PackageKit unavailable: {e}")))?;
+
+    // 1. Resolve target package_ids via GetUpdates
+    let get_tx_path: zbus::OwnedObjectPath = pk
+        .call("CreateTransaction", &())
+        .await
+        .map_err(|e| AsusiusError::Backend(format!("PackageKit CreateTransaction: {e}")))?;
+    let get_tx = zbus::Proxy::new(&conn, PK_BUS, get_tx_path.as_str(), PK_TX_IFACE)
+        .await
+        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+
+    let mut pkg_stream = get_tx
+        .receive_signal("Package")
+        .await
+        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+    let mut fin_stream = get_tx
+        .receive_signal("Finished")
+        .await
+        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+    get_tx
+        .call::<_, _, ()>("GetUpdates", &(0u64,))
+        .await
+        .map_err(|e| AsusiusError::Backend(format!("PackageKit GetUpdates: {e}")))?;
+
+    let wanted_names: BTreeSet<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    let deps_names: BTreeSet<&str> = items
+        .iter()
+        .filter(|i| install_with_deps_ids.contains(&i.id) || i.apply_method == "packagekit-deps")
+        .map(|i| i.name.as_str())
+        .collect();
+    let mut update_ids = Vec::new();
+    let mut install_ids = Vec::new();
+    loop {
+        tokio::select! {
+            Some(msg) = pkg_stream.next() => {
+                if let Ok((_info, pkg_id, _summary)) = msg.body().deserialize::<(u32, String, String)>() {
+                    let pname = pkg_id.split(';').next().unwrap_or("");
+                    if wanted_names.contains(pname) {
+                        if deps_names.contains(pname) {
+                            install_ids.push(pkg_id);
+                        } else {
+                            update_ids.push(pkg_id);
+                        }
+                    }
+                }
+            }
+            Some(msg) = fin_stream.next() => {
+                let _ = msg;
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                return Err(AsusiusError::Backend("PackageKit GetUpdates timed out".into()));
+            }
+        }
+    }
+    if update_ids.is_empty() && install_ids.is_empty() {
+        return Err(AsusiusError::Backend(
+            "No matching updatable package IDs resolved via PackageKit".into(),
+        ));
+    }
+
+    for (method, pkg_ids) in [
+        ("UpdatePackages", update_ids),
+        ("InstallPackages", install_ids),
+    ] {
+        if pkg_ids.is_empty() {
+            continue;
+        }
+        let tx_path: zbus::OwnedObjectPath = pk
+            .call("CreateTransaction", &())
+            .await
+            .map_err(|e| AsusiusError::Backend(format!("PackageKit CreateTransaction: {e}")))?;
+        let tx = zbus::Proxy::new(&conn, PK_BUS, tx_path.as_str(), PK_TX_IFACE)
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let _ = tx
+            .call::<_, _, ()>("SetHints", &(vec!["interactive=true"],))
+            .await;
+
+        let mut prog_stream = tx
+            .receive_signal("ItemProgress")
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let mut err_stream = tx
+            .receive_signal("ErrorCode")
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let mut done_stream = tx
+            .receive_signal("Finished")
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+
+        let flags = zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH;
+        let id_refs: Vec<&str> = pkg_ids.iter().map(String::as_str).collect();
+        tx.call_with_flags::<_, _, ()>(method, flags, &(PK_TX_FLAG_ONLY_TRUSTED, id_refs))
+            .await
+            .map_err(|e| AsusiusError::Backend(format!("PackageKit {method}: {e}")))?;
+
+        let mut last_err: Option<String> = None;
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = tx.call::<_, _, ()>("Cancel", &()).await;
+                return Err(AsusiusError::Backend("PackageKit update cancelled".into()));
+            }
+            tokio::select! {
+                Some(msg) = prog_stream.next() => {
+                    if let Ok((id, _st, pct)) = msg.body().deserialize::<(String, u32, u32)>() {
+                        let pname = id.split(';').next().unwrap_or(&id);
+                        on_progress(UpdateProgress {
+                            source: "apt".into(),
+                            stage: format!("Updating {pname}"),
+                            fraction: (f64::from(pct.min(100)) / 100.0) * 0.4 + 0.05,
+                            line: format!("{pname}: {pct}%"),
+                        });
+                    }
+                }
+                Some(msg) = err_stream.next() => {
+                    if let Ok((_code, details)) = msg.body().deserialize::<(u32, String)>() {
+                        last_err = Some(details);
+                    }
+                }
+                Some(msg) = done_stream.next() => {
+                    if let Ok((exit_code, _rt)) = msg.body().deserialize::<(u32, u32)>() {
+                        if exit_code == PK_EXIT_CANCELLED {
+                            return Err(AsusiusError::Backend("PackageKit update cancelled".into()));
+                        }
+                        if exit_code != PK_EXIT_SUCCESS {
+                            return Err(AsusiusError::Backend(last_err.unwrap_or_else(|| {
+                                format!("PackageKit finished with exit code {exit_code}")
+                            })));
+                        }
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic FakeUpdatesRunner for tests & ASUSIUS_FAKE_WORLD
+// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct FakeUpdatesRunner {

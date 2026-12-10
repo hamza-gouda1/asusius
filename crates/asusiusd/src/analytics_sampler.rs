@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use asusius_core::analytics::{AnalyticsStore, PowerSample};
-use asusius_sys::nvml::NvmlProvider;
+use asusius_sys::nvml::{DgpuStateMachine, NvmlProvider};
 use asusius_sys::sysfs::{read_trimmed, SysfsBackend};
 
 pub const SAMPLE_INTERVAL_S: f64 = 60.0;
@@ -43,6 +43,40 @@ impl AnalyticsSampler {
         active_scenario: Option<&str>,
         now_s: f64,
     ) -> Option<PowerSample> {
+        self.sample_inner(sysfs, active_scenario, now_s, |dev| {
+            let dgpu_active = read_trimmed(&dev.dir.join("power/runtime_status"))
+                .map(|s| s == "active")
+                .unwrap_or(false);
+            if dgpu_active {
+                let _ = nvml.query_active(&dev.addr);
+            }
+            dgpu_active
+        })
+    }
+
+    /// Capture one power telemetry sample using the daemon's shared `DgpuStateMachine`.
+    pub fn maybe_sample_with_sm(
+        &mut self,
+        sysfs: &SysfsBackend,
+        dgpu_sm: &mut DgpuStateMachine,
+        active_scenario: Option<&str>,
+        now_s: f64,
+    ) -> Option<PowerSample> {
+        self.sample_inner(sysfs, active_scenario, now_s, |dev| {
+            dgpu_sm.sample(&dev.dir, &dev.addr, now_s).active
+        })
+    }
+
+    fn sample_inner<F>(
+        &mut self,
+        sysfs: &SysfsBackend,
+        active_scenario: Option<&str>,
+        now_s: f64,
+        probe_nvml: F,
+    ) -> Option<PowerSample>
+    where
+        F: FnOnce(&asusius_sys::sysfs::PciDisplayDevice) -> bool,
+    {
         if (now_s - self.last_sample_ts) < self.interval_s {
             return None;
         }
@@ -58,18 +92,10 @@ impl AnalyticsSampler {
             .into_iter()
             .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"));
 
-        let dgpu_active = nvidia_dev
-            .as_ref()
-            .and_then(|d| read_trimmed(&d.dir.join("power/runtime_status")))
-            .map(|s| s == "active")
-            .unwrap_or(false);
-
-        // Strict D3cold rule: only touch NVML when runtime_status == "active".
-        if dgpu_active {
-            if let Some(dev) = &nvidia_dev {
-                let _ = nvml.query_active(&dev.addr);
-            }
-        }
+        let dgpu_active = match &nvidia_dev {
+            Some(dev) => probe_nvml(dev),
+            None => false,
+        };
 
         let sample = PowerSample {
             ts: now_s,
