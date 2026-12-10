@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::nvml::{DgpuStateMachine, NvmlProcessEntry, NvmlProvider, NvmlSession, NvmlSnapshot};
@@ -1694,7 +1693,7 @@ impl TelemetrySampler {
                 .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
                 .collect();
             self.cached_drm_fds = pids
-                .into_par_iter()
+                .into_iter()
                 .filter_map(|pid| {
                     let fdinfo_dir = root.join(format!("proc/{pid}/fdinfo"));
                     let rd = fs::read_dir(fdinfo_dir).ok()?;
@@ -1719,7 +1718,7 @@ impl TelemetrySampler {
         // Deduplicate by (pid, drm-client-id) taking max per engine, and filter to igpu_pci.
         let per_pid: Vec<(u32, String, BTreeMap<String, u64>, usize)> = self
             .cached_drm_fds
-            .par_iter()
+            .iter()
             .filter_map(|(pid, paths)| {
                 let mut by_client: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
                 for (fd_idx, p) in paths.iter().enumerate() {

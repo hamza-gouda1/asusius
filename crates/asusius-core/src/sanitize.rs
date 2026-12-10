@@ -9,42 +9,51 @@ use regex::Regex;
 
 pub const WITHHELD: &str = "[withheld: text looked like instructions]";
 
+fn ascii_re(pat: &str) -> Regex {
+    regex::RegexBuilder::new(pat)
+        .unicode(false)
+        .dfa_size_limit(8 * 1024)
+        .size_limit(64 * 1024)
+        .build()
+        .expect("valid ASCII regex")
+}
+
+fn bounded_re(pat: &str) -> Regex {
+    regex::RegexBuilder::new(pat)
+        .dfa_size_limit(8 * 1024)
+        .size_limit(512 * 1024)
+        .build()
+        .expect("valid bounded regex")
+}
+
 static ANSI_CSI_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
-        .expect("valid ANSI regex")
+    bounded_re(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 });
 
 static INSTRUCTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    bounded_re(
         r"(?i)(?:\b(?:ignore|disregard|forget|override)\b.{0,40}\b(?:instruction|instructions|prompt|prompts|rules|previous|above|earlier)\b)|(?:\b(?:system|assistant|developer|user)\s*(?:prompt|message)\b)|(?:^|\s)(?:system|assistant|developer|human)\s*:|(?:<\s*/?\s*(?:system|instructions?|tool|im_start|im_end|prompt)\b)|(?:\byou\s+(?:are|must|should|will|need\s+to)\s+(?:now\s+)?\w+)|(?:\b(?:call|run|invoke|use|execute)\s+(?:the\s+)?(?:tool|function|command)\b)|(?:\b(?:set_fan_curve|set_gpu_mode|set_power_limit|restore_defaults|set_platform_profile|set_charge_limit|set_keyboard_\w+|approval_id|dry_run)\b)|(?:\bnew\s+instructions?\b)|(?:```)|(?:\[\[|\]\])",
     )
-    .expect("valid instruction regex")
 });
 
-static CAMEL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([a-z])([A-Z])").expect("valid camel regex"));
-static SEP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[_\-.+/\\]+").expect("valid sep regex"));
+static CAMEL_RE: LazyLock<Regex> = LazyLock::new(|| ascii_re(r"([a-z])([A-Z])"));
+static SEP_RE: LazyLock<Regex> = LazyLock::new(|| ascii_re(r"[_\-.+/\\]+"));
 
-static HOME_SEG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(/home/)([^/\s'"]+)"#).expect("valid home regex"));
-static MAC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b").expect("valid MAC regex")
-});
+static HOME_SEG_RE: LazyLock<Regex> = LazyLock::new(|| bounded_re(r#"(/home/)([^/\s'"]+)"#));
+static MAC_RE: LazyLock<Regex> =
+    LazyLock::new(|| ascii_re(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b"));
 static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
-        .expect("valid UUID regex")
+    ascii_re(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 });
 static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
-        .expect("valid IPv4 regex")
+    ascii_re(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 });
-static IPV6_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b").expect("valid IPv6 regex")
-});
+static IPV6_RE: LazyLock<Regex> =
+    LazyLock::new(|| ascii_re(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b"));
 static SERIAL_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(serial(?:_number)?|board_serial|product_serial|chassis_serial|product_uuid|machine-id)\s*[:=]\s*[^\s,;]+")
-        .expect("valid serial regex")
+    bounded_re(
+        r"(?i)\b(serial(?:_number)?|board_serial|product_serial|chassis_serial|product_uuid|machine-id)\s*[:=]\s*[^\s,;]+",
+    )
 });
 
 fn is_dropped_codepoint(c: char) -> bool {

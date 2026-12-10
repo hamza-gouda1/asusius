@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -534,7 +533,7 @@ impl ProcessWalker {
         let prev_ref = &self.prev_ticks;
 
         let raw: Vec<(ProcEntry, u64, CachedMeta)> = pids
-            .into_par_iter()
+            .into_iter()
             .filter_map(|pid| {
                 let pdir = proc_dir.join(pid.to_string());
                 let stat_bytes = fs::read(pdir.join("stat")).ok()?;

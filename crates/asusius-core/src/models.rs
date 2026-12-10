@@ -4,9 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AsusiusError, Result};
@@ -682,52 +680,133 @@ pub struct SecurityAdvisory {
     pub url: String,
 }
 
-static CVE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bCVE-\d{4}-\d{4,7}\b").expect("valid CVE regex"));
-static USN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bUSN-\d{3,6}-\d{1,3}\b").expect("valid USN regex"));
-static GHSA_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\bGHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}\b",
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_ascii_boundaries(bytes: &[u8], start: usize, end: usize) -> bool {
+    let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+    let right_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
+    left_ok && right_ok
+}
+
+fn is_ghsa_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'2' | b'3'
+            | b'4'
+            | b'5'
+            | b'6'
+            | b'7'
+            | b'8'
+            | b'9'
+            | b'c'
+            | b'f'
+            | b'g'
+            | b'h'
+            | b'j'
+            | b'm'
+            | b'p'
+            | b'q'
+            | b'r'
+            | b'v'
+            | b'w'
+            | b'x'
     )
-    .expect("valid GHSA regex")
-});
+}
 
 /// Extract strictly validated CVE, USN, and GHSA advisories from sanitized text.
 pub fn extract_security_advisories(text: &str) -> Vec<SecurityAdvisory> {
-    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut cves = Vec::new();
+    let mut usns = Vec::new();
+    let mut ghsas = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for m in CVE_RE.find_iter(text) {
-        let id = m.as_str().to_string();
-        if seen.insert(id.clone()) {
-            out.push(SecurityAdvisory {
-                kind: AdvisoryKind::Cve,
-                url: format!("https://nvd.nist.gov/vuln/detail/{id}"),
-                id,
-            });
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        if (i == 0 || !is_word_byte(bytes[i - 1])) && bytes[i..].starts_with(b"CVE-") {
+            let y0 = i + 4;
+            if y0 + 5 < len
+                && bytes[y0..y0 + 4].iter().all(u8::is_ascii_digit)
+                && bytes[y0 + 4] == b'-'
+            {
+                let d0 = y0 + 5;
+                let mut d1 = d0;
+                while d1 < len && bytes[d1].is_ascii_digit() {
+                    d1 += 1;
+                }
+                let dlen = d1 - d0;
+                if (4..=7).contains(&dlen) && has_ascii_boundaries(bytes, i, d1) {
+                    let id = text[i..d1].to_string();
+                    if seen.insert(id.clone()) {
+                        cves.push(SecurityAdvisory {
+                            kind: AdvisoryKind::Cve,
+                            url: format!("https://nvd.nist.gov/vuln/detail/{id}"),
+                            id,
+                        });
+                    }
+                    i = d1;
+                    continue;
+                }
+            }
+        } else if (i == 0 || !is_word_byte(bytes[i - 1])) && bytes[i..].starts_with(b"USN-") {
+            let n0 = i + 4;
+            let mut n1 = n0;
+            while n1 < len && bytes[n1].is_ascii_digit() {
+                n1 += 1;
+            }
+            let nlen = n1 - n0;
+            if (3..=6).contains(&nlen) && n1 + 1 < len && bytes[n1] == b'-' {
+                let s0 = n1 + 1;
+                let mut s1 = s0;
+                while s1 < len && bytes[s1].is_ascii_digit() {
+                    s1 += 1;
+                }
+                let slen = s1 - s0;
+                if (1..=3).contains(&slen) && has_ascii_boundaries(bytes, i, s1) {
+                    let id = text[i..s1].to_string();
+                    if seen.insert(id.clone()) {
+                        usns.push(SecurityAdvisory {
+                            kind: AdvisoryKind::Usn,
+                            url: format!("https://ubuntu.com/security/notices/{id}"),
+                            id,
+                        });
+                    }
+                    i = s1;
+                    continue;
+                }
+            }
+        } else if (i == 0 || !is_word_byte(bytes[i - 1])) && bytes[i..].starts_with(b"GHSA-") {
+            let g0 = i + 5;
+            if g0 + 14 <= len
+                && bytes[g0..g0 + 4].iter().copied().all(is_ghsa_char)
+                && bytes[g0 + 4] == b'-'
+                && bytes[g0 + 5..g0 + 9].iter().copied().all(is_ghsa_char)
+                && bytes[g0 + 9] == b'-'
+                && bytes[g0 + 10..g0 + 14].iter().copied().all(is_ghsa_char)
+                && has_ascii_boundaries(bytes, i, g0 + 14)
+            {
+                let end = g0 + 14;
+                let id = text[i..end].to_string();
+                if seen.insert(id.clone()) {
+                    ghsas.push(SecurityAdvisory {
+                        kind: AdvisoryKind::Ghsa,
+                        url: format!("https://github.com/advisories/{id}"),
+                        id,
+                    });
+                }
+                i = end;
+                continue;
+            }
         }
+        i += 1;
     }
-    for m in USN_RE.find_iter(text) {
-        let id = m.as_str().to_string();
-        if seen.insert(id.clone()) {
-            out.push(SecurityAdvisory {
-                kind: AdvisoryKind::Usn,
-                url: format!("https://ubuntu.com/security/notices/{id}"),
-                id,
-            });
-        }
-    }
-    for m in GHSA_RE.find_iter(text) {
-        let id = m.as_str().to_string();
-        if seen.insert(id.clone()) {
-            out.push(SecurityAdvisory {
-                kind: AdvisoryKind::Ghsa,
-                url: format!("https://github.com/advisories/{id}"),
-                id,
-            });
-        }
-    }
-    out
+
+    cves.extend(usns);
+    cves.extend(ghsas);
+    cves
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
