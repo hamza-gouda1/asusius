@@ -7,7 +7,7 @@
 //! Display-free viewmodels: formatters, fan curve presets/editing, keyboard effects,
 //! treemap/sunburst disk geometry, WCAG ink picking, and the 21-page navigation registry.
 
-use asusius_core::models::FanPoint;
+use asusius_core::models::{aura_mode_name, FanPoint, KbdEffect, TUF_DEVICE_TYPE};
 
 use crate::palette::wcag_contrast_ratio;
 
@@ -33,17 +33,17 @@ pub struct NavEntry {
 pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "dashboard",
-        title: "Overview",
+        title: "Dashboard",
         icon_name: "view-grid-symbolic",
         section: NavSection::Monitor,
-        keywords: "dashboard summary home",
+        keywords: "dashboard overview summary home",
         parkable: false,
         sample_hz: 1,
     },
     NavEntry {
         key: "processes",
         title: "Processes",
-        icon_name: "system-run-symbolic",
+        icon_name: "view-list-bullet-symbolic",
         section: NavSection::Monitor,
         keywords: "apps tasks top kill priority",
         parkable: true,
@@ -52,7 +52,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "services",
         title: "Services",
-        icon_name: "application-x-executable-symbolic",
+        icon_name: "system-run-symbolic",
         section: NavSection::Monitor,
         keywords: "systemd daemon unit service",
         parkable: true,
@@ -60,17 +60,17 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "cpu",
-        title: "CPU",
-        icon_name: "cpu-symbolic",
+        title: "Processor",
+        icon_name: "computer-symbolic",
         section: NavSection::Monitor,
-        keywords: "processor cores frequency rapl governor",
+        keywords: "cpu processor cores frequency rapl governor",
         parkable: true,
         sample_hz: 2,
     },
     NavEntry {
         key: "memory",
         title: "Memory",
-        icon_name: "drive-harddisk-solidstate-symbolic",
+        icon_name: "media-flash-symbolic",
         section: NavSection::Monitor,
         keywords: "ram swap zram zswap psi",
         parkable: true,
@@ -78,35 +78,35 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "dgpu",
-        title: "Discrete GPU",
-        icon_name: "video-display-symbolic",
+        title: "NVIDIA graphics",
+        icon_name: "applications-graphics-symbolic",
         section: NavSection::Monitor,
-        keywords: "nvidia rtx vram d3cold",
+        keywords: "nvidia rtx dgpu vram d3cold",
         parkable: true,
         sample_hz: 2,
     },
     NavEntry {
         key: "igpu",
-        title: "Integrated GPU",
+        title: "Intel graphics",
         icon_name: "video-display-symbolic",
         section: NavSection::Monitor,
-        keywords: "intel amd rc6 fdinfo drm",
+        keywords: "intel amd igpu rc6 fdinfo drm",
         parkable: true,
         sample_hz: 2,
     },
     NavEntry {
         key: "fanmon",
-        title: "Fans & Sensors",
+        title: "Fans & temperatures",
         icon_name: "weather-windy-symbolic",
         section: NavSection::Monitor,
-        keywords: "rpm thermal hwmon temp",
+        keywords: "rpm thermal hwmon sensors temp",
         parkable: true,
         sample_hz: 2,
     },
     NavEntry {
         key: "storage",
         title: "Storage",
-        icon_name: "drive-harddisk-symbolic",
+        icon_name: "drive-harddisk-solidstate-symbolic",
         section: NavSection::Monitor,
         keywords: "disk nvme mount analyzer treemap",
         parkable: true,
@@ -115,7 +115,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "network",
         title: "Network",
-        icon_name: "network-wireless-symbolic",
+        icon_name: "network-transmit-receive-symbolic",
         section: NavSection::Monitor,
         keywords: "wifi ethernet rx tx signal",
         parkable: true,
@@ -132,8 +132,8 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "fans",
-        title: "Fan Curves",
-        icon_name: "weather-windy-symbolic",
+        title: "Fan curves",
+        icon_name: "document-edit-symbolic",
         section: NavSection::Control,
         keywords: "fan curve cpu gpu pwm",
         parkable: true,
@@ -141,8 +141,8 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "gpu",
-        title: "GPU Mode",
-        icon_name: "video-display-symbolic",
+        title: "GPU mode",
+        icon_name: "application-x-firmware-symbolic",
         section: NavSection::Control,
         keywords: "hybrid integrated mux supergfxd culprits",
         parkable: true,
@@ -159,7 +159,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "gestures",
-        title: "Touchpad & Gestures",
+        title: "Touchpad & gestures",
         icon_name: "input-touchpad-symbolic",
         section: NavSection::Control,
         keywords: "touchpad swipe pinch quick settings",
@@ -168,8 +168,8 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "battery",
-        title: "Battery & Health",
-        icon_name: "battery-good-symbolic",
+        title: "Battery",
+        icon_name: "battery-level-80-symbolic",
         section: NavSection::Control,
         keywords: "charge limit wear cycle upower history analytics",
         parkable: true,
@@ -177,7 +177,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "keyboard",
-        title: "Keyboard Lighting",
+        title: "Keyboard",
         icon_name: "input-keyboard-symbolic",
         section: NavSection::Control,
         keywords: "rgb aura backlight brightness effects",
@@ -187,7 +187,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "automation",
         title: "Automation",
-        icon_name: "preferences-system-time-symbolic",
+        icon_name: "media-playlist-repeat-symbolic",
         section: NavSection::Control,
         keywords: "rules triggers actions daemon",
         parkable: true,
@@ -195,8 +195,8 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "agent",
-        title: "Agent Access",
-        icon_name: "security-high-symbolic",
+        title: "Agent access",
+        icon_name: "channel-secure-symbolic",
         section: NavSection::Control,
         keywords: "mcp claude permissions approvals audit",
         parkable: true,
@@ -224,6 +224,122 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
 
 pub fn find_nav_entry(key: &str) -> Option<&'static NavEntry> {
     NAV_ENTRIES.iter().find(|e| e.key == key)
+}
+
+pub fn gpu_vendor_title(name: Option<&str>, fallback: &str) -> String {
+    let n = name.unwrap_or("").to_ascii_lowercase();
+    if n.contains("nvidia") {
+        "NVIDIA graphics".into()
+    } else if n.contains("amd") || n.contains("radeon") {
+        "AMD graphics".into()
+    } else if n.contains("intel") {
+        "Intel graphics".into()
+    } else {
+        fallback.into()
+    }
+}
+
+pub fn profile_display_info(raw: Option<&str>) -> (&'static str, &'static str) {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("quiet") | Some("low-power") | Some("power-saver") => {
+            ("Quiet", "power-profile-power-saver-symbolic")
+        }
+        Some("balanced") => ("Balanced", "power-profile-balanced-symbolic"),
+        Some("performance") => ("Performance", "power-profile-performance-symbolic"),
+        _ => ("Profile", "power-profile-balanced-symbolic"),
+    }
+}
+
+pub fn battery_icon_name(pct: Option<u8>, status: Option<&str>) -> &'static str {
+    let charging = status
+        .map(|s| s.eq_ignore_ascii_case("charging"))
+        .unwrap_or(false);
+    let full = status
+        .map(|s| s.eq_ignore_ascii_case("full") || s.eq_ignore_ascii_case("fully-charged"))
+        .unwrap_or(false);
+    if full && pct.is_none_or(|p| p >= 95) {
+        return "battery-full-charged-symbolic";
+    }
+    let level = pct.unwrap_or(50);
+    if charging {
+        if level >= 90 {
+            "battery-level-100-charging-symbolic"
+        } else if level >= 70 {
+            "battery-level-80-charging-symbolic"
+        } else if level >= 50 {
+            "battery-level-60-charging-symbolic"
+        } else if level >= 30 {
+            "battery-level-40-charging-symbolic"
+        } else {
+            "battery-level-20-charging-symbolic"
+        }
+    } else if level >= 90 {
+        "battery-level-100-symbolic"
+    } else if level >= 70 {
+        "battery-level-80-symbolic"
+    } else if level >= 50 {
+        "battery-level-60-symbolic"
+    } else if level >= 30 {
+        "battery-level-40-symbolic"
+    } else if level >= 15 {
+        "battery-level-20-symbolic"
+    } else {
+        "battery-level-10-symbolic"
+    }
+}
+
+pub fn power_state_text(pct: Option<u8>, status: Option<&str>, watts: Option<f64>) -> String {
+    match pct {
+        Some(p) => {
+            let st = status.unwrap_or("");
+            if st.eq_ignore_ascii_case("charging") {
+                match watts.filter(|w| w.is_finite() && *w > 0.2) {
+                    Some(w) => format!("{p}% · +{w:.1} W"),
+                    None => format!("{p}% · Charging"),
+                }
+            } else if st.eq_ignore_ascii_case("discharging") {
+                match watts.filter(|w| w.is_finite() && *w > 0.2) {
+                    Some(w) => format!("{p}% · {w:.1} W"),
+                    None => format!("{p}% · Battery"),
+                }
+            } else if st.eq_ignore_ascii_case("full") || st.eq_ignore_ascii_case("fully-charged") {
+                format!("{p}% · Full")
+            } else {
+                format!("{p}% · AC")
+            }
+        }
+        None => "AC Power".into(),
+    }
+}
+
+pub fn pwm_to_pct(pwm: i64) -> f64 {
+    (pwm.clamp(0, 255) as f64) / 255.0 * 100.0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bubble_rect(
+    px: f64,
+    py: f64,
+    tw: f64,
+    th: f64,
+    plot_l: f64,
+    plot_t: f64,
+    plot_r: f64,
+    plot_b: f64,
+) -> (f64, f64) {
+    let bw = tw + 12.0;
+    let bh = th + 8.0;
+    let mut bx = px - bw * 0.5;
+    let mut by = py - bh - 10.0;
+    if by < plot_t + 2.0 {
+        by = (py + 12.0).min((plot_b - bh - 2.0).max(plot_t + 2.0));
+    }
+    if bx < plot_l + 2.0 {
+        bx = plot_l + 2.0;
+    } else if bx + bw > plot_r - 2.0 {
+        bx = (plot_r - bw - 2.0).max(plot_l + 2.0);
+    }
+    (bx, by)
 }
 
 // -- Formatting helpers --
@@ -691,5 +807,276 @@ pub fn pick_contrast_ink(bg: (f64, f64, f64)) -> (f64, f64, f64) {
         light_ink
     } else {
         dark_ink
+    }
+}
+
+pub fn pick_contrast_ink_with_ratio(bg: (f64, f64, f64)) -> ((f64, f64, f64), f64) {
+    let light_ink = (0.96, 0.94, 0.95);
+    let dark_ink = (0.14, 0.09, 0.11);
+    let rl = wcag_contrast_ratio(light_ink, bg);
+    let rd = wcag_contrast_ratio(dark_ink, bg);
+    if rl >= rd {
+        (light_ink, rl)
+    } else {
+        (dark_ink, rd)
+    }
+}
+
+// -- Keyboard Preview, Palettes & Forms (f532e93 viewmodels_keyboard.py parity) --
+
+pub const BREATHE_PERIODS: [f64; 3] = [6.0, 4.0, 2.5];
+pub const GRADIENT_DIP: f64 = 0.3;
+pub const DEFAULT_COLOUR2: [u8; 3] = [210, 184, 142];
+pub const BRIGHTNESS_NAMES: [&str; 4] = ["Off", "Low", "Med", "High"];
+
+pub const PALETTES: [(&str, [u8; 3], [u8; 3]); 6] = [
+    ("Wine & Gold", [158, 42, 71], [210, 184, 142]),
+    ("Wine & Ivory", [158, 42, 71], [242, 232, 218]),
+    ("Ice", [47, 111, 223], [191, 230, 255]),
+    ("Sunset", [255, 94, 58], [122, 28, 52]),
+    ("Ocean", [11, 79, 138], [34, 193, 195]),
+    ("Neon", [255, 43, 214], [0, 229, 255]),
+];
+
+pub fn speed_index(raw: u32) -> usize {
+    match raw {
+        0xE1 | 0 => 0,
+        0xEB | 1 => 1,
+        0xF5 | 2 => 2,
+        _ => 1,
+    }
+}
+
+pub fn hardware_two_colour(device_type: Option<u32>) -> bool {
+    device_type.is_none_or(|d| d != TUF_DEVICE_TYPE)
+}
+
+pub fn is_animated(effect: &KbdEffect) -> bool {
+    matches!(effect.mode, 1 | 2 | 3 | 10 | 12)
+}
+
+fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor() as i32;
+    let f = h - f64::from(i);
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match i.rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+pub fn two_colour_breathe(
+    a: [u8; 3],
+    b: [u8; 3],
+    t: f64,
+    period: f64,
+    dip: f64,
+) -> (f64, f64, f64) {
+    let k = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * ((t / period.max(1e-6)) % 1.0)).cos();
+    let d = dip.clamp(0.0, 1.0);
+    let s = 1.0 - d * (std::f64::consts::PI * k).sin();
+    let r = (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * k) / 255.0 * s;
+    let g = (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * k) / 255.0 * s;
+    let bl = (f64::from(a[2]) + (f64::from(b[2]) - f64::from(a[2])) * k) / 255.0 * s;
+    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), bl.clamp(0.0, 1.0))
+}
+
+pub fn preview_colour(
+    effect: &KbdEffect,
+    t: f64,
+    x: f64,
+    brightness: u32,
+    breathe: &str,
+) -> (f64, f64, f64) {
+    let si = speed_index(effect.speed);
+    let period = [4.0, 2.5, 1.4][si];
+    let c1 = (
+        f64::from(effect.colour1[0]) / 255.0,
+        f64::from(effect.colour1[1]) / 255.0,
+        f64::from(effect.colour1[2]) / 255.0,
+    );
+    let c2 = (
+        f64::from(effect.colour2[0]) / 255.0,
+        f64::from(effect.colour2[1]) / 255.0,
+        f64::from(effect.colour2[2]) / 255.0,
+    );
+    let m = effect.mode;
+    let col = if m == 2 || m == 3 {
+        let sign = if effect.direction == 1 { -1.0 } else { 1.0 };
+        let hue = (t / period * 0.25 + if m == 3 { sign * x * 0.6 } else { 0.0 }).rem_euclid(1.0);
+        hsv_to_rgb(hue, 0.85, 1.0)
+    } else if m == 1 && breathe == "blend" {
+        two_colour_breathe(
+            effect.colour1,
+            effect.colour2,
+            t,
+            BREATHE_PERIODS[si],
+            GRADIENT_DIP,
+        )
+    } else if m == 1 {
+        let phase = (t / period).rem_euclid(2.0);
+        let k = 0.5 - 0.5 * (std::f64::consts::PI * 2.0 * (phase % 1.0)).cos();
+        let has_c2 = effect.colour2 != [0, 0, 0];
+        let base = if phase < 1.0 || breathe == "single" || !has_c2 {
+            c1
+        } else {
+            c2
+        };
+        (base.0 * k, base.1 * k, base.2 * k)
+    } else if m == 10 {
+        let k = 0.35 + 0.65 * (0.5 - 0.5 * (std::f64::consts::PI * 2.0 * t / period).cos());
+        (c1.0 * k, c1.1 * k, c1.2 * k)
+    } else if m == 12 {
+        if ((t / period * 2.0).rem_euclid(1.0)) < 0.5 {
+            c1
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    } else {
+        c1
+    };
+    let level = [0.0, 0.45, 0.72, 1.0][brightness.min(3) as usize];
+    (col.0 * level, col.1 * level, col.2 * level)
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameGate {
+    fast: f64,
+    slow: f64,
+    idle: f64,
+    settle_frames: u32,
+    slow_cost: f64,
+    unchanged: u32,
+    cost: f64,
+    last: f64,
+}
+
+impl Default for FrameGate {
+    fn default() -> Self {
+        Self::new(15.0, 10.0, 4.0, 30, 0.020)
+    }
+}
+
+impl FrameGate {
+    pub fn new(
+        fast_fps: f64,
+        slow_fps: f64,
+        idle_hz: f64,
+        settle_frames: u32,
+        slow_cost_s: f64,
+    ) -> Self {
+        Self {
+            fast: 1.0 / fast_fps.max(1.0),
+            slow: 1.0 / slow_fps.max(1.0),
+            idle: 1.0 / idle_hz.max(0.5),
+            settle_frames,
+            slow_cost: slow_cost_s,
+            unchanged: 0,
+            cost: 0.0,
+            last: -1e9,
+        }
+    }
+
+    pub fn interval(&self) -> f64 {
+        if self.unchanged >= self.settle_frames {
+            self.idle
+        } else if self.cost > self.slow_cost {
+            self.slow
+        } else {
+            self.fast
+        }
+    }
+
+    pub fn due(&mut self, now: f64) -> bool {
+        if now - self.last >= self.interval() - 0.002 {
+            self.last = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_cost(&mut self, c: f64) {
+        if self.cost == 0.0 {
+            self.cost = c;
+        } else {
+            self.cost = self.cost * 0.8 + c * 0.2;
+        }
+    }
+
+    pub fn wake(&mut self) {
+        self.unchanged = 0;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbdControls {
+    pub colour1: bool,
+    pub colour2: bool,
+    pub speed: bool,
+    pub direction: bool,
+    pub blend: bool,
+    pub palettes: bool,
+    pub colour1_title: &'static str,
+    pub summary: &'static str,
+    pub breathe: &'static str,
+}
+
+pub fn kbd_controls(mode: u32, device_type: Option<u32>, blend: bool) -> KbdControls {
+    let hw2 = hardware_two_colour(device_type);
+    let offer_blend = mode == 1 && !hw2;
+    let uses_c1 = matches!(mode, 0 | 1 | 4 | 6 | 7 | 8 | 10 | 11 | 12);
+    let uses_c2 = matches!(mode, 1 | 4);
+    let two = uses_c2 && (hw2 || (offer_blend && blend));
+    let uses_speed = matches!(mode, 1..=8);
+    let uses_dir = mode == 3;
+    let (summary, breathe) = if mode == 1 && hw2 {
+        ("Breathe: Colour 1 ↔ Colour 2.", "alternate")
+    } else if mode == 1 && two {
+        ("Breathe: Colour 1 ↔ Colour 2, a smooth fade.", "blend")
+    } else if mode == 1 {
+        (
+            "Breathe: colour ↔ off. This keyboard's firmware has one colour slot.",
+            "single",
+        )
+    } else if mode == 4 && !hw2 {
+        (
+            "Stars: the colour twinkles (this keyboard's firmware has one colour slot).",
+            "alternate",
+        )
+    } else {
+        let sum = match mode {
+            0 => "Static: one steady colour.",
+            2 => "Colour cycle: walks round the colour wheel. Speed only.",
+            3 => "Rainbow wave: a rainbow moving across the keys.",
+            4 => "Stars: Colour 1 and Colour 2 twinkle.",
+            5 => "Rain: colours fall down the keys.",
+            6 => "Highlight: the colour follows the keys.",
+            7 => "Laser: the colour sweeps across.",
+            8 => "Ripple: the colour ripples out.",
+            10 => "Pulse: the colour pulses.",
+            11 => "Comet: the colour streaks across.",
+            12 => "Flash: the colour blinks.",
+            _ => aura_mode_name(mode).unwrap_or("Effect"),
+        };
+        (sum, "alternate")
+    };
+    KbdControls {
+        colour1: uses_c1,
+        colour2: two,
+        speed: uses_speed,
+        direction: uses_dir,
+        blend: offer_blend,
+        palettes: two,
+        colour1_title: if two { "Colour 1" } else { "Colour" },
+        summary,
+        breathe,
     }
 }

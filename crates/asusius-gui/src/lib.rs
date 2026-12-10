@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
+pub mod app_info;
 pub mod chartmath;
 pub mod charts;
 pub mod lean;
