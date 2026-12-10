@@ -560,7 +560,9 @@ async fn run_measure(
     }
     ctrl.navigate("dashboard");
     ctrl.force_park_inactive();
-    glib::timeout_future(Duration::from_millis(150)).await;
+    glib::timeout_future(Duration::from_millis(250)).await;
+    asusius_sys::mem::trim_heap();
+    glib::timeout_future(Duration::from_millis(50)).await;
 
     let mem = read_self_memory();
     let nv = read_self_nvidia_maps();
@@ -608,7 +610,9 @@ async fn run_soak(
         }
         ctrl.navigate("dashboard");
         ctrl.force_park_inactive();
-        glib::timeout_future(Duration::from_millis(120)).await;
+        glib::timeout_future(Duration::from_millis(150)).await;
+        asusius_sys::mem::trim_heap();
+        glib::timeout_future(Duration::from_millis(30)).await;
 
         let mem = read_self_memory();
         samples.push(SoakSample {

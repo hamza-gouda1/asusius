@@ -859,6 +859,9 @@ impl ProcessesPage {
                 r.cells.remove(ckey.id());
                 if ckey == ColKey::Name {
                     r.icon_img = None;
+                    if let Some(exp) = li.child().and_downcast::<gtk4::TreeExpander>() {
+                        exp.set_list_row(None::<&gtk4::TreeListRow>);
+                    }
                 }
             });
 
@@ -2281,5 +2284,39 @@ impl PageWidget for ProcessesPage {
             }
         }
         let _ = cv;
+    }
+}
+
+impl Drop for ProcessesPage {
+    fn drop(&mut self) {
+        Self::cleanup_inner(&self.inner);
+    }
+}
+
+impl ProcessesPage {
+    fn cleanup_inner(inner: &Rc<RefCell<ProcPageInner>>) {
+        let mut st = inner.borrow_mut();
+        st.shown = false;
+        if let Some(id) = st.align_id.take() {
+            id.remove();
+        }
+        if let Some(id) = st.quit_timer.take() {
+            id.remove();
+        }
+        if let Some(id) = st.insp_timer.take() {
+            id.remove();
+        }
+        st.cv.set_model(None::<&gtk4::SelectionModel>);
+        st.root_store.remove_all();
+        if let Some(ref s) = st.sec_apps.borrow().children {
+            s.remove_all();
+        }
+        if let Some(ref s) = st.sec_procs.borrow().children {
+            s.remove_all();
+        }
+        st.app_rows.clear();
+        st.app_proc_rows.clear();
+        st.flat_rows.clear();
+        st.last_procs.clear();
     }
 }

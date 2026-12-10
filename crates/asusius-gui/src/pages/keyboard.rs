@@ -692,6 +692,7 @@ struct SoftState {
 
 struct UiRefs {
     ctx: PageContext,
+    color_dialog: gtk4::ColorDialog,
     preview: KeyboardPreview,
     swatch: EffectSwatch,
     bri_row: adw::ActionRow,
@@ -822,7 +823,7 @@ impl KeyboardPage {
         let blend_row = adw::SwitchRow::new();
         blend_row.set_title("Two colours");
         blend_row.set_subtitle(
-            "Fade Colour 1 ↔ Colour 2 instead. Run by asusiusd, a few writes per second.",
+            "Fade Colour 1 – Colour 2 instead. Run by asusiusd, a few writes per second.",
         );
         blend_row.set_subtitle_lines(0);
 
@@ -830,20 +831,18 @@ impl KeyboardPage {
         palette_row.set_title("Palette");
         palette_row.set_subtitle("Sets Colour 1 and Colour 2");
 
-        let c1_dlg = gtk4::ColorDialog::new();
-        c1_dlg.set_with_alpha(false);
-        c1_dlg.set_title("Choose colour");
-        let c1_btn = gtk4::ColorDialogButton::new(Some(c1_dlg));
+        let shared_color_dialog = gtk4::ColorDialog::new();
+        shared_color_dialog.set_with_alpha(false);
+        shared_color_dialog.set_title("Choose colour");
+
+        let c1_btn = gtk4::ColorDialogButton::new(Some(shared_color_dialog.clone()));
         c1_btn.set_rgba(&rgba_from_rgb([158, 42, 71]));
         c1_btn.set_valign(gtk4::Align::Center);
         let c1_row = adw::ActionRow::new();
         c1_row.set_title("Colour 1");
         c1_row.add_suffix(&c1_btn);
 
-        let c2_dlg = gtk4::ColorDialog::new();
-        c2_dlg.set_with_alpha(false);
-        c2_dlg.set_title("Choose colour");
-        let c2_btn = gtk4::ColorDialogButton::new(Some(c2_dlg));
+        let c2_btn = gtk4::ColorDialogButton::new(Some(shared_color_dialog.clone()));
         c2_btn.set_rgba(&rgba_from_rgb(DEFAULT_COLOUR2));
         c2_btn.set_valign(gtk4::Align::Center);
         let c2_row = adw::ActionRow::new();
@@ -926,9 +925,7 @@ impl KeyboardPage {
         soft_flash_sw.set_active(initial_cfg.effects.notifications.enabled);
         soft_grp.add(&soft_flash_sw);
 
-        let fc_dlg = gtk4::ColorDialog::new();
-        fc_dlg.set_with_alpha(false);
-        let soft_flash_col_btn = gtk4::ColorDialogButton::new(Some(fc_dlg));
+        let soft_flash_col_btn = gtk4::ColorDialogButton::new(Some(shared_color_dialog.clone()));
         soft_flash_col_btn.set_rgba(&rgba_from_rgb(init_notif_col));
         soft_flash_col_btn.set_valign(gtk4::Align::Center);
         let soft_flash_col_row = adw::ActionRow::new();
@@ -993,6 +990,7 @@ impl KeyboardPage {
 
         let ui = Rc::new(UiRefs {
             ctx,
+            color_dialog: shared_color_dialog,
             preview,
             swatch,
             bri_row,
@@ -1373,7 +1371,7 @@ impl PageWidget for KeyboardPage {
             && fx.effect.as_deref() == Some("gradient")
             && self.ui.form.borrow().blend
         {
-            "Breathe with Two colours: asusiusd fades Colour 1 ↔ Colour 2; the firmware Breathe returns when effects are Off."
+            "Breathe with Two colours: asusiusd fades Colour 1 – Colour 2; the firmware Breathe returns when effects are Off."
         } else if status.running && fx.running {
             "Paused while a software effect runs; it returns when effects are Off."
         } else {
@@ -1641,7 +1639,7 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
                 .hub
                 .send(GuiCommand::ControlAsusiusd(ServiceAction::Start));
         }
-        (ui.ctx.toast)("Breathe: Colour 1 ↔ Colour 2 on");
+        (ui.ctx.toast)("Breathe: Colour 1 – Colour 2 on");
     } else {
         // Release software effect back to hardware if running or configured
         let (need_release, cfg_opt, wait_for_daemon) = {
@@ -1745,8 +1743,9 @@ fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
             .cloned()
             .unwrap_or_else(|| default_params_map(fx_id));
 
+        let color_dialog = ui.color_dialog.clone();
         for spec in effect_params_spec(fx_id) {
-            let row = build_param_row(ui, fx_id, spec, cur_vals.get(spec.key));
+            let row = build_param_row(ui, fx_id, spec, cur_vals.get(spec.key), &color_dialog);
             ui.soft_grp.add(&row);
             added.push(row);
         }
@@ -1783,6 +1782,7 @@ fn build_param_row(
     fx_id: &str,
     spec: &ParamSpec,
     cur: Option<&Value>,
+    color_dialog: &gtk4::ColorDialog,
 ) -> gtk4::Widget {
     let fx_name = fx_id.to_string();
     let key_name = spec.key.to_string();
@@ -1793,10 +1793,7 @@ fn build_param_row(
                 .and_then(parse_hex_color_rgb)
                 .or_else(|| parse_hex_color_rgb(def_hex))
                 .unwrap_or([158, 42, 71]);
-            let dlg = gtk4::ColorDialog::new();
-            dlg.set_with_alpha(false);
-            dlg.set_title("Choose colour");
-            let btn = gtk4::ColorDialogButton::new(Some(dlg));
+            let btn = gtk4::ColorDialogButton::new(Some(color_dialog.clone()));
             btn.set_rgba(&rgba_from_rgb(rgb));
             btn.set_valign(gtk4::Align::Center);
             let ui_w = Rc::downgrade(ui);

@@ -768,7 +768,7 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
             }
             let mut lines: Vec<String> = changes
                 .iter()
-                .map(|(lr, v)| format!("{}: {} → {v} {}", lr.title, lr.value, lr.unit))
+                .map(|(lr, v)| format!("{}: {} › {v} {}", lr.title, lr.value, lr.unit))
                 .collect();
             lines.push(String::new());
             lines.push(

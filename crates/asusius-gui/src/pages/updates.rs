@@ -162,7 +162,7 @@ fn item_subtitle(i: &UpdateItem) -> String {
     let mut parts = Vec::new();
     if i.current.is_some() || i.available.is_some() {
         parts.push(format!(
-            "{} → {}",
+            "{} › {}",
             i.current.as_deref().unwrap_or("?"),
             i.available.as_deref().unwrap_or("?")
         ));
@@ -340,6 +340,7 @@ struct SharedState {
     last_diffs: Vec<VersionDiff>,
     last_telemetry: Option<TelemetrySnapshot>,
     security_only: bool,
+    shown: bool,
     busy: bool,
     checked_initial: bool,
     breakpoint_level: u8,
@@ -405,6 +406,7 @@ impl UpdatesPage {
             last_diffs: Vec::new(),
             last_telemetry: initial_tele,
             security_only: false,
+            shown: false,
             busy: false,
             checked_initial: false,
             breakpoint_level: 0,
@@ -535,13 +537,7 @@ impl UpdatesPage {
             "GNOME Software shows the same updates with its own installer, including offline updates",
         );
         sw_row.set_subtitle_lines(0);
-        let sw_icon = if gdk::Display::default().is_some_and(|d| {
-            gtk4::IconTheme::for_display(&d).has_icon("org.gnome.Software-symbolic")
-        }) {
-            "org.gnome.Software-symbolic"
-        } else {
-            "system-software-install-symbolic"
-        };
+        let sw_icon = "system-software-install-symbolic";
         sw_row.add_prefix(&gtk4::Image::from_icon_name(sw_icon));
         let open_sw_btn = action_button("Open", "flat", Some("adw-external-link-symbolic"));
         let toast_sw = Rc::clone(&ctx.toast);
@@ -824,6 +820,7 @@ impl PageWidget for UpdatesPage {
             u_ref.quiet_cfg.set(false);
 
             let mut st = u_ref.state.borrow_mut();
+            st.shown = true;
             st.config = fresh_cfg.clone();
             st.selection.skip_unreachable_repos = fresh_cfg.updates.skip_unreachable;
             if st.report.is_none() {
@@ -868,6 +865,7 @@ impl PageWidget for UpdatesPage {
     }
 
     fn on_hidden(&mut self) {
+        self.ui.borrow().state.borrow_mut().shown = false;
         stop_prog_timer(&self.ui);
     }
 
@@ -901,12 +899,17 @@ impl PageWidget for UpdatesPage {
                 match res {
                     Ok(rep) => {
                         let count = rep.update_count();
-                        {
+                        let shown = {
                             let u_ref = self.ui.borrow();
-                            u_ref.state.borrow_mut().report = Some(rep.clone());
+                            let mut st = u_ref.state.borrow_mut();
+                            st.report = Some(rep.clone());
+                            st.checked_initial = true;
                             (u_ref.ctx.set_updates_badge)(count);
+                            st.shown
+                        };
+                        if shown {
+                            render_page(&self.ui);
                         }
-                        render_page(&self.ui);
                     }
                     Err(e) => {
                         let u_ref = self.ui.borrow();
@@ -1359,7 +1362,7 @@ fn confirm_and_apply(
         .take(10)
         .map(|i| {
             format!(
-                "• {} ({} → {})",
+                "• {} ({} › {})",
                 i.name,
                 i.current.as_deref().unwrap_or("?"),
                 i.available.as_deref().unwrap_or("?")
@@ -1470,7 +1473,7 @@ fn show_changelog_dialog(
 
     if entry.from_version.is_some() || entry.to_version.is_some() {
         let ver_lbl = gtk4::Label::new(Some(&format!(
-            "{}: {} → {}",
+            "{}: {} › {}",
             entry.package,
             entry.from_version.as_deref().unwrap_or("?"),
             entry.to_version.as_deref().unwrap_or("?")
@@ -1676,7 +1679,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             let r = adw::ActionRow::new();
             r.set_title(&esc(&d.name));
             r.set_subtitle(&esc(&format!(
-                "{} → {}",
+                "{} › {}",
                 d.before.as_deref().unwrap_or("none"),
                 d.after.as_deref().unwrap_or("removed")
             )));
@@ -2324,7 +2327,7 @@ fn build_history_group(
         }
         for it in &r.items {
             let mut text = format!(
-                "{} → {}",
+                "{} › {}",
                 it.old_version.as_deref().unwrap_or("?"),
                 it.new_version.as_deref().unwrap_or("?")
             );

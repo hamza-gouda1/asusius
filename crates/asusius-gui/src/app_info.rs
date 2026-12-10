@@ -8,8 +8,9 @@
 //! shared across Processes, Memory, and Touchpad & Gestures (`f532e93:process_rows.py`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use gtk4::gio;
@@ -33,16 +34,6 @@ struct IndexEntry {
 }
 
 impl IndexEntry {
-    fn from_dinfo(dinfo: &gio::DesktopAppInfo) -> Self {
-        Self {
-            display_name: dinfo.name().to_string(),
-            icon_str: dinfo
-                .icon()
-                .and_then(|i| gio::prelude::IconExt::to_string(&i).map(|s| s.to_string())),
-            desktop_id: dinfo.id().map(|s| s.to_string()),
-        }
-    }
-
     fn to_resolved(&self) -> ResolvedApp {
         ResolvedApp {
             display_name: self.display_name.clone(),
@@ -56,9 +47,127 @@ impl IndexEntry {
 }
 
 #[derive(Default)]
+struct DesktopIndex {
+    entries: Vec<IndexEntry>,
+    keys: HashMap<String, usize>,
+}
+
+#[derive(Default)]
 pub struct AppResolver {
-    index: RefCell<Option<HashMap<String, IndexEntry>>>,
+    index: RefCell<Option<DesktopIndex>>,
+    launchable: RefCell<Option<Vec<(String, String)>>>,
     cache: RefCell<HashMap<String, Option<ResolvedApp>>>,
+}
+
+#[derive(Debug, Default)]
+struct ParsedDesktop {
+    entry_type: String,
+    name: String,
+    icon: Option<String>,
+    exec: Option<String>,
+    wm_class: Option<String>,
+    hidden: bool,
+    no_display: bool,
+}
+
+fn parse_desktop_file(path: &Path) -> Option<ParsedDesktop> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut in_main = false;
+    let mut seen_main = false;
+    let mut out = ParsedDesktop::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if seen_main {
+                break;
+            }
+            if trimmed == "[Desktop Entry]" {
+                in_main = true;
+                seen_main = true;
+            }
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Type" => out.entry_type = val.to_string(),
+            "Name" if out.name.is_empty() => out.name = val.to_string(),
+            "Icon" if out.icon.is_none() && !val.is_empty() => out.icon = Some(val.to_string()),
+            "Exec" if out.exec.is_none() && !val.is_empty() => out.exec = Some(val.to_string()),
+            "StartupWMClass" if out.wm_class.is_none() && !val.is_empty() => {
+                out.wm_class = Some(val.to_string());
+            }
+            "Hidden" => out.hidden = val.eq_ignore_ascii_case("true"),
+            "NoDisplay" => out.no_display = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    if out.name.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn collect_desktop_files_in(base: &Path, dir: &Path, depth: u8, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if depth < 2 {
+                collect_desktop_files_in(base, &p, depth + 1, out);
+            }
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        if let Ok(rel) = p.strip_prefix(base) {
+            let desktop_id = rel.to_string_lossy().replace('/', "-");
+            out.push((desktop_id, p));
+        }
+    }
+}
+
+fn xdg_application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".local/share")
+        });
+    dirs.push(data_home.join("applications"));
+
+    let data_dirs = env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    for d in env::split_paths(&data_dirs) {
+        if !d.as_os_str().is_empty() {
+            dirs.push(d.join("applications"));
+        }
+    }
+    for extra in [
+        "/var/lib/flatpak/exports/share/applications",
+        "/var/lib/snapd/desktop/applications",
+    ] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
 }
 
 impl AppResolver {
@@ -102,51 +211,69 @@ impl AppResolver {
         if self.index.borrow().is_some() {
             return;
         }
-        let mut map: HashMap<String, IndexEntry> = HashMap::new();
-        for info in gio::AppInfo::all() {
-            let Ok(dinfo) = info.downcast::<gio::DesktopAppInfo>() else {
+        let mut entries: Vec<IndexEntry> = Vec::new();
+        let mut keys: HashMap<String, usize> = HashMap::new();
+        let mut launchable: Vec<(String, String)> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        for base in xdg_application_dirs() {
+            if !base.is_dir() {
                 continue;
-            };
-            let entry = IndexEntry::from_dinfo(&dinfo);
-            if let Some(id) = dinfo.id() {
-                let id_s = id.as_str();
-                map.entry(Self::norm_app_key(id_s))
-                    .or_insert_with(|| entry.clone());
-                if let Some((_, tail)) = id_s
+            }
+            let mut files = Vec::new();
+            collect_desktop_files_in(&base, &base, 0, &mut files);
+            for (desktop_id, path) in files {
+                if !seen_ids.insert(desktop_id.clone()) {
+                    continue;
+                }
+                let Some(parsed) = parse_desktop_file(&path) else {
+                    continue;
+                };
+                if !parsed.entry_type.is_empty() && parsed.entry_type != "Application" {
+                    continue;
+                }
+                if !parsed.hidden && !parsed.no_display {
+                    launchable.push((desktop_id.clone(), parsed.name.clone()));
+                }
+                let idx = entries.len();
+                let exec_bin = parsed.exec.as_deref().and_then(|ex| {
+                    ex.split_whitespace().next().and_then(|bin| {
+                        Path::new(bin)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.trim_matches('"').to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                });
+                entries.push(IndexEntry {
+                    display_name: parsed.name.clone(),
+                    icon_str: parsed.icon,
+                    desktop_id: Some(desktop_id.clone()),
+                });
+                keys.entry(Self::norm_app_key(&desktop_id)).or_insert(idx);
+                if let Some((_, tail)) = desktop_id
                     .strip_suffix(".desktop")
-                    .unwrap_or(id_s)
+                    .unwrap_or(&desktop_id)
                     .rsplit_once('.')
                 {
-                    map.entry(Self::norm_app_key(tail))
-                        .or_insert_with(|| entry.clone());
+                    keys.entry(Self::norm_app_key(tail)).or_insert(idx);
                 }
-            }
-            if let Some(wm) = dinfo.startup_wm_class() {
-                map.entry(Self::norm_app_key(wm.as_str()))
-                    .or_insert_with(|| entry.clone());
-            }
-            if let Some(exec_raw) = dinfo.string("Exec") {
-                if let Some(bin) = exec_raw.split_whitespace().next() {
-                    if let Some(base) = Path::new(bin).file_name().and_then(|s| s.to_str()) {
-                        let clean = base.trim_matches('"');
-                        if !clean.is_empty() {
-                            map.entry(Self::norm_app_key(clean))
-                                .or_insert_with(|| entry.clone());
-                        }
-                    }
+                if let Some(ref wm) = parsed.wm_class {
+                    keys.entry(Self::norm_app_key(wm)).or_insert(idx);
                 }
-            }
-            let name = dinfo.name();
-            if !name.is_empty() {
-                map.entry(Self::norm_app_key(name.as_str()))
-                    .or_insert(entry);
+                if let Some(ref clean) = exec_bin {
+                    keys.entry(Self::norm_app_key(clean)).or_insert(idx);
+                }
+                keys.entry(Self::norm_app_key(&parsed.name)).or_insert(idx);
             }
         }
-        *self.index.borrow_mut() = Some(map);
-        asusius_sys::mem::trim_heap();
+        launchable.sort_by_key(|a| a.1.to_ascii_lowercase());
+        launchable.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        *self.index.borrow_mut() = Some(DesktopIndex { entries, keys });
+        *self.launchable.borrow_mut() = Some(launchable);
     }
 
-    fn autostart_lookup(cand: &str) -> Option<gio::DesktopAppInfo> {
+    fn autostart_lookup(cand: &str) -> Option<ResolvedApp> {
         let home_auto = env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -157,8 +284,15 @@ impl AppResolver {
         for dir in [PathBuf::from("/etc/xdg/autostart"), home_auto] {
             let file = dir.join(format!("{cand}.desktop"));
             if file.is_file() {
-                if let Some(info) = gio::DesktopAppInfo::from_filename(&file) {
-                    return Some(info);
+                if let Some(parsed) = parse_desktop_file(&file) {
+                    return Some(ResolvedApp {
+                        display_name: parsed.name,
+                        icon: parsed
+                            .icon
+                            .as_deref()
+                            .and_then(|s| gio::Icon::for_string(s).ok()),
+                        desktop_id: Some(format!("{cand}.desktop")),
+                    });
                 }
             }
         }
@@ -193,87 +327,60 @@ impl AppResolver {
             || proc_name.is_some_and(|p| p.to_ascii_lowercase().starts_with("asusius"))
         {
             let own_id = format!("{OWN_APP_ID}.desktop");
-            let info = gio::DesktopAppInfo::new(&own_id);
-            let res = ResolvedApp {
-                display_name: info
-                    .as_ref()
-                    .map(|i| i.name().to_string())
-                    .unwrap_or_else(|| "Asusius".into()),
-                icon: info
-                    .as_ref()
-                    .and_then(|i| i.icon())
-                    .or_else(|| Some(gio::ThemedIcon::new(OWN_APP_ID).upcast())),
-                desktop_id: Some(own_id),
-            };
+            self.ensure_index();
+            let indexed = self.index.borrow().as_ref().and_then(|idx_map| {
+                idx_map
+                    .keys
+                    .get(&Self::norm_app_key(&own_id))
+                    .and_then(|&i| idx_map.entries.get(i))
+                    .cloned()
+            });
+            let res = indexed
+                .map(|e| e.to_resolved())
+                .unwrap_or_else(|| ResolvedApp {
+                    display_name: "Asusius".into(),
+                    icon: Some(gio::ThemedIcon::new(OWN_APP_ID).upcast()),
+                    desktop_id: Some(own_id),
+                });
             self.cache.borrow_mut().insert(cache_key, Some(res.clone()));
             return Some(res);
         }
 
-        // 1. Direct DesktopAppInfo lookup
-        let tail = raw_id.rsplit('.').next();
-        for cand in [Some(raw_id), tail, Some(nk.as_str()), proc_name]
-            .into_iter()
-            .flatten()
-        {
-            let trimmed = cand.trim().trim_end_matches(".desktop");
-            if trimmed.is_empty() {
-                continue;
+        // 1. Pure-Rust cached XDG `.desktop` index lookup (never invokes `gio::AppInfo::all()`)
+        self.ensure_index();
+        if let Some(ref idx_map) = *self.index.borrow() {
+            let tail = raw_id.rsplit('.').next();
+            let mut probe_keys = vec![Self::norm_app_key(raw_id), nk.clone()];
+            if let Some(t) = tail {
+                probe_keys.push(Self::norm_app_key(t));
             }
-            let did = format!("{trimmed}.desktop");
-            if let Some(info) = gio::DesktopAppInfo::new(&did) {
-                found = Some(ResolvedApp {
-                    display_name: info.name().to_string(),
-                    icon: info.icon(),
-                    desktop_id: info.id().map(|s| s.to_string()),
-                });
-                break;
+            if let Some(pn) = proc_name {
+                probe_keys.push(Self::norm_app_key(pn));
             }
-            let lower_id = format!("{}.desktop", trimmed.to_ascii_lowercase());
-            if lower_id != did {
-                if let Some(info) = gio::DesktopAppInfo::new(&lower_id) {
-                    found = Some(ResolvedApp {
-                        display_name: info.name().to_string(),
-                        icon: info.icon(),
-                        desktop_id: info.id().map(|s| s.to_string()),
-                    });
-                    break;
+            if let Some(cmd) = cmdline {
+                if let Some(bin) = cmd.split_whitespace().next() {
+                    if let Some(base) = Path::new(bin).file_name().and_then(|s| s.to_str()) {
+                        probe_keys.push(Self::norm_app_key(base));
+                    }
                 }
             }
-        }
-
-        // 2. Cached DesktopAppInfo index by normalized ID, StartupWMClass, or Exec binary
-        if found.is_none() {
-            self.ensure_index();
-            if let Some(ref map) = *self.index.borrow() {
-                let mut probe_keys = vec![nk.clone()];
-                if let Some(pn) = proc_name {
-                    probe_keys.push(Self::norm_app_key(pn));
-                }
-                if let Some(cmd) = cmdline {
-                    if let Some(bin) = cmd.split_whitespace().next() {
-                        if let Some(base) = Path::new(bin).file_name().and_then(|s| s.to_str()) {
-                            probe_keys.push(Self::norm_app_key(base));
+            for k in probe_keys {
+                if !k.is_empty() {
+                    if let Some(&idx) = idx_map.keys.get(&k) {
+                        if let Some(entry) = idx_map.entries.get(idx) {
+                            found = Some(entry.to_resolved());
+                            break;
                         }
                     }
                 }
-                for k in probe_keys {
-                    if let Some(entry) = map.get(&k) {
-                        found = Some(entry.to_resolved());
-                        break;
-                    }
-                }
             }
         }
 
-        // 3. XDG autostart entries
+        // 2. XDG autostart entries
         if found.is_none() {
             for cand in [raw_id, nk.as_str()] {
-                if let Some(info) = Self::autostart_lookup(cand) {
-                    found = Some(ResolvedApp {
-                        display_name: info.name().to_string(),
-                        icon: info.icon(),
-                        desktop_id: info.id().map(|s| s.to_string()),
-                    });
+                if let Some(res) = Self::autostart_lookup(cand) {
+                    found = Some(res);
                     break;
                 }
             }
@@ -321,32 +428,25 @@ impl AppResolver {
     }
 
     pub fn all_launchable_apps(&self) -> Vec<ResolvedApp> {
-        let mut out = Vec::new();
-        for info in gio::AppInfo::all() {
-            if !info.should_show() {
-                continue;
-            }
-            if let Ok(dinfo) = info.downcast::<gio::DesktopAppInfo>() {
-                out.push(ResolvedApp {
-                    display_name: dinfo.name().to_string(),
-                    icon: dinfo.icon(),
-                    desktop_id: dinfo.id().map(|s| s.to_string()),
-                });
-            }
-        }
-        out.sort_by(|a, b| {
-            a.display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase())
-        });
-        out.dedup_by(|a, b| a.desktop_id == b.desktop_id && a.display_name == b.display_name);
-        asusius_sys::mem::trim_heap();
-        out
+        self.ensure_index();
+        self.launchable
+            .borrow()
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|(desktop_id, display_name)| ResolvedApp {
+                        display_name: display_name.clone(),
+                        icon: None,
+                        desktop_id: Some(desktop_id.clone()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    /// Drop cached desktop-entry index entries when parked/inactive to keep RAM lean.
+    /// Trim transient resolution cache entries when parked/inactive while keeping the
+    /// tiny pure-Rust `.desktop` index intact so directories never need rescanning.
     pub fn trim_cache(&self) {
-        *self.index.borrow_mut() = None;
         if self.cache.borrow().len() > 64 {
             self.cache.borrow_mut().clear();
         }

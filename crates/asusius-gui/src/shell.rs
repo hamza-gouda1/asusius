@@ -18,7 +18,7 @@ use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::DmiInfo;
 use asusius_sys::procs::ProcEntry;
 use asusius_sys::sampler::{AppMemoryRow, StaticSystemInfo, TelemetrySnapshot};
-use asusius_sys::updates_runner::read_updates_cache;
+use asusius_sys::updates_runner::{read_updates_cache, UpdatesReport};
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -91,6 +91,7 @@ struct WindowState {
     last_telemetry: Option<TelemetrySnapshot>,
     last_dmi: Option<DmiInfo>,
     last_caps: Option<BTreeMap<Capability, CapStatus>>,
+    last_updates: Option<UpdatesReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,8 +672,8 @@ fn build_main_window_internal(
 
     let stack = gtk4::Stack::new();
     stack.add_css_class("content-area");
-    stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
-    stack.set_transition_duration(140);
+    stack.set_transition_type(gtk4::StackTransitionType::None);
+    stack.set_transition_duration(0);
     stack.set_hhomogeneous(false);
     stack.set_vhomogeneous(false);
     stack.set_vexpand(true);
@@ -743,11 +744,13 @@ fn build_main_window_internal(
         last_telemetry: None,
         last_dmi: None,
         last_caps: None,
+        last_updates: None,
     }));
 
-    // Initialize updates badge from cached report without blocking
+    // Initialize updates badge & cache from disk without blocking
     if let Some(cached) = read_updates_cache() {
         apply_updates_badge(&state.borrow().updates_badge, cached.update_count());
+        state.borrow_mut().last_updates = Some(cached);
     }
 
     // Responsive breakpoint change dispatcher
@@ -919,10 +922,50 @@ fn add_toast_action(
     overlay.add_toast(t);
 }
 
+fn evict_one_lru(st: &mut WindowState, keep_key: &str) -> bool {
+    let victim = st
+        .lru_order
+        .iter()
+        .find(|k| k.as_str() != keep_key && st.pages.get(*k).is_some_and(|p| p.can_park()))
+        .cloned();
+    let Some(vkey) = victim else {
+        return false;
+    };
+    if let Some(id) = st.park_timers.remove(&vkey) {
+        id.remove();
+    }
+    if let Some(mut page) = st.pages.remove(&vkey) {
+        if let Some(saved) = page.save_state() {
+            st.parked_states.insert(vkey.clone(), saved);
+        }
+        page.on_hidden();
+        st.stack.remove(&page.widget());
+    }
+    st.lru_order.retain(|k| k != &vkey);
+    true
+}
+
 fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
     let Some(entry) = find_nav_entry(key) else {
         return;
     };
+    let already_built = state.borrow().pages.contains_key(key);
+    if !already_built {
+        let mut pre_evicted = false;
+        {
+            let mut st = state.borrow_mut();
+            while st.pages.len() >= MAX_LIVE_PAGES {
+                if !evict_one_lru(&mut st, key) {
+                    break;
+                }
+                pre_evicted = true;
+            }
+        }
+        if pre_evicted {
+            state.borrow().app_resolver.trim_cache();
+            asusius_sys::mem::trim_heap();
+        }
+    }
     let built_page = {
         let st = state.borrow();
         if st.pages.contains_key(key) {
@@ -988,6 +1031,11 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                     let tu = st.prefs.temp_unit.clone();
                     page.on_telemetry(snap, &tu);
                 }
+                if key == "updates" {
+                    if let Some(rep) = st.last_updates.as_ref() {
+                        page.on_event(&GuiEvent::UpdatesChecked(Ok(rep.clone())));
+                    }
+                }
                 if let Some(saved) = restored_val {
                     page.restore_state(saved);
                 }
@@ -1026,28 +1074,11 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
 
         let mut evicted_any = false;
         while st.pages.len() > MAX_LIVE_PAGES {
-            let victim = st
-                .lru_order
-                .iter()
-                .find(|k| {
-                    k.as_str() != st.active_key && st.pages.get(*k).is_some_and(|p| p.can_park())
-                })
-                .cloned();
-            let Some(vkey) = victim else {
+            let active = st.active_key.clone();
+            if !evict_one_lru(&mut st, &active) {
                 break;
-            };
-            if let Some(id) = st.park_timers.remove(&vkey) {
-                id.remove();
             }
-            if let Some(mut page) = st.pages.remove(&vkey) {
-                if let Some(saved) = page.save_state() {
-                    st.parked_states.insert(vkey.clone(), saved);
-                }
-                page.on_hidden();
-                st.stack.remove(&page.widget());
-                evicted_any = true;
-            }
-            st.lru_order.retain(|k| k != &vkey);
+            evicted_any = true;
         }
 
         let reveal = st.row_by_key.get(key).cloned();
@@ -1181,6 +1212,7 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
         }
         GuiEvent::UpdatesChecked(Ok(rep)) => {
             apply_updates_badge(&st.updates_badge, rep.update_count());
+            st.last_updates = Some(rep.clone());
             for p in st.pages.values_mut() {
                 p.on_event(&ev);
             }

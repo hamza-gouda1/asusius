@@ -197,33 +197,33 @@ Both hardware modes completely eliminated NVIDIA GL/EGL graphics mappings (`[]` 
 while adding +39.94 to +64.23 MiB PSS over Cairo on real hardware (above the +35 MiB default gate),
 so `cairo` stays the default and `intel-vulkan` / `intel-ngl` remain explicit opt-ins.
 
-## v1.0.0 Pure-Rust GUI (`asusius-gui`) & 10-Minute Soak (2026-12-09)
+## v1.0.0 Pure-Rust GUI (`asusius-gui`) & 10-Minute Soak (2026-12-11)
 
 Measured on the same FX608JHR laptop (Ubuntu 24.04, GTK 4.14.5, libadwaita 1.5.0, mutter 46.2
-headless Wayland, `target/qa/release/asusius-gui` built with `--features qa` using fat LTO,
+headless Wayland, `target/release/asusius-gui` built with `--features qa` using fat LTO,
 `opt-level = "z"`, strip, `configure_low_mem_allocator()`, and `trim_heap()`):
 
 | Build / Workload | RSS | PSS | `Pss_Anon` | `SwapPss` | NVIDIA Maps | Notes |
 |---|---|---|---|---|---|---|
 | Live `v0.4.0` Python GTK4 GUI (PID `1618366`, Cairo) | 261.1 MiB | 219.3 MiB | 208.2 MiB | **125.4 MiB** | `0` | Python heap + Swap bloat |
-| `v1.0.0` Rust `asusius-gui` (`--qa-audit`, 63 checks) | **69.52 MiB** | **36.81 MiB** | **16.72 MiB** | **0.00 MiB** | `0` | All 21 pages across 3 widths |
-| `v1.0.0` Rust `asusius-gui` (real FX608JHR `--measure`) | **69.77 MiB** | **37.26 MiB** | **16.64 MiB** | **0.00 MiB** | `0` | Real sysfs + D-Bus read-only |
-| `v1.0.0` Rust `asusius-gui` 10m soak — Sweep 1 (0.98 s) | 68.96 MiB | 36.38 MiB | 16.24 MiB | 0.00 MiB | `0` | Initial 21-page sweep |
-| `v1.0.0` Rust `asusius-gui` 10m soak — Sweep 320 (301.3 s) | 71.12 MiB | 38.72 MiB | 18.60 MiB | 0.00 MiB | `0` | Mid-soak steady state |
-| `v1.0.0` Rust `asusius-gui` 10m soak — Sweep 638 (600.1 s) | **59.23 MiB** | **31.82 MiB** | 19.91 MiB | **0.00 MiB** | `0` | Final (`-10.02 MiB` drift) |
-| `v1.0.0` Rust `asusius-gui` 10m soak — Peak (638 sweeps) | **72.02 MiB** | **39.96 MiB** | **19.91 MiB** | **0.00 MiB** | `0` | `13,398` page builds, `0` violations |
+| `v1.0.0` Rust `asusius-gui` (`--qa-audit`, 63 checks) | **68.06 MiB** | **32.55 MiB** | — | **0.00 MiB** | `0` | All 21 pages across 3 widths |
+| `v1.0.0` Rust `asusius-gui` (`--measure`, 21-page sweep) | **70.59 MiB** | **33.72 MiB** | **18.53 MiB** | **0.00 MiB** | `0` | Zero stderr warnings |
+| `v1.0.0` Rust `asusius-gui` 10m soak — Sweep 1 (1.50 s) | 70.30 MiB | 35.61 MiB | 18.19 MiB | 0.00 MiB | `0` | Initial 21-page sweep |
+| `v1.0.0` Rust `asusius-gui` 10m soak — Sweep 190 (295.1 s) | 72.95 MiB | 38.25 MiB | 20.85 MiB | 0.00 MiB | `0` | Mid-soak steady state |
+| `v1.0.0` Rust `asusius-gui` 10m soak — Sweep 378 / Peak (600.4 s) | **74.26 MiB** | **39.55 MiB** | **22.16 MiB** | **0.00 MiB** | `0` | `7,938` page builds, `+3.49 MiB` drift, `0` violations |
 
 Release binaries (`cargo build --workspace --release --locked`, `qa` feature excluded):
-- `asusius-gui`: **5.1 MiB** (5,304,592 B)
-- `asusius`: **3.5 MiB** (3,629,192 B)
-- `asusiusd`: **2.1 MiB** (2,122,472 B)
+- `asusius-gui`: **5.8 MiB** (6,070,696 B)
+- `asusius`: **3.9 MiB** (4,072,192 B)
+- `asusiusd`: **3.4 MiB** (3,594,512 B)
 - `asusius-helper`: **306 KiB** (312,968 B, static `#![forbid(unsafe_code)]`)
 
-Key drivers of the **12.5× private heap reduction** (`208.2 MiB` -> `16.64 MiB`) and flat
+Key drivers of the **11.2× private heap reduction** (`208.2 MiB` -> `18.53 MiB`) and bounded
 10-minute memory curve:
 1. **`NoopNvml` isolation:** `asusius-gui` never loads `libnvidia-ml.so.1` or `libcuda.so`
-   in-process (eliminating the `~92 MiB` CUDA driver mapping) and queries dGPU wake culprits
-   over `ipc.sock` from `asusiusd`.
+   in-process (eliminating the `~92 MiB` CUDA driver mapping) and queries dGPU telemetry and
+   wake culprits over `ipc.sock` from `asusiusd`.
 2. **Bounded page lifecycle (`MAX_LIVE_PAGES = 2`) & weak-ref closures:** `shell.rs`,
    `charts.rs`, `widgets.rs`, `storage.rs`, and `agent.rs` break widget/closure reference
-   cycles with `glib::clone!(#[weak] ...)`, returning freed heap via `trim_heap()`.
+   cycles with `glib::clone!(#[weak] ...)`, pre-evict LRU pages before page construction,
+   and return freed heap via `trim_heap()` (`mallopt` 4 KiB thresholds + `M_ARENA_MAX=1`).

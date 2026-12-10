@@ -46,7 +46,7 @@ low-memory daemon (`asusiusd`), and a GNOME Quick Settings toggle.
   ([PERFORMANCE.md](docs/PERFORMANCE.md)). The dGPU is never woken to read sensors, and per-core CPU
   thermal throttling plus NVMe sysfs/SMART health are tracked natively.
   Measured release Rust CLI startup on FX608JHR (`0.78 ms` `--version`, `8.58 ms` `status --json`),
-  idle `asusiusd` (`~2.3 MiB` PSS), and zero-`libnvidia` `asusius-gui` (~`77 MiB` RSS / `~41 MiB` PSS /
+  idle `asusiusd` (`~2.3 MiB` PSS), and zero-`libnvidia` `asusius-gui` (~`74 MiB` RSS / `~40 MiB` PSS /
   `0.00 MiB` `SwapPss`).
 - **Updates & Snapshots**: checks apt (with ~3 s concurrent HEAD/TLS repository pre-flight and per-package
   selection), dnf/dnf5, pacman, zypper inspection, snap (180 s interactive polkit auth timeout),

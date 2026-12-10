@@ -688,7 +688,7 @@ fn update_readout(ui: &Rc<UiRefs>) {
         let pt = d.draft_points[idx];
         let pct = pwm_to_pct(pt.pwm).round() as i64;
         ui.readout.set_label(&format!(
-            "Point {} of 8  ·  bounds {t_lo}–{t_hi} °C  ·  {} °C → {pct}%",
+            "Point {} of 8  ·  bounds {t_lo}–{t_hi} °C  ·  {} °C › {pct}%",
             idx + 1,
             pt.temp
         ));

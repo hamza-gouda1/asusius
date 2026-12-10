@@ -379,17 +379,18 @@ impl AboutPage {
         hero.append(&tag);
         g_hero.add(&hero);
 
+        let g_ident = adw::PreferencesGroup::new();
         let quirk_row = adw::ActionRow::new();
         quirk_row.set_title(&esc("Hardware identity & quirk match"));
         quirk_row.set_subtitle(&esc("Probing DMI & renderer…"));
         quirk_row.set_subtitle_lines(0);
-        g_hero.add(&quirk_row);
+        g_ident.add(&quirk_row);
 
         let daemon_row = adw::ActionRow::new();
         daemon_row.set_title(&esc("Background daemon (asusiusd)"));
         daemon_row.set_subtitle(&esc("Waiting for status…"));
         daemon_row.set_subtitle_lines(0);
-        g_hero.add(&daemon_row);
+        g_ident.add(&daemon_row);
 
         let support_grp = adw::PreferencesGroup::new();
         support_grp.set_title("Hardware support");
@@ -445,7 +446,7 @@ impl AboutPage {
         support_grp.set_header_suffix(Some(&copy_btn));
 
         let g_snap = adw::PreferencesGroup::new();
-        g_snap.set_title("Diagnostics & Snapshot");
+        g_snap.set_title(&esc("Diagnostics & Snapshot"));
         g_snap.set_description(Some(
             "Re-probe backends or export an anonymized system snapshot for bug reports.",
         ));
@@ -578,7 +579,7 @@ impl AboutPage {
         }
 
         let mut page = Self {
-            root: prefs_scroll_page(&[&g_hero, &g_snap, &support_grp, &g_proj]),
+            root: prefs_scroll_page(&[&g_hero, &g_ident, &g_snap, &support_grp, &g_proj]),
             ctx,
             quirk_row,
             daemon_row,

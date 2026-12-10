@@ -775,6 +775,14 @@ impl BatteryPage {
     }
 }
 
+impl Drop for BatteryPage {
+    fn drop(&mut self) {
+        if let Some(id) = self.ui.pending_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+}
+
 fn commit_charge_limit(ui: &UiRefs) {
     let raw = ui.limit_adj.value().round() as i64;
     match validate_charge_limit(raw) {

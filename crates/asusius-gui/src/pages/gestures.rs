@@ -148,23 +148,37 @@ fn find_extension_dir() -> Option<PathBuf> {
     None
 }
 
+thread_local! {
+    static EXT_SCHEMA_CACHE: RefCell<Option<Option<gio::SettingsSchemaSource>>> = const { RefCell::new(None) };
+}
+
 fn extension_schema_source() -> Option<gio::SettingsSchemaSource> {
-    for base in extension_data_dirs() {
-        let schemas_dir = base
-            .join("gnome-shell")
-            .join("extensions")
-            .join(EXTENSION_UUID)
-            .join("schemas");
-        if schemas_dir.join("gschemas.compiled").is_file() {
-            let default_src = gio::SettingsSchemaSource::default();
-            if let Ok(src) =
-                gio::SettingsSchemaSource::from_directory(&schemas_dir, default_src.as_ref(), false)
-            {
-                return Some(src);
+    EXT_SCHEMA_CACHE.with(|cell| {
+        if let Some(ref cached) = *cell.borrow() {
+            return cached.clone();
+        }
+        let mut found = None;
+        for base in extension_data_dirs() {
+            let schemas_dir = base
+                .join("gnome-shell")
+                .join("extensions")
+                .join(EXTENSION_UUID)
+                .join("schemas");
+            if schemas_dir.join("gschemas.compiled").is_file() {
+                let default_src = gio::SettingsSchemaSource::default();
+                if let Ok(src) = gio::SettingsSchemaSource::from_directory(
+                    &schemas_dir,
+                    default_src.as_ref(),
+                    false,
+                ) {
+                    found = Some(src);
+                    break;
+                }
             }
         }
-    }
-    None
+        *cell.borrow_mut() = Some(found.clone());
+        found
+    })
 }
 
 fn open_extension_settings() -> Option<(gio::Settings, gio::SettingsSchema)> {
@@ -1230,12 +1244,14 @@ fn refresh_all(ui: &Rc<UiRefs>) {
             if !cur_app.is_empty() && !seen.contains(&cur_app) {
                 apps.push((cur_app.clone(), cur_app.clone()));
             }
-            let app_labels: Vec<&str> = apps.iter().map(|(_, n)| n.as_str()).collect();
-            ui.app_row
-                .set_model(Some(&gtk4::StringList::new(&app_labels)));
+            if *ui.app_ids.borrow() != apps {
+                let app_labels: Vec<&str> = apps.iter().map(|(_, n)| n.as_str()).collect();
+                ui.app_row
+                    .set_model(Some(&gtk4::StringList::new(&app_labels)));
+                *ui.app_ids.borrow_mut() = apps.clone();
+            }
             let sel_app = apps.iter().position(|(id, _)| id == &cur_app).unwrap_or(0);
             ui.app_row.set_selected(sel_app as u32);
-            *ui.app_ids.borrow_mut() = apps;
 
             // Quick Settings keys
             let pm_k = first_existing_key(schema, &["hide-power-mode", "hide-power-mode-tile"]);

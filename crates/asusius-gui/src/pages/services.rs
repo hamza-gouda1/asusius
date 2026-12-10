@@ -1087,3 +1087,16 @@ impl PageWidget for ServicesPage {
         trigger_fetch(&self.inner);
     }
 }
+
+impl Drop for ServicesPage {
+    fn drop(&mut self) {
+        let mut st = self.inner.borrow_mut();
+        st.shown = false;
+        st.busy = false;
+        st.cv.set_model(None::<&gtk4::SelectionModel>);
+        st.store.remove_all();
+        st.rows.clear();
+        st.units.clear();
+        st.extra_meta.clear();
+    }
+}
