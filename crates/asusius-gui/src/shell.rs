@@ -5,25 +5,33 @@
 #![deny(clippy::all)]
 
 //! Main `AdwApplicationWindow` shell, 4 responsive breakpoints, lazy page builder,
-//! 30 s page-parking timer, QuickJump (`Ctrl+K`), and `ShortcutsWindow`.
+//! 30 s page-parking timer with state preservation, interactive header controls,
+//! IPC push reactivity, QuickJump (`Ctrl+K`), and `ShortcutsWindow`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use asusius_core::ipc::IpcEventKind;
+use asusius_core::models::Profile;
 use asusius_sys::procs::ProcEntry;
 use asusius_sys::sampler::{AppMemoryRow, StaticSystemInfo, TelemetrySnapshot};
+use asusius_sys::updates_runner::read_updates_cache;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::pages::{build_page, PageContext};
+use crate::app_info::AppResolver;
+use crate::pages::{build_page, esc, PageContext};
 use crate::prefs::{load_prefs, save_prefs, UiPrefs};
-use crate::runtime::{DaemonStatus, GuiBackendHub, GuiEvent};
+use crate::runtime::{DaemonStatus, GuiBackendHub, GuiCommand, GuiEvent};
 use crate::theme::{app_icon_texture, ThemeStyles, APP_ID};
-use crate::viewmodels::{find_nav_entry, fmt_watts, NavSection, NAV_ENTRIES};
+use crate::viewmodels::{
+    battery_icon_name, find_nav_entry, gpu_vendor_title, power_state_text, profile_display_info,
+    NavSection, NAV_ENTRIES,
+};
 
 pub const PARK_AFTER_S: u64 = 30;
 pub const MAX_LIVE_PAGES: usize = 2;
@@ -40,6 +48,13 @@ pub trait PageWidget {
     fn on_processes(&mut self, _procs: &[ProcEntry], _apps: &[AppMemoryRow]) {}
     fn on_daemon_status(&mut self, _status: &DaemonStatus) {}
     fn on_event(&mut self, _ev: &GuiEvent) {}
+    fn on_breakpoint(&mut self, _level: u8) {}
+    fn on_temp_unit_changed(&mut self, _unit: &str) {}
+    fn on_refresh(&mut self) {}
+    fn save_state(&self) -> Option<serde_json::Value> {
+        None
+    }
+    fn restore_state(&mut self, _state: serde_json::Value) {}
 }
 
 struct WindowState {
@@ -48,15 +63,26 @@ struct WindowState {
     toast_overlay: adw::ToastOverlay,
     split_view: adw::NavigationSplitView,
     sidebar_list: gtk4::ListBox,
+    sidebar_scroll: gtk4::ScrolledWindow,
+    row_titles: HashMap<String, gtk4::Label>,
+    row_by_key: HashMap<String, gtk4::ListBoxRow>,
+    updates_badge: gtk4::Label,
     header_title: adw::WindowTitle,
-    profile_chip: gtk4::Label,
-    battery_chip: gtk4::Label,
+    content_page: adw::NavigationPage,
+    profile_icon: gtk4::Image,
+    profile_label: gtk4::Label,
+    pw_box: gtk4::Box,
+    pw_icon: gtk4::Image,
+    pw_label: gtk4::Label,
+    bps: [adw::Breakpoint; 4],
     pages: HashMap<String, Box<dyn PageWidget>>,
+    parked_states: HashMap<String, serde_json::Value>,
     park_timers: HashMap<String, glib::SourceId>,
     lru_order: Vec<String>,
     active_key: String,
     prefs: UiPrefs,
     hub: Rc<GuiBackendHub>,
+    app_resolver: Rc<AppResolver>,
     last_static: Option<StaticSystemInfo>,
     last_status: Option<DaemonStatus>,
     last_telemetry: Option<TelemetrySnapshot>,
@@ -93,12 +119,48 @@ pub fn build_application(initial_page: Option<String>) -> adw::Application {
 
     let init_page = Rc::new(RefCell::new(initial_page));
     let styles_holder: Rc<RefCell<Option<Rc<ThemeStyles>>>> = Rc::new(RefCell::new(None));
+    let active_states: Rc<RefCell<Vec<std::rc::Weak<RefCell<WindowState>>>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
     app.connect_startup(glib::clone!(
         #[strong]
         styles_holder,
+        #[strong]
+        active_states,
         move |app| {
             init_app_theme_and_actions(app, &styles_holder);
+            if let Some(act) = app
+                .lookup_action("temp_unit")
+                .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+            {
+                let states = Rc::clone(&active_states);
+                act.connect_change_state(move |a, val| {
+                    let Some(val) = val else { return };
+                    if let Some(u) = val.str() {
+                        a.set_state(val);
+                        let mut p = load_prefs();
+                        p.temp_unit = u.to_string();
+                        let _ = save_prefs(&p);
+                        states
+                            .borrow_mut()
+                            .retain(|w_weak| w_weak.strong_count() > 0);
+                        let live: Vec<_> =
+                            states.borrow().iter().filter_map(|w| w.upgrade()).collect();
+                        for w_rc in live {
+                            let mut st = w_rc.borrow_mut();
+                            st.prefs.temp_unit = u.to_string();
+                            let active = st.active_key.clone();
+                            let snap_opt = st.last_telemetry.clone();
+                            if let Some(page) = st.pages.get_mut(&active) {
+                                page.on_temp_unit_changed(u);
+                                if let Some(ref snap) = snap_opt {
+                                    page.on_telemetry(snap, u);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
     ));
 
@@ -112,7 +174,9 @@ pub fn build_application(initial_page: Option<String>) -> adw::Application {
             .clone()
             .filter(|k| find_nav_entry(k).is_some())
             .unwrap_or_else(|| "dashboard".to_string());
-        let win = build_main_window(app, &target);
+        let (win, st) = build_main_window_internal(app, &target);
+        active_states.borrow_mut().retain(|w| w.strong_count() > 0);
+        active_states.borrow_mut().push(Rc::downgrade(&st));
         win.present();
     });
 
@@ -120,8 +184,17 @@ pub fn build_application(initial_page: Option<String>) -> adw::Application {
 }
 
 fn apply_color_scheme(scheme: &str) {
+    let eff = match std::env::var("ASUSIUS_COLOR_SCHEME")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("dark") => "dark",
+        Some("light") => "light",
+        _ => scheme,
+    };
     let sm = adw::StyleManager::default();
-    sm.set_color_scheme(match scheme {
+    sm.set_color_scheme(match eff {
         "dark" => adw::ColorScheme::ForceDark,
         "light" => adw::ColorScheme::ForceLight,
         _ => adw::ColorScheme::Default,
@@ -153,11 +226,8 @@ fn register_app_actions(app: &adw::Application) {
         &prefs.temp_unit.to_variant(),
     );
     temp_act.connect_activate(|act, param| {
-        if let Some(u) = param.and_then(|v| v.str()) {
-            act.set_state(&u.to_variant());
-            let mut p = load_prefs();
-            p.temp_unit = u.to_string();
-            let _ = save_prefs(&p);
+        if let Some(v) = param {
+            act.change_state(v);
         }
     });
     app.add_action(&temp_act);
@@ -219,6 +289,9 @@ impl QaWindowController {
                 id.remove();
             }
             if let Some(mut page) = st.pages.remove(&key) {
+                if let Some(saved) = page.save_state() {
+                    st.parked_states.insert(key.clone(), saved);
+                }
                 page.on_hidden();
                 st.stack.remove(&page.widget());
                 trimmed = true;
@@ -253,6 +326,29 @@ pub fn build_main_window(app: &adw::Application, initial_page: &str) -> adw::App
     build_main_window_internal(app, initial_page).0
 }
 
+fn current_breakpoint_level(win: &adw::ApplicationWindow, bps: &[adw::Breakpoint; 4]) -> u8 {
+    let Some(cur) = win.current_breakpoint() else {
+        return 0;
+    };
+    if cur == bps[3] {
+        3
+    } else if cur == bps[2] {
+        2
+    } else if cur == bps[1] || cur == bps[0] {
+        1
+    } else {
+        0
+    }
+}
+
+fn build_profile_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some("Quiet"), Some("win.set-profile::quiet"));
+    menu.append(Some("Balanced"), Some("win.set-profile::balanced"));
+    menu.append(Some("Performance"), Some("win.set-profile::performance"));
+    menu
+}
+
 fn build_main_window_internal(
     app: &adw::Application,
     initial_page: &str,
@@ -260,14 +356,17 @@ fn build_main_window_internal(
     let win = adw::ApplicationWindow::builder()
         .application(app)
         .title("Asusius")
-        .default_width(1160)
-        .default_height(740)
-        .width_request(340)
-        .height_request(440)
+        .default_width(1180)
+        .default_height(800)
+        .width_request(360)
+        .height_request(480)
         .build();
 
     let (ev_tx, ev_rx) = async_channel::bounded::<GuiEvent>(256);
     let hub = Rc::new(GuiBackendHub::start(ev_tx));
+    let app_resolver = Rc::new(AppResolver::new());
+    let fake_mode = std::env::var_os("ASUSIUS_FAKE_WORLD").is_some()
+        || std::env::var_os("ASUSIUS_FAKE_ROOT").is_some();
 
     let split_view = adw::NavigationSplitView::new();
     split_view.set_min_sidebar_width(210.0);
@@ -279,26 +378,30 @@ fn build_main_window_internal(
     let sidebar_toolbar = adw::ToolbarView::new();
     let sb_header = adw::HeaderBar::new();
     let brand_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    brand_box.add_css_class("sidebar-brand");
     if let Some(tex) = app_icon_texture() {
         let img = gtk4::Image::from_paintable(Some(&tex));
         img.set_pixel_size(22);
         brand_box.append(&img);
     }
     let brand_lbl = gtk4::Label::new(Some("Asusius"));
-    brand_lbl.add_css_class("heading");
+    brand_lbl.add_css_class("brand-title");
     brand_box.append(&brand_lbl);
     sb_header.set_title_widget(Some(&brand_box));
-
-    let jump_btn = gtk4::Button::from_icon_name("system-search-symbolic");
-    jump_btn.set_tooltip_text(Some("Quick jump (Ctrl+K)"));
-    sb_header.pack_end(&jump_btn);
     sidebar_toolbar.add_top_bar(&sb_header);
 
     let sidebar_list = gtk4::ListBox::new();
     sidebar_list.set_selection_mode(gtk4::SelectionMode::Single);
     sidebar_list.add_css_class("navigation-sidebar");
 
+    let updates_badge = gtk4::Label::new(None);
+    updates_badge.add_css_class("nav-badge");
+    updates_badge.add_css_class("numeric");
+    updates_badge.set_valign(gtk4::Align::Center);
+    updates_badge.set_visible(false);
+
     let mut row_by_key: HashMap<String, gtk4::ListBoxRow> = HashMap::new();
+    let mut row_titles: HashMap<String, gtk4::Label> = HashMap::new();
     let mut last_section: Option<NavSection> = None;
     for entry in &NAV_ENTRIES {
         if last_section != Some(entry.section) {
@@ -328,8 +431,12 @@ fn build_main_window_internal(
         lbl.set_hexpand(true);
         hbox.append(&ico);
         hbox.append(&lbl);
+        if entry.key == "updates" {
+            hbox.append(&updates_badge);
+        }
         row.set_child(Some(&hbox));
         row_by_key.insert(entry.key.to_string(), row.clone());
+        row_titles.insert(entry.key.to_string(), lbl);
         sidebar_list.append(&row);
     }
 
@@ -337,71 +444,113 @@ fn build_main_window_internal(
     sb_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     sb_scroll.set_child(Some(&sidebar_list));
     sidebar_toolbar.set_content(Some(&sb_scroll));
+
+    if fake_mode {
+        let foot = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        foot.set_margin_start(18);
+        foot.set_margin_end(12);
+        foot.set_margin_bottom(12);
+        foot.set_margin_top(6);
+        let mode_lbl = gtk4::Label::new(Some("Fake hardware (safe)"));
+        mode_lbl.add_css_class("sidebar-mode");
+        mode_lbl.set_xalign(0.0);
+        foot.append(&mode_lbl);
+        sidebar_toolbar.add_bottom_bar(&foot);
+    }
+
     sidebar_page.set_child(Some(&sidebar_toolbar));
     split_view.set_sidebar(Some(&sidebar_page));
 
     // Content page
-    let content_page = adw::NavigationPage::builder().title("Overview").build();
+    let content_page = adw::NavigationPage::builder().title("Dashboard").build();
     let content_toolbar = adw::ToolbarView::new();
     let hdr = adw::HeaderBar::new();
-    let header_title = adw::WindowTitle::new("Overview", "");
+    hdr.add_css_class("main-headerbar");
+    let header_title = adw::WindowTitle::new("Dashboard", "");
     hdr.set_title_widget(Some(&header_title));
 
-    let profile_chip = gtk4::Label::new(Some("Balanced"));
-    profile_chip.add_css_class("pill");
-    profile_chip.add_css_class("dim");
-    hdr.pack_start(&profile_chip);
+    let pw_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    pw_box.add_css_class("power-indicator");
+    pw_box.set_valign(gtk4::Align::Center);
+    let pw_icon = gtk4::Image::from_icon_name("battery-level-80-symbolic");
+    let pw_label = gtk4::Label::new(Some("AC"));
+    pw_box.append(&pw_icon);
+    pw_box.append(&pw_label);
 
-    let battery_chip = gtk4::Label::new(Some("–"));
-    battery_chip.add_css_class("pill");
-    battery_chip.add_css_class("dim");
+    let profile_chip = gtk4::MenuButton::new();
+    profile_chip.add_css_class("flat");
+    profile_chip.add_css_class("profile-chip");
+    profile_chip.set_valign(gtk4::Align::Center);
+    profile_chip.set_tooltip_text(Some("Power profile"));
+    profile_chip.set_menu_model(Some(&build_profile_menu()));
+    let chip_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let chip_dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    chip_dot.add_css_class("chip-dot");
+    chip_dot.set_size_request(8, 8);
+    chip_dot.set_valign(gtk4::Align::Center);
+    let profile_icon = gtk4::Image::from_icon_name("power-profile-balanced-symbolic");
+    let profile_label = gtk4::Label::new(Some("Balanced"));
+    chip_box.append(&chip_dot);
+    chip_box.append(&profile_icon);
+    chip_box.append(&profile_label);
+    profile_chip.set_child(Some(&chip_box));
+
+    let jump_btn = gtk4::Button::from_icon_name("system-search-symbolic");
+    jump_btn.set_tooltip_text(Some("Jump to page (Ctrl+K)"));
+    jump_btn.update_property(&[gtk4::accessible::Property::Label("Jump to page")]);
 
     let menu_btn = gtk4::MenuButton::new();
     menu_btn.set_icon_name("open-menu-symbolic");
-    menu_btn.set_tooltip_text(Some("Preferences & shortcuts"));
+    menu_btn.set_tooltip_text(Some("Main menu"));
     menu_btn.set_menu_model(Some(&build_primary_menu()));
 
     hdr.pack_end(&menu_btn);
-    hdr.pack_end(&battery_chip);
+    hdr.pack_end(&jump_btn);
+    hdr.pack_end(&profile_chip);
+    hdr.pack_end(&pw_box);
     content_toolbar.add_top_bar(&hdr);
 
     let stack = gtk4::Stack::new();
+    stack.add_css_class("content-area");
     stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
     stack.set_transition_duration(140);
     stack.set_hhomogeneous(false);
     stack.set_vhomogeneous(false);
     stack.set_vexpand(true);
     stack.set_hexpand(true);
-
-    let toast_overlay = adw::ToastOverlay::new();
-    toast_overlay.set_child(Some(&stack));
-    content_toolbar.set_content(Some(&toast_overlay));
+    content_toolbar.set_content(Some(&stack));
     content_page.set_child(Some(&content_toolbar));
     split_view.set_content(Some(&content_page));
 
-    win.set_content(Some(&split_view));
+    // ToastOverlay wraps full NavigationSplitView cleanly (`f532e93:window.py`)
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(&split_view));
+    win.set_content(Some(&toast_overlay));
 
-    // All 4 responsive Adw.Breakpoints matching window.py (900, 720, 640, 460 sp).
-    // Note: AdwBreakpoint instances are mutually exclusive in Libadwaita (only the
-    // narrowest matching breakpoint is active), so narrower breakpoints must repeat
-    // all wider setters.
-    for width_sp in [900i32, 720, 640, 460] {
-        let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+    // 4 responsive breakpoints matching `f532e93:window.py` (900, 720, 640, 460 sp)
+    let make_bp = |w_sp: i32| {
+        adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
-            width_sp as f64,
+            w_sp as f64,
             adw::LengthUnit::Sp,
-        ));
-        if width_sp <= 720 {
-            bp.add_setter(&split_view, "collapsed", Some(&true.to_value()));
-        }
-        if width_sp <= 640 {
-            bp.add_setter(&battery_chip, "visible", Some(&false.to_value()));
-        }
-        if width_sp <= 460 {
-            bp.add_setter(&profile_chip, "visible", Some(&false.to_value()));
-        }
-        win.add_breakpoint(bp);
+        ))
+    };
+    let bp900 = make_bp(900);
+    let bp720 = make_bp(720);
+    bp720.add_setter(&split_view, "collapsed", Some(&true.to_value()));
+    let bp640 = make_bp(640);
+    bp640.add_setter(&split_view, "collapsed", Some(&true.to_value()));
+    bp640.add_setter(&pw_label, "visible", Some(&false.to_value()));
+    let bp460 = make_bp(460);
+    bp460.add_setter(&split_view, "collapsed", Some(&true.to_value()));
+    bp460.add_setter(&pw_box, "visible", Some(&false.to_value()));
+    bp460.add_setter(&profile_chip, "visible", Some(&false.to_value()));
+    bp460.add_setter(&jump_btn, "visible", Some(&false.to_value()));
+
+    for bp in [&bp900, &bp720, &bp640, &bp460] {
+        win.add_breakpoint(bp.clone());
     }
+    let bps = [bp900, bp720, bp640, bp460];
 
     let state = Rc::new(RefCell::new(WindowState {
         window: win.clone(),
@@ -409,19 +558,59 @@ fn build_main_window_internal(
         toast_overlay,
         split_view,
         sidebar_list: sidebar_list.clone(),
+        sidebar_scroll: sb_scroll,
+        row_titles,
+        row_by_key: row_by_key.clone(),
+        updates_badge,
         header_title,
-        profile_chip,
-        battery_chip,
+        content_page,
+        profile_icon,
+        profile_label,
+        pw_box,
+        pw_icon,
+        pw_label,
+        bps,
         pages: HashMap::new(),
+        parked_states: HashMap::new(),
         park_timers: HashMap::new(),
         lru_order: vec![initial_page.to_string()],
         active_key: initial_page.to_string(),
         prefs: load_prefs(),
-        hub,
+        hub: Rc::clone(&hub),
+        app_resolver,
         last_static: None,
         last_status: None,
         last_telemetry: None,
     }));
+
+    // Initialize updates badge from cached report without blocking
+    if let Some(cached) = read_updates_cache() {
+        apply_updates_badge(&state.borrow().updates_badge, cached.update_count());
+    }
+
+    // Responsive breakpoint change dispatcher
+    let st_bp = Rc::clone(&state);
+    win.connect_current_breakpoint_notify(move |_| {
+        let mut st = st_bp.borrow_mut();
+        let lvl = current_breakpoint_level(&st.window, &st.bps);
+        let active = st.active_key.clone();
+        if let Some(page) = st.pages.get_mut(&active) {
+            page.on_breakpoint(lvl);
+        }
+    });
+
+    // Window visibility / suspension gating -> pause telemetry sampling when hidden
+    let hub_vis = Rc::clone(&hub);
+    let sync_pause = move |w: &adw::ApplicationWindow| {
+        let hidden = !w.is_visible() || w.is_suspended();
+        hub_vis.set_sampling_paused(hidden);
+    };
+    let sv1 = sync_pause.clone();
+    win.connect_visible_notify(move |w| sv1(w));
+    let sv2 = sync_pause.clone();
+    win.connect_suspended_notify(move |w| sv2(w));
+    let sv3 = sync_pause;
+    win.connect_map(move |w| sv3(w));
 
     // Row selection navigation
     let st_sel = Rc::clone(&state);
@@ -434,7 +623,18 @@ fn build_main_window_internal(
         }
     });
 
-    // QuickJump button + Ctrl+K action
+    // Window actions: profile switch, jump, refresh, shortcuts, about
+    let set_prof_act = gio::SimpleAction::new("set-profile", Some(glib::VariantTy::STRING));
+    let hub_p = Rc::clone(&hub);
+    set_prof_act.connect_activate(move |_, param| {
+        if let Some(raw) = param.and_then(|v| v.str()) {
+            if let Ok(prof) = Profile::parse(raw) {
+                hub_p.send(GuiCommand::SetProfile(prof));
+            }
+        }
+    });
+    win.add_action(&set_prof_act);
+
     let st_jmp = Rc::clone(&state);
     let win_j = win.clone();
     jump_btn.connect_clicked(move |_| show_quick_jump(&win_j, &st_jmp));
@@ -446,11 +646,35 @@ fn build_main_window_internal(
     win.add_action(&quick_jump_act);
     app.set_accels_for_action("win.quick-jump", &["<Ctrl>k"]);
 
+    let refresh_act = gio::SimpleAction::new("refresh", None);
+    let st_ref = Rc::clone(&state);
+    refresh_act.connect_activate(move |_, _| {
+        let mut st = st_ref.borrow_mut();
+        let active = st.active_key.clone();
+        if let Some(page) = st.pages.get_mut(&active) {
+            page.on_refresh();
+        }
+    });
+    win.add_action(&refresh_act);
+    app.set_accels_for_action("win.refresh", &["<Ctrl>r", "F5"]);
+
     let shortcuts_act = gio::SimpleAction::new("shortcuts", None);
     let win_sc = win.clone();
     shortcuts_act.connect_activate(move |_, _| show_shortcuts(&win_sc));
     win.add_action(&shortcuts_act);
     app.set_accels_for_action("win.shortcuts", &["<Ctrl>question", "F1"]);
+
+    let about_act = gio::SimpleAction::new("about-page", None);
+    let st_ab = Rc::clone(&state);
+    about_act.connect_activate(move |_, _| {
+        let sb = st_ab.borrow().sidebar_list.clone();
+        if let Some(row) = find_sidebar_row(&sb, "about") {
+            sb.select_row(Some(&row));
+        } else {
+            navigate_to(&st_ab, "about");
+        }
+    });
+    win.add_action(&about_act);
 
     // Select initial page
     if let Some(row) = row_by_key.get(initial_page) {
@@ -476,6 +700,42 @@ fn build_main_window_internal(
     (win, state)
 }
 
+fn apply_updates_badge(badge: &gtk4::Label, count: usize) {
+    if count > 0 {
+        badge.set_label(&count.to_string());
+        badge.set_visible(true);
+        let tip = if count == 1 {
+            "1 update available".to_string()
+        } else {
+            format!("{count} updates available")
+        };
+        badge.set_tooltip_text(Some(&tip));
+    } else {
+        badge.set_label("");
+        badge.set_visible(false);
+        badge.set_tooltip_text(None);
+    }
+}
+
+fn add_toast(overlay: &adw::ToastOverlay, msg: &str, timeout: u32) {
+    let t = adw::Toast::new(&esc(msg));
+    t.set_timeout(timeout);
+    overlay.add_toast(t);
+}
+
+fn add_toast_action(
+    overlay: &adw::ToastOverlay,
+    msg: &str,
+    btn_label: &str,
+    on_click: Box<dyn Fn()>,
+) {
+    let t = adw::Toast::new(&esc(msg));
+    t.set_button_label(Some(btn_label));
+    t.set_timeout(6);
+    t.connect_button_clicked(move |_| on_click());
+    overlay.add_toast(t);
+}
+
 fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
     let Some(entry) = find_nav_entry(key) else {
         return;
@@ -485,22 +745,40 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
         if st.pages.contains_key(key) {
             None
         } else {
-            let toast_ov = st.toast_overlay.clone();
-            let sb = st.sidebar_list.clone();
+            let toast_ov_w = st.toast_overlay.downgrade();
+            let toast_ov2_w = st.toast_overlay.downgrade();
+            let badge_lbl_w = st.updates_badge.downgrade();
+            let sb_w = st.sidebar_list.downgrade();
             let st_nav = Rc::downgrade(state);
             let ctx = PageContext {
                 hub: Rc::clone(&st.hub),
                 navigate: Rc::new(move |target| {
-                    let row_opt = find_sidebar_row(&sb, target);
-                    if let Some(row) = row_opt {
-                        sb.select_row(Some(&row));
-                    } else if let Some(s_rc) = st_nav.upgrade() {
+                    if let Some(sb) = sb_w.upgrade() {
+                        if let Some(row) = find_sidebar_row(&sb, target) {
+                            sb.select_row(Some(&row));
+                            return;
+                        }
+                    }
+                    if let Some(s_rc) = st_nav.upgrade() {
                         navigate_to(&s_rc, target);
                     }
                 }),
                 toast: Rc::new(move |msg| {
-                    toast_ov.add_toast(adw::Toast::new(msg));
+                    if let Some(toast_ov) = toast_ov_w.upgrade() {
+                        add_toast(&toast_ov, msg, 3);
+                    }
                 }),
+                toast_action: Rc::new(move |msg, label, cb| {
+                    if let Some(toast_ov2) = toast_ov2_w.upgrade() {
+                        add_toast_action(&toast_ov2, msg, label, cb);
+                    }
+                }),
+                set_updates_badge: Rc::new(move |count| {
+                    if let Some(badge_lbl) = badge_lbl_w.upgrade() {
+                        apply_updates_badge(&badge_lbl, count);
+                    }
+                }),
+                app_resolver: Rc::clone(&st.app_resolver),
                 window: st.window.clone(),
             };
             drop(st);
@@ -508,12 +786,13 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
         }
     };
 
-    let (old_key, evicted) = {
+    let (old_key, evicted, reveal_row) = {
         let mut st = state.borrow_mut();
         let prev = st.active_key.clone();
         if let Some(id) = st.park_timers.remove(key) {
             id.remove();
         }
+        let restored_val = st.parked_states.remove(key);
         if let Some(mut page) = built_page {
             if !st.pages.contains_key(key) {
                 if let Some(info) = st.last_static.as_ref() {
@@ -526,6 +805,9 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                     let tu = st.prefs.temp_unit.clone();
                     page.on_telemetry(snap, &tu);
                 }
+                if let Some(saved) = restored_val {
+                    page.restore_state(saved);
+                }
                 st.stack.add_named(&page.widget(), Some(key));
                 st.pages.insert(key.to_string(), page);
             }
@@ -535,11 +817,20 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                 old_page.on_hidden();
             }
         }
+        let bp_lvl = current_breakpoint_level(&st.window, &st.bps);
         if let Some(new_page) = st.pages.get_mut(key) {
             new_page.on_shown();
+            new_page.on_breakpoint(bp_lvl);
         }
         st.stack.set_visible_child_name(key);
-        st.header_title.set_title(entry.title);
+        let dyn_title = st
+            .row_titles
+            .get(key)
+            .map(|l| l.text().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.title.to_string());
+        st.header_title.set_title(&dyn_title);
+        st.content_page.set_title(&dyn_title);
         st.active_key = key.to_string();
         st.lru_order.retain(|k| k != key);
         st.lru_order.push(key.to_string());
@@ -566,6 +857,9 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                 id.remove();
             }
             if let Some(mut page) = st.pages.remove(&vkey) {
+                if let Some(saved) = page.save_state() {
+                    st.parked_states.insert(vkey.clone(), saved);
+                }
                 page.on_hidden();
                 st.stack.remove(&page.widget());
                 evicted_any = true;
@@ -573,8 +867,28 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
             st.lru_order.retain(|k| k != &vkey);
         }
 
-        (prev, evicted_any)
+        let reveal = st.row_by_key.get(key).cloned();
+        (prev, evicted_any, reveal)
     };
+
+    if let Some(row) = reveal_row {
+        let sb_scroll = state.borrow().sidebar_scroll.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(adj) = sb_scroll.vadjustment().into() {
+                if let Some(bounds) = row.compute_bounds(&sb_scroll) {
+                    let y = f64::from(bounds.y());
+                    let h = f64::from(bounds.height());
+                    let page_h = adj.page_size();
+                    let val = adj.value();
+                    if y < val {
+                        adj.set_value(y);
+                    } else if y + h > val + page_h {
+                        adj.set_value((y + h - page_h).max(0.0));
+                    }
+                }
+            }
+        });
+    }
 
     if evicted {
         asusius_sys::mem::trim_heap();
@@ -603,6 +917,9 @@ fn schedule_park(state: &Rc<RefCell<WindowState>>, key: &str) {
             if st.active_key != key_owned && st.pages.get(&key_owned).is_some_and(|p| p.can_park())
             {
                 if let Some(mut page) = st.pages.remove(&key_owned) {
+                    if let Some(saved) = page.save_state() {
+                        st.parked_states.insert(key_owned.clone(), saved);
+                    }
                     page.on_hidden();
                     st.stack.remove(&page.widget());
                     parked = true;
@@ -617,23 +934,46 @@ fn schedule_park(state: &Rc<RefCell<WindowState>>, key: &str) {
     state.borrow_mut().park_timers.insert(key.to_string(), id);
 }
 
+fn update_profile_chip_ui(st: &WindowState, prof: Option<&str>) {
+    let (label, icon) = profile_display_info(prof);
+    st.profile_label.set_text(label);
+    st.profile_icon.set_icon_name(Some(icon));
+}
+
 fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
     let mut st = state.borrow_mut();
-    st.prefs = load_prefs();
     let temp_unit = st.prefs.temp_unit.clone();
     match &ev {
         GuiEvent::StaticInfo(info) => {
+            if let Some(lbl) = st.row_titles.get("dgpu") {
+                let t = gpu_vendor_title(info.dgpu_name.as_deref(), "NVIDIA graphics");
+                lbl.set_text(&t);
+            }
+            if let Some(lbl) = st.row_titles.get("igpu") {
+                let t = gpu_vendor_title(info.igpu_name.as_deref(), "Intel graphics");
+                lbl.set_text(&t);
+            }
+            if let Some(row) = st.row_by_key.get("dgpu") {
+                row.set_visible(info.dgpu_pci_addr.is_some() || info.dgpu_name.is_some());
+            }
+            if let Some(row) = st.row_by_key.get("igpu") {
+                row.set_visible(info.igpu_pci_addr.is_some() || info.igpu_name.is_some());
+            }
             for p in st.pages.values_mut() {
                 p.on_static_info(info);
             }
             st.last_static = Some((**info).clone());
         }
         GuiEvent::Telemetry(snap) => {
-            let bat = match snap.battery.percent {
-                Some(pct) => format!("{pct}% · {}", fmt_watts(snap.battery.power_w)),
-                None => "AC".into(),
-            };
-            st.battery_chip.set_text(&bat);
+            let txt = power_state_text(
+                snap.battery.percent,
+                snap.battery.status.as_deref(),
+                snap.battery.power_w,
+            );
+            let ico = battery_icon_name(snap.battery.percent, snap.battery.status.as_deref());
+            st.pw_label.set_text(&txt);
+            st.pw_icon.set_icon_name(Some(ico));
+            st.pw_box.set_tooltip_text(Some(&txt));
             let active = st.active_key.clone();
             if let Some(page) = st.pages.get_mut(&active) {
                 page.on_telemetry(snap, &temp_unit);
@@ -647,29 +987,46 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
             }
         }
         GuiEvent::DaemonStatus(ds) => {
-            if let Some(ref prof) = ds.profile {
-                let mut ch = prof.chars();
-                let title = match ch.next() {
-                    Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
-                    None => prof.clone(),
-                };
-                st.profile_chip.set_text(&title);
-            }
+            update_profile_chip_ui(&st, ds.profile.as_deref());
             for p in st.pages.values_mut() {
                 p.on_daemon_status(ds);
             }
             st.last_status = Some((**ds).clone());
         }
+        GuiEvent::UpdatesChecked(Ok(rep)) => {
+            apply_updates_badge(&st.updates_badge, rep.update_count());
+            for p in st.pages.values_mut() {
+                p.on_event(&ev);
+            }
+        }
+        GuiEvent::IpcPush(ipc_ev) => {
+            match ipc_ev.event {
+                IpcEventKind::ProfileChanged => {
+                    if let Some(p) = ipc_ev.data.get("profile").and_then(|v| v.as_str()) {
+                        update_profile_chip_ui(&st, Some(p));
+                    }
+                }
+                IpcEventKind::UpdatesChanged => {
+                    if let Some(cnt) = ipc_ev.data.get("count").and_then(|v| v.as_u64()) {
+                        apply_updates_badge(&st.updates_badge, cnt as usize);
+                    } else if let Some(cached) = read_updates_cache() {
+                        apply_updates_badge(&st.updates_badge, cached.update_count());
+                    }
+                }
+                _ => {}
+            }
+            for p in st.pages.values_mut() {
+                p.on_event(&ev);
+            }
+        }
         GuiEvent::ActionOk(msg) => {
-            st.toast_overlay.add_toast(adw::Toast::new(msg));
+            add_toast(&st.toast_overlay, msg, 3);
             for p in st.pages.values_mut() {
                 p.on_event(&ev);
             }
         }
         GuiEvent::ActionErr(err) => {
-            let t = adw::Toast::new(err);
-            t.set_timeout(5);
-            st.toast_overlay.add_toast(t);
+            add_toast(&st.toast_overlay, err, 6);
             for p in st.pages.values_mut() {
                 p.on_event(&ev);
             }
@@ -684,19 +1041,26 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
 
 fn build_primary_menu() -> gio::Menu {
     let root = gio::Menu::new();
+
+    let nav_sec = gio::Menu::new();
+    nav_sec.append(Some("Jump to page…"), Some("win.quick-jump"));
+    nav_sec.append(Some("Refresh"), Some("win.refresh"));
+    root.append_section(None, &nav_sec);
+
     let scheme = gio::Menu::new();
     scheme.append(Some("Follow System"), Some("app.scheme::system"));
     scheme.append(Some("Dark (Bordeaux)"), Some("app.scheme::dark"));
     scheme.append(Some("Light (Merlot-Day)"), Some("app.scheme::light"));
-    root.append_section(Some("Appearance"), &scheme);
+    root.append_submenu(Some("Appearance"), &scheme);
 
     let units = gio::Menu::new();
     units.append(Some("Celsius (°C)"), Some("app.temp_unit::C"));
     units.append(Some("Fahrenheit (°F)"), Some("app.temp_unit::F"));
-    root.append_section(Some("Temperature"), &units);
+    root.append_submenu(Some("Temperature"), &units);
 
     let app_sec = gio::Menu::new();
     app_sec.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    app_sec.append(Some("About Asusius"), Some("win.about-page"));
     app_sec.append(Some("Quit"), Some("app.quit"));
     root.append_section(None, &app_sec);
     root
@@ -705,31 +1069,58 @@ fn build_primary_menu() -> gio::Menu {
 fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowState>>) {
     let dlg = adw::Dialog::builder()
         .title("Jump to Page")
-        .content_width(360)
-        .content_height(380)
+        .content_width(420)
+        .content_height(460)
         .build();
-    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    vbox.set_margin_top(12);
+
+    let tv = adw::ToolbarView::new();
+    let hb = adw::HeaderBar::new();
+    tv.add_top_bar(&hb);
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    vbox.set_margin_top(8);
     vbox.set_margin_bottom(12);
-    vbox.set_margin_start(12);
-    vbox.set_margin_end(12);
+    vbox.set_margin_start(14);
+    vbox.set_margin_end(14);
 
     let search = gtk4::SearchEntry::new();
-    search.set_placeholder_text(Some("Search pages or settings…"));
+    search.set_placeholder_text(Some("Search 21 pages or settings…"));
     vbox.append(&search);
 
     let list = gtk4::ListBox::new();
     list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk4::SelectionMode::Single);
     for entry in &NAV_ENTRIES {
         let row = gtk4::ListBoxRow::new();
         row.set_widget_name(entry.key);
         let ar = adw::ActionRow::new();
-        ar.set_title(&glib::markup_escape_text(entry.title));
-        ar.set_subtitle(&glib::markup_escape_text(entry.keywords));
+        let dyn_title = state
+            .borrow()
+            .row_titles
+            .get(entry.key)
+            .map(|l| l.text().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.title.to_string());
+        ar.set_title(&esc(&dyn_title));
+        ar.set_subtitle(&esc(entry.keywords));
+        ar.add_prefix(&gtk4::Image::from_icon_name(entry.icon_name));
+        let sec = match entry.section {
+            NavSection::Monitor => "Monitor",
+            NavSection::Control => "Control",
+        };
+        let pill = gtk4::Label::new(Some(sec));
+        pill.add_css_class("pill");
+        pill.add_css_class("dim");
+        pill.set_valign(gtk4::Align::Center);
+        ar.add_suffix(&pill);
         ar.set_activatable(false);
         row.set_child(Some(&ar));
         list.append(&row);
     }
+    if let Some(first) = list.row_at_index(0) {
+        list.select_row(Some(&first));
+    }
+
     let sc = gtk4::ScrolledWindow::new();
     sc.set_vexpand(true);
     sc.set_child(Some(&list));
@@ -739,6 +1130,7 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     search.connect_search_changed(move |se| {
         let q = se.text().to_ascii_lowercase();
         let mut idx = 0;
+        let mut first_vis: Option<gtk4::ListBoxRow> = None;
         while let Some(row) = l_f.row_at_index(idx) {
             let key = row.widget_name().to_string();
             let vis = q.is_empty()
@@ -748,8 +1140,12 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
                         || e.key.contains(&q)
                 });
             row.set_visible(vis);
+            if vis && first_vis.is_none() {
+                first_vis = Some(row);
+            }
             idx += 1;
         }
+        l_f.select_row(first_vis.as_ref());
     });
 
     let st_a = Rc::clone(state);
@@ -770,21 +1166,19 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     let st_s = Rc::clone(state);
     let l_s = list;
     search.connect_activate(move |_| {
-        let mut idx = 0;
-        while let Some(row) = l_s.row_at_index(idx) {
-            if row.is_visible() {
-                let key = row.widget_name().to_string();
-                if let Some(sb_row) = find_sidebar_row(&st_s.borrow().sidebar_list, &key) {
-                    st_s.borrow().sidebar_list.select_row(Some(&sb_row));
-                }
-                break;
+        if let Some(sel) = l_s.selected_row().filter(|r| r.is_visible()) {
+            let key = sel.widget_name().to_string();
+            if let Some(sb_row) = find_sidebar_row(&st_s.borrow().sidebar_list, &key) {
+                st_s.borrow().sidebar_list.select_row(Some(&sb_row));
+            } else {
+                navigate_to(&st_s, &key);
             }
-            idx += 1;
         }
         dlg_s.close();
     });
 
-    dlg.set_child(Some(&vbox));
+    tv.set_content(Some(&vbox));
+    dlg.set_child(Some(&tv));
     dlg.present(Some(parent));
     search.grab_focus();
 }
@@ -809,26 +1203,43 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
         .section_name("shortcuts")
         .visible(true)
         .build();
+
     let grp = gtk4::ShortcutsGroup::builder().title("Navigation").build();
-    grp.add_shortcut(
-        &gtk4::ShortcutsShortcut::builder()
-            .title("Quick jump")
-            .accelerator("<Ctrl>k")
-            .build(),
-    );
-    grp.add_shortcut(
-        &gtk4::ShortcutsShortcut::builder()
-            .title("Keyboard shortcuts")
-            .accelerator("<Ctrl>question")
-            .build(),
-    );
-    grp.add_shortcut(
-        &gtk4::ShortcutsShortcut::builder()
-            .title("Quit")
-            .accelerator("<Ctrl>q")
-            .build(),
-    );
+    for (title, accel) in [
+        ("Quick jump", "<Ctrl>k"),
+        ("Refresh active page", "<Ctrl>r F5"),
+        ("Keyboard shortcuts", "<Ctrl>question F1"),
+        ("Quit", "<Ctrl>q <Ctrl>w"),
+    ] {
+        grp.add_shortcut(
+            &gtk4::ShortcutsShortcut::builder()
+                .title(title)
+                .accelerator(accel)
+                .build(),
+        );
+    }
     sec.add_group(&grp);
+
+    let fc_grp = gtk4::ShortcutsGroup::builder()
+        .title("Fan curve editor")
+        .build();
+    for (title, accel) in [
+        (
+            "Select previous / next point",
+            "bracketleft bracketright comma period",
+        ),
+        ("Adjust temperature", "Left Right"),
+        ("Adjust fan duty", "Up Down"),
+    ] {
+        fc_grp.add_shortcut(
+            &gtk4::ShortcutsShortcut::builder()
+                .title(title)
+                .accelerator(accel)
+                .build(),
+        );
+    }
+    sec.add_group(&fc_grp);
+
     sw.add_section(&sec);
     sw.present();
 }
