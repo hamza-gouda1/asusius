@@ -4,107 +4,325 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! GPU Mode switcher (`supergfxd` Hybrid / Integrated / AsusMuxDgpu) + wake culprits.
+//! GPU mode page (`supergfxd`): pending-switch Banner, canonical GPU_UI_ORDER
+//! CheckButton selector with Current/After restart/Pending log out pills,
+//! pending-switch cancellation, destructive reboot vs logout confirmation,
+//! and Discrete GPU D3cold-safe telemetry + Wake culprits.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use asusius_core::models::GpuMode;
+use asusius_core::models::{GpuAction, GpuMode, GpuStatus};
 use asusius_sys::sampler::TelemetrySnapshot;
+use gtk4::pango;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, clear_pref_group_rows, confirm_dialog, esc, pill_label, prefs_scroll_page,
-    set_pill_tone, PageContext,
+    a11y_name, action_button, clear_pref_group_rows, confirm_dialog, esc, info_row, pill_label,
+    prefs_scroll_page, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
+use crate::viewmodels::{fmt_temp, fmt_watts};
+
+const GPU_UI_ORDER: [GpuMode; 6] = [
+    GpuMode::Integrated,
+    GpuMode::Hybrid,
+    GpuMode::AsusMuxDgpu,
+    GpuMode::Vfio,
+    GpuMode::AsusEgpu,
+    GpuMode::NvidiaNoModeset,
+];
+
+const DGPU_LOST_TEXT: &str =
+    "GPU unavailable: the NVIDIA driver lost the GPU (runtime power error). A restart usually recovers it.";
+
+fn gpu_mode_info(m: GpuMode) -> (&'static str, &'static str) {
+    match m {
+        GpuMode::Integrated => ("Integrated", "dGPU powered off. Longest battery life"),
+        GpuMode::Hybrid => ("Hybrid", "dGPU wakes on demand. Recommended"),
+        GpuMode::AsusMuxDgpu => (
+            "Ultimate",
+            "dGPU drives the panel through the MUX. Lowest latency",
+        ),
+        GpuMode::NvidiaNoModeset => ("NVIDIA no modeset", "Legacy mode"),
+        GpuMode::Vfio => ("VFIO", "dGPU passed through to a VM"),
+        GpuMode::AsusEgpu => ("eGPU", "External GPU"),
+        GpuMode::None => ("Unknown", ""),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchNeed {
+    Reboot,
+    Logout,
+    CancelPending,
+}
+
+fn gpu_switch_requirement(current: GpuMode, target: GpuMode) -> SwitchNeed {
+    if current == target {
+        SwitchNeed::CancelPending
+    } else if current == GpuMode::AsusMuxDgpu || target == GpuMode::AsusMuxDgpu {
+        SwitchNeed::Reboot
+    } else {
+        SwitchNeed::Logout
+    }
+}
+
+fn gpu_action_text(action: Option<GpuAction>, pending: Option<GpuMode>) -> Option<String> {
+    let target = pending
+        .map(|m| format!(" to switch to {}", gpu_mode_info(m).0))
+        .unwrap_or_default();
+    match action {
+        Some(GpuAction::Reboot) => Some(format!("After restart{target}")),
+        Some(GpuAction::Logout) => Some(format!("Pending log out{target}")),
+        Some(GpuAction::SwitchToIntegrated) => Some("Switch to Integrated first".into()),
+        Some(GpuAction::AsusEgpuDisable) => Some("Disconnect the eGPU first".into()),
+        Some(GpuAction::Nothing) | None => pending.map(|_| format!("Pending switch{target}")),
+    }
+}
+
+fn humanize_dgpu_state(raw: Option<&str>, power_state: Option<&str>) -> &'static str {
+    let r = raw.unwrap_or("").trim().to_ascii_lowercase();
+    let p = power_state.unwrap_or("").trim().to_ascii_lowercase();
+    if r == "error" {
+        return "Unavailable (lost by the driver)";
+    }
+    if r == "active" {
+        return "Awake";
+    }
+    if r == "suspended" || p == "d3cold" {
+        return "Sleeping (D3cold)";
+    }
+    match r.as_str() {
+        "off" => "Powered off",
+        "disabled" => "Disabled in firmware",
+        "mux-discreet" | "mux-discrete" => "Driving the display",
+        "suspending" => "Going to sleep",
+        "resuming" => "Waking up",
+        _ => "–",
+    }
+}
+
+fn make_value_row(title: &str, numeric: bool) -> (adw::ActionRow, gtk4::Label) {
+    let row = adw::ActionRow::new();
+    row.set_title(&esc(title));
+    row.set_subtitle_lines(0);
+    let val = gtk4::Label::new(Some("–"));
+    if numeric {
+        val.add_css_class("numeric");
+    }
+    val.add_css_class("dim-label");
+    val.set_xalign(1.0);
+    val.set_valign(gtk4::Align::Center);
+    val.set_wrap(true);
+    val.set_wrap_mode(pango::WrapMode::WordChar);
+    row.add_suffix(&val);
+    (row, val)
+}
+
+struct UiRefs {
+    ctx: PageContext,
+    banner: adw::Banner,
+    modes_grp: adw::PreferencesGroup,
+    switch_btn: gtk4::Button,
+    unavail_row: adw::ActionRow,
+    mode_rows: RefCell<Vec<gtk4::Widget>>,
+    checks: RefCell<Vec<(GpuMode, gtk4::CheckButton)>>,
+    status: RefCell<Option<GpuStatus>>,
+    switching: Cell<bool>,
+
+    power_row: adw::ActionRow,
+    power_val: gtk4::Label,
+    temp_val: gtk4::Label,
+    draw_val: gtk4::Label,
+    culprit_row: adw::ActionRow,
+    culprit_val: gtk4::Label,
+
+    last_snap: RefCell<Option<TelemetrySnapshot>>,
+    temp_unit: RefCell<String>,
+}
 
 pub struct GpuPage {
-    root: adw::PreferencesPage,
-    ctx: PageContext,
-    current_row: adw::ActionRow,
-    current_pill: gtk4::Label,
-    dgpu_pill: gtk4::Label,
-    modes_grp: adw::PreferencesGroup,
-    mode_rows: Vec<gtk4::Widget>,
-    culprits_grp: adw::PreferencesGroup,
-    culprit_rows: Vec<gtk4::Widget>,
+    root: gtk4::Box,
+    ui: Rc<UiRefs>,
 }
 
 impl GpuPage {
     pub fn new(ctx: PageContext) -> Self {
-        let status_grp = adw::PreferencesGroup::new();
-        status_grp.set_title("Switchable Graphics (supergfxd)");
-        let refresh_btn = action_button("Refresh", "", Some("view-refresh-symbolic"));
-        let hub_r = Rc::clone(&ctx.hub);
-        refresh_btn.connect_clicked(move |_| hub_r.send(GuiCommand::FetchGpuStatus));
-        status_grp.set_header_suffix(Some(&refresh_btn));
-
-        let current_row = adw::ActionRow::new();
-        current_row.set_title("Active GPU Mode");
-        current_row.set_subtitle("Querying supergfxd…");
-        let dgpu_pill = pill_label("–", "dim");
-        let current_pill = pill_label("Unknown", "dim");
-        current_row.add_suffix(&dgpu_pill);
-        current_row.add_suffix(&current_pill);
-        status_grp.add(&current_row);
+        let banner = adw::Banner::new("");
+        banner.set_revealed(false);
 
         let modes_grp = adw::PreferencesGroup::new();
-        modes_grp.set_title("Available Modes");
-        modes_grp.set_description(Some(
-            "Changing GPU mode usually requires logging out or rebooting.",
+        modes_grp.set_title("GPU mode");
+        modes_grp.set_description(Some("Handled by supergfxd. Some switches need a restart."));
+        let switch_btn = action_button("Switch…", "suggested-action", None);
+        switch_btn.set_sensitive(false);
+        modes_grp.set_header_suffix(Some(&switch_btn));
+
+        let unavail_row = info_row("GPU switching unavailable", "", "dialog-warning-symbolic");
+        unavail_row.set_visible(false);
+        modes_grp.add(&unavail_row);
+
+        let dgpu_grp = adw::PreferencesGroup::new();
+        dgpu_grp.set_title("Discrete GPU");
+        let scan_btn = action_button("Scan culprits", "flat", Some("edit-find-symbolic"));
+        let hub_scan = Rc::clone(&ctx.hub);
+        scan_btn.connect_clicked(move |_| hub_scan.send(GuiCommand::FetchDgpuCulprits));
+        dgpu_grp.set_header_suffix(Some(&scan_btn));
+
+        let (power_row, power_val) = make_value_row("State", false);
+        let (temp_row, temp_val) = make_value_row("Temperature", true);
+        let (draw_row, draw_val) = make_value_row("Power draw", true);
+        let (culprit_row, culprit_val) = make_value_row("Wake culprits", false);
+        for r in [&power_row, &temp_row, &draw_row, &culprit_row] {
+            dgpu_grp.add(r);
+        }
+        dgpu_grp.add(&info_row(
+            "Battery tip",
+            "A sleeping dGPU uses almost no power. Asusius only reads its sensors while it is awake.",
+            "battery-level-80-symbolic",
         ));
 
-        let culprits_grp = adw::PreferencesGroup::new();
-        culprits_grp.set_title("dGPU Wake Diagnostics");
-        let scan_btn = action_button("Scan Culprits", "", Some("edit-find-symbolic"));
-        let hub_s = Rc::clone(&ctx.hub);
-        scan_btn.connect_clicked(move |_| hub_s.send(GuiCommand::FetchDgpuCulprits));
-        culprits_grp.set_header_suffix(Some(&scan_btn));
+        let page = prefs_scroll_page(&[&modes_grp, &dgpu_grp]);
+        page.set_vexpand(true);
 
-        Self {
-            root: prefs_scroll_page(&[&status_grp, &modes_grp, &culprits_grp]),
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        root.append(&banner);
+        root.append(&page);
+
+        let ui = Rc::new(UiRefs {
             ctx,
-            current_row,
-            current_pill,
-            dgpu_pill,
+            banner,
             modes_grp,
-            mode_rows: Vec::new(),
-            culprits_grp,
-            culprit_rows: Vec::new(),
-        }
+            switch_btn: switch_btn.clone(),
+            unavail_row,
+            mode_rows: RefCell::new(Vec::new()),
+            checks: RefCell::new(Vec::new()),
+            status: RefCell::new(None),
+            switching: Cell::new(false),
+            power_row,
+            power_val,
+            temp_val,
+            draw_val,
+            culprit_row,
+            culprit_val,
+            last_snap: RefCell::new(None),
+            temp_unit: RefCell::new("C".into()),
+        });
+
+        let ui_sw = Rc::downgrade(&ui);
+        switch_btn.connect_clicked(move |_| {
+            let Some(u) = ui_sw.upgrade() else { return };
+            trigger_switch(&u);
+        });
+
+        Self { root, ui }
     }
 }
 
-fn describe_mode(m: GpuMode) -> (&'static str, &'static str) {
-    match m {
-        GpuMode::Hybrid => (
-            "Hybrid",
-            "Integrated graphics drive the desktop; dGPU wakes on demand for offload/CUDA.",
-        ),
-        GpuMode::Integrated => (
-            "Integrated",
-            "Powers off NVIDIA discrete GPU completely for maximum battery endurance.",
-        ),
-        GpuMode::Vfio => (
-            "VFIO",
-            "Reserves the discrete GPU for PCI passthrough to a virtual machine.",
-        ),
-        GpuMode::AsusEgpu => (
-            "ASUS eGPU",
-            "Routes graphics output to a connected ASUS XG Mobile eGPU.",
-        ),
-        GpuMode::NvidiaNoModeset => (
-            "NVIDIA (No Modeset)",
-            "Discrete NVIDIA active without KMS framebuffer modesetting.",
-        ),
-        GpuMode::AsusMuxDgpu => (
-            "Dedicated MUX (dGPU)",
-            "Bypasses iGPU Optimus copy via hardware MUX for lowest display latency.",
-        ),
-        GpuMode::None => ("None", "No switchable GPU mode selected."),
+fn selected_target_mode(ui: &UiRefs) -> Option<GpuMode> {
+    ui.checks
+        .borrow()
+        .iter()
+        .find(|(_, chk)| chk.is_active())
+        .map(|(m, _)| *m)
+}
+
+fn sync_switch_button(ui: &UiRefs) {
+    let target = selected_target_mode(ui);
+    let st_opt = ui.status.borrow().clone();
+    let sensitive = !ui.switching.get()
+        && match (st_opt, target) {
+            (Some(st), Some(t)) => t != st.pending_mode.unwrap_or(st.mode),
+            _ => false,
+        };
+    ui.switch_btn.set_sensitive(sensitive);
+}
+
+fn trigger_switch(ui: &Rc<UiRefs>) {
+    if ui.switching.get() {
+        return;
+    }
+    let Some(st) = ui.status.borrow().clone() else {
+        return;
+    };
+    let Some(target) = selected_target_mode(ui) else {
+        return;
+    };
+    let need = gpu_switch_requirement(st.mode, target);
+    let name = gpu_mode_info(target).0;
+    let body = match need {
+        SwitchNeed::Reboot => {
+            let mut msg = format!(
+                "{name} changes the display wiring (MUX). It takes effect only after a restart. Save your work first."
+            );
+            if target == GpuMode::AsusMuxDgpu {
+                msg.push_str(" The dGPU stays on in this mode, so battery life drops.");
+            }
+            msg
+        }
+        SwitchNeed::Logout => {
+            format!(
+                "Switching to {name} may require logging out. Apps using the dGPU will be closed."
+            )
+        }
+        SwitchNeed::CancelPending => {
+            format!("Cancel the pending switch and stay on {name}.")
+        }
+    };
+    let confirm_lbl = match need {
+        SwitchNeed::Reboot => "Switch and restart later",
+        SwitchNeed::Logout => "Switch",
+        SwitchNeed::CancelPending => "Keep current mode",
+    };
+
+    let ui_confirm = Rc::downgrade(ui);
+    confirm_dialog(
+        &ui.ctx.window,
+        &format!("Switch to {name}?"),
+        &body,
+        confirm_lbl,
+        need == SwitchNeed::Reboot,
+        move || {
+            let Some(u) = ui_confirm.upgrade() else {
+                return;
+            };
+            u.switching.set(true);
+            sync_switch_button(&u);
+            u.ctx.hub.send(GuiCommand::SetGpuMode(target));
+        },
+    );
+}
+
+fn render_dgpu_telemetry(ui: &UiRefs) {
+    let snap_opt = ui.last_snap.borrow().clone();
+    let Some(snap) = snap_opt else {
+        return;
+    };
+    let unit = ui.temp_unit.borrow().clone();
+    let runtime = snap.dgpu.runtime_status.as_deref();
+    let pstate = snap.dgpu.power_state.as_deref();
+    let asleep =
+        runtime.is_some_and(|r| r != "active") || (!snap.dgpu.active && runtime != Some("active"));
+
+    if asleep {
+        ui.temp_val.set_text("–");
+        ui.draw_val.set_text("–");
+    } else {
+        ui.temp_val.set_text(&fmt_temp(snap.dgpu.temp_c, &unit));
+        ui.draw_val.set_text(&fmt_watts(snap.dgpu.power_w));
+    }
+
+    if runtime == Some("error") {
+        ui.power_row.set_subtitle(&esc(DGPU_LOST_TEXT));
+    } else {
+        ui.power_row.set_subtitle("");
+    }
+    if runtime.is_some() || pstate.is_some() {
+        ui.power_val.set_text(humanize_dgpu_state(runtime, pstate));
     }
 }
 
@@ -114,89 +332,168 @@ impl PageWidget for GpuPage {
     }
 
     fn on_shown(&mut self) {
-        self.ctx.hub.send(GuiCommand::FetchGpuStatus);
-        self.ctx.hub.send(GuiCommand::FetchDgpuCulprits);
+        self.ui.ctx.hub.send(GuiCommand::FetchGpuStatus);
+        self.ui.ctx.hub.send(GuiCommand::FetchDgpuCulprits);
     }
 
-    fn on_telemetry(&mut self, snap: &TelemetrySnapshot, _temp_unit: &str) {
-        let p = snap.dgpu.power_state.as_deref().unwrap_or("–");
-        set_pill_tone(
-            &self.dgpu_pill,
-            p,
-            if p == "D3cold" { "ok" } else { "warn" },
-        );
+    fn on_refresh(&mut self) {
+        self.on_shown();
+    }
+
+    fn on_temp_unit_changed(&mut self, unit: &str) {
+        *self.ui.temp_unit.borrow_mut() = unit.to_string();
+        render_dgpu_telemetry(&self.ui);
+    }
+
+    fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
+        *self.ui.temp_unit.borrow_mut() = temp_unit.to_string();
+        *self.ui.last_snap.borrow_mut() = Some(snap.clone());
+        render_dgpu_telemetry(&self.ui);
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
         match ev {
-            GuiEvent::GpuStatusLoaded(res) => match res {
-                Ok(st) => {
-                    set_pill_tone(&self.current_pill, st.mode.as_str(), "ok");
-                    let pending = match (&st.pending_mode, &st.pending_action) {
-                        (Some(m), Some(a)) => format!("Pending: {} ({a:?})", m.as_str()),
-                        _ => format!("Active: {}", st.mode.as_str()),
-                    };
-                    self.current_row.set_subtitle(&esc(&pending));
-                    clear_pref_group_rows(&self.modes_grp, &mut self.mode_rows);
-                    for &m in &st.supported {
-                        let (title, sub) = describe_mode(m);
-                        let r = adw::ActionRow::new();
-                        r.set_title(title);
-                        r.set_subtitle(sub);
-                        r.set_subtitle_lines(0);
-                        let is_active = m == st.mode;
-                        let btn = action_button(
-                            if is_active { "Active" } else { "Switch" },
-                            if is_active { "" } else { "suggested-action" },
-                            None,
-                        );
-                        btn.set_sensitive(!is_active);
-                        let ctx_c = self.ctx.clone();
-                        btn.connect_clicked(move |_| {
-                            let hub = Rc::clone(&ctx_c.hub);
-                            confirm_dialog(
-                                &ctx_c.window,
-                                &format!("Switch GPU mode to {title}?"),
-                                "supergfxd may require logging out or rebooting before the new mode takes effect.",
-                                "Switch Mode",
-                                false,
-                                move || hub.send(GuiCommand::SetGpuMode(m)),
-                            );
-                        });
-                        r.add_suffix(&btn);
-                        let w: gtk4::Widget = r.upcast();
-                        self.modes_grp.add(&w);
-                        self.mode_rows.push(w);
+            GuiEvent::GpuStatusLoaded(res) => {
+                self.ui.switching.set(false);
+                match res {
+                    Ok(st) => {
+                        *self.ui.status.borrow_mut() = Some(st.clone());
+                        self.ui.unavail_row.set_visible(false);
+                        self.ui.unavail_row.set_tooltip_text(None);
+                        {
+                            let mut rows = self.ui.mode_rows.borrow_mut();
+                            clear_pref_group_rows(&self.ui.modes_grp, &mut rows);
+                        }
+                        self.ui.checks.borrow_mut().clear();
+
+                        let mut modes: Vec<GpuMode> = GPU_UI_ORDER
+                            .iter()
+                            .copied()
+                            .filter(|m| st.supported.contains(m))
+                            .collect();
+                        if modes.is_empty() {
+                            modes.push(st.mode);
+                        }
+
+                        let active_selection = st.pending_mode.unwrap_or(st.mode);
+                        let mut first_chk: Option<gtk4::CheckButton> = None;
+                        let mut new_checks = Vec::new();
+                        let mut new_rows = Vec::new();
+
+                        for mode in modes {
+                            let (title, sub) = gpu_mode_info(mode);
+                            let row = adw::ActionRow::new();
+                            row.set_title(&esc(title));
+                            row.set_subtitle(&esc(sub));
+                            row.set_subtitle_lines(0);
+
+                            let chk = gtk4::CheckButton::new();
+                            chk.set_valign(gtk4::Align::Center);
+                            a11y_name(&chk, title);
+                            if let Some(ref g) = first_chk {
+                                chk.set_group(Some(g));
+                            } else {
+                                first_chk = Some(chk.clone());
+                            }
+                            chk.set_active(mode == active_selection);
+
+                            let ui_c = Rc::downgrade(&self.ui);
+                            chk.connect_toggled(move |_| {
+                                if let Some(u) = ui_c.upgrade() {
+                                    sync_switch_button(&u);
+                                }
+                            });
+
+                            row.add_prefix(&chk);
+                            row.set_activatable_widget(Some(&chk));
+
+                            if mode == st.mode {
+                                row.add_suffix(&pill_label("Current", "accent"));
+                            } else if st.pending_mode == Some(mode) {
+                                let pill_txt = if st.pending_action == Some(GpuAction::Reboot) {
+                                    "After restart"
+                                } else {
+                                    "Pending log out"
+                                };
+                                row.add_suffix(&pill_label(pill_txt, "gold"));
+                            }
+
+                            let w: gtk4::Widget = row.upcast();
+                            self.ui.modes_grp.add(&w);
+                            new_rows.push(w);
+                            new_checks.push((mode, chk));
+                        }
+
+                        *self.ui.mode_rows.borrow_mut() = new_rows;
+                        *self.ui.checks.borrow_mut() = new_checks;
+
+                        let banner_txt = if st.pending_mode.is_some() {
+                            gpu_action_text(st.pending_action, st.pending_mode)
+                        } else {
+                            None
+                        };
+                        if let Some(txt) = banner_txt {
+                            self.ui
+                                .banner
+                                .set_title(&format!("{txt} · save your work first"));
+                            self.ui.banner.set_revealed(true);
+                        } else {
+                            self.ui.banner.set_title("");
+                            self.ui.banner.set_revealed(false);
+                        }
+
+                        if self.ui.last_snap.borrow().is_none() {
+                            if let Some(ref p) = st.dgpu_power {
+                                self.ui
+                                    .power_val
+                                    .set_text(humanize_dgpu_state(Some(p), None));
+                            }
+                        }
+                        sync_switch_button(&self.ui);
                     }
-                }
-                Err(e) => {
-                    set_pill_tone(&self.current_pill, "Unavailable", "dim");
-                    self.current_row.set_subtitle(&esc(e));
-                }
-            },
-            GuiEvent::DgpuCulpritsLoaded(rep) => {
-                clear_pref_group_rows(&self.culprits_grp, &mut self.culprit_rows);
-                if rep.culprits.is_empty() {
-                    let r = adw::ActionRow::new();
-                    r.set_title("No active wake culprits");
-                    r.set_subtitle(&esc(&rep.note));
-                    let w: gtk4::Widget = r.upcast();
-                    self.culprits_grp.add(&w);
-                    self.culprit_rows.push(w);
-                } else {
-                    for c in rep.culprits.iter().take(12) {
-                        let r = adw::ActionRow::new();
-                        r.set_title(&esc(&format!("{} (PID {})", c.name, c.pid)));
-                        r.set_subtitle(&esc(&c.reason));
-                        r.add_suffix(&pill_label(
-                            &format!("~{:.1} W", c.estimated_penalty_w),
-                            "warn",
+                    Err(e) => {
+                        *self.ui.status.borrow_mut() = None;
+                        self.ui.banner.set_revealed(false);
+                        self.ui.unavail_row.set_subtitle(&esc(
+                            "Not available right now: GPU switching could not be read. Check that the supergfxd service is running, then restart Asusius.",
                         ));
-                        let w: gtk4::Widget = r.upcast();
-                        self.culprits_grp.add(&w);
-                        self.culprit_rows.push(w);
+                        self.ui.unavail_row.set_tooltip_text(Some(e));
+                        self.ui.unavail_row.set_visible(true);
+                        for w in self.ui.mode_rows.borrow().iter() {
+                            w.set_visible(false);
+                        }
+                        self.ui.switch_btn.set_sensitive(false);
                     }
                 }
+            }
+            GuiEvent::DgpuCulpritsLoaded(rep) => {
+                if !rep.present {
+                    self.ui.culprit_val.set_text("None");
+                    self.ui.culprit_row.set_subtitle("");
+                } else if !rep.dgpu_active {
+                    self.ui.culprit_val.set_text("Sleeping (D3cold)");
+                    self.ui.culprit_row.set_subtitle(&esc(&rep.note));
+                } else {
+                    let n = rep.culprits.len();
+                    self.ui
+                        .culprit_val
+                        .set_text(&format!("{n} process{}", if n == 1 { "" } else { "es" }));
+                    if rep.culprits.is_empty() {
+                        self.ui.culprit_row.set_subtitle(&esc(&rep.note));
+                    } else {
+                        let summary: Vec<String> = rep
+                            .culprits
+                            .iter()
+                            .take(3)
+                            .map(|c| format!("{} ({})", c.name, c.pid))
+                            .collect();
+                        self.ui.culprit_row.set_subtitle(&esc(&summary.join(", ")));
+                    }
+                }
+            }
+            GuiEvent::ActionErr(_) => {
+                self.ui.switching.set(false);
+                sync_switch_button(&self.ui);
             }
             _ => {}
         }
