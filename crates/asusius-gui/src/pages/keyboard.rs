@@ -4,98 +4,786 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! Keyboard Lighting control page: Backlight brightness, Hardware Aura, and 10 Software Effects.
+//! Keyboard Lighting control page: Backlight brightness, Hardware Aura across all 12 modes
+//! with TUF 2-colour Breathe software-gradient bridge, and all 10 Software Effects with 41
+//! typed parameter rows, live preview, notification flash, and daemon service controls.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
+use std::time::Instant;
 
-use asusius_core::config::AppConfig;
-use asusius_core::models::{aura_direction_from_name, aura_speed_from_name, KbdEffect};
+use asusius_core::config::{config_path, AppConfig};
+use asusius_core::models::{aura_mode_name, KbdEffect, KbdRgbState, Profile};
+use asusius_sys::sampler::TelemetrySnapshot;
+use asusius_sys::services::ServiceAction;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use serde_json::{json, Map, Value};
 
 use crate::pages::{
-    action_button, pill_label, prefs_scroll_page, rgb_from_rgba, rgba_from_rgb, set_pill_tone,
-    PageContext,
+    action_button, confirm_dialog, esc, info_row, pill_label, prefs_scroll_page, rgb_from_rgba,
+    rgba_from_rgb, set_pill_tone, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
-use crate::viewmodels::{format_hex_rgb, parse_hex_color_rgb, SOFTWARE_EFFECTS};
-use crate::widgets::{ColorSwatch, KeyboardPreview};
+use crate::viewmodels::{
+    format_hex_rgb, hardware_two_colour, kbd_controls, parse_hex_color_rgb, speed_index, FrameGate,
+    BREATHE_PERIODS, BRIGHTNESS_NAMES, DEFAULT_COLOUR2, GRADIENT_DIP, PALETTES, SOFTWARE_EFFECTS,
+};
+use crate::widgets::{palette_buttons, ColorSwatch, EffectSwatch, KeyboardPreview};
 
-const HW_MODES: [(u32, &str); 5] = [
-    (0, "Static"),
-    (1, "Breathe"),
-    (2, "Strobe / Cycle"),
-    (3, "Rainbow"),
-    (10, "Pulse"),
-];
+const HW_NOTE: &str = "Runs on the keyboard itself, no CPU cost.";
+const SPEEDS: [(&str, u32); 3] = [("Slow", 0), ("Medium", 1), ("Fast", 2)];
+const DIRECTIONS: [(&str, u32); 4] = [("Right", 0), ("Left", 1), ("Up", 2), ("Down", 3)];
+const RAW_SPEEDS: [u32; 3] = [0xE1, 0xEB, 0xF5];
 
-const QUICK_PALETTES: [(&str, [u8; 3]); 5] = [
-    ("Bordeaux", [0x9e, 0x2a, 0x47]),
-    ("Merlot Gold", [0xd1, 0xb8, 0x8f]),
-    ("Arctic White", [0xff, 0xff, 0xff]),
-    ("Sage Mint", [0x7f, 0xae, 0x9f]),
-    ("Amber Warm", [0xe6, 0x8a, 0x2e]),
-];
+#[derive(Clone, Copy)]
+enum ParamKind {
+    Colour(&'static str),
+    Bool(bool),
+    Choice(&'static [&'static str], &'static str),
+    Int(i32, i32, i32, i32),
+    Float(f64, f64, f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct ParamSpec {
+    key: &'static str,
+    label: &'static str,
+    kind: ParamKind,
+}
+
+const TEMP_SOURCES: &[&str] = &["cpu", "gpu", "max"];
+const AUDIO_BANDS: &[&str] = &["bass", "mid", "treble", "full"];
+const SPECTRUM_STYLES: &[&str] = &["bands", "meter"];
+
+fn effect_params_spec(id: &str) -> &'static [ParamSpec] {
+    match id {
+        "temperature" => &[
+            ParamSpec {
+                key: "source",
+                label: "Sensor",
+                kind: ParamKind::Choice(TEMP_SOURCES, "max"),
+            },
+            ParamSpec {
+                key: "low",
+                label: "Cool at (°C)",
+                kind: ParamKind::Int(45, 20, 90, 1),
+            },
+            ParamSpec {
+                key: "high",
+                label: "Hot at (°C)",
+                kind: ParamKind::Int(90, 40, 110, 1),
+            },
+            ParamSpec {
+                key: "cool",
+                label: "Cool colour",
+                kind: ParamKind::Colour("#2f6fdf"),
+            },
+            ParamSpec {
+                key: "warm",
+                label: "Warm colour",
+                kind: ParamKind::Colour("#d2b88e"),
+            },
+            ParamSpec {
+                key: "hot",
+                label: "Hot colour",
+                kind: ParamKind::Colour("#e0182d"),
+            },
+        ],
+        "audio" => &[
+            ParamSpec {
+                key: "band",
+                label: "Follow",
+                kind: ParamKind::Choice(AUDIO_BANDS, "bass"),
+            },
+            ParamSpec {
+                key: "base",
+                label: "Resting colour",
+                kind: ParamKind::Colour("#1a0a10"),
+            },
+            ParamSpec {
+                key: "peak",
+                label: "Beat colour",
+                kind: ParamKind::Colour("#9e2a47"),
+            },
+            ParamSpec {
+                key: "gain",
+                label: "Sensitivity",
+                kind: ParamKind::Float(1.2, 0.2, 4.0, 0.1),
+            },
+        ],
+        "ambient" => &[ParamSpec {
+            key: "boost",
+            label: "Saturation",
+            kind: ParamKind::Float(1.3, 1.0, 2.5, 0.1),
+        }],
+        "profile" => &[
+            ParamSpec {
+                key: "quiet",
+                label: "Quiet",
+                kind: ParamKind::Colour("#2f6fdf"),
+            },
+            ParamSpec {
+                key: "balanced",
+                label: "Balanced",
+                kind: ParamKind::Colour("#d2b88e"),
+            },
+            ParamSpec {
+                key: "performance",
+                label: "Performance",
+                kind: ParamKind::Colour("#9e2a47"),
+            },
+        ],
+        "accent" => &[
+            ParamSpec {
+                key: "colour",
+                label: "Colour",
+                kind: ParamKind::Colour("#9e2a47"),
+            },
+            ParamSpec {
+                key: "breathe",
+                label: "Breathe",
+                kind: ParamKind::Bool(false),
+            },
+            ParamSpec {
+                key: "period",
+                label: "Breath length (s)",
+                kind: ParamKind::Float(4.0, 1.0, 20.0, 0.5),
+            },
+            ParamSpec {
+                key: "follow_theme",
+                label: "Follow Bordeaux theme",
+                kind: ParamKind::Bool(false),
+            },
+        ],
+        "spectrum" => &[
+            ParamSpec {
+                key: "style",
+                label: "Style",
+                kind: ParamKind::Choice(SPECTRUM_STYLES, "bands"),
+            },
+            ParamSpec {
+                key: "bass",
+                label: "Bass colour",
+                kind: ParamKind::Colour("#e0182d"),
+            },
+            ParamSpec {
+                key: "mid",
+                label: "Mid colour",
+                kind: ParamKind::Colour("#d2b88e"),
+            },
+            ParamSpec {
+                key: "treble",
+                label: "Treble colour",
+                kind: ParamKind::Colour("#2f6fdf"),
+            },
+            ParamSpec {
+                key: "gain",
+                label: "Sensitivity",
+                kind: ParamKind::Float(1.2, 0.2, 4.0, 0.1),
+            },
+            ParamSpec {
+                key: "floor",
+                label: "Resting level",
+                kind: ParamKind::Float(0.08, 0.0, 0.6, 0.02),
+            },
+        ],
+        "gradient" => &[
+            ParamSpec {
+                key: "colour1",
+                label: "Colour 1",
+                kind: ParamKind::Colour("#9e2a47"),
+            },
+            ParamSpec {
+                key: "colour2",
+                label: "Colour 2",
+                kind: ParamKind::Colour("#d2b88e"),
+            },
+            ParamSpec {
+                key: "period",
+                label: "Cycle length (s)",
+                kind: ParamKind::Float(4.0, 1.5, 30.0, 0.5),
+            },
+            ParamSpec {
+                key: "dip",
+                label: "Dim between colours",
+                kind: ParamKind::Float(0.3, 0.0, 1.0, 0.05),
+            },
+        ],
+        "rainbow" => &[
+            ParamSpec {
+                key: "period",
+                label: "Cycle length (s)",
+                kind: ParamKind::Float(20.0, 4.0, 300.0, 1.0),
+            },
+            ParamSpec {
+                key: "saturation",
+                label: "Saturation",
+                kind: ParamKind::Float(1.0, 0.2, 1.0, 0.05),
+            },
+        ],
+        "cpu" => &[
+            ParamSpec {
+                key: "low",
+                label: "Idle below (%)",
+                kind: ParamKind::Int(5, 0, 90, 1),
+            },
+            ParamSpec {
+                key: "high",
+                label: "Busy at (%)",
+                kind: ParamKind::Int(85, 10, 100, 1),
+            },
+            ParamSpec {
+                key: "idle",
+                label: "Idle colour",
+                kind: ParamKind::Colour("#2f6fdf"),
+            },
+            ParamSpec {
+                key: "busy",
+                label: "Busy colour",
+                kind: ParamKind::Colour("#d2b88e"),
+            },
+            ParamSpec {
+                key: "max",
+                label: "Flat-out colour",
+                kind: ParamKind::Colour("#e0182d"),
+            },
+        ],
+        "night" => &[
+            ParamSpec {
+                key: "day",
+                label: "Day colour",
+                kind: ParamKind::Colour("#9e2a47"),
+            },
+            ParamSpec {
+                key: "night",
+                label: "Night colour",
+                kind: ParamKind::Colour("#ff8a3d"),
+            },
+            ParamSpec {
+                key: "start",
+                label: "Evening starts (hour)",
+                kind: ParamKind::Int(21, 0, 23, 1),
+            },
+            ParamSpec {
+                key: "end",
+                label: "Morning (hour)",
+                kind: ParamKind::Int(7, 0, 23, 1),
+            },
+            ParamSpec {
+                key: "fade",
+                label: "Fade (min)",
+                kind: ParamKind::Int(45, 0, 180, 5),
+            },
+            ParamSpec {
+                key: "level",
+                label: "Night brightness",
+                kind: ParamKind::Float(0.35, 0.05, 1.0, 0.05),
+            },
+        ],
+        _ => &[],
+    }
+}
+
+fn effect_note(id: &str) -> Option<(&'static str, &'static str)> {
+    match id {
+        "audio" | "spectrum" => Some((
+            "Audio source",
+            "Reads the default output's monitor through parec or pw-record.",
+        )),
+        "ambient" => Some((
+            "Needs permission",
+            "GNOME asks once through the screen-sharing portal, then shows its sharing indicator in the top bar while this runs.",
+        )),
+        "gradient" => Some((
+            "Note",
+            "Runs through asusd like the other software effects, so it also gives a single-colour keyboard (TUF) a real two-colour breathe.",
+        )),
+        _ => None,
+    }
+}
+
+fn default_param_value(p: &ParamSpec) -> Value {
+    match p.kind {
+        ParamKind::Colour(hex) => Value::String(hex.to_string()),
+        ParamKind::Bool(b) => Value::Bool(b),
+        ParamKind::Choice(_, def) => Value::String(def.to_string()),
+        ParamKind::Int(def, _, _, _) => Value::from(def),
+        ParamKind::Float(def, _, _, _) => Value::from(def),
+    }
+}
+
+fn default_params_map(id: &str) -> Map<String, Value> {
+    let mut m = Map::new();
+    for p in effect_params_spec(id) {
+        m.insert(p.key.to_string(), default_param_value(p));
+    }
+    m
+}
+
+fn period_to_speed_idx(period: f64) -> usize {
+    BREATHE_PERIODS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (*a - period)
+                .abs()
+                .partial_cmp(&(*b - period).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(1)
+}
+
+#[derive(Clone)]
+struct KbdFormState {
+    saved: Option<KbdEffect>,
+    current: KbdEffect,
+    builtins: BTreeMap<u32, KbdEffect>,
+    drafts: BTreeMap<u32, KbdEffect>,
+    modes: Vec<u32>,
+    device_type: Option<u32>,
+    blend: bool,
+    saved_blend: bool,
+    raw_speed: bool,
+}
+
+impl Default for KbdFormState {
+    fn default() -> Self {
+        Self {
+            saved: None,
+            current: KbdEffect::default(),
+            builtins: BTreeMap::new(),
+            drafts: BTreeMap::new(),
+            modes: vec![0, 1, 2, 10],
+            device_type: None,
+            blend: false,
+            saved_blend: false,
+            raw_speed: false,
+        }
+    }
+}
+
+impl KbdFormState {
+    fn load(&mut self, info: Option<&KbdRgbState>, cfg: &AppConfig) {
+        let Some(st) = info else {
+            return;
+        };
+        let mut saved = st.mode_data.clone();
+        self.device_type = Some(st.device_type);
+        self.builtins = st.builtins.clone();
+        self.builtins.insert(saved.mode, saved.clone());
+        let mut modes: Vec<u32> = st
+            .supported_modes
+            .iter()
+            .copied()
+            .filter(|m| aura_mode_name(*m).is_some())
+            .collect();
+        if modes.is_empty() {
+            modes.push(saved.mode);
+        }
+        self.modes = modes;
+        self.blend = false;
+
+        if cfg.effects.active.as_deref() == Some("gradient")
+            && self.modes.contains(&1)
+            && !hardware_two_colour(self.device_type)
+        {
+            let base = self.builtins.get(&1).cloned().unwrap_or(KbdEffect {
+                mode: 1,
+                ..KbdEffect::default()
+            });
+            let g_obj = cfg
+                .effects
+                .params
+                .get("gradient")
+                .and_then(|v| v.as_object());
+            let c1 = g_obj
+                .and_then(|m| m.get("colour1"))
+                .and_then(|v| v.as_str())
+                .and_then(parse_hex_color_rgb)
+                .unwrap_or([158, 42, 71]);
+            let c2 = g_obj
+                .and_then(|m| m.get("colour2"))
+                .and_then(|v| v.as_str())
+                .and_then(parse_hex_color_rgb)
+                .unwrap_or(DEFAULT_COLOUR2);
+            let period = g_obj
+                .and_then(|m| m.get("period"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(4.0);
+            let si = period_to_speed_idx(period);
+            let spd = if base.speed > 2 {
+                RAW_SPEEDS[si]
+            } else {
+                si as u32
+            };
+            saved = KbdEffect {
+                mode: 1,
+                zone: base.zone,
+                colour1: c1,
+                colour2: c2,
+                speed: spd,
+                direction: base.direction,
+            };
+            self.builtins.insert(1, saved.clone());
+            self.blend = true;
+        }
+        self.saved_blend = self.blend;
+        self.saved = Some(saved.clone());
+        self.current = saved.clone();
+        self.drafts.clear();
+        self.raw_speed = saved.speed > 2;
+    }
+
+    fn fill_colour2(&self, mut eff: KbdEffect) -> KbdEffect {
+        if matches!(eff.mode, 1 | 4) && eff.colour2 == [0, 0, 0] {
+            eff.colour2 = if eff.colour1 != DEFAULT_COLOUR2 {
+                DEFAULT_COLOUR2
+            } else {
+                [242, 232, 218]
+            };
+        }
+        eff
+    }
+
+    fn select_mode(&mut self, mode: u32) {
+        if mode == self.current.mode {
+            return;
+        }
+        self.drafts.insert(self.current.mode, self.current.clone());
+        let next = self
+            .drafts
+            .get(&mode)
+            .cloned()
+            .or_else(|| self.builtins.get(&mode).cloned())
+            .unwrap_or(KbdEffect {
+                mode,
+                zone: self.current.zone,
+                colour1: self.current.colour1,
+                colour2: self.current.colour2,
+                speed: self.current.speed,
+                direction: self.current.direction,
+            });
+        let same_as_saved = self.saved.as_ref().is_some_and(|s| s.mode == mode);
+        self.current = if same_as_saved {
+            next
+        } else {
+            self.fill_colour2(next)
+        };
+    }
+
+    fn dirty(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_some_and(|s| *s != self.current || self.blend != self.saved_blend)
+    }
+
+    fn encode_speed(&self, idx: usize) -> u32 {
+        let cl = idx.min(2);
+        if self.raw_speed {
+            RAW_SPEEDS[cl]
+        } else {
+            cl as u32
+        }
+    }
+}
+
+fn eval_software_rgb(
+    effect_id: &str,
+    vals: &Map<String, Value>,
+    tele: Option<&TelemetrySnapshot>,
+    profile: Option<Profile>,
+    t_s: f64,
+) -> [u8; 3] {
+    let col = |key: &str, fb: [u8; 3]| -> [u8; 3] {
+        vals.get(key)
+            .and_then(|v| v.as_str())
+            .and_then(parse_hex_color_rgb)
+            .unwrap_or(fb)
+    };
+    let num = |key: &str, fb: f64| -> f64 {
+        vals.get(key)
+            .and_then(|v| v.as_f64())
+            .filter(|x| x.is_finite())
+            .unwrap_or(fb)
+    };
+    let flag =
+        |key: &str, fb: bool| -> bool { vals.get(key).and_then(|v| v.as_bool()).unwrap_or(fb) };
+    let txt = |key: &str, fb: &str| -> String {
+        vals.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or(fb)
+            .to_string()
+    };
+
+    let blend = |a: [u8; 3], b: [u8; 3], k: f64| -> [u8; 3] {
+        let f = k.clamp(0.0, 1.0);
+        [
+            (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * f).round() as u8,
+            (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * f).round() as u8,
+            (f64::from(a[2]) + (f64::from(b[2]) - f64::from(a[2])) * f).round() as u8,
+        ]
+    };
+    let scale = |c: [u8; 3], f: f64| -> [u8; 3] {
+        let k = f.clamp(0.0, 1.0);
+        [
+            (f64::from(c[0]) * k).round() as u8,
+            (f64::from(c[1]) * k).round() as u8,
+            (f64::from(c[2]) * k).round() as u8,
+        ]
+    };
+    let grad3 = |a: [u8; 3], b: [u8; 3], c: [u8; 3], t: f64| -> [u8; 3] {
+        let u = t.clamp(0.0, 1.0) * 2.0;
+        if u <= 1.0 {
+            blend(a, b, u)
+        } else {
+            blend(b, c, u - 1.0)
+        }
+    };
+
+    match effect_id {
+        "profile" => match profile.unwrap_or(Profile::Balanced) {
+            Profile::Quiet => col("quiet", [47, 111, 223]),
+            Profile::Balanced => col("balanced", DEFAULT_COLOUR2),
+            Profile::Performance => col("performance", [158, 42, 71]),
+        },
+        "accent" => {
+            let base = col("colour", [158, 42, 71]);
+            if flag("breathe", false) {
+                let period = num("period", 4.0).clamp(1.0, 20.0);
+                let k = 0.5 - 0.5 * ((t_s / period).rem_euclid(1.0) * TAU).cos();
+                scale(base, 0.12 + 0.88 * k)
+            } else {
+                base
+            }
+        }
+        "gradient" => {
+            let c1 = col("colour1", [158, 42, 71]);
+            let c2 = col("colour2", DEFAULT_COLOUR2);
+            let period = num("period", 4.0).clamp(1.5, 30.0);
+            let dip = num("dip", 0.3).clamp(0.0, 1.0);
+            let k = 0.5 - 0.5 * ((t_s / period).rem_euclid(1.0) * TAU).cos();
+            scale(blend(c1, c2, k), 1.0 - dip * (PI * k).sin())
+        }
+        "rainbow" => {
+            let period = num("period", 20.0).clamp(4.0, 300.0);
+            let sat = num("saturation", 1.0).clamp(0.2, 1.0);
+            let h = (t_s / period).rem_euclid(1.0) * 6.0;
+            let i = h.floor() as i32;
+            let f = h - f64::from(i);
+            let p = 1.0 - sat;
+            let q = 1.0 - sat * f;
+            let t = 1.0 - sat * (1.0 - f);
+            let (r, g, b) = match i.rem_euclid(6) {
+                0 => (1.0, t, p),
+                1 => (q, 1.0, p),
+                2 => (p, 1.0, t),
+                3 => (p, q, 1.0),
+                4 => (t, p, 1.0),
+                _ => (1.0, p, q),
+            };
+            [
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            ]
+        }
+        "temperature" => {
+            let lo = num("low", 45.0);
+            let hi = num("high", 90.0).max(lo + 1.0);
+            let cool = col("cool", [47, 111, 223]);
+            let warm = col("warm", DEFAULT_COLOUR2);
+            let hot = col("hot", [224, 24, 45]);
+            let reading = tele.and_then(|s| match txt("source", "max").as_str() {
+                "cpu" => s.cpu.temp_c.or(s.fans.cpu_temp_c),
+                "gpu" => s.dgpu.temp_c.or(s.fans.dgpu_temp_c).or(s.cpu.temp_c),
+                _ => {
+                    let c = s.cpu.temp_c.or(s.fans.cpu_temp_c);
+                    let g = s.dgpu.temp_c.or(s.fans.dgpu_temp_c);
+                    c.zip(g).map(|(a, b)| a.max(b)).or(c).or(g)
+                }
+            });
+            match reading {
+                Some(t) => grad3(cool, warm, hot, (t - lo) / (hi - lo)),
+                None => warm,
+            }
+        }
+        "cpu" => {
+            let lo = num("low", 5.0);
+            let hi = num("high", 85.0).max(lo + 1.0);
+            let idle = col("idle", [47, 111, 223]);
+            let busy = col("busy", DEFAULT_COLOUR2);
+            let max_c = col("max", [224, 24, 45]);
+            match tele.map(|s| s.cpu.total_pct) {
+                Some(pct) => grad3(idle, busy, max_c, (pct - lo) / (hi - lo)),
+                None => idle,
+            }
+        }
+        "night" => {
+            let day = col("day", [158, 42, 71]);
+            let night_c = col("night", [255, 138, 61]);
+            let start_m = num("start", 21.0) * 60.0;
+            let end_m = num("end", 7.0) * 60.0;
+            let fade_m = num("fade", 45.0).max(0.0);
+            let level = num("level", 0.35).clamp(0.05, 1.0);
+            let cur_m = glib::DateTime::now_local()
+                .ok()
+                .map(|dt| f64::from(dt.hour() * 60 + dt.minute()) + dt.seconds() / 60.0)
+                .unwrap_or(720.0);
+            let span = (end_m - start_m).rem_euclid(1440.0);
+            let pos = (cur_m - start_m).rem_euclid(1440.0);
+            let k = if span <= 0.0 || pos > span {
+                0.0
+            } else if fade_m <= 0.0 {
+                1.0
+            } else {
+                (pos / fade_m).min((span - pos) / fade_m).min(1.0)
+            };
+            scale(blend(day, night_c, k), 1.0 - (1.0 - level) * k)
+        }
+        "audio" => {
+            let base = col("base", [26, 10, 16]);
+            let peak = col("peak", [158, 42, 71]);
+            let gain = num("gain", 1.2).clamp(0.2, 4.0);
+            let pulse = (0.5 - 0.5 * (t_s * 3.0).cos()) * 0.55;
+            blend(base, peak, (pulse * gain).clamp(0.0, 1.0).powf(1.5))
+        }
+        "spectrum" => {
+            let bass = col("bass", [224, 24, 45]);
+            let mid = col("mid", DEFAULT_COLOUR2);
+            let treble = col("treble", [47, 111, 223]);
+            let floor = num("floor", 0.08).clamp(0.0, 0.6);
+            let k = 0.5 - 0.5 * (t_s * 2.2).cos();
+            scale(
+                grad3(bass, mid, treble, k),
+                floor + (1.0 - floor) * (0.4 + 0.6 * k),
+            )
+        }
+        "ambient" => [158, 42, 71],
+        _ => [158, 42, 71],
+    }
+}
+
+struct SoftState {
+    config: AppConfig,
+    values: BTreeMap<String, Map<String, Value>>,
+    selected: Option<String>,
+    notif_enabled: bool,
+    notif_colour: [u8; 3],
+    notif_duration_ms: u32,
+    smoothing_s: f64,
+    fps: u32,
+    daemon_running: bool,
+    daemon_status: DaemonStatus,
+    last_tele: Option<TelemetrySnapshot>,
+    active_profile: Option<Profile>,
+    last_error: Option<String>,
+    pending_hw_after_release: Option<KbdEffect>,
+    flash_until: f64,
+    gate: FrameGate,
+    t0: Instant,
+}
+
+struct UiRefs {
+    ctx: PageContext,
+    preview: KeyboardPreview,
+    swatch: EffectSwatch,
+    bri_row: adw::ActionRow,
+    bri_btns: Vec<gtk4::ToggleButton>,
+    brightness: Cell<u32>,
+    quiet_hw: Cell<bool>,
+    fx_grp: adw::PreferencesGroup,
+    apply_btn: gtk4::Button,
+    mode_dd: adw::ComboRow,
+    blend_row: adw::SwitchRow,
+    palette_row: adw::ActionRow,
+    c1_row: adw::ActionRow,
+    c1_btn: gtk4::ColorDialogButton,
+    c2_row: adw::ActionRow,
+    c2_btn: gtk4::ColorDialogButton,
+    speed_row: adw::ComboRow,
+    dir_row: adw::ComboRow,
+    fx_err: adw::ActionRow,
+    form: RefCell<KbdFormState>,
+
+    // Software section
+    soft_grp: adw::PreferencesGroup,
+    soft_apply: gtk4::Button,
+    soft_pick: adw::ComboRow,
+    soft_param_rows: RefCell<Vec<gtk4::Widget>>,
+    soft_note: adw::ActionRow,
+    soft_smooth_row: adw::SpinRow,
+    soft_fps_row: adw::SpinRow,
+    soft_flash_sw: adw::SwitchRow,
+    soft_flash_col_row: adw::ActionRow,
+    soft_flash_col_btn: gtk4::ColorDialogButton,
+    soft_flash_dur_row: adw::SpinRow,
+    soft_prev_row: adw::ActionRow,
+    soft_test_flash: gtk4::Button,
+    soft_hex: gtk4::Label,
+    soft_swatch: ColorSwatch,
+    svc_row: adw::ActionRow,
+    svc_pill: gtk4::Label,
+    svc_btn: gtk4::Button,
+    quiet_soft: Cell<bool>,
+    soft: RefCell<SoftState>,
+    timer: RefCell<Option<glib::SourceId>>,
+    visible: Cell<bool>,
+    hw_note: RefCell<String>,
+}
 
 pub struct KeyboardPage {
     root: adw::PreferencesPage,
-    ctx: PageContext,
-    preview: KeyboardPreview,
-    swatch: ColorSwatch,
-    bri_btns: Vec<gtk4::ToggleButton>,
-    quiet_bri: Rc<Cell<bool>>,
-    mode_dd: adw::ComboRow,
-    c1_btn: gtk4::ColorDialogButton,
-    c2_btn: gtk4::ColorDialogButton,
-    speed_dd: adw::ComboRow,
-    dir_dd: adw::ComboRow,
-    soft_pick: adw::ComboRow,
-    soft_c1: gtk4::ColorDialogButton,
-    soft_c2: gtk4::ColorDialogButton,
-    soft_fps: adw::SpinRow,
-    soft_notif: adw::SwitchRow,
-    daemon_pill: gtk4::Label,
-    cur_cfg: Rc<RefCell<AppConfig>>,
-    cur_rgb: Rc<RefCell<[u8; 3]>>,
-    cur_bri: Rc<Cell<u32>>,
-    anim_timer: Rc<RefCell<Option<glib::SourceId>>>,
-    anim_phase: Rc<Cell<f64>>,
-    visible_flag: Rc<Cell<bool>>,
+    ui: Rc<UiRefs>,
 }
 
 impl KeyboardPage {
     pub fn new(ctx: PageContext) -> Self {
-        let cur_cfg = Rc::new(RefCell::new(AppConfig::default()));
-        let cur_rgb = Rc::new(RefCell::new([0x9e, 0x2a, 0x47]));
-        let cur_bri = Rc::new(Cell::new(3));
-        let quiet_bri = Rc::new(Cell::new(false));
-        let anim_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        let anim_phase = Rc::new(Cell::new(0.0));
-        let visible_flag = Rc::new(Cell::new(false));
+        let initial_cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+        let mut init_values = BTreeMap::new();
+        for fx in SOFTWARE_EFFECTS {
+            let mut m = default_params_map(fx.id);
+            if let Some(obj) = initial_cfg
+                .effects
+                .params
+                .get(fx.id)
+                .and_then(|v| v.as_object())
+            {
+                for (k, v) in obj {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            init_values.insert(fx.id.to_string(), m);
+        }
+        let init_notif_col = parse_hex_color_rgb(&initial_cfg.effects.notifications.colour)
+            .unwrap_or([255, 255, 255]);
 
-        // 1. Live Preview Header
+        // 1. Live Keyboard Preview
         let g_prev = adw::PreferencesGroup::new();
-        g_prev.set_title("Keyboard Preview");
         let preview = KeyboardPreview::new(460, 120);
-        preview.set_rgb([0x9e, 0x2a, 0x47], 3);
+        preview.set_rgb([158, 42, 71], 3);
         g_prev.add(preview.widget());
 
         // 2. Backlight Brightness
         let g_bri = adw::PreferencesGroup::new();
         g_bri.set_title("Backlight");
         let bri_row = adw::ActionRow::new();
-        bri_row.set_title("Brightness Level");
+        bri_row.set_title("Brightness");
         let bri_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        bri_box.set_valign(gtk4::Align::Center);
         bri_box.add_css_class("linked");
+        bri_box.add_css_class("bri-toggle");
         let mut bri_btns = Vec::new();
         let mut first_b: Option<gtk4::ToggleButton> = None;
-        for (lvl, label_txt) in [(0u32, "Off"), (1, "Low"), (2, "Med"), (3, "High")] {
-            let b = gtk4::ToggleButton::with_label(label_txt);
-            if lvl == 3 {
+        for (idx, name) in BRIGHTNESS_NAMES.iter().enumerate() {
+            let b = gtk4::ToggleButton::with_label(name);
+            if idx == 3 {
                 b.set_active(true);
             }
             if let Some(ref g) = first_b {
@@ -103,18 +791,6 @@ impl KeyboardPage {
             } else {
                 first_b = Some(b.clone());
             }
-            let hub_b = Rc::clone(&ctx.hub);
-            let qb = Rc::clone(&quiet_bri);
-            let cb = Rc::clone(&cur_bri);
-            let cr = Rc::clone(&cur_rgb);
-            let pv = preview.clone();
-            b.connect_toggled(move |btn| {
-                if btn.is_active() && !qb.get() {
-                    cb.set(lvl);
-                    pv.set_rgb(*cr.borrow(), lvl);
-                    hub_b.send(GuiCommand::SetKbdBrightness(lvl));
-                }
-            });
             bri_box.append(&b);
             bri_btns.push(b);
         }
@@ -122,315 +798,472 @@ impl KeyboardPage {
         g_bri.add(&bri_row);
 
         // 3. Hardware Aura Effect
-        let g_hw = adw::PreferencesGroup::new();
-        g_hw.set_title("Hardware Aura Effect");
-        g_hw.set_description(Some(
-            "Runs natively on the keyboard controller with zero CPU cost.",
-        ));
-        let hw_apply = action_button("Apply", "suggested-action", None);
-        hw_apply.set_tooltip_text(Some("Apply Hardware Effect"));
-        g_hw.set_header_suffix(Some(&hw_apply));
+        let fx_grp = adw::PreferencesGroup::new();
+        fx_grp.set_title("Hardware effect");
+        fx_grp.set_description(Some(HW_NOTE));
+        let apply_btn = action_button("Apply", "suggested-action", None);
+        apply_btn.set_sensitive(false);
+        fx_grp.set_header_suffix(Some(&apply_btn));
 
-        let mode_titles: Vec<&str> = HW_MODES.iter().map(|(_, t)| *t).collect();
         let mode_dd = adw::ComboRow::new();
-        mode_dd.set_title("Aura Mode");
-        mode_dd.set_model(Some(&gtk4::StringList::new(&mode_titles)));
-        let swatch = ColorSwatch::new([0x9e, 0x2a, 0x47], 28);
+        mode_dd.set_title("Effect");
+        mode_dd.set_subtitle_lines(0);
+        let init_mode_names: Vec<&str> = [0u32, 1, 2, 10]
+            .into_iter()
+            .filter_map(aura_mode_name)
+            .collect();
+        mode_dd.set_model(Some(&gtk4::StringList::new(&init_mode_names)));
+        let swatch = EffectSwatch::new();
+        swatch
+            .widget()
+            .set_tooltip_text(Some("How the effect's colour moves"));
         mode_dd.add_suffix(swatch.widget());
-        g_hw.add(&mode_dd);
+
+        let blend_row = adw::SwitchRow::new();
+        blend_row.set_title("Two colours");
+        blend_row.set_subtitle(
+            "Fade Colour 1 ↔ Colour 2 instead. Run by asusiusd, a few writes per second.",
+        );
+        blend_row.set_subtitle_lines(0);
+
+        let palette_row = adw::ActionRow::new();
+        palette_row.set_title("Palette");
+        palette_row.set_subtitle("Sets Colour 1 and Colour 2");
 
         let c1_dlg = gtk4::ColorDialog::new();
         c1_dlg.set_with_alpha(false);
+        c1_dlg.set_title("Choose colour");
         let c1_btn = gtk4::ColorDialogButton::new(Some(c1_dlg));
-        c1_btn.set_rgba(&rgba_from_rgb([0x9e, 0x2a, 0x47]));
+        c1_btn.set_rgba(&rgba_from_rgb([158, 42, 71]));
         c1_btn.set_valign(gtk4::Align::Center);
         let c1_row = adw::ActionRow::new();
-        c1_row.set_title("Primary Colour");
+        c1_row.set_title("Colour 1");
         c1_row.add_suffix(&c1_btn);
-        g_hw.add(&c1_row);
 
         let c2_dlg = gtk4::ColorDialog::new();
         c2_dlg.set_with_alpha(false);
+        c2_dlg.set_title("Choose colour");
         let c2_btn = gtk4::ColorDialogButton::new(Some(c2_dlg));
-        c2_btn.set_rgba(&rgba_from_rgb([0xd1, 0xb8, 0x8f]));
+        c2_btn.set_rgba(&rgba_from_rgb(DEFAULT_COLOUR2));
         c2_btn.set_valign(gtk4::Align::Center);
         let c2_row = adw::ActionRow::new();
-        c2_row.set_title("Secondary Colour");
+        c2_row.set_title("Colour 2");
         c2_row.add_suffix(&c2_btn);
-        g_hw.add(&c2_row);
 
-        let pal_row = adw::ActionRow::new();
-        pal_row.set_title("Quick Swatches");
-        g_hw.add(&pal_row);
+        let speed_labels: Vec<&str> = SPEEDS.iter().map(|(l, _)| *l).collect();
+        let speed_row = adw::ComboRow::new();
+        speed_row.set_title("Speed");
+        speed_row.set_model(Some(&gtk4::StringList::new(&speed_labels)));
+        speed_row.set_selected(1);
 
-        let pal_flow = gtk4::FlowBox::new();
-        pal_flow.set_selection_mode(gtk4::SelectionMode::None);
-        pal_flow.set_min_children_per_line(1);
-        pal_flow.set_max_children_per_line(5);
-        pal_flow.set_column_spacing(6);
-        pal_flow.set_row_spacing(6);
-        pal_flow.set_margin_top(6);
-        pal_flow.set_margin_bottom(6);
-        for (name, rgb) in QUICK_PALETTES {
-            let pb = action_button(name, "", None);
-            let sw = swatch.clone();
-            let pv = preview.clone();
-            let cr = Rc::clone(&cur_rgb);
-            let cb = Rc::clone(&cur_bri);
-            pb.connect_clicked(glib::clone!(
-                #[weak]
-                c1_btn,
-                move |_| {
-                    c1_btn.set_rgba(&rgba_from_rgb(rgb));
-                    sw.set_rgb(rgb);
-                    *cr.borrow_mut() = rgb;
-                    pv.set_rgb(rgb, cb.get());
-                }
-            ));
-            pal_flow.insert(&pb, -1);
-        }
-        g_hw.add(&pal_flow);
+        let dir_labels: Vec<&str> = DIRECTIONS.iter().map(|(l, _)| *l).collect();
+        let dir_row = adw::ComboRow::new();
+        dir_row.set_title("Direction");
+        dir_row.set_model(Some(&gtk4::StringList::new(&dir_labels)));
 
-        let speed_dd = adw::ComboRow::new();
-        speed_dd.set_title("Speed");
-        speed_dd.set_model(Some(&gtk4::StringList::new(&["Low", "Medium", "High"])));
-        speed_dd.set_selected(1);
-        g_hw.add(&speed_dd);
+        let fx_err = info_row("Effects unavailable", "", "dialog-warning-symbolic");
+        fx_err.set_visible(false);
 
-        let dir_dd = adw::ComboRow::new();
-        dir_dd.set_title("Direction");
-        dir_dd.set_model(Some(&gtk4::StringList::new(&[
-            "Right", "Left", "Up", "Down",
-        ])));
-        g_hw.add(&dir_dd);
+        fx_grp.add(&mode_dd);
+        fx_grp.add(&blend_row);
+        fx_grp.add(&palette_row);
+        fx_grp.add(&c1_row);
+        fx_grp.add(&c2_row);
+        fx_grp.add(&speed_row);
+        fx_grp.add(&dir_row);
+        fx_grp.add(&fx_err);
 
-        let hub_hw = Rc::clone(&ctx.hub);
-        hw_apply.connect_clicked(glib::clone!(
-            #[weak]
-            c1_btn,
-            #[weak]
-            c2_btn,
-            #[weak]
-            mode_dd,
-            #[weak]
-            speed_dd,
-            #[weak]
-            dir_dd,
-            move |_| {
-                let mode = HW_MODES
-                    .get(mode_dd.selected() as usize)
-                    .map(|(id, _)| *id)
-                    .unwrap_or(0);
-                let c1 = rgb_from_rgba(&c1_btn.rgba());
-                let c2 = rgb_from_rgba(&c2_btn.rgba());
-                let sp_name = match speed_dd.selected() {
-                    0 => "low",
-                    2 => "high",
-                    _ => "med",
-                };
-                let dir_name = match dir_dd.selected() {
-                    1 => "left",
-                    2 => "up",
-                    3 => "down",
-                    _ => "right",
-                };
-                hub_hw.send(GuiCommand::SetKbdEffect(KbdEffect {
-                    mode,
-                    zone: 0,
-                    colour1: c1,
-                    colour2: c2,
-                    speed: aura_speed_from_name(sp_name),
-                    direction: aura_direction_from_name(dir_name),
-                }));
-            }
+        // 4. Software Effects section
+        let soft_grp = adw::PreferencesGroup::new();
+        soft_grp.set_title("Effects (software)");
+        soft_grp.set_description(Some(
+            "Run by asusiusd at a few writes per second. Off brings the hardware effect back.",
         ));
-
-        // 4. Software Effects (asusiusd)
-        let g_soft = adw::PreferencesGroup::new();
-        g_soft.set_title("Software Effects (asusiusd)");
-        g_soft.set_description(Some(
-            "Daemon-driven reactive, audio, ambient, and gradient RGB effects.",
-        ));
-        let daemon_pill = pill_label("Daemon status", "dim");
         let soft_apply = action_button("Apply", "suggested-action", None);
-        soft_apply.set_tooltip_text(Some("Save & Apply Effect"));
-        g_soft.set_header_suffix(Some(&soft_apply));
+        soft_apply.set_sensitive(false);
+        soft_grp.set_header_suffix(Some(&soft_apply));
 
-        let engine_row = adw::ActionRow::new();
-        engine_row.set_title("Daemon Effect Engine");
-        engine_row.add_suffix(&daemon_pill);
-        g_soft.add(&engine_row);
-
-        let mut soft_titles = vec!["Off (use hardware effect)"];
+        let mut soft_titles = vec!["Off"];
         for fx in SOFTWARE_EFFECTS {
             soft_titles.push(fx.title);
         }
         let soft_pick = adw::ComboRow::new();
-        soft_pick.set_title("Software Effect");
+        soft_pick.set_title("Effect");
+        soft_pick.set_subtitle_lines(0);
         soft_pick.set_model(Some(&gtk4::StringList::new(&soft_titles)));
-        g_soft.add(&soft_pick);
+        let init_soft_idx = initial_cfg
+            .effects
+            .active
+            .as_deref()
+            .and_then(|id| SOFTWARE_EFFECTS.iter().position(|fx| fx.id == id))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        soft_pick.set_selected(init_soft_idx as u32);
+        soft_grp.add(&soft_pick);
 
-        let sc1_dlg = gtk4::ColorDialog::new();
-        sc1_dlg.set_with_alpha(false);
-        let soft_c1 = gtk4::ColorDialogButton::new(Some(sc1_dlg));
-        soft_c1.set_rgba(&rgba_from_rgb([0x9e, 0x2a, 0x47]));
-        soft_c1.set_valign(gtk4::Align::Center);
-        let sc1_row = adw::ActionRow::new();
-        sc1_row.set_title("Effect Colour 1");
-        sc1_row.add_suffix(&soft_c1);
-        g_soft.add(&sc1_row);
+        let soft_note = info_row("", "", "dialog-information-symbolic");
+        soft_note.set_visible(false);
+        soft_grp.add(&soft_note);
 
-        let sc2_dlg = gtk4::ColorDialog::new();
-        sc2_dlg.set_with_alpha(false);
-        let soft_c2 = gtk4::ColorDialogButton::new(Some(sc2_dlg));
-        soft_c2.set_rgba(&rgba_from_rgb([0xd1, 0xb8, 0x8f]));
-        soft_c2.set_valign(gtk4::Align::Center);
-        let sc2_row = adw::ActionRow::new();
-        sc2_row.set_title("Effect Colour 2");
-        sc2_row.add_suffix(&soft_c2);
-        g_soft.add(&sc2_row);
+        let soft_smooth_row = adw::SpinRow::with_range(0.0, 5.0, 0.05);
+        soft_smooth_row.set_title("Transition smoothing (s)");
+        soft_smooth_row.set_subtitle("Exponential colour damping across rapid changes");
+        soft_smooth_row.set_digits(2);
+        soft_smooth_row.set_value(initial_cfg.effects.smoothing_s);
+        soft_grp.add(&soft_smooth_row);
 
-        let soft_fps = adw::SpinRow::with_range(5.0, 60.0, 5.0);
-        soft_fps.set_title("Target FPS");
-        soft_fps.set_value(30.0);
-        g_soft.add(&soft_fps);
+        let soft_fps_row = adw::SpinRow::with_range(1.0, 60.0, 1.0);
+        soft_fps_row.set_title("Target FPS");
+        soft_fps_row.set_value(f64::from(initial_cfg.effects.fps));
+        soft_grp.add(&soft_fps_row);
 
-        let soft_notif = adw::SwitchRow::new();
-        soft_notif.set_title("Flash on Desktop Notifications");
-        g_soft.add(&soft_notif);
-
-        let cfg_rc = Rc::clone(&cur_cfg);
-        let hub_sa = Rc::clone(&ctx.hub);
-        soft_apply.connect_clicked(glib::clone!(
-            #[weak]
-            soft_pick,
-            #[weak]
-            soft_c1,
-            #[weak]
-            soft_c2,
-            #[weak]
-            soft_fps,
-            #[weak]
-            soft_notif,
-            move |_| {
-                let mut cfg = cfg_rc.borrow().clone();
-                let sel = soft_pick.selected() as usize;
-                let active_id = if sel == 0 {
-                    None
-                } else {
-                    SOFTWARE_EFFECTS.get(sel - 1).map(|fx| fx.id.to_string())
-                };
-                let h1 = format_hex_rgb(rgb_from_rgba(&soft_c1.rgba()));
-                let h2 = format_hex_rgb(rgb_from_rgba(&soft_c2.rgba()));
-                cfg.effects.active = active_id.clone();
-                cfg.effects.fps = soft_fps.value().round().clamp(5.0, 60.0) as u32;
-                cfg.effects.notifications.enabled = soft_notif.is_active();
-                if let Some(ref fx_id) = active_id {
-                    cfg.effects.params.insert(
-                        fx_id.clone(),
-                        serde_json::json!({
-                            "colour": h1,
-                            "colour1": h1,
-                            "colour2": h2,
-                        }),
-                    );
-                }
-                *cfg_rc.borrow_mut() = cfg.clone();
-                hub_sa.send(GuiCommand::SaveAppConfig {
-                    config: cfg,
-                    reload_daemon: true,
-                });
-            }
+        let soft_flash_sw = adw::SwitchRow::new();
+        soft_flash_sw.set_title("Flash on notifications");
+        soft_flash_sw.set_subtitle("Above any effect. Read-only session-bus monitor.");
+        soft_flash_sw.add_prefix(&gtk4::Image::from_icon_name(
+            "preferences-system-notifications-symbolic",
         ));
+        soft_flash_sw.set_active(initial_cfg.effects.notifications.enabled);
+        soft_grp.add(&soft_flash_sw);
 
-        Self {
-            root: prefs_scroll_page(&[&g_prev, &g_bri, &g_hw, &g_soft]),
+        let fc_dlg = gtk4::ColorDialog::new();
+        fc_dlg.set_with_alpha(false);
+        let soft_flash_col_btn = gtk4::ColorDialogButton::new(Some(fc_dlg));
+        soft_flash_col_btn.set_rgba(&rgba_from_rgb(init_notif_col));
+        soft_flash_col_btn.set_valign(gtk4::Align::Center);
+        let soft_flash_col_row = adw::ActionRow::new();
+        soft_flash_col_row.set_title("Flash colour");
+        soft_flash_col_row.add_suffix(&soft_flash_col_btn);
+        soft_grp.add(&soft_flash_col_row);
+
+        let soft_flash_dur_row = adw::SpinRow::with_range(200.0, 5000.0, 50.0);
+        soft_flash_dur_row.set_title("Flash duration (ms)");
+        soft_flash_dur_row.set_value(f64::from(initial_cfg.effects.notifications.duration_ms));
+        soft_grp.add(&soft_flash_dur_row);
+
+        let soft_prev_row = adw::ActionRow::new();
+        soft_prev_row.set_title("Preview");
+        soft_prev_row.set_subtitle("Simulated inputs");
+        soft_prev_row.add_prefix(&gtk4::Image::from_icon_name("view-reveal-symbolic"));
+        let soft_test_flash = action_button("Flash", "flat", None);
+        soft_test_flash.set_tooltip_text(Some("Preview a notification flash"));
+        let soft_hex = gtk4::Label::new(None);
+        soft_hex.add_css_class("numeric");
+        soft_hex.add_css_class("dim-label");
+        soft_hex.set_valign(gtk4::Align::Center);
+        let soft_swatch = ColorSwatch::new([158, 42, 71], 28);
+        soft_prev_row.add_suffix(&soft_test_flash);
+        soft_prev_row.add_suffix(&soft_hex);
+        soft_prev_row.add_suffix(soft_swatch.widget());
+        soft_grp.add(&soft_prev_row);
+
+        let svc_row = adw::ActionRow::new();
+        svc_row.set_title("Background service");
+        svc_row.set_subtitle("Checking… Runs effects, automation rules and update checks.");
+        svc_row.set_subtitle_lines(0);
+        svc_row.add_prefix(&gtk4::Image::from_icon_name("system-run-symbolic"));
+        let svc_pill = pill_label("Stopped", "dim");
+        let svc_enable_btn = action_button("Auto-start", "flat", None);
+        svc_enable_btn.set_tooltip_text(Some("Enable asusiusd user service at login"));
+        let svc_btn = action_button("Start", "", None);
+        svc_row.add_suffix(&svc_pill);
+        svc_row.add_suffix(&svc_enable_btn);
+        svc_row.add_suffix(&svc_btn);
+        soft_grp.add(&svc_row);
+
+        let soft_state = SoftState {
+            selected: initial_cfg.effects.active.clone(),
+            notif_enabled: initial_cfg.effects.notifications.enabled,
+            notif_colour: init_notif_col,
+            notif_duration_ms: initial_cfg.effects.notifications.duration_ms,
+            smoothing_s: initial_cfg.effects.smoothing_s,
+            fps: initial_cfg.effects.fps,
+            config: initial_cfg,
+            values: init_values,
+            daemon_running: false,
+            daemon_status: DaemonStatus::default(),
+            last_tele: ctx.hub.latest_telemetry(),
+            active_profile: None,
+            last_error: None,
+            pending_hw_after_release: None,
+            flash_until: 0.0,
+            gate: FrameGate::default(),
+            t0: Instant::now(),
+        };
+
+        let ui = Rc::new(UiRefs {
             ctx,
             preview,
             swatch,
-            bri_btns,
-            quiet_bri,
-            mode_dd,
-            c1_btn,
-            c2_btn,
-            speed_dd,
-            dir_dd,
-            soft_pick,
-            soft_c1,
-            soft_c2,
-            soft_fps,
-            soft_notif,
-            daemon_pill,
-            cur_cfg,
-            cur_rgb,
-            cur_bri,
-            anim_timer,
-            anim_phase,
-            visible_flag,
-        }
-    }
+            bri_row,
+            bri_btns: bri_btns.clone(),
+            brightness: Cell::new(3),
+            quiet_hw: Cell::new(true),
+            fx_grp,
+            apply_btn: apply_btn.clone(),
+            mode_dd: mode_dd.clone(),
+            blend_row: blend_row.clone(),
+            palette_row: palette_row.clone(),
+            c1_row,
+            c1_btn: c1_btn.clone(),
+            c2_row,
+            c2_btn: c2_btn.clone(),
+            speed_row: speed_row.clone(),
+            dir_row: dir_row.clone(),
+            fx_err,
+            form: RefCell::new(KbdFormState::default()),
+            soft_grp,
+            soft_apply: soft_apply.clone(),
+            soft_pick: soft_pick.clone(),
+            soft_param_rows: RefCell::new(Vec::new()),
+            soft_note,
+            soft_smooth_row: soft_smooth_row.clone(),
+            soft_fps_row: soft_fps_row.clone(),
+            soft_flash_sw: soft_flash_sw.clone(),
+            soft_flash_col_row,
+            soft_flash_col_btn: soft_flash_col_btn.clone(),
+            soft_flash_dur_row: soft_flash_dur_row.clone(),
+            soft_prev_row,
+            soft_test_flash: soft_test_flash.clone(),
+            soft_hex,
+            soft_swatch,
+            svc_row,
+            svc_pill,
+            svc_btn: svc_btn.clone(),
+            quiet_soft: Cell::new(true),
+            soft: RefCell::new(soft_state),
+            timer: RefCell::new(None),
+            visible: Cell::new(false),
+            hw_note: RefCell::new(HW_NOTE.to_string()),
+        });
 
-    fn stop_anim(&self) {
-        if let Some(id) = self.anim_timer.borrow_mut().take() {
-            id.remove();
-        }
-    }
-
-    fn start_anim(&self) {
-        self.stop_anim();
-        if !self.visible_flag.get() {
-            return;
-        }
-        let pv = self.preview.clone();
-        let sw = self.swatch.clone();
-        let ph = Rc::clone(&self.anim_phase);
-        let cr = Rc::clone(&self.cur_rgb);
-        let cb = Rc::clone(&self.cur_bri);
-        let sp = self.soft_pick.clone();
-        let c1 = self.soft_c1.clone();
-        let c2 = self.soft_c2.clone();
-        let id = glib::timeout_add_local(
-            std::time::Duration::from_millis(80),
-            glib::clone!(
-                #[weak]
-                sp,
-                #[weak]
-                c1,
-                #[weak]
-                c2,
-                #[upgrade_or]
-                glib::ControlFlow::Break,
-                move || {
-                    let sel = sp.selected();
-                    if sel == 0 {
-                        let rgb = *cr.borrow();
-                        pv.set_rgb(rgb, cb.get());
-                        sw.set_rgb(rgb);
-                        return glib::ControlFlow::Continue;
-                    }
-                    let next = (ph.get() + 0.08) % std::f64::consts::TAU;
-                    ph.set(next);
-                    let t = (next.sin() + 1.0) * 0.5;
-                    let a = rgb_from_rgba(&c1.rgba());
-                    let b = rgb_from_rgba(&c2.rgba());
-                    let mix = [
-                        ((f64::from(a[0]) * (1.0 - t) + f64::from(b[0]) * t).round()) as u8,
-                        ((f64::from(a[1]) * (1.0 - t) + f64::from(b[1]) * t).round()) as u8,
-                        ((f64::from(a[2]) * (1.0 - t) + f64::from(b[2]) * t).round()) as u8,
-                    ];
-                    pv.set_rgb(mix, cb.get());
-                    sw.set_rgb(mix);
-                    glib::ControlFlow::Continue
+        // Add hardware palette buttons
+        let ui_pal = Rc::downgrade(&ui);
+        let pbox = palette_buttons(move |idx| {
+            let Some(u) = ui_pal.upgrade() else { return };
+            if let Some(&(_, a, b)) = PALETTES.get(idx) {
+                {
+                    let mut f = u.form.borrow_mut();
+                    f.current.colour1 = a;
+                    f.current.colour2 = b;
                 }
-            ),
-        );
-        *self.anim_timer.borrow_mut() = Some(id);
+                sync_hw_widgets(&u, true);
+            }
+        });
+        ui.palette_row.add_suffix(&pbox);
+
+        // Wire brightness buttons
+        for (lvl, btn) in bri_btns.into_iter().enumerate() {
+            let ui_b = Rc::downgrade(&ui);
+            btn.connect_toggled(move |b| {
+                if !b.is_active() {
+                    return;
+                }
+                let Some(u) = ui_b.upgrade() else { return };
+                u.brightness.set(lvl as u32);
+                show_hw_preview(&u, false);
+                if !u.quiet_hw.get() {
+                    u.ctx.hub.send(GuiCommand::SetKbdBrightness(lvl as u32));
+                }
+            });
+        }
+
+        // Wire hardware controls
+        let ui_mode = Rc::downgrade(&ui);
+        mode_dd.connect_selected_notify(move |dd| {
+            let Some(u) = ui_mode.upgrade() else { return };
+            if u.quiet_hw.get() {
+                return;
+            }
+            let sel = dd.selected() as usize;
+            let mode_opt = u.form.borrow().modes.get(sel).copied();
+            if let Some(m) = mode_opt {
+                u.form.borrow_mut().select_mode(m);
+                sync_hw_widgets(&u, true);
+            }
+        });
+
+        let ui_blend = Rc::downgrade(&ui);
+        blend_row.connect_active_notify(move |sw| {
+            let Some(u) = ui_blend.upgrade() else { return };
+            if u.quiet_hw.get() {
+                return;
+            }
+            let on = sw.is_active();
+            {
+                let mut f = u.form.borrow_mut();
+                f.blend = on;
+                if on {
+                    f.current = f.fill_colour2(f.current.clone());
+                }
+            }
+            sync_hw_widgets(&u, true);
+        });
+
+        let ui_edit1 = Rc::downgrade(&ui);
+        c1_btn.connect_rgba_notify(move |_| {
+            if let Some(u) = ui_edit1.upgrade() {
+                on_hw_edit(&u);
+            }
+        });
+        let ui_edit2 = Rc::downgrade(&ui);
+        c2_btn.connect_rgba_notify(move |_| {
+            if let Some(u) = ui_edit2.upgrade() {
+                on_hw_edit(&u);
+            }
+        });
+        let ui_edit3 = Rc::downgrade(&ui);
+        speed_row.connect_selected_notify(move |_| {
+            if let Some(u) = ui_edit3.upgrade() {
+                on_hw_edit(&u);
+            }
+        });
+        let ui_edit4 = Rc::downgrade(&ui);
+        dir_row.connect_selected_notify(move |_| {
+            if let Some(u) = ui_edit4.upgrade() {
+                on_hw_edit(&u);
+            }
+        });
+
+        let ui_hw_apply = Rc::downgrade(&ui);
+        apply_btn.connect_clicked(move |_| {
+            if let Some(u) = ui_hw_apply.upgrade() {
+                apply_hardware(&u);
+            }
+        });
+
+        // Wire software controls
+        let ui_sp = Rc::downgrade(&ui);
+        soft_pick.connect_selected_notify(move |dd| {
+            let Some(u) = ui_sp.upgrade() else { return };
+            if u.quiet_soft.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let next_id = if idx == 0 {
+                None
+            } else {
+                SOFTWARE_EFFECTS.get(idx - 1).map(|fx| fx.id.to_string())
+            };
+            u.soft.borrow_mut().selected = next_id;
+            rebuild_soft_param_rows(&u);
+            describe_hw(&u);
+        });
+
+        let ui_sm = Rc::downgrade(&ui);
+        soft_smooth_row.connect_value_notify(move |sp| {
+            let Some(u) = ui_sm.upgrade() else { return };
+            if u.quiet_soft.get() {
+                return;
+            }
+            u.soft.borrow_mut().smoothing_s = (sp.value() * 100.0).round() / 100.0;
+            on_soft_edited(&u);
+        });
+
+        let ui_fps = Rc::downgrade(&ui);
+        soft_fps_row.connect_value_notify(move |sp| {
+            let Some(u) = ui_fps.upgrade() else { return };
+            if u.quiet_soft.get() {
+                return;
+            }
+            u.soft.borrow_mut().fps = sp.value().round().clamp(1.0, 60.0) as u32;
+            on_soft_edited(&u);
+        });
+
+        let ui_nf = Rc::downgrade(&ui);
+        soft_flash_sw.connect_active_notify(move |sw| {
+            let Some(u) = ui_nf.upgrade() else { return };
+            if u.quiet_soft.get() {
+                return;
+            }
+            u.soft.borrow_mut().notif_enabled = sw.is_active();
+            on_soft_edited(&u);
+        });
+
+        let ui_nfc = Rc::downgrade(&ui);
+        soft_flash_col_btn.connect_rgba_notify(move |btn| {
+            let Some(u) = ui_nfc.upgrade() else { return };
+            if u.quiet_soft.get() {
+                return;
+            }
+            u.soft.borrow_mut().notif_colour = rgb_from_rgba(&btn.rgba());
+            on_soft_edited(&u);
+        });
+
+        let ui_nfd = Rc::downgrade(&ui);
+        soft_flash_dur_row.connect_value_notify(move |sp| {
+            let Some(u) = ui_nfd.upgrade() else { return };
+            if u.quiet_soft.get() {
+                return;
+            }
+            u.soft.borrow_mut().notif_duration_ms = sp.value().round().clamp(200.0, 5000.0) as u32;
+            on_soft_edited(&u);
+        });
+
+        let ui_tf = Rc::downgrade(&ui);
+        soft_test_flash.connect_clicked(move |_| {
+            let Some(u) = ui_tf.upgrade() else { return };
+            let mut s = u.soft.borrow_mut();
+            let dur = f64::from(s.notif_duration_ms.clamp(200, 5000)) / 1000.0;
+            s.flash_until = s.t0.elapsed().as_secs_f64() + dur;
+            s.gate.wake();
+            drop(s);
+            render_soft_frame(&u);
+            sync_soft_timer(&u);
+        });
+
+        let ui_sa = Rc::downgrade(&ui);
+        soft_apply.connect_clicked(move |_| {
+            if let Some(u) = ui_sa.upgrade() {
+                apply_software(&u);
+            }
+        });
+
+        let ui_svc = Rc::downgrade(&ui);
+        svc_btn.connect_clicked(move |_| {
+            let Some(u) = ui_svc.upgrade() else { return };
+            let run = u.soft.borrow().daemon_running;
+            let hub = Rc::clone(&u.ctx.hub);
+            if run {
+                confirm_dialog(
+                    &u.ctx.window,
+                    "Stop background service?",
+                    "Stopping the service pauses keyboard effects, automation rules and background update checks. To stop only keyboard effects, choose Off and Apply.",
+                    "Stop",
+                    true,
+                    move || {
+                        hub.send(GuiCommand::ControlAsusiusd(ServiceAction::Stop));
+                    },
+                );
+            } else {
+                hub.send(GuiCommand::ControlAsusiusd(ServiceAction::Start));
+            }
+        });
+
+        let ui_en = Rc::downgrade(&ui);
+        svc_enable_btn.connect_clicked(move |_| {
+            if let Some(u) = ui_en.upgrade() {
+                u.ctx
+                    .hub
+                    .send(GuiCommand::ControlAsusiusd(ServiceAction::Enable));
+            }
+        });
+
+        ui.quiet_hw.set(false);
+        ui.quiet_soft.set(false);
+        rebuild_soft_param_rows(&ui);
+        sync_hw_widgets(&ui, false);
+
+        Self {
+            root: prefs_scroll_page(&[&g_prev, &g_bri, &ui.fx_grp, &ui.soft_grp]),
+            ui,
+        }
     }
 }
 
 impl Drop for KeyboardPage {
     fn drop(&mut self) {
-        self.stop_anim();
+        stop_soft_timer(&self.ui);
     }
 }
 
@@ -440,30 +1273,114 @@ impl PageWidget for KeyboardPage {
     }
 
     fn on_shown(&mut self) {
-        self.visible_flag.set(true);
-        self.ctx.hub.send(GuiCommand::FetchKbdState);
-        self.start_anim();
+        self.ui.visible.set(true);
+        self.ui.ctx.hub.send(GuiCommand::FetchKbdState);
+        sync_soft_timer(&self.ui);
     }
 
     fn on_hidden(&mut self) {
-        self.visible_flag.set(false);
-        self.stop_anim();
+        self.ui.visible.set(false);
+        stop_soft_timer(&self.ui);
+    }
+
+    fn on_telemetry(&mut self, snap: &TelemetrySnapshot, _temp_unit: &str) {
+        let mut s = self.ui.soft.borrow_mut();
+        s.last_tele = Some(snap.clone());
     }
 
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
-        if let Some(ref fx) = status.effects.effect {
-            set_pill_tone(&self.daemon_pill, &format!("Live: {fx}"), "ok");
-        } else if status.running {
-            set_pill_tone(&self.daemon_pill, "Hardware mode", "dim");
-        } else {
-            set_pill_tone(&self.daemon_pill, "Daemon offline", "warn");
-        }
-        if let Some(ref hex) = status.effects.rgb {
-            if let Some(rgb) = parse_hex_color_rgb(hex) {
-                *self.cur_rgb.borrow_mut() = rgb;
-                self.preview.set_rgb(rgb, self.cur_bri.get());
+        let mut released = false;
+        let hw_pending = {
+            let mut s = self.ui.soft.borrow_mut();
+            s.daemon_running = status.running;
+            s.daemon_status = status.clone();
+            if let Some(ref p_str) = status.profile {
+                if let Ok(p) = Profile::parse(p_str) {
+                    s.active_profile = Some(p);
+                }
+            }
+            let fx = &status.effects;
+            let err = if status.running {
+                fx.error.clone()
+            } else {
+                None
+            };
+            if let Some(ref e) = err {
+                if s.last_error.as_ref() != Some(e) {
+                    (self.ui.ctx.toast)(&format!("Software effect: {e}"));
+                }
+            }
+            s.last_error = err;
+
+            if !fx.running && s.pending_hw_after_release.is_some() {
+                released = true;
+                s.pending_hw_after_release.take()
+            } else {
+                None
+            }
+        };
+
+        if released {
+            if let Some(eff) = hw_pending {
+                self.ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff));
             }
         }
+
+        // Update background service row & pill
+        if status.running {
+            set_pill_tone(&self.ui.svc_pill, "Running", "ok");
+            self.ui.svc_btn.set_label("Stop");
+        } else {
+            set_pill_tone(&self.ui.svc_pill, "Stopped", "dim");
+            self.ui.svc_btn.set_label("Start");
+        }
+
+        let fx = &status.effects;
+        let mut sub = if !status.running {
+            "Stopped. Effects, automation rules and update checks are paused; Apply starts the service.".to_string()
+        } else if fx.error.is_some() {
+            "The effect stopped on an error and is paused; it retries on its own. If it stays off, switch the effect Off and back on.".to_string()
+        } else if let Some(ref wait) = fx.waiting {
+            format!(
+                "Showing {} · {wait}",
+                fx.effect.as_deref().unwrap_or("effect")
+            )
+        } else if fx.running {
+            let eff_id = fx.effect.as_deref().unwrap_or("");
+            let title = SOFTWARE_EFFECTS
+                .iter()
+                .find(|m| m.id == eff_id)
+                .map(|m| m.title.to_ascii_lowercase())
+                .unwrap_or_else(|| eff_id.to_string());
+            let mut txt = format!("Showing {title}");
+            if fx.overridden {
+                txt.push_str(" (set by a rule)");
+            }
+            if fx.backlight_off {
+                txt.push_str(" · paused, backlight off");
+            }
+            txt
+        } else {
+            "Running · keyboard in hardware mode".to_string()
+        };
+        if status.running {
+            sub.push_str(". Stop also pauses automation rules and background update checks.");
+        }
+        self.ui.svc_row.set_subtitle(&esc(&sub));
+
+        let hw = if status.running
+            && fx.running
+            && fx.effect.as_deref() == Some("gradient")
+            && self.ui.form.borrow().blend
+        {
+            "Breathe with Two colours: asusiusd fades Colour 1 ↔ Colour 2; the firmware Breathe returns when effects are Off."
+        } else if status.running && fx.running {
+            "Paused while a software effect runs; it returns when effects are Off."
+        } else {
+            HW_NOTE
+        };
+        *self.ui.hw_note.borrow_mut() = hw.to_string();
+        describe_hw(&self.ui);
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
@@ -473,39 +1390,744 @@ impl PageWidget for KeyboardPage {
             config,
         } = ev
         {
-            self.quiet_bri.set(true);
-            let lvl = brightness.0.min(3);
-            self.cur_bri.set(lvl);
-            if let Some(btn) = self.bri_btns.get(lvl as usize) {
+            // Brightness buttons (hide levels exceeding max_brightness)
+            self.ui.quiet_hw.set(true);
+            let cur_bri = brightness.0.min(3);
+            let max_bri = brightness.1.min(3);
+            self.ui.brightness.set(cur_bri);
+            for (i, b) in self.ui.bri_btns.iter().enumerate() {
+                b.set_visible(i as u32 <= max_bri);
+            }
+            if let Some(btn) = self.ui.bri_btns.get(cur_bri as usize) {
                 btn.set_active(true);
             }
-            self.quiet_bri.set(false);
+            self.ui.bri_row.set_sensitive(true);
+            self.ui.quiet_hw.set(false);
 
-            if let Some(st) = rgb {
-                self.c1_btn.set_rgba(&rgba_from_rgb(st.mode_data.colour1));
-                self.c2_btn.set_rgba(&rgba_from_rgb(st.mode_data.colour2));
-                *self.cur_rgb.borrow_mut() = st.mode_data.colour1;
-                self.preview.set_rgb(st.mode_data.colour1, lvl);
-                self.swatch.set_rgb(st.mode_data.colour1);
-                if let Some(pos) = HW_MODES.iter().position(|(id, _)| *id == st.mode) {
-                    self.mode_dd.set_selected(pos as u32);
+            // Software config hydration (preserving all effect maps in config.effects.params)
+            {
+                self.ui.quiet_soft.set(true);
+                let mut s = self.ui.soft.borrow_mut();
+                s.config = (**config).clone();
+                s.selected = config.effects.active.clone();
+                s.fps = config.effects.fps;
+                s.smoothing_s = config.effects.smoothing_s;
+                s.notif_enabled = config.effects.notifications.enabled;
+                s.notif_colour = parse_hex_color_rgb(&config.effects.notifications.colour)
+                    .unwrap_or([255, 255, 255]);
+                s.notif_duration_ms = config.effects.notifications.duration_ms;
+                for fx in SOFTWARE_EFFECTS {
+                    let mut m = default_params_map(fx.id);
+                    if let Some(obj) = config.effects.params.get(fx.id).and_then(|v| v.as_object())
+                    {
+                        for (k, v) in obj {
+                            m.insert(k.clone(), v.clone());
+                        }
+                    }
+                    s.values.insert(fx.id.to_string(), m);
                 }
-                self.speed_dd.set_selected(st.mode_data.speed.min(2));
-                self.dir_dd.set_selected(st.mode_data.direction.min(3));
+                let sel_idx = s
+                    .selected
+                    .as_deref()
+                    .and_then(|id| SOFTWARE_EFFECTS.iter().position(|fx| fx.id == id))
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                self.ui.soft_pick.set_selected(sel_idx as u32);
+                self.ui
+                    .soft_smooth_row
+                    .set_value(config.effects.smoothing_s);
+                self.ui
+                    .soft_fps_row
+                    .set_value(f64::from(config.effects.fps));
+                self.ui
+                    .soft_flash_sw
+                    .set_active(config.effects.notifications.enabled);
+                self.ui
+                    .soft_flash_col_btn
+                    .set_rgba(&rgba_from_rgb(s.notif_colour));
+                self.ui
+                    .soft_flash_dur_row
+                    .set_value(f64::from(config.effects.notifications.duration_ms));
+                self.ui.quiet_soft.set(false);
             }
+            rebuild_soft_param_rows(&self.ui);
+            self.ui.soft_apply.set_sensitive(false);
 
-            *self.cur_cfg.borrow_mut() = (**config).clone();
-            let soft_idx = config
-                .effects
-                .active
-                .as_deref()
-                .and_then(|id| SOFTWARE_EFFECTS.iter().position(|fx| fx.id == id))
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            self.soft_pick.set_selected(soft_idx as u32);
-            self.soft_fps.set_value(f64::from(config.effects.fps));
-            self.soft_notif
-                .set_active(config.effects.notifications.enabled);
+            // Hardware state hydration
+            if let Some(st) = rgb {
+                self.ui.preview.widget().set_opacity(1.0);
+                set_hw_rows_sensitive(&self.ui, true);
+                self.ui.fx_err.set_visible(false);
+                {
+                    let mut f = self.ui.form.borrow_mut();
+                    f.load(Some(st), config);
+                    self.ui.quiet_hw.set(true);
+                    let mode_names: Vec<&str> = f
+                        .modes
+                        .iter()
+                        .map(|&m| aura_mode_name(m).unwrap_or("Effect"))
+                        .collect();
+                    self.ui
+                        .mode_dd
+                        .set_model(Some(&gtk4::StringList::new(&mode_names)));
+                    if let Some(pos) = f.modes.iter().position(|&m| m == f.current.mode) {
+                        self.ui.mode_dd.set_selected(pos as u32);
+                    }
+                    self.ui.blend_row.set_active(f.blend);
+                    self.ui.quiet_hw.set(false);
+                }
+                sync_hw_widgets(&self.ui, false);
+            } else {
+                set_hw_rows_sensitive(&self.ui, false);
+                self.ui.fx_err.set_subtitle(
+                    "Not available right now: the asusd service did not answer, so hardware keyboard effects cannot be read.",
+                );
+                self.ui.fx_err.set_visible(true);
+                self.ui.preview.widget().set_opacity(0.4);
+                show_hw_preview(&self.ui, false);
+            }
         }
     }
+}
+
+fn set_hw_rows_sensitive(ui: &Rc<UiRefs>, sensitive: bool) {
+    ui.mode_dd.set_sensitive(sensitive);
+    ui.blend_row.set_sensitive(sensitive);
+    ui.palette_row.set_sensitive(sensitive);
+    ui.c1_row.set_sensitive(sensitive);
+    ui.c2_row.set_sensitive(sensitive);
+    ui.speed_row.set_sensitive(sensitive);
+    ui.dir_row.set_sensitive(sensitive);
+}
+
+fn on_hw_edit(ui: &Rc<UiRefs>) {
+    if ui.quiet_hw.get() {
+        return;
+    }
+    {
+        let mut f = ui.form.borrow_mut();
+        f.current.colour1 = rgb_from_rgba(&ui.c1_btn.rgba());
+        f.current.colour2 = rgb_from_rgba(&ui.c2_btn.rgba());
+        let spd_idx = ui.speed_row.selected() as usize;
+        f.current.speed = f.encode_speed(spd_idx);
+        f.current.direction = DIRECTIONS
+            .get(ui.dir_row.selected() as usize)
+            .map(|(_, d)| *d)
+            .unwrap_or(0);
+    }
+    sync_hw_widgets(ui, true);
+}
+
+fn sync_hw_widgets(ui: &Rc<UiRefs>, preview_hw: bool) {
+    let (eff, ctl, blend, dirty) = {
+        let f = ui.form.borrow();
+        let ctl = kbd_controls(f.current.mode, f.device_type, f.blend);
+        (f.current.clone(), ctl, f.blend, f.dirty())
+    };
+    ui.quiet_hw.set(true);
+    ui.c1_btn.set_rgba(&rgba_from_rgb(eff.colour1));
+    ui.c2_btn.set_rgba(&rgba_from_rgb(eff.colour2));
+    ui.speed_row.set_selected(speed_index(eff.speed) as u32);
+    ui.dir_row
+        .set_selected((eff.direction as usize).min(DIRECTIONS.len() - 1) as u32);
+    ui.blend_row.set_active(blend);
+    ui.quiet_hw.set(false);
+
+    ui.mode_dd.set_subtitle(&esc(ctl.summary));
+    ui.c1_row.set_title(ctl.colour1_title);
+    ui.c1_row.set_visible(ctl.colour1);
+    ui.c2_row.set_visible(ctl.colour2);
+    ui.blend_row.set_visible(ctl.blend);
+    ui.palette_row.set_visible(ctl.palettes);
+    ui.speed_row.set_visible(ctl.speed);
+    ui.dir_row.set_visible(ctl.direction);
+    ui.apply_btn.set_sensitive(dirty);
+
+    describe_hw(ui);
+    show_hw_preview(ui, preview_hw);
+}
+
+fn describe_hw(ui: &Rc<UiRefs>) {
+    let base = ui.hw_note.borrow().clone();
+    let soft_active = ui.soft.borrow().selected.is_some();
+    let breathe = {
+        let f = ui.form.borrow();
+        kbd_controls(f.current.mode, f.device_type, f.blend).breathe
+    };
+    let note = if base == HW_NOTE && soft_active {
+        "Paused while a software effect is selected below; choose Off there to resume firmware lighting.".to_string()
+    } else if breathe == "blend" && base == HW_NOTE {
+        "The firmware breathes Colour 1; Two colours adds the fade to Colour 2 in software."
+            .to_string()
+    } else {
+        base
+    };
+    ui.fx_grp.set_description(Some(&esc(&note)));
+}
+
+fn show_hw_preview(ui: &Rc<UiRefs>, preview_hw: bool) {
+    let (eff, breathe) = {
+        let f = ui.form.borrow();
+        let ctl = kbd_controls(f.current.mode, f.device_type, f.blend);
+        (f.current.clone(), ctl.breathe)
+    };
+    let bri = ui.brightness.get();
+    ui.swatch.set_effect(&eff, bri, breathe);
+    let soft_active = ui.soft.borrow().selected.is_some();
+    if preview_hw || !soft_active {
+        ui.preview.set_effect(&eff, bri, breathe);
+    }
+}
+
+fn apply_hardware(ui: &Rc<UiRefs>) {
+    let (eff, use_blend_soft, si) = {
+        let mut f = ui.form.borrow_mut();
+        let eff = f.current.clone();
+        let ctl = kbd_controls(eff.mode, f.device_type, f.blend);
+        let use_soft = ctl.blend && f.blend;
+        let si = speed_index(eff.speed);
+        f.saved = Some(eff.clone());
+        f.saved_blend = f.blend;
+        f.builtins.insert(eff.mode, eff.clone());
+        f.drafts.remove(&eff.mode);
+        (eff, use_soft, si)
+    };
+
+    if use_blend_soft {
+        // TUF 2-colour Breathe software-gradient bridge: apply Breathe firmware + gradient effect
+        ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff.clone()));
+        let (cfg_out, need_start) = {
+            let mut s = ui.soft.borrow_mut();
+            let mut grad = s
+                .values
+                .get("gradient")
+                .cloned()
+                .unwrap_or_else(|| default_params_map("gradient"));
+            grad.insert("colour1".into(), Value::String(format_hex_rgb(eff.colour1)));
+            grad.insert("colour2".into(), Value::String(format_hex_rgb(eff.colour2)));
+            grad.insert("period".into(), Value::from(BREATHE_PERIODS[si]));
+            grad.insert("dip".into(), Value::from(GRADIENT_DIP));
+            s.values.insert("gradient".into(), grad.clone());
+            s.selected = Some("gradient".into());
+
+            let mut cfg = s.config.clone();
+            cfg.effects.active = Some("gradient".into());
+            let merged = cfg
+                .effects
+                .params
+                .entry("gradient".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(obj) = merged.as_object_mut() {
+                for (k, v) in grad {
+                    obj.insert(k, v);
+                }
+            }
+            s.config = cfg.clone();
+            (cfg, !s.daemon_running)
+        };
+        ui.quiet_soft.set(true);
+        if let Some(pos) = SOFTWARE_EFFECTS.iter().position(|fx| fx.id == "gradient") {
+            ui.soft_pick.set_selected((pos + 1) as u32);
+        }
+        ui.quiet_soft.set(false);
+        rebuild_soft_param_rows(ui);
+
+        ui.ctx.hub.send(GuiCommand::SaveAppConfig {
+            config: cfg_out,
+            reload_daemon: true,
+        });
+        if need_start {
+            ui.ctx
+                .hub
+                .send(GuiCommand::ControlAsusiusd(ServiceAction::Start));
+        }
+        (ui.ctx.toast)("Breathe: Colour 1 ↔ Colour 2 on");
+    } else {
+        // Release software effect back to hardware if running or configured
+        let (need_release, cfg_opt, wait_for_daemon) = {
+            let mut s = ui.soft.borrow_mut();
+            let daemon_fx_running = s.daemon_running && s.daemon_status.effects.running;
+            let cfg_active = s.config.effects.active.is_some() || s.selected.is_some();
+            if daemon_fx_running || cfg_active {
+                s.selected = None;
+                let mut cfg = s.config.clone();
+                cfg.effects.active = None;
+                s.config = cfg.clone();
+                if daemon_fx_running {
+                    s.pending_hw_after_release = Some(eff.clone());
+                }
+                (true, Some(cfg), daemon_fx_running)
+            } else {
+                (false, None, false)
+            }
+        };
+        if need_release {
+            ui.quiet_soft.set(true);
+            ui.soft_pick.set_selected(0);
+            ui.quiet_soft.set(false);
+            rebuild_soft_param_rows(ui);
+            if let Some(cfg) = cfg_opt {
+                ui.ctx.hub.send(GuiCommand::SaveAppConfig {
+                    config: cfg,
+                    reload_daemon: true,
+                });
+            }
+            if !wait_for_daemon {
+                ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff));
+            }
+        } else {
+            ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff));
+        }
+    }
+    sync_hw_widgets(ui, true);
+}
+
+fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
+    {
+        let mut rows = ui.soft_param_rows.borrow_mut();
+        for w in rows.drain(..) {
+            ui.soft_grp.remove(&w);
+        }
+    }
+    let selected = ui.soft.borrow().selected.clone();
+
+    if let Some(ref fx_id) = selected {
+        if let Some(meta) = SOFTWARE_EFFECTS.iter().find(|m| m.id == fx_id) {
+            ui.soft_pick.set_subtitle(&esc(meta.description));
+            ui.soft_pick.set_tooltip_text(Some(meta.title));
+        }
+        // Remove trailing fixed rows, append parameter rows, then re-append fixed rows cleanly
+        let fixed: [gtk4::Widget; 8] = [
+            ui.soft_note.clone().upcast(),
+            ui.soft_smooth_row.clone().upcast(),
+            ui.soft_fps_row.clone().upcast(),
+            ui.soft_flash_sw.clone().upcast(),
+            ui.soft_flash_col_row.clone().upcast(),
+            ui.soft_flash_dur_row.clone().upcast(),
+            ui.soft_prev_row.clone().upcast(),
+            ui.svc_row.clone().upcast(),
+        ];
+        for w in &fixed {
+            ui.soft_grp.remove(w);
+        }
+
+        let mut added = Vec::new();
+        if fx_id == "gradient" {
+            let pal_row = adw::ActionRow::new();
+            pal_row.set_title("Palette");
+            pal_row.set_subtitle("Sets Colour 1 and Colour 2");
+            let ui_p = Rc::downgrade(ui);
+            let pbox = palette_buttons(move |idx| {
+                let Some(u) = ui_p.upgrade() else { return };
+                if let Some(&(_, a, b)) = PALETTES.get(idx) {
+                    {
+                        let mut s = u.soft.borrow_mut();
+                        let m = s
+                            .values
+                            .entry("gradient".into())
+                            .or_insert_with(|| default_params_map("gradient"));
+                        m.insert("colour1".into(), Value::String(format_hex_rgb(a)));
+                        m.insert("colour2".into(), Value::String(format_hex_rgb(b)));
+                    }
+                    rebuild_soft_param_rows(&u);
+                }
+            });
+            pal_row.add_suffix(&pbox);
+            ui.soft_grp.add(&pal_row);
+            added.push(pal_row.upcast());
+        }
+
+        let cur_vals = ui
+            .soft
+            .borrow()
+            .values
+            .get(fx_id)
+            .cloned()
+            .unwrap_or_else(|| default_params_map(fx_id));
+
+        for spec in effect_params_spec(fx_id) {
+            let row = build_param_row(ui, fx_id, spec, cur_vals.get(spec.key));
+            ui.soft_grp.add(&row);
+            added.push(row);
+        }
+        *ui.soft_param_rows.borrow_mut() = added;
+
+        if let Some((title, note)) = effect_note(fx_id) {
+            ui.soft_note.set_title(title);
+            ui.soft_note.set_subtitle(&esc(note));
+            ui.soft_note.set_visible(true);
+        } else {
+            ui.soft_note.set_visible(false);
+        }
+
+        for w in &fixed {
+            ui.soft_grp.add(w);
+        }
+    } else {
+        ui.soft_pick
+            .set_subtitle("The keyboard runs its hardware effect");
+        ui.soft_pick.set_tooltip_text(Some("Off"));
+        ui.soft_note.set_visible(false);
+    }
+
+    let active = selected.is_some();
+    ui.soft_flash_sw.set_sensitive(active);
+    ui.soft_flash_col_row.set_sensitive(active);
+    ui.soft_flash_dur_row.set_sensitive(active);
+    ui.soft_prev_row.set_visible(active);
+    on_soft_edited(ui);
+}
+
+fn build_param_row(
+    ui: &Rc<UiRefs>,
+    fx_id: &str,
+    spec: &ParamSpec,
+    cur: Option<&Value>,
+) -> gtk4::Widget {
+    let fx_name = fx_id.to_string();
+    let key_name = spec.key.to_string();
+    match spec.kind {
+        ParamKind::Colour(def_hex) => {
+            let rgb = cur
+                .and_then(|v| v.as_str())
+                .and_then(parse_hex_color_rgb)
+                .or_else(|| parse_hex_color_rgb(def_hex))
+                .unwrap_or([158, 42, 71]);
+            let dlg = gtk4::ColorDialog::new();
+            dlg.set_with_alpha(false);
+            dlg.set_title("Choose colour");
+            let btn = gtk4::ColorDialogButton::new(Some(dlg));
+            btn.set_rgba(&rgba_from_rgb(rgb));
+            btn.set_valign(gtk4::Align::Center);
+            let ui_w = Rc::downgrade(ui);
+            btn.connect_rgba_notify(move |b| {
+                let Some(u) = ui_w.upgrade() else { return };
+                if u.quiet_soft.get() {
+                    return;
+                }
+                let hex = format_hex_rgb(rgb_from_rgba(&b.rgba()));
+                u.soft
+                    .borrow_mut()
+                    .values
+                    .entry(fx_name.clone())
+                    .or_default()
+                    .insert(key_name.clone(), Value::String(hex));
+                on_soft_edited(&u);
+            });
+            let row = adw::ActionRow::new();
+            row.set_title(spec.label);
+            row.add_suffix(&btn);
+            row.upcast()
+        }
+        ParamKind::Bool(def_b) => {
+            let val = cur.and_then(|v| v.as_bool()).unwrap_or(def_b);
+            let row = adw::SwitchRow::new();
+            row.set_title(spec.label);
+            row.set_active(val);
+            let ui_w = Rc::downgrade(ui);
+            row.connect_active_notify(move |r| {
+                let Some(u) = ui_w.upgrade() else { return };
+                if u.quiet_soft.get() {
+                    return;
+                }
+                u.soft
+                    .borrow_mut()
+                    .values
+                    .entry(fx_name.clone())
+                    .or_default()
+                    .insert(key_name.clone(), Value::Bool(r.is_active()));
+                on_soft_edited(&u);
+            });
+            row.upcast()
+        }
+        ParamKind::Choice(choices, def_c) => {
+            let val = cur.and_then(|v| v.as_str()).unwrap_or(def_c);
+            let labels: Vec<String> = choices
+                .iter()
+                .map(|c| {
+                    if c.len() <= 3 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        let mut ch = c.chars();
+                        match ch.next() {
+                            Some(f) => format!("{}{}", f.to_uppercase(), ch.as_str()),
+                            None => String::new(),
+                        }
+                    }
+                })
+                .collect();
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let row = adw::ComboRow::new();
+            row.set_title(spec.label);
+            row.set_model(Some(&gtk4::StringList::new(&refs)));
+            let sel = choices.iter().position(|&c| c == val).unwrap_or(0);
+            row.set_selected(sel as u32);
+            let ui_w = Rc::downgrade(ui);
+            row.connect_selected_notify(move |r| {
+                let Some(u) = ui_w.upgrade() else { return };
+                if u.quiet_soft.get() {
+                    return;
+                }
+                if let Some(&ch) = choices.get(r.selected() as usize) {
+                    u.soft
+                        .borrow_mut()
+                        .values
+                        .entry(fx_name.clone())
+                        .or_default()
+                        .insert(key_name.clone(), Value::String(ch.to_string()));
+                    on_soft_edited(&u);
+                }
+            });
+            row.upcast()
+        }
+        ParamKind::Int(def_i, lo, hi, step) => {
+            let val = cur
+                .and_then(|v| v.as_i64())
+                .unwrap_or(i64::from(def_i))
+                .clamp(i64::from(lo), i64::from(hi));
+            let row = adw::SpinRow::with_range(f64::from(lo), f64::from(hi), f64::from(step));
+            row.set_title(spec.label);
+            row.set_value(val as f64);
+            let ui_w = Rc::downgrade(ui);
+            row.connect_value_notify(move |r| {
+                let Some(u) = ui_w.upgrade() else { return };
+                if u.quiet_soft.get() {
+                    return;
+                }
+                u.soft
+                    .borrow_mut()
+                    .values
+                    .entry(fx_name.clone())
+                    .or_default()
+                    .insert(key_name.clone(), json!(r.value().round() as i64));
+                on_soft_edited(&u);
+            });
+            row.upcast()
+        }
+        ParamKind::Float(def_f, lo, hi, step) => {
+            let val = cur
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite())
+                .unwrap_or(def_f)
+                .clamp(lo, hi);
+            let row = adw::SpinRow::with_range(lo, hi, step);
+            row.set_title(spec.label);
+            row.set_digits(if step < 0.1 { 2 } else { 1 });
+            row.set_value(val);
+            let ui_w = Rc::downgrade(ui);
+            row.connect_value_notify(move |r| {
+                let Some(u) = ui_w.upgrade() else { return };
+                if u.quiet_soft.get() {
+                    return;
+                }
+                let rounded = (r.value() * 100.0).round() / 100.0;
+                u.soft
+                    .borrow_mut()
+                    .values
+                    .entry(fx_name.clone())
+                    .or_default()
+                    .insert(key_name.clone(), json!(rounded));
+                on_soft_edited(&u);
+            });
+            row.upcast()
+        }
+    }
+}
+
+fn on_soft_edited(ui: &Rc<UiRefs>) {
+    let dirty = {
+        let mut s = ui.soft.borrow_mut();
+        s.gate.wake();
+        let active_match = s.config.effects.active == s.selected;
+        let notif_match = s.config.effects.notifications.enabled == s.notif_enabled
+            && parse_hex_color_rgb(&s.config.effects.notifications.colour)
+                .unwrap_or([255, 255, 255])
+                == s.notif_colour
+            && s.config.effects.notifications.duration_ms == s.notif_duration_ms;
+        let timing_match = (s.config.effects.smoothing_s - s.smoothing_s).abs() < 1e-4
+            && s.config.effects.fps == s.fps;
+        let params_match = match s.selected {
+            None => true,
+            Some(ref id) => {
+                let mut saved_m = default_params_map(id);
+                if let Some(obj) = s.config.effects.params.get(id).and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        saved_m.insert(k.clone(), v.clone());
+                    }
+                }
+                let mut cur_m = default_params_map(id);
+                if let Some(cur_o) = s.values.get(id) {
+                    for (k, v) in cur_o {
+                        cur_m.insert(k.clone(), v.clone());
+                    }
+                }
+                saved_m == cur_m
+            }
+        };
+        !(active_match && notif_match && timing_match && params_match)
+    };
+    ui.soft_test_flash
+        .set_visible(ui.soft.borrow().selected.is_some());
+    ui.soft_apply.set_sensitive(dirty);
+    render_soft_frame(ui);
+    sync_soft_timer(ui);
+}
+
+fn apply_software(ui: &Rc<UiRefs>) {
+    let (cfg, start_daemon, title) = {
+        let mut s = ui.soft.borrow_mut();
+        let mut cfg = s.config.clone();
+        cfg.effects.active = s.selected.clone();
+        cfg.effects.fps = s.fps.clamp(1, 60);
+        cfg.effects.smoothing_s = s.smoothing_s.clamp(0.0, 5.0);
+        cfg.effects.notifications.enabled = s.notif_enabled;
+        cfg.effects.notifications.colour = format_hex_rgb(s.notif_colour);
+        cfg.effects.notifications.duration_ms = s.notif_duration_ms.clamp(200, 5000);
+
+        // Preserve unrelated effect keys in config.effects.params!
+        if let Some(ref fx_id) = s.selected {
+            if let Some(cur_map) = s.values.get(fx_id).cloned() {
+                let entry = cfg
+                    .effects
+                    .params
+                    .entry(fx_id.clone())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    for (k, v) in cur_map {
+                        obj.insert(k, v);
+                    }
+                } else {
+                    *entry = Value::Object(cur_map);
+                }
+            }
+        }
+        s.config = cfg.clone();
+        let title = s
+            .selected
+            .as_deref()
+            .and_then(|id| SOFTWARE_EFFECTS.iter().find(|m| m.id == id))
+            .map(|m| m.title)
+            .unwrap_or("Hardware effect");
+        let need_start = s.selected.is_some() && !s.daemon_running;
+        (cfg, need_start, title)
+    };
+
+    ui.soft_apply.set_sensitive(false);
+    ui.ctx.hub.send(GuiCommand::SaveAppConfig {
+        config: cfg,
+        reload_daemon: true,
+    });
+    if start_daemon {
+        ui.ctx
+            .hub
+            .send(GuiCommand::ControlAsusiusd(ServiceAction::Start));
+    }
+    if title == "Hardware effect" {
+        (ui.ctx.toast)("Software effects off — hardware mode restored");
+        ui.ctx.hub.send(GuiCommand::FetchKbdState);
+    } else {
+        (ui.ctx.toast)(&format!("{title} on"));
+    }
+}
+
+fn render_soft_frame(ui: &Rc<UiRefs>) {
+    let bri = ui.brightness.get();
+    let (active_id, rgb_opt) = {
+        let mut s = ui.soft.borrow_mut();
+        let now_s = s.t0.elapsed().as_secs_f64();
+        let flash_on = now_s < s.flash_until;
+        let sel = s.selected.clone();
+        let col = if flash_on {
+            let total = (f64::from(s.notif_duration_ms.clamp(200, 5000)) / 1000.0).max(0.2);
+            let rem = (s.flash_until - now_s).max(0.0);
+            let phase = ((total - rem) / total) * 2.0;
+            let k = (PI * (phase % 1.0)).sin().max(0.0);
+            let c = s.notif_colour;
+            Some([
+                (f64::from(c[0]) * k).round() as u8,
+                (f64::from(c[1]) * k).round() as u8,
+                (f64::from(c[2]) * k).round() as u8,
+            ])
+        } else if let Some(ref fx_id) = sel {
+            let vals = s
+                .values
+                .get(fx_id)
+                .cloned()
+                .unwrap_or_else(|| default_params_map(fx_id));
+            Some(eval_software_rgb(
+                fx_id,
+                &vals,
+                s.last_tele.as_ref(),
+                s.active_profile,
+                now_s,
+            ))
+        } else {
+            None
+        };
+        if col.is_some() {
+            s.gate.wake();
+        }
+        (sel, col)
+    };
+
+    if let Some(rgb) = rgb_opt {
+        ui.soft_swatch.set_rgb(rgb);
+        ui.soft_hex
+            .set_text(&format_hex_rgb(rgb).to_ascii_uppercase());
+        ui.preview.set_effect(
+            &KbdEffect {
+                mode: 0,
+                colour1: rgb,
+                ..KbdEffect::default()
+            },
+            bri,
+            "alternate",
+        );
+    } else if active_id.is_none() {
+        show_hw_preview(ui, false);
+    }
+}
+
+fn stop_soft_timer(ui: &Rc<UiRefs>) {
+    if let Some(id) = ui.timer.borrow_mut().take() {
+        id.remove();
+    }
+}
+
+fn sync_soft_timer(ui: &Rc<UiRefs>) {
+    let want = ui.visible.get() && {
+        let s = ui.soft.borrow();
+        s.selected.is_some() || s.t0.elapsed().as_secs_f64() < s.flash_until
+    };
+    let has = ui.timer.borrow().is_some();
+    if want && !has {
+        arm_soft_timer(ui);
+    } else if !want && has {
+        stop_soft_timer(ui);
+    }
+}
+
+fn arm_soft_timer(ui: &Rc<UiRefs>) {
+    stop_soft_timer(ui);
+    let ui_w = Rc::downgrade(ui);
+    let id = glib::timeout_add_local(std::time::Duration::from_millis(66), move || {
+        let Some(u) = ui_w.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if !u.visible.get() {
+            u.timer.borrow_mut().take();
+            return glib::ControlFlow::Break;
+        }
+        let still_needed = {
+            let s = u.soft.borrow();
+            s.selected.is_some() || s.t0.elapsed().as_secs_f64() < s.flash_until
+        };
+        if !still_needed {
+            u.timer.borrow_mut().take();
+            return glib::ControlFlow::Break;
+        }
+        render_soft_frame(&u);
+        glib::ControlFlow::Continue
+    });
+    *ui.timer.borrow_mut() = Some(id);
 }
