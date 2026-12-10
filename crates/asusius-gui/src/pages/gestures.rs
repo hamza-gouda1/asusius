@@ -4,9 +4,15 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! Touchpad & GNOME Shell Quick-Settings extension gestures (`gio::Settings` direct bindings).
+//! Touchpad & GNOME Shell Quick-Settings extension gestures (`gio::Settings` direct bindings):
+//! extension gschemas.compiled discovery, async gnome-extensions status/enable, Budgie:GNOME
+//! session check, scroll-safe debounced pointer speed Scale with flush on hide, AppResolver
+//! launcher picker, and Quick Settings tile hide switches.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::env;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::gio::prelude::*;
@@ -15,11 +21,16 @@ use gtk4::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::pages::{esc, pill_label, prefs_scroll_page, set_pill_tone, PageContext};
+use crate::pages::{
+    a11y_name, action_button, esc, info_row, pill_label, prefs_scroll_page, set_pill_tone,
+    PageContext,
+};
+use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 
 pub const TOUCHPAD_SCHEMA: &str = "org.gnome.desktop.peripherals.touchpad";
 pub const EXTENSION_SCHEMA: &str = "org.gnome.shell.extensions.asusius-quick";
+pub const EXTENSION_UUID: &str = "asusius-quick@hamza-gouda";
 
 pub const ACTION_LABELS: [(&str, &str); 15] = [
     ("none", "None"),
@@ -70,6 +81,13 @@ pub const GESTURE_ROWS: [(&str, &str, Option<&str>); 10] = [
 
 pub const SPEED_DEBOUNCE_MS: u32 = 700;
 
+const CLICK_LABELS: [(&str, &str); 4] = [
+    ("default", "Default"),
+    ("none", "None"),
+    ("areas", "Areas"),
+    ("fingers", "Fingers"),
+];
+
 const NON_GNOME_DESKTOPS: &[&str] = &[
     "kde",
     "plasma",
@@ -91,6 +109,87 @@ const NON_GNOME_DESKTOPS: &[&str] = &[
     "deepin",
 ];
 
+fn extension_data_dirs() -> Vec<PathBuf> {
+    let home = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home_data = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"));
+    let sys_raw =
+        env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in std::iter::once(home_data).chain(env::split_paths(&sys_raw)) {
+        if raw.as_os_str().is_empty() {
+            continue;
+        }
+        let norm = raw.to_string_lossy().trim_end_matches('/').to_string();
+        if seen.insert(norm) {
+            out.push(raw);
+        }
+    }
+    out
+}
+
+fn find_extension_dir() -> Option<PathBuf> {
+    for base in extension_data_dirs() {
+        let dir = base
+            .join("gnome-shell")
+            .join("extensions")
+            .join(EXTENSION_UUID);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn extension_schema_source() -> Option<gio::SettingsSchemaSource> {
+    for base in extension_data_dirs() {
+        let schemas_dir = base
+            .join("gnome-shell")
+            .join("extensions")
+            .join(EXTENSION_UUID)
+            .join("schemas");
+        if schemas_dir.join("gschemas.compiled").is_file() {
+            let default_src = gio::SettingsSchemaSource::default();
+            if let Ok(src) =
+                gio::SettingsSchemaSource::from_directory(&schemas_dir, default_src.as_ref(), false)
+            {
+                return Some(src);
+            }
+        }
+    }
+    None
+}
+
+fn open_extension_settings() -> Option<(gio::Settings, gio::SettingsSchema)> {
+    if let Some(src) = gio::SettingsSchemaSource::default() {
+        if let Some(schema) = src.lookup(EXTENSION_SCHEMA, true) {
+            let gs = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None);
+            return Some((gs, schema));
+        }
+    }
+    if let Some(src) = extension_schema_source() {
+        if let Some(schema) = src.lookup(EXTENSION_SCHEMA, true) {
+            let gs = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None);
+            return Some((gs, schema));
+        }
+    }
+    None
+}
+
+fn open_touchpad_settings() -> Option<(gio::Settings, gio::SettingsSchema)> {
+    let src = gio::SettingsSchemaSource::default()?;
+    let schema = src.lookup(TOUCHPAD_SCHEMA, true)?;
+    let gs = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None);
+    Some((gs, schema))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub desktop: String,
@@ -105,28 +204,62 @@ pub struct SessionInfo {
 
 impl SessionInfo {
     pub fn detect(schema_available: bool) -> Self {
-        let xdg = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-        let desktop_low = xdg.to_ascii_lowercase();
-        let tokens: Vec<&str> = desktop_low.split(':').filter(|s| !s.is_empty()).collect();
-        let is_gnome = tokens.iter().any(|t| t.contains("gnome") || *t == "ubuntu");
-        let is_other_desktop = !is_gnome && tokens.iter().any(|t| NON_GNOME_DESKTOPS.contains(t));
-        let session_type = std::env::var("XDG_SESSION_TYPE")
-            .unwrap_or_else(|_| "wayland".into())
+        let raw_desktop = env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env::var("DESKTOP_SESSION").ok())
+            .unwrap_or_default();
+        let parts: Vec<&str> = raw_desktop
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+        // Budgie:GNOME sets GNOME for session services, not GNOME Shell.
+        let is_gnome = (lower
+            .iter()
+            .any(|t| t == "gnome" || t == "ubuntu" || t.starts_with("gnome-")))
+            && !lower.iter().any(|t| t == "budgie");
+        let is_other_desktop = !parts.is_empty()
+            && (!is_gnome
+                || lower
+                    .iter()
+                    .any(|t| NON_GNOME_DESKTOPS.contains(&t.as_str())));
+        let desktop = if is_gnome && !raw_desktop.is_empty() {
+            raw_desktop
+        } else if let Some(first) = parts.first() {
+            (*first).to_string()
+        } else {
+            "unknown".into()
+        };
+
+        let mut session_type = env::var("XDG_SESSION_TYPE")
+            .unwrap_or_default()
+            .trim()
             .to_ascii_lowercase();
+        if session_type.is_empty() && env::var_os("WAYLAND_DISPLAY").is_some() {
+            session_type = "wayland".into();
+        }
+        if session_type.is_empty() {
+            session_type = "unknown".into();
+        }
+
+        let ext_dir = find_extension_dir();
+        let compiled = ext_dir
+            .as_ref()
+            .is_some_and(|d| d.join("schemas").join("gschemas.compiled").is_file())
+            || schema_available;
+        let installed = ext_dir.is_some() || schema_available;
 
         Self {
-            desktop: if xdg.is_empty() {
-                "unknown".into()
-            } else {
-                xdg
-            },
+            desktop,
             is_gnome,
             is_other_desktop,
             session_type,
-            installed: schema_available,
-            schema_compiled: schema_available,
-            extension_path: None,
-            enabled: schema_available.then_some(true),
+            installed,
+            schema_compiled: compiled,
+            extension_path: ext_dir.map(|p| p.to_string_lossy().into_owned()),
+            enabled: (installed && compiled).then_some(true),
         }
     }
 }
@@ -213,170 +346,482 @@ pub fn classify_session_banner(info: &SessionInfo, schema_available: bool) -> Se
 }
 
 pub fn lookup_schema(schema_id: &str) -> bool {
-    gio::SettingsSchemaSource::default()
+    if gio::SettingsSchemaSource::default()
         .and_then(|s| s.lookup(schema_id, true))
         .is_some()
+    {
+        return true;
+    }
+    if schema_id == EXTENSION_SCHEMA {
+        return extension_schema_source()
+            .and_then(|s| s.lookup(schema_id, true))
+            .is_some();
+    }
+    false
+}
+
+fn speed_text(v: f64) -> String {
+    let pct = (v * 100.0).round() as i32;
+    if pct > 0 {
+        format!("+{pct}%")
+    } else if pct < 0 {
+        format!("{pct}%")
+    } else {
+        "0%".into()
+    }
+}
+
+fn click_label(raw: &str) -> &str {
+    CLICK_LABELS
+        .iter()
+        .find(|(k, _)| *k == raw)
+        .map(|(_, l)| *l)
+        .unwrap_or(raw)
+}
+
+fn action_label(raw: &str) -> &str {
+    ACTION_LABELS
+        .iter()
+        .find(|(k, _)| *k == raw)
+        .map(|(_, l)| *l)
+        .unwrap_or(raw)
+}
+
+fn schema_enum_choices(schema: &gio::SettingsSchema, key: &str) -> Vec<String> {
+    if !schema.has_key(key) {
+        return Vec::new();
+    }
+    let skey = schema.key(key);
+    let range = skey.range();
+    // GSettings range variant is `(sv)`: ("enum", ['a', 'b', ...])
+    if let Some((kind, inner)) = range.get::<(String, glib::Variant)>() {
+        if kind == "enum" {
+            if let Some(arr) = inner.get::<Vec<String>>() {
+                return arr;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn first_existing_key<'a>(schema: &gio::SettingsSchema, candidates: &[&'a str]) -> Option<&'a str> {
+    candidates.iter().copied().find(|k| schema.has_key(k))
+}
+
+struct ShellStatusState {
+    installed: bool,
+    enabled: bool,
+    state: String,
+    detail: String,
+}
+
+struct UiRefs {
+    ctx: PageContext,
+    on_row: adw::SwitchRow,
+    mouse_row: adw::SwitchRow,
+    tap_row: adw::SwitchRow,
+    natural_row: adw::SwitchRow,
+    speed_adj: gtk4::Adjustment,
+    speed_scale: gtk4::Scale,
+    speed_val: gtk4::Label,
+    speed_row: adw::ActionRow,
+    click_row: adw::ComboRow,
+    pad_err: adw::ActionRow,
+    pad_gs: RefCell<Option<(gio::Settings, gio::SettingsSchema)>>,
+    click_choices: RefCell<Vec<String>>,
+
+    gest_panel: adw::PreferencesGroup,
+    ext_pill: gtk4::Label,
+    enable_btn: gtk4::Button,
+    enabled_row: adw::SwitchRow,
+    gesture_rows: RefCell<Vec<(String, adw::ComboRow, Vec<String>)>>,
+    app_row: adw::ComboRow,
+    app_ids: RefCell<Vec<(String, String)>>,
+    gest_err: adw::ActionRow,
+    gest_gs: RefCell<Option<(gio::Settings, gio::SettingsSchema)>>,
+
+    qs_group: adw::PreferencesGroup,
+    hide_pm_row: adw::SwitchRow,
+    hide_nl_row: adw::SwitchRow,
+    pm_key: RefCell<Option<String>>,
+    nl_key: RefCell<Option<String>>,
+
+    quiet: Cell<bool>,
+    speed_timer: RefCell<Option<glib::SourceId>>,
+    shell_status: RefCell<Option<ShellStatusState>>,
+    gest_interactive: Cell<bool>,
 }
 
 pub struct GesturesPage {
     root: adw::PreferencesPage,
-    ext_pill: gtk4::Label,
-    err_row: adw::ActionRow,
-    speed_timer: Rc<RefCell<Option<glib::SourceId>>>,
-    ctx: PageContext,
+    ui: Rc<UiRefs>,
 }
 
 impl GesturesPage {
     pub fn new(ctx: PageContext) -> Self {
-        let speed_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        let quiet = Rc::new(Cell::new(true));
+        let pad_pair = open_touchpad_settings();
+        let gest_pair = open_extension_settings();
 
-        let pad_ok = lookup_schema(TOUCHPAD_SCHEMA);
-        let ext_ok = lookup_schema(EXTENSION_SCHEMA);
-        let sess = SessionInfo::detect(ext_ok);
-        let banner = classify_session_banner(&sess, ext_ok);
+        // 1. Touchpad group
+        let pad_panel = adw::PreferencesGroup::new();
+        pad_panel.set_title("Touchpad");
 
-        let g_status = adw::PreferencesGroup::new();
-        g_status.set_title(&esc("Desktop & Extension"));
+        let on_row = adw::SwitchRow::new();
+        on_row.set_title("Touchpad");
+        let mouse_row = adw::SwitchRow::new();
+        mouse_row.set_title("Turn off when a mouse is connected");
+        mouse_row
+            .set_subtitle("The built-in touchpad sleeps while an external mouse is plugged in");
+        let tap_row = adw::SwitchRow::new();
+        tap_row.set_title("Tap to click");
+        tap_row.set_subtitle("Tapping the touchpad acts as a button press");
+        let natural_row = adw::SwitchRow::new();
+        natural_row.set_title("Natural scrolling");
+        natural_row.set_subtitle("Content moves the way a finger does, like on a phone");
+
+        let speed_adj = gtk4::Adjustment::new(0.0, -1.0, 1.0, 0.05, 0.25, 0.0);
+        let speed_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&speed_adj));
+        speed_scale.set_draw_value(false);
+        speed_scale.set_hexpand(true);
+        // Remove scroll controllers so scrolling the PreferencesPage never shifts pointer speed
+        let ctrls = speed_scale.observe_controllers();
+        let mut to_remove = Vec::new();
+        for idx in 0..ctrls.n_items() {
+            if let Some(obj) = ctrls.item(idx) {
+                if let Ok(sc_ctrl) = obj.downcast::<gtk4::EventControllerScroll>() {
+                    to_remove.push(sc_ctrl);
+                }
+            }
+        }
+        for c in to_remove {
+            speed_scale.remove_controller(&c);
+        }
+        a11y_name(&speed_scale, "Touchpad speed");
+
+        let speed_val = gtk4::Label::new(Some("0%"));
+        speed_val.add_css_class("numeric");
+        speed_val.add_css_class("dim-label");
+        speed_val.set_xalign(1.0);
+        speed_val.set_valign(gtk4::Align::Center);
+        let speed_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        speed_box.set_valign(gtk4::Align::Center);
+        speed_box.set_size_request(186, -1);
+        speed_box.append(&speed_val);
+        speed_box.append(&speed_scale);
+
+        let speed_row = adw::ActionRow::new();
+        speed_row.set_title("Speed");
+        speed_row.set_subtitle("How far the cursor moves for a finger");
+        speed_row.add_suffix(&speed_box);
+
+        let click_row = adw::ComboRow::new();
+        click_row.set_title("Click method");
+        click_row.set_subtitle("What a press in the button area does");
+
+        let pad_err = info_row(
+            "Touchpad settings unavailable",
+            "The desktop's touchpad schema could not be read, so the controls are off.",
+            "dialog-warning-symbolic",
+        );
+        pad_err.set_visible(false);
+
+        pad_panel.add(&on_row);
+        pad_panel.add(&mouse_row);
+        pad_panel.add(&tap_row);
+        pad_panel.add(&natural_row);
+        pad_panel.add(&speed_row);
+        pad_panel.add(&click_row);
+        pad_panel.add(&pad_err);
+
+        // 2. Gestures group
+        let gest_panel = adw::PreferencesGroup::new();
+        gest_panel.set_title("Gestures");
+        gest_panel.set_description(Some(
+            "Bind swipes, pinches, and a four-finger tap. Configured swipes may take ownership of touchpad input.",
+        ));
+
         let ext_row = adw::ActionRow::new();
-        ext_row.set_title("asusius-quick GNOME Shell Extension");
-        ext_row.set_subtitle(&esc(&format!(
-            "Desktop: {} ({})",
-            sess.desktop, sess.session_type
-        )));
-        let ext_pill = pill_label(
-            banner.ext_label,
-            if banner.err_visible { "warn" } else { "ok" },
-        );
+        ext_row.set_title("Shell extension");
+        ext_row.set_subtitle("Quick-settings tile that runs the gestures");
+        let ext_pill = pill_label("Checking…", "dim");
+        let enable_btn = action_button("Enable", "suggested-action", None);
+        enable_btn.set_visible(false);
         ext_row.add_suffix(&ext_pill);
-        g_status.add(&ext_row);
+        ext_row.add_suffix(&enable_btn);
+        gest_panel.add(&ext_row);
 
-        let err_row = adw::ActionRow::new();
-        err_row.set_title(&esc(&banner.err_title));
-        err_row.set_subtitle(&esc(&banner.err_subtitle));
-        err_row.set_subtitle_lines(0);
-        err_row.set_visible(banner.err_visible);
-        g_status.add(&err_row);
+        let enabled_row = adw::SwitchRow::new();
+        enabled_row.set_title("Gestures enabled");
+        enabled_row.set_subtitle("Run the selected action after each configured gesture");
+        gest_panel.add(&enabled_row);
 
-        // Touchpad standard settings
-        let g_pad = adw::PreferencesGroup::new();
-        g_pad.set_title("Touchpad");
-        g_pad.set_sensitive(pad_ok && banner.pad_applicable);
-        if pad_ok {
-            let gs = gio::Settings::new(TOUCHPAD_SCHEMA);
+        let app_row = adw::ComboRow::new();
+        app_row.set_title("App to launch");
+        app_row.set_subtitle("Used by gestures set to “Launch an app”");
+        app_row.set_model(Some(&gtk4::StringList::new(&["None"])));
 
-            for (key, title) in [
-                ("tap-to-click", "Tap to click"),
-                ("natural-scroll", "Natural scrolling"),
-                ("two-finger-scrolling-enabled", "Two-finger scrolling"),
-            ] {
-                let sw = adw::SwitchRow::new();
-                sw.set_title(title);
-                sw.set_active(gs.boolean(key));
-                let gs_c = gs.clone();
-                let q_c = Rc::clone(&quiet);
-                sw.connect_active_notify(move |s| {
-                    if !q_c.get() {
-                        let _ = gs_c.set_boolean(key, s.is_active());
-                    }
-                });
-                g_pad.add(&sw);
-            }
+        let gest_err = info_row("Gestures unavailable", "", "dialog-warning-symbolic");
+        gest_err.set_visible(false);
 
-            let spd = adw::SpinRow::with_range(-1.0, 1.0, 0.1);
-            spd.set_title("Pointer speed");
-            spd.set_digits(1);
-            spd.set_value(gs.double("speed"));
-            let st_rc = Rc::clone(&speed_timer);
-            let gs_sp = gs.clone();
-            let q_sp = Rc::clone(&quiet);
-            spd.connect_value_notify(move |row| {
-                if q_sp.get() {
-                    return;
-                }
-                if let Some(old) = st_rc.borrow_mut().take() {
-                    old.remove();
-                }
-                let val = row.value();
-                let g = gs_sp.clone();
-                let st_inner = Rc::clone(&st_rc);
-                let id = glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(u64::from(SPEED_DEBOUNCE_MS)),
-                    move || {
-                        st_inner.borrow_mut().take();
-                        let _ = g.set_double("speed", val);
-                    },
-                );
-                *st_rc.borrow_mut() = Some(id);
-            });
-            g_pad.add(&spd);
-        } else {
-            let miss = adw::ActionRow::new();
-            miss.set_title("Touchpad GSettings schema unavailable");
-            miss.set_subtitle(TOUCHPAD_SCHEMA);
-            g_pad.add(&miss);
-        }
+        // 3. Quick Settings group
+        let qs_group = adw::PreferencesGroup::new();
+        qs_group.set_title("Quick Settings");
+        qs_group.set_description(Some(
+            "What the shell extension does to the Quick Settings panel",
+        ));
 
-        // Extension Gestures
-        let g_gest = adw::PreferencesGroup::new();
-        g_gest.set_title("Touchpad Gestures (asusius-quick)");
-        g_gest.set_sensitive(ext_ok && banner.gest_interactive);
-        if ext_ok {
-            let gs_ext = gio::Settings::new(EXTENSION_SCHEMA);
-            let act_titles: Vec<&str> = ACTION_LABELS.iter().map(|(_, t)| *t).collect();
-            for (g_key, g_title, g_sub) in GESTURE_ROWS {
-                let row = adw::ComboRow::new();
-                row.set_title(g_title);
-                if let Some(sub) = g_sub {
-                    row.set_subtitle(sub);
-                    row.set_subtitle_lines(0);
-                }
-                row.set_model(Some(&gtk4::StringList::new(&act_titles)));
-                let cur = gs_ext.string(g_key).to_string();
-                let idx = ACTION_LABELS
-                    .iter()
-                    .position(|(id, _)| *id == cur)
-                    .unwrap_or(0);
-                row.set_selected(idx as u32);
-                let gs_e = gs_ext.clone();
-                let q_e = Rc::clone(&quiet);
-                row.connect_selected_notify(move |r| {
-                    if q_e.get() {
-                        return;
-                    }
-                    if let Some((act_id, _)) = ACTION_LABELS.get(r.selected() as usize) {
-                        let _ = gs_e.set_string(g_key, act_id);
-                    }
-                });
-                g_gest.add(&row);
-            }
-        } else {
-            let miss = adw::ActionRow::new();
-            miss.set_title("Extension gestures schema not installed");
-            miss.set_subtitle(EXTENSION_SCHEMA);
-            g_gest.add(&miss);
-        }
-
-        quiet.set(false);
-        set_pill_tone(
-            &ext_pill,
-            banner.ext_label,
-            if banner.err_visible { "warn" } else { "ok" },
+        let hide_pm_row = adw::SwitchRow::new();
+        hide_pm_row.set_title("Hide GNOME's Power Mode tile");
+        hide_pm_row.set_subtitle(
+            "Our Power Mode tile switches the same profile through asusd (with power-profiles-daemon as fallback), so the shell's own tile is redundant while this extension runs",
         );
+        hide_pm_row.set_subtitle_lines(0);
+        qs_group.add(&hide_pm_row);
+
+        let hide_nl_row = adw::SwitchRow::new();
+        hide_nl_row.set_title("Hide GNOME's Night Light tile");
+        hide_nl_row.set_subtitle(
+            "The shell's own Night Light toggle leaves the Quick Settings panel while this extension runs; Night Light itself keeps working from Settings and the panel icon",
+        );
+        hide_nl_row.set_subtitle_lines(0);
+        qs_group.add(&hide_nl_row);
+
+        let ui = Rc::new(UiRefs {
+            ctx,
+            on_row: on_row.clone(),
+            mouse_row: mouse_row.clone(),
+            tap_row: tap_row.clone(),
+            natural_row: natural_row.clone(),
+            speed_adj: speed_adj.clone(),
+            speed_scale,
+            speed_val,
+            speed_row,
+            click_row: click_row.clone(),
+            pad_err,
+            pad_gs: RefCell::new(pad_pair),
+            click_choices: RefCell::new(Vec::new()),
+            gest_panel: gest_panel.clone(),
+            ext_pill,
+            enable_btn: enable_btn.clone(),
+            enabled_row: enabled_row.clone(),
+            gesture_rows: RefCell::new(Vec::new()),
+            app_row: app_row.clone(),
+            app_ids: RefCell::new(vec![(String::new(), "None".into())]),
+            gest_err,
+            gest_gs: RefCell::new(gest_pair),
+            qs_group: qs_group.clone(),
+            hide_pm_row: hide_pm_row.clone(),
+            hide_nl_row: hide_nl_row.clone(),
+            pm_key: RefCell::new(None),
+            nl_key: RefCell::new(None),
+            quiet: Cell::new(true),
+            speed_timer: RefCell::new(None),
+            shell_status: RefCell::new(None),
+            gest_interactive: Cell::new(false),
+        });
+
+        ensure_gesture_rows(&ui);
+        ui.gest_panel.add(&ui.app_row);
+        ui.gest_panel.add(&ui.gest_err);
+
+        // Wire touchpad signals
+        let ui_se1 = Rc::downgrade(&ui);
+        on_row.connect_active_notify(move |_| {
+            if let Some(u) = ui_se1.upgrade() {
+                on_send_events(&u);
+            }
+        });
+        let ui_se2 = Rc::downgrade(&ui);
+        mouse_row.connect_active_notify(move |_| {
+            if let Some(u) = ui_se2.upgrade() {
+                on_send_events(&u);
+            }
+        });
+
+        let ui_tap = Rc::downgrade(&ui);
+        tap_row.connect_active_notify(move |r| {
+            let Some(u) = ui_tap.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let on = r.is_active();
+            let gs_opt = u.pad_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let Some(gs) = gs_opt {
+                if let Err(e) = gs.set_boolean("tap-to-click", on) {
+                    (u.ctx.toast)(&format!("Failed to update tap to click: {e}"));
+                    refresh_all(&u);
+                } else {
+                    (u.ctx.toast)(if on {
+                        "Tap to click on"
+                    } else {
+                        "Tap to click off"
+                    });
+                }
+            }
+        });
+
+        let ui_nat = Rc::downgrade(&ui);
+        natural_row.connect_active_notify(move |r| {
+            let Some(u) = ui_nat.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let on = r.is_active();
+            let gs_opt = u.pad_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let Some(gs) = gs_opt {
+                if let Err(e) = gs.set_boolean("natural-scroll", on) {
+                    (u.ctx.toast)(&format!("Failed to update natural scrolling: {e}"));
+                    refresh_all(&u);
+                } else {
+                    (u.ctx.toast)(if on {
+                        "Natural scrolling on"
+                    } else {
+                        "Natural scrolling off"
+                    });
+                }
+            }
+        });
+
+        let ui_sp = Rc::downgrade(&ui);
+        speed_adj.connect_value_changed(move |adj| {
+            let Some(u) = ui_sp.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let v = adj.value().clamp(-1.0, 1.0);
+            u.speed_val.set_label(&speed_text(v));
+            schedule_speed_commit(&u);
+        });
+
+        let ui_clk = Rc::downgrade(&ui);
+        click_row.connect_selected_notify(move |r| {
+            let Some(u) = ui_clk.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let idx = r.selected() as usize;
+            let val_opt = u.click_choices.borrow().get(idx).cloned();
+            let gs_opt = u.pad_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let (Some(val), Some(gs)) = (val_opt, gs_opt) {
+                if let Err(e) = gs.set_string("click-method", &val) {
+                    (u.ctx.toast)(&format!("Failed to update click method: {e}"));
+                    refresh_all(&u);
+                } else {
+                    (u.ctx.toast)(&format!("Click method set to {}", click_label(&val)));
+                }
+            }
+        });
+
+        // Wire extension enable button
+        let ui_en_btn = Rc::downgrade(&ui);
+        enable_btn.connect_clicked(move |btn| {
+            let Some(u) = ui_en_btn.upgrade() else { return };
+            btn.set_sensitive(false);
+            u.ctx.hub.send(GuiCommand::EnableExtension);
+        });
+
+        // Wire gestures enabled switch
+        let ui_ge = Rc::downgrade(&ui);
+        enabled_row.connect_active_notify(move |r| {
+            let Some(u) = ui_ge.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let on = r.is_active();
+            let gs_opt = u.gest_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let Some(gs) = gs_opt {
+                if let Err(e) = gs.set_boolean("gesture-enabled", on) {
+                    (u.ctx.toast)(&format!("Failed to toggle gestures: {e}"));
+                    refresh_all(&u);
+                } else {
+                    update_gesture_sensitivity(&u);
+                    (u.ctx.toast)(if on { "Gestures on" } else { "Gestures off" });
+                }
+            }
+        });
+
+        // Wire App to launch ComboRow
+        let ui_app = Rc::downgrade(&ui);
+        app_row.connect_selected_notify(move |r| {
+            let Some(u) = ui_app.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let idx = r.selected() as usize;
+            let chosen = u.app_ids.borrow().get(idx).cloned();
+            let gs_opt = u.gest_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let (Some((app_id, name)), Some(gs)) = (chosen, gs_opt) {
+                if let Err(e) = gs.set_string("gesture-launch-app", &app_id) {
+                    (u.ctx.toast)(&format!("Failed to set app: {e}"));
+                    refresh_all(&u);
+                } else if app_id.is_empty() {
+                    (u.ctx.toast)("Launch app gesture does nothing");
+                } else {
+                    (u.ctx.toast)(&format!("Launch app gesture starts {name}"));
+                }
+            }
+        });
+
+        // Wire Quick Settings switches
+        let ui_pm = Rc::downgrade(&ui);
+        hide_pm_row.connect_active_notify(move |r| {
+            let Some(u) = ui_pm.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let on = r.is_active();
+            let key_opt = u.pm_key.borrow().clone();
+            let gs_opt = u.gest_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let (Some(key), Some(gs)) = (key_opt, gs_opt) {
+                if let Err(e) = gs.set_boolean(&key, on) {
+                    (u.ctx.toast)(&format!("Failed to update Power Mode tile setting: {e}"));
+                    refresh_all(&u);
+                } else {
+                    (u.ctx.toast)(if on {
+                        "GNOME's Power Mode tile hidden"
+                    } else {
+                        "GNOME's Power Mode tile shown"
+                    });
+                }
+            }
+        });
+
+        let ui_nl = Rc::downgrade(&ui);
+        hide_nl_row.connect_active_notify(move |r| {
+            let Some(u) = ui_nl.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let on = r.is_active();
+            let key_opt = u.nl_key.borrow().clone();
+            let gs_opt = u.gest_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let (Some(key), Some(gs)) = (key_opt, gs_opt) {
+                if let Err(e) = gs.set_boolean(&key, on) {
+                    (u.ctx.toast)(&format!("Failed to update Night Light tile setting: {e}"));
+                    refresh_all(&u);
+                } else {
+                    (u.ctx.toast)(if on {
+                        "GNOME's Night Light tile hidden"
+                    } else {
+                        "GNOME's Night Light tile shown"
+                    });
+                }
+            }
+        });
+
+        ui.quiet.set(false);
+        refresh_all(&ui);
 
         Self {
-            root: prefs_scroll_page(&[&g_status, &g_pad, &g_gest]),
-            ext_pill,
-            err_row,
-            speed_timer,
-            ctx,
+            root: prefs_scroll_page(&[&pad_panel, &gest_panel, &qs_group]),
+            ui,
         }
     }
 }
 
 impl Drop for GesturesPage {
     fn drop(&mut self) {
-        if let Some(id) = self.speed_timer.borrow_mut().take() {
+        if let Some(id) = self.ui.speed_timer.borrow_mut().take() {
             id.remove();
         }
     }
@@ -387,13 +832,436 @@ impl PageWidget for GesturesPage {
         self.root.clone().upcast()
     }
 
+    fn on_shown(&mut self) {
+        refresh_all(&self.ui);
+        self.ui.ctx.hub.send(GuiCommand::CheckExtensionStatus);
+    }
+
     fn on_hidden(&mut self) {
-        if let Some(id) = self.speed_timer.borrow_mut().take() {
+        // Flush pending debounced pointer speed write on hide
+        if let Some(id) = self.ui.speed_timer.borrow_mut().take() {
             id.remove();
+            commit_speed_now(&self.ui);
         }
     }
 
-    fn on_shown(&mut self) {
-        let _ = (&self.ext_pill, &self.err_row, &self.ctx);
+    fn on_event(&mut self, ev: &GuiEvent) {
+        if let GuiEvent::ExtensionStatusLoaded {
+            installed,
+            enabled,
+            state,
+            detail,
+        } = ev
+        {
+            *self.ui.shell_status.borrow_mut() = Some(ShellStatusState {
+                installed: *installed,
+                enabled: *enabled,
+                state: state.clone(),
+                detail: detail.clone(),
+            });
+            self.ui.enable_btn.set_sensitive(true);
+            refresh_all(&self.ui);
+        }
     }
+}
+
+fn ensure_gesture_rows(ui: &Rc<UiRefs>) {
+    if !ui.gesture_rows.borrow().is_empty() {
+        return;
+    }
+    let schema_opt = ui.gest_gs.borrow().as_ref().map(|(_, s)| s.clone());
+    let Some(schema) = schema_opt else {
+        return;
+    };
+
+    let mut rows = Vec::new();
+    for (g_key, g_title, g_sub) in GESTURE_ROWS {
+        if !schema.has_key(g_key) {
+            continue;
+        }
+        let mut choices = schema_enum_choices(&schema, g_key);
+        if choices.is_empty() {
+            choices = ACTION_LABELS
+                .iter()
+                .map(|(id, _)| (*id).to_string())
+                .collect();
+        }
+        let labels: Vec<&str> = choices.iter().map(|c| action_label(c)).collect();
+        let row = adw::ComboRow::new();
+        row.set_title(g_title);
+        if let Some(sub) = g_sub {
+            row.set_subtitle(sub);
+            row.set_subtitle_lines(0);
+        }
+        row.set_model(Some(&gtk4::StringList::new(&labels)));
+
+        let ui_w = Rc::downgrade(ui);
+        let key_owned = g_key.to_string();
+        let title_owned = g_title.to_string();
+        let choices_c = choices.clone();
+        row.connect_selected_notify(move |r| {
+            let Some(u) = ui_w.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let idx = r.selected() as usize;
+            let action = choices_c.get(idx).map(String::as_str).unwrap_or("none");
+            let gs_opt = u.gest_gs.borrow().as_ref().map(|(g, _)| g.clone());
+            if let Some(gs) = gs_opt {
+                if let Err(e) = gs.set_string(&key_owned, action) {
+                    (u.ctx.toast)(&format!("Failed to update {title_owned}: {e}"));
+                    refresh_all(&u);
+                } else {
+                    (u.ctx.toast)(&format!("{title_owned} set to {}", action_label(action)));
+                }
+            }
+        });
+        ui.gest_panel.add(&row);
+        rows.push((g_key.to_string(), row, choices));
+    }
+    *ui.gesture_rows.borrow_mut() = rows;
+}
+
+fn schedule_speed_commit(ui: &Rc<UiRefs>) {
+    if let Some(old) = ui.speed_timer.borrow_mut().take() {
+        old.remove();
+    }
+    let ui_w = Rc::downgrade(ui);
+    let id = glib::timeout_add_local_once(
+        std::time::Duration::from_millis(u64::from(SPEED_DEBOUNCE_MS)),
+        move || {
+            let Some(u) = ui_w.upgrade() else { return };
+            u.speed_timer.borrow_mut().take();
+            commit_speed_now(&u);
+        },
+    );
+    *ui.speed_timer.borrow_mut() = Some(id);
+}
+
+fn commit_speed_now(ui: &Rc<UiRefs>) {
+    let gs_opt = ui.pad_gs.borrow().as_ref().map(|(g, _)| g.clone());
+    let Some(gs) = gs_opt else {
+        return;
+    };
+    let v = ui.speed_adj.value().clamp(-1.0, 1.0);
+    if (gs.double("speed") - v).abs() < 1e-6 {
+        return;
+    }
+    if let Err(e) = gs.set_double("speed", v) {
+        (ui.ctx.toast)(&format!("Failed to set touchpad speed: {e}"));
+        refresh_all(ui);
+    } else {
+        (ui.ctx.toast)(&format!("Touchpad speed {}", speed_text(v)));
+    }
+}
+
+fn on_send_events(ui: &Rc<UiRefs>) {
+    if ui.quiet.get() {
+        return;
+    }
+    let gs_opt = ui.pad_gs.borrow().as_ref().map(|(g, _)| g.clone());
+    let Some(gs) = gs_opt else {
+        return;
+    };
+    let value = if !ui.on_row.is_active() {
+        "disabled"
+    } else if ui.mouse_row.is_active() {
+        "disabled-on-external-mouse"
+    } else {
+        "enabled"
+    };
+    if gs.string("send-events") == value {
+        return;
+    }
+    if let Err(e) = gs.set_string("send-events", value) {
+        (ui.ctx.toast)(&format!("Failed to update touchpad state: {e}"));
+        refresh_all(ui);
+    } else {
+        ui.mouse_row.set_sensitive(value != "disabled");
+        let msg = match value {
+            "disabled-on-external-mouse" => "Touchpad off while a mouse is connected",
+            "enabled" => "Touchpad on",
+            _ => "Touchpad off",
+        };
+        (ui.ctx.toast)(msg);
+    }
+}
+
+fn update_gesture_sensitivity(ui: &Rc<UiRefs>) {
+    let schema_ok = ui.gest_gs.borrow().is_some();
+    let allowed = schema_ok && ui.gest_interactive.get();
+    let live = allowed && ui.enabled_row.is_active();
+    ui.enabled_row.set_sensitive(allowed);
+    for (_, row, _) in ui.gesture_rows.borrow().iter() {
+        row.set_sensitive(live);
+    }
+    ui.app_row.set_sensitive(live);
+    ui.hide_pm_row.set_sensitive(allowed);
+    ui.hide_nl_row.set_sensitive(allowed);
+}
+
+fn refresh_all(ui: &Rc<UiRefs>) {
+    if ui.pad_gs.borrow().is_none() {
+        *ui.pad_gs.borrow_mut() = open_touchpad_settings();
+    }
+    if ui.gest_gs.borrow().is_none() {
+        *ui.gest_gs.borrow_mut() = open_extension_settings();
+        if ui.gest_gs.borrow().is_some() {
+            ensure_gesture_rows(ui);
+            ui.gest_panel.remove(&ui.app_row);
+            ui.gest_panel.remove(&ui.gest_err);
+            ui.gest_panel.add(&ui.app_row);
+            ui.gest_panel.add(&ui.gest_err);
+        }
+    }
+
+    let schema_available = ui.gest_gs.borrow().is_some();
+    let info = SessionInfo::detect(schema_available);
+    let base_banner = classify_session_banner(&info, schema_available);
+
+    // Refine banner with async gnome-extensions info when available
+    let (ext_label, ext_tone, show_enable, gest_interactive, show_qs, err_vis, err_title, err_sub) = {
+        let ss = ui.shell_status.borrow();
+        if info.is_other_desktop || !info.installed || !info.schema_compiled || !schema_available {
+            (
+                base_banner.ext_label,
+                if base_banner.err_visible {
+                    "warn"
+                } else {
+                    "ok"
+                },
+                false,
+                base_banner.gest_interactive,
+                base_banner.show_qs_group,
+                base_banner.err_visible,
+                base_banner.err_title.clone(),
+                base_banner.err_subtitle.clone(),
+            )
+        } else if let Some(ref st) = *ss {
+            let low_det = st.detail.to_ascii_lowercase();
+            let state_up = st.state.to_ascii_uppercase();
+            let x11 = info.session_type == "x11";
+            if !st.installed
+                && (low_det.contains("does not exist") || low_det.contains("not found"))
+            {
+                (
+                    "Relogin required",
+                    "warn",
+                    false,
+                    false,
+                    false,
+                    true,
+                    "Restart GNOME Shell session".into(),
+                    "Extension files are installed, but GNOME Shell has not discovered them yet. Log out and back in, then open Asusius again.".into(),
+                )
+            } else if state_up == "ERROR" {
+                (
+                    "Error",
+                    "err",
+                    false,
+                    false,
+                    false,
+                    true,
+                    "Shell extension failed to load".into(),
+                    if st.detail.is_empty() {
+                        format!("Check journalctl for gnome-shell or run gnome-extensions info {EXTENSION_UUID}.")
+                    } else {
+                        st.detail.clone()
+                    },
+                )
+            } else if state_up == "OUT_OF_DATE" {
+                (
+                    "Out of date",
+                    "warn",
+                    false,
+                    false,
+                    false,
+                    true,
+                    "Shell version mismatch".into(),
+                    "The installed extension metadata does not match this GNOME Shell version. Update Asusius or reinstall the extension.".into(),
+                )
+            } else if st.installed
+                && !st.enabled
+                && (state_up.contains("INACTIVE")
+                    || state_up.contains("DISABLED")
+                    || state_up == "INITIALIZED")
+            {
+                (
+                    "Disabled",
+                    "warn",
+                    true,
+                    true,
+                    true,
+                    true,
+                    "Shell extension is disabled".into(),
+                    "Click Enable above to activate the asusius-quick GNOME Shell extension without leaving Asusius.".into(),
+                )
+            } else if x11 {
+                (
+                    "Active (X11)",
+                    "warn",
+                    false,
+                    false,
+                    true,
+                    true,
+                    "Touchpad gestures require Wayland".into(),
+                    "The Quick Settings switcher works on X11, while 3- and 4-finger touchpad gestures only run in a GNOME Wayland session.".into(),
+                )
+            } else if st.enabled {
+                (
+                    "Active",
+                    "ok",
+                    false,
+                    true,
+                    true,
+                    false,
+                    String::new(),
+                    String::new(),
+                )
+            } else {
+                (
+                    "Installed",
+                    "ok",
+                    false,
+                    true,
+                    true,
+                    false,
+                    String::new(),
+                    String::new(),
+                )
+            }
+        } else {
+            (
+                base_banner.ext_label,
+                if base_banner.err_visible {
+                    "warn"
+                } else {
+                    "ok"
+                },
+                false,
+                base_banner.gest_interactive,
+                base_banner.show_qs_group,
+                base_banner.err_visible,
+                base_banner.err_title.clone(),
+                base_banner.err_subtitle.clone(),
+            )
+        }
+    };
+
+    ui.quiet.set(true);
+
+    // Hydrate Touchpad
+    let pad_ok = base_banner.pad_applicable && ui.pad_gs.borrow().is_some();
+    ui.on_row.set_sensitive(pad_ok);
+    ui.mouse_row.set_sensitive(pad_ok);
+    ui.tap_row.set_sensitive(pad_ok);
+    ui.natural_row.set_sensitive(pad_ok);
+    ui.speed_row.set_sensitive(pad_ok);
+    ui.speed_scale.set_sensitive(pad_ok);
+    ui.click_row.set_sensitive(pad_ok);
+
+    if !base_banner.pad_applicable {
+        ui.pad_err.set_title("Touchpad settings apply to GNOME");
+        ui.pad_err.set_subtitle(&esc(&format!(
+            "You are running {}. Touchpad settings here use GNOME's desktop schema and do not affect {}; configure your touchpad in your desktop settings instead.",
+            info.desktop, info.desktop
+        )));
+        ui.pad_err.set_visible(true);
+    } else if let Some((ref gs, ref schema)) = *ui.pad_gs.borrow() {
+        ui.pad_err.set_visible(false);
+        let se = gs.string("send-events");
+        ui.on_row.set_active(se != "disabled");
+        ui.mouse_row.set_active(se == "disabled-on-external-mouse");
+        ui.mouse_row.set_sensitive(se != "disabled");
+        ui.tap_row.set_active(gs.boolean("tap-to-click"));
+        ui.natural_row.set_active(gs.boolean("natural-scroll"));
+        let sp = gs.double("speed").clamp(-1.0, 1.0);
+        ui.speed_adj.set_value(sp);
+        ui.speed_val.set_label(&speed_text(sp));
+
+        let mut choices = schema_enum_choices(schema, "click-method");
+        if choices.is_empty() {
+            choices = CLICK_LABELS.iter().map(|(k, _)| (*k).to_string()).collect();
+        }
+        let lbls: Vec<&str> = choices.iter().map(|c| click_label(c)).collect();
+        ui.click_row.set_model(Some(&gtk4::StringList::new(&lbls)));
+        let cur_click = gs.string("click-method").to_string();
+        let sel_c = choices.iter().position(|c| c == &cur_click).unwrap_or(0);
+        ui.click_row.set_selected(sel_c as u32);
+        *ui.click_choices.borrow_mut() = choices;
+    } else {
+        ui.pad_err.set_title("Touchpad settings unavailable");
+        ui.pad_err.set_subtitle(
+            "The desktop's touchpad schema could not be read, so the controls are off. Restart Asusius to try again.",
+        );
+        ui.pad_err.set_visible(true);
+    }
+
+    // Hydrate Extension banner + gestures + QS group
+    set_pill_tone(&ui.ext_pill, ext_label, ext_tone);
+    ui.enable_btn.set_visible(show_enable);
+    ui.gest_err.set_visible(err_vis);
+    if err_vis {
+        ui.gest_err.set_title(&esc(&err_title));
+        ui.gest_err.set_subtitle(&esc(&err_sub));
+    }
+    ui.gest_interactive.set(gest_interactive);
+
+    if let Some((ref gs, ref schema)) = *ui.gest_gs.borrow() {
+        if base_banner.pad_applicable {
+            ui.enabled_row.set_active(gs.boolean("gesture-enabled"));
+            for (key, row, choices) in ui.gesture_rows.borrow().iter() {
+                let cur = gs.string(key).to_string();
+                let pos = choices.iter().position(|c| c == &cur).unwrap_or(0);
+                row.set_selected(pos as u32);
+            }
+
+            // Populate Launch App picker via AppResolver
+            let cur_app = gs.string("gesture-launch-app").to_string();
+            let mut apps: Vec<(String, String)> = vec![(String::new(), "None".into())];
+            let mut seen = BTreeSet::new();
+            for ra in ui.ctx.app_resolver.all_launchable_apps() {
+                if let Some(did) = ra.desktop_id {
+                    if seen.insert(did.clone()) {
+                        apps.push((did, ra.display_name));
+                    }
+                }
+            }
+            if !cur_app.is_empty() && !seen.contains(&cur_app) {
+                apps.push((cur_app.clone(), cur_app.clone()));
+            }
+            let app_labels: Vec<&str> = apps.iter().map(|(_, n)| n.as_str()).collect();
+            ui.app_row
+                .set_model(Some(&gtk4::StringList::new(&app_labels)));
+            let sel_app = apps.iter().position(|(id, _)| id == &cur_app).unwrap_or(0);
+            ui.app_row.set_selected(sel_app as u32);
+            *ui.app_ids.borrow_mut() = apps;
+
+            // Quick Settings keys
+            let pm_k = first_existing_key(schema, &["hide-power-mode", "hide-power-mode-tile"]);
+            let nl_k = first_existing_key(schema, &["hide-night-light", "hide-night-light-tile"]);
+            *ui.pm_key.borrow_mut() = pm_k.map(ToString::to_string);
+            *ui.nl_key.borrow_mut() = nl_k.map(ToString::to_string);
+            ui.hide_pm_row.set_visible(pm_k.is_some());
+            if let Some(k) = pm_k {
+                ui.hide_pm_row.set_active(gs.boolean(k));
+            }
+            ui.hide_nl_row.set_visible(nl_k.is_some());
+            if let Some(k) = nl_k {
+                ui.hide_nl_row.set_active(gs.boolean(k));
+            }
+            ui.qs_group
+                .set_visible(show_qs && (pm_k.is_some() || nl_k.is_some()));
+        } else {
+            ui.enabled_row.set_active(false);
+            ui.qs_group.set_visible(false);
+        }
+    } else {
+        ui.enabled_row.set_active(false);
+        ui.qs_group.set_visible(false);
+    }
+
+    ui.quiet.set(false);
+    update_gesture_sensitivity(ui);
+    let _ = Path::new("."); // keep Path import cleanly used if needed
 }
