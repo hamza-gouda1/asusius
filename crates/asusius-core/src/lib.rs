@@ -5,6 +5,7 @@
 #![deny(clippy::all)]
 
 pub mod analytics;
+pub mod automation;
 pub mod config;
 pub mod error;
 pub mod ipc;

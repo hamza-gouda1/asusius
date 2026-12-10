@@ -64,7 +64,7 @@ fn decide_approval_lifecycle_and_watcher_polling() {
     let dir = tempdir().unwrap();
     let access_p = dir.path().join("agent.json");
     let approvals_p = dir.path().join("agent-approvals.json");
-    let audit_p = dir.path().join("agent-audit.jsonl");
+    let audit_p = dir.path().join("agent-audit.log");
 
     AgentAccess::default().save(&access_p).unwrap();
     save_approvals_file(
@@ -256,4 +256,68 @@ parse_level_cases! {
     pl_bad_upper => ("READ", None),
     pl_bad_underscore => ("control_basic", None),
     pl_bad_empty => ("", None),
+}
+
+#[test]
+fn revoke_all_and_cancel_writes_owner_audit_and_reads_legacy_jsonl() {
+    use asusius_core::automation::{parse_rules_from_values, AutomationRule};
+    use asusius_core::mcp::revoke_all_and_cancel;
+
+    let dir = tempdir().unwrap();
+    let access_p = dir.path().join("agent.json");
+    let approvals_p = dir.path().join("agent-approvals.json");
+    let audit_p = dir.path().join("agent-audit.log");
+    let legacy_p = dir.path().join("agent-audit.jsonl");
+
+    fs::write(
+        &legacy_p,
+        "{\"tool\":\"legacy\",\"decision\":\"executed\"}\n",
+    )
+    .unwrap();
+    assert_eq!(recent_audit(&audit_p, 10).len(), 1);
+
+    let mut acc = AgentAccess::default();
+    acc.grant_standing(AccessLevel::ControlBasic, 600.0, 100.0)
+        .unwrap();
+    acc.save(&access_p).unwrap();
+    save_approvals_file(
+        &approvals_p,
+        &ApprovalQueueFile {
+            version: 1,
+            requests: vec![mk_approval("0123456789abcdef", 700.0)],
+        },
+    )
+    .unwrap();
+
+    let cancelled = revoke_all_and_cancel(&access_p, &approvals_p, &audit_p, 200.0).unwrap();
+    assert_eq!(cancelled, 1);
+    let after = AgentAccess::load_or_default(&access_p);
+    assert!(!after.enabled);
+    assert_eq!(after.level, AccessLevel::None);
+    assert!(after.standing_grant.is_none());
+    assert_eq!(
+        load_approvals_file(&approvals_p).requests[0].status,
+        "cancelled"
+    );
+    let entries = recent_audit(&audit_p, 10);
+    assert_eq!(entries[0]["tool"], "revoke_all");
+    assert_eq!(entries[0]["decision"], "revoked");
+
+    let rules = parse_rules_from_values(&[serde_json::json!({
+        "id": "ac-perf",
+        "name": "AC Performance",
+        "enabled": true,
+        "trigger": {"type": "power", "source": "ac"},
+        "actions": [
+            {"type": "profile", "value": "performance"},
+            {"type": "charge_limit", "value": 80}
+        ],
+        "priority": 10,
+        "debounce_s": 2,
+        "restore": true
+    })])
+    .unwrap();
+    assert_eq!(rules.len(), 1);
+    let r: &AutomationRule = &rules[0];
+    assert!(r.summary().contains("On AC power"));
 }

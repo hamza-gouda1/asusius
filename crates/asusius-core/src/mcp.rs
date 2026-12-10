@@ -382,7 +382,77 @@ pub fn access_path() -> PathBuf {
 }
 
 pub fn audit_path() -> PathBuf {
-    state_dir().join("agent-audit.jsonl")
+    state_dir().join("agent-audit.log")
+}
+
+pub fn cancel_all_pending(path: &Path, now_s: f64) -> Result<usize> {
+    let mut q = load_approvals_file(path);
+    expire_approvals(&mut q, now_s);
+    let mut cancelled = 0usize;
+    for r in &mut q.requests {
+        if r.status == "pending" {
+            r.status = "cancelled".into();
+            r.decided_at = Some(now_s);
+            r.decided_by = Some("owner".into());
+            cancelled += 1;
+        }
+    }
+    save_approvals_file(path, &q)?;
+    Ok(cancelled)
+}
+
+pub fn append_owner_audit(
+    path: &Path,
+    action: &str,
+    decision: &str,
+    params: serde_json::Value,
+    result: serde_json::Value,
+    now_s: f64,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = path.parent() {
+        crate::config::prepare_private_dir(parent)?;
+    }
+    let line = serde_json::json!({
+        "ts": now_s,
+        "client": "owner",
+        "kind": "owner",
+        "tool": action,
+        "decision": decision,
+        "params": params,
+        "result": result,
+    });
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(0o400000)
+        .mode(0o600)
+        .open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+pub fn revoke_all_and_cancel(
+    access_p: &Path,
+    approvals_p: &Path,
+    audit_p: &Path,
+    now_s: f64,
+) -> Result<usize> {
+    let mut acc = AgentAccess::load_or_default(access_p);
+    acc.revoke_all(now_s);
+    acc.save(access_p)?;
+    let cancelled = cancel_all_pending(approvals_p, now_s)?;
+    let _ = append_owner_audit(
+        audit_p,
+        "revoke_all",
+        "revoked",
+        serde_json::json!({}),
+        serde_json::json!({"cancelled_pending": cancelled}),
+        now_s,
+    );
+    Ok(cancelled)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -468,21 +538,30 @@ pub fn recent_audit(path: &Path, limit: usize) -> Vec<serde_json::Value> {
     if limit == 0 {
         return Vec::new();
     }
-    let Ok(f) = fs::File::open(path) else {
-        return Vec::new();
+    let read_file_lines = |p: &Path, ring: &mut VecDeque<serde_json::Value>| {
+        let Ok(f) = fs::File::open(p) else {
+            return;
+        };
+        let reader = BufReader::new(f);
+        for line in reader.lines().map_while(|l| l.ok()) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if ring.len() >= limit {
+                    ring.pop_front();
+                }
+                ring.push_back(val);
+            }
+        }
     };
     let mut ring: VecDeque<serde_json::Value> = VecDeque::with_capacity(limit.min(256));
-    let reader = BufReader::new(f);
-    for line in reader.lines().map_while(|l| l.ok()) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if ring.len() >= limit {
-                ring.pop_front();
-            }
-            ring.push_back(val);
+    read_file_lines(path, &mut ring);
+    if ring.is_empty() && path.file_name().and_then(|s| s.to_str()) == Some("agent-audit.log") {
+        let legacy = path.with_file_name("agent-audit.jsonl");
+        if legacy.is_file() {
+            read_file_lines(&legacy, &mut ring);
         }
     }
     ring.into_iter().rev().collect()

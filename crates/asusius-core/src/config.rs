@@ -225,6 +225,8 @@ pub struct UpdatesConfig {
     #[serde(default)]
     pub check_repos: bool,
     #[serde(default)]
+    pub skip_unreachable: bool,
+    #[serde(default)]
     pub repos: Vec<String>,
 }
 
@@ -248,6 +250,7 @@ impl Default for UpdatesConfig {
             notify: true,
             sources: default_sources(),
             check_repos: false,
+            skip_unreachable: false,
             repos: Vec::new(),
         }
     }
