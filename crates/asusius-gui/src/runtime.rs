@@ -302,6 +302,12 @@ pub struct SharedTelemetryStore {
     pub mem_file: SeriesRing,
     pub mem_slab: SeriesRing,
     pub mem_shmem: SeriesRing,
+    pub mem_used_gib: SeriesRing,
+    pub mem_avail_gib: SeriesRing,
+    pub mem_anon_gib: SeriesRing,
+    pub mem_file_gib: SeriesRing,
+    pub mem_slab_gib: SeriesRing,
+    pub mem_shmem_gib: SeriesRing,
     pub mem_psi_some: SeriesRing,
     pub mem_psi_full: SeriesRing,
     pub mem_swap_in_bps: SeriesRing,
@@ -329,10 +335,16 @@ pub struct SharedTelemetryStore {
 
     pub disk_read: BTreeMap<String, SeriesRing>,
     pub disk_write: BTreeMap<String, SeriesRing>,
+    pub disk_read_bps: BTreeMap<String, SeriesRing>,
+    pub disk_write_bps: BTreeMap<String, SeriesRing>,
     pub disk_busy: BTreeMap<String, SeriesRing>,
+    pub disk_read_total: SeriesRing,
+    pub disk_write_total: SeriesRing,
 
     pub net_rx: BTreeMap<String, SeriesRing>,
     pub net_tx: BTreeMap<String, SeriesRing>,
+    pub net_rx_total: SeriesRing,
+    pub net_tx_total: SeriesRing,
 
     pub battery_watts: SeriesRing,
 
@@ -355,6 +367,12 @@ impl Default for SharedTelemetryStore {
             mem_file: SeriesRing::new(TELEMETRY_RING_CAP),
             mem_slab: SeriesRing::new(TELEMETRY_RING_CAP),
             mem_shmem: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_used_gib: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_avail_gib: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_anon_gib: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_file_gib: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_slab_gib: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_shmem_gib: SeriesRing::new(TELEMETRY_RING_CAP),
             mem_psi_some: SeriesRing::new(TELEMETRY_RING_CAP),
             mem_psi_full: SeriesRing::new(TELEMETRY_RING_CAP),
             mem_swap_in_bps: SeriesRing::new(TELEMETRY_RING_CAP),
@@ -378,9 +396,15 @@ impl Default for SharedTelemetryStore {
             temp_ssd: SeriesRing::new(TELEMETRY_RING_CAP),
             disk_read: BTreeMap::new(),
             disk_write: BTreeMap::new(),
+            disk_read_bps: BTreeMap::new(),
+            disk_write_bps: BTreeMap::new(),
             disk_busy: BTreeMap::new(),
+            disk_read_total: SeriesRing::new(TELEMETRY_RING_CAP),
+            disk_write_total: SeriesRing::new(TELEMETRY_RING_CAP),
             net_rx: BTreeMap::new(),
             net_tx: BTreeMap::new(),
+            net_rx_total: SeriesRing::new(TELEMETRY_RING_CAP),
+            net_tx_total: SeriesRing::new(TELEMETRY_RING_CAP),
             battery_watts: SeriesRing::new(TELEMETRY_RING_CAP),
             latest: None,
             latest_mono_t: 0.0,
@@ -429,6 +453,17 @@ impl SharedTelemetryStore {
             .push(t, (snap.mem.slab_bytes as f64) / tot * 100.0);
         self.mem_shmem
             .push(t, (snap.mem.shmem_bytes as f64) / tot * 100.0);
+        const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
+        self.mem_used_gib
+            .push(t, (snap.mem.used_bytes as f64) / GIB_F);
+        self.mem_avail_gib
+            .push(t, (snap.mem.available_bytes as f64) / GIB_F);
+        self.mem_anon_gib.push(t, (anon_b as f64) / GIB_F);
+        self.mem_file_gib.push(t, (file_b as f64) / GIB_F);
+        self.mem_slab_gib
+            .push(t, (snap.mem.slab_bytes as f64) / GIB_F);
+        self.mem_shmem_gib
+            .push(t, (snap.mem.shmem_bytes as f64) / GIB_F);
         push_opt_ring(&mut self.mem_psi_some, t, snap.mem.psi_some_avg10);
         push_opt_ring(&mut self.mem_psi_full, t, snap.mem.psi_full_avg10);
         push_opt_ring(&mut self.mem_swap_in_bps, t, snap.mem.swap_in_bps);
@@ -484,7 +519,11 @@ impl SharedTelemetryStore {
         push_opt_ring(&mut self.temp_pkg, t, snap.cpu.temp_c);
         push_opt_ring(&mut self.temp_ssd, t, snap.fans.nvme_temp_c);
 
+        let mut total_disk_r = 0.0_f64;
+        let mut total_disk_w = 0.0_f64;
         for d in &snap.disks {
+            total_disk_r += d.read_bps;
+            total_disk_w += d.write_bps;
             self.disk_read
                 .entry(d.name.clone())
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
@@ -493,13 +532,29 @@ impl SharedTelemetryStore {
                 .entry(d.name.clone())
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
                 .push(t, d.write_bps / (1024.0 * 1024.0));
+            self.disk_read_bps
+                .entry(d.name.clone())
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
+                .push(t, d.read_bps);
+            self.disk_write_bps
+                .entry(d.name.clone())
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
+                .push(t, d.write_bps);
             self.disk_busy
                 .entry(d.name.clone())
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
                 .push(t, d.busy_pct);
         }
+        self.disk_read_total.push(t, total_disk_r);
+        self.disk_write_total.push(t, total_disk_w);
 
+        let mut total_net_rx = 0.0_f64;
+        let mut total_net_tx = 0.0_f64;
         for n in &snap.net {
+            if !n.is_virtual {
+                total_net_rx += n.rx_bps;
+                total_net_tx += n.tx_bps;
+            }
             self.net_rx
                 .entry(n.iface.clone())
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
@@ -509,6 +564,8 @@ impl SharedTelemetryStore {
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
                 .push(t, n.tx_bps);
         }
+        self.net_rx_total.push(t, total_net_rx);
+        self.net_tx_total.push(t, total_net_tx);
 
         push_opt_ring(&mut self.battery_watts, t, snap.battery.power_w);
     }
