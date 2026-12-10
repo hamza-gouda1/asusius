@@ -404,15 +404,25 @@ impl Drop for AmbientMonitor {
     }
 }
 
-/// Compute local minutes of day (`0..1440`) using TZif binary transitions from
-/// `/etc/localtime` without `libc::localtime_r` or `unsafe` FFI, falling back to UTC.
-pub fn local_minutes_of_day(unix_secs: i64) -> u32 {
+/// Compute local `(weekday 0=Mon..6=Sun, minutes_of_day 0..1440)` using TZif binary
+/// transitions from `/etc/localtime` without `libc::localtime_r` or `unsafe` FFI.
+pub fn local_weekday_and_minutes(unix_secs: i64) -> (usize, u32) {
     let offset = fs::read("/etc/localtime")
         .ok()
         .and_then(|bytes| tzif_utc_offset_secs(&bytes, unix_secs))
         .unwrap_or(0);
-    let local_secs = unix_secs.saturating_add(offset as i64).rem_euclid(86_400);
-    (local_secs / 60) as u32
+    let local_total = unix_secs.saturating_add(offset as i64);
+    let days = local_total.div_euclid(86_400);
+    let secs = local_total.rem_euclid(86_400);
+    // 1970-01-01 (day 0) was Thursday (index 3 in Mon=0..Sun=6).
+    let weekday = (days + 3).rem_euclid(7) as usize;
+    (weekday, (secs / 60) as u32)
+}
+
+/// Compute local minutes of day (`0..1440`) using TZif binary transitions from
+/// `/etc/localtime` without `libc::localtime_r` or `unsafe` FFI, falling back to UTC.
+pub fn local_minutes_of_day(unix_secs: i64) -> u32 {
+    local_weekday_and_minutes(unix_secs).1
 }
 
 pub fn tzif_utc_offset_secs(data: &[u8], unix_secs: i64) -> Option<i32> {

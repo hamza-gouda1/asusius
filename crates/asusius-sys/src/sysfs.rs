@@ -697,6 +697,34 @@ impl SysfsBackend {
     pub fn read_cpu_temp_c(&self) -> Option<f64> {
         for name in ["coretemp", "k10temp", "zenpower", "asus"] {
             if let Some(hw) = self.hwmon_by_name(name) {
+                let mut indices = Vec::new();
+                if let Ok(rd) = fs::read_dir(&hw) {
+                    for ent in rd.flatten() {
+                        let fname = ent.file_name().to_string_lossy().into_owned();
+                        if let Some(num) = fname
+                            .strip_prefix("temp")
+                            .and_then(|s| s.strip_suffix("_input"))
+                            .and_then(|s| s.parse::<u32>().ok())
+                        {
+                            indices.push(num);
+                        }
+                    }
+                }
+                indices.sort_unstable();
+                for &idx in &indices {
+                    if let Some(lbl) = read_trimmed(&hw.join(format!("temp{idx}_label"))) {
+                        let low = lbl.to_ascii_lowercase();
+                        if low.contains("package id")
+                            || low.contains("tdie")
+                            || low.contains("tctl")
+                            || low == "cpu"
+                        {
+                            if let Some(millideg) = read_i64(&hw.join(format!("temp{idx}_input"))) {
+                                return Some(millideg as f64 / 1000.0);
+                            }
+                        }
+                    }
+                }
                 if let Some(millideg) = read_i64(&hw.join("temp1_input")) {
                     return Some(millideg as f64 / 1000.0);
                 }
@@ -707,10 +735,34 @@ impl SysfsBackend {
 
     pub fn read_fan_rpms(&self) -> BTreeMap<String, u32> {
         let mut out = BTreeMap::new();
-        let Some(hw) = self.hwmon_by_name("asus") else {
+        let hw = [
+            "asus",
+            "asus_nb_wmi",
+            "asus-ec-sensors",
+            "thinkpad",
+            "dell_smm",
+            "acpi_fan",
+        ]
+        .into_iter()
+        .find_map(|name| self.hwmon_by_name(name));
+        let Some(hw) = hw else {
             return out;
         };
-        for idx in 1..=3 {
+        let mut indices = Vec::new();
+        if let Ok(rd) = fs::read_dir(&hw) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name().to_string_lossy().into_owned();
+                if let Some(num) = fname
+                    .strip_prefix("fan")
+                    .and_then(|s| s.strip_suffix("_input"))
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    indices.push(num);
+                }
+            }
+        }
+        indices.sort_unstable();
+        for idx in indices {
             if let Some(rpm) = read_i64(&hw.join(format!("fan{idx}_input"))) {
                 let label = read_trimmed(&hw.join(format!("fan{idx}_label")))
                     .unwrap_or_else(|| format!("fan{idx}"));
@@ -718,6 +770,47 @@ impl SysfsBackend {
             }
         }
         out
+    }
+
+    /// Role-mapped `(cpu_fan_rpm, gpu_fan_rpm, mid_fan_rpm, extras)` so CPU & GPU fans
+    /// are never swapped by alphabetical `BTreeMap` ordering.
+    #[allow(clippy::type_complexity)]
+    pub fn read_fan_roles(
+        &self,
+    ) -> (
+        Option<(String, u32)>,
+        Option<(String, u32)>,
+        Option<(String, u32)>,
+    ) {
+        let rpms = self.read_fan_rpms();
+        let mut cpu = None;
+        let mut gpu = None;
+        let mut mid = None;
+        let mut unlabelled = Vec::new();
+        for (lbl, rpm) in rpms {
+            let low = lbl.to_ascii_lowercase();
+            if low.contains("cpu") && cpu.is_none() {
+                cpu = Some((lbl, rpm));
+            } else if low.contains("gpu") && gpu.is_none() {
+                gpu = Some((lbl, rpm));
+            } else if (low.contains("mid") || low.contains("sys") || low.contains("chassis"))
+                && mid.is_none()
+            {
+                mid = Some((lbl, rpm));
+            } else {
+                unlabelled.push((lbl, rpm));
+            }
+        }
+        for pair in unlabelled {
+            if cpu.is_none() {
+                cpu = Some(pair);
+            } else if gpu.is_none() {
+                gpu = Some(pair);
+            } else if mid.is_none() {
+                mid = Some(pair);
+            }
+        }
+        (cpu, gpu, mid)
     }
 }
 

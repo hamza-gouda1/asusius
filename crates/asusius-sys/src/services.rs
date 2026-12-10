@@ -344,7 +344,7 @@ pub fn read_cgroup_stats(cg_dir: &Path) -> (Option<u64>, Option<u32>, Option<u32
             }
         }
     }
-    let tasks = fs::read_to_string(cg_dir.join("tasks.current"))
+    let tasks = fs::read_to_string(cg_dir.join("pids.current"))
         .ok()
         .and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok())
         .or(if procs_raw.is_some() {
@@ -670,29 +670,49 @@ impl ServicesBackend for SystemdDbusServices {
                 ServiceAction::Disable => "DisableUnitFiles",
             };
             let interactive = unit.scope == ServiceScope::System;
-            let build_call = |flags: zbus::message::Flags| {
-                let b = zbus::message::Message::method_call(SYSTEMD_PATH, method)
-                    .destination(SYSTEMD_BUS)
-                    .interface(SYSTEMD_MANAGER_IFACE)
-                    .with_flags(flags);
-                match action {
-                    ServiceAction::Start | ServiceAction::Stop | ServiceAction::Restart => {
-                        b.build(&(unit.name.as_str(), "replace"))
-                    }
-                    ServiceAction::Enable => b.build(&(vec![unit.name.as_str()], false, false)),
-                    ServiceAction::Disable => b.build(&(vec![unit.name.as_str()], false)),
-                }
-                .map_err(|e| AsusiusError::Backend(e.to_string()))
-            };
-            let flags = if interactive {
-                zbus::message::Flags::ALLOW_INTERACTIVE_AUTH
-            } else {
-                zbus::message::Flags::empty()
-            };
-            let msg = build_call(flags)?;
-            conn.send(&msg)
+            let proxy = zbus::Proxy::new(&conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
                 .await
                 .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let flags: zbus::proxy::MethodFlags = if interactive {
+                zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH
+            } else {
+                zbus::proxy::MethodFlags::empty()
+            };
+            match action {
+                ServiceAction::Start | ServiceAction::Stop | ServiceAction::Restart => {
+                    proxy
+                        .call_with_flags::<_, _, zbus::OwnedObjectPath>(
+                            method,
+                            flags,
+                            &(unit.name.as_str(), "replace"),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                }
+                ServiceAction::Enable => {
+                    proxy
+                        .call_with_flags::<_, _, (bool, Vec<(String, String, String)>)>(
+                            method,
+                            flags,
+                            &(vec![unit.name.as_str()], false, false),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                }
+                ServiceAction::Disable => {
+                    proxy
+                        .call_with_flags::<_, _, Vec<(String, String, String)>>(
+                            method,
+                            flags,
+                            &(vec![unit.name.as_str()], false),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                }
+            }
             if let Ok(mut guard) = self.files_cache.lock() {
                 guard.remove(&unit.scope);
             }

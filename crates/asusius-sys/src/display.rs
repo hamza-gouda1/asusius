@@ -344,7 +344,7 @@ impl DisplayConfigBackend for MutterDisplayConfig {
             .map_err(|e| AsusiusError::Backend(e.to_string()))?;
             let empty_props: HashMap<String, OwnedVariant> = HashMap::new();
             proxy
-                .call_noreply(
+                .call::<_, _, ()>(
                     "ApplyMonitorsConfig",
                     &(state.serial, METHOD_PERSISTENT, logical, empty_props),
                 )

@@ -226,6 +226,22 @@ pub trait DbusTransport: Send + Sync {
             ))
         })
     }
+
+    fn get_ppd_profile(&self) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "get_ppd_profile not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn set_ppd_profile<'a>(&'a self, _profile: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "set_ppd_profile not implemented on transport".into(),
+            ))
+        })
+    }
 }
 
 pub struct ZbusTransport {
@@ -689,7 +705,7 @@ impl DbusTransport for ZbusTransport {
                 .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, FANCURVES_IFACE)
                 .await?;
             proxy
-                .call_noreply("SetFanCurve", &payload)
+                .call::<_, _, ()>("SetFanCurve", &payload)
                 .await
                 .map_err(|e| AsusiusError::Backend(e.to_string()))
         })
@@ -704,7 +720,7 @@ impl DbusTransport for ZbusTransport {
                 .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, FANCURVES_IFACE)
                 .await?;
             proxy
-                .call_noreply("SetCurvesToDefaults", &(profile.asusd_id(),))
+                .call::<_, _, ()>("SetCurvesToDefaults", &(profile.asusd_id(),))
                 .await
                 .map_err(|e| AsusiusError::Backend(e.to_string()))
         })
@@ -753,7 +769,39 @@ impl DbusTransport for ZbusTransport {
                 .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
                 .await?;
             proxy
-                .call_noreply("OneShotFullCharge", &())
+                .call::<_, _, ()>("OneShotFullCharge", &())
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))
+        })
+    }
+
+    fn get_ppd_profile(&self) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move {
+            let (bus, path) = self.ppd_endpoint().await.ok_or_else(|| {
+                AsusiusError::BackendUnavailable("power-profiles-daemon unavailable".into())
+            })?;
+            let proxy = self.nocache_proxy(bus, path, bus).await?;
+            let raw: String = proxy
+                .get_property("ActiveProfile")
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            Ok(raw)
+        })
+    }
+
+    fn set_ppd_profile<'a>(&'a self, profile: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if !matches!(profile, "power-saver" | "balanced" | "performance") {
+                return Err(AsusiusError::Validation(format!(
+                    "invalid PPD profile {profile:?}"
+                )));
+            }
+            let (bus, path) = self.ppd_endpoint().await.ok_or_else(|| {
+                AsusiusError::BackendUnavailable("power-profiles-daemon unavailable".into())
+            })?;
+            let proxy = self.nocache_proxy(bus, path, bus).await?;
+            proxy
+                .set_property("ActiveProfile", profile)
                 .await
                 .map_err(|e| AsusiusError::Backend(e.to_string()))
         })
@@ -775,6 +823,7 @@ pub struct MockDbusTransport {
     pub fan_curves: Mutex<BTreeMap<Profile, Vec<FanCurve>>>,
     pub platform_attrs: Mutex<BTreeMap<String, i64>>,
     pub one_shot_count: Mutex<u32>,
+    pub ppd_profile: Mutex<String>,
 }
 
 fn default_mock_curves() -> BTreeMap<Profile, Vec<FanCurve>> {
@@ -841,6 +890,7 @@ impl Default for MockDbusTransport {
             fan_curves: Mutex::new(default_mock_curves()),
             platform_attrs: Mutex::new(attrs),
             one_shot_count: Mutex::new(0),
+            ppd_profile: Mutex::new("balanced".into()),
         }
     }
 }
@@ -988,6 +1038,31 @@ impl DbusTransport for MockDbusTransport {
         })
     }
 
+    fn get_ppd_profile(&self) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move {
+            Ok(self
+                .ppd_profile
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
+                .clone())
+        })
+    }
+
+    fn set_ppd_profile<'a>(&'a self, profile: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if !matches!(profile, "power-saver" | "balanced" | "performance") {
+                return Err(AsusiusError::Validation(format!(
+                    "invalid PPD profile {profile:?}"
+                )));
+            }
+            *self
+                .ppd_profile
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))? = profile.to_string();
+            Ok(())
+        })
+    }
+
     fn get_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<Vec<FanCurve>>> {
         Box::pin(async move {
             let map = self
@@ -1067,4 +1142,27 @@ impl DbusTransport for MockDbusTransport {
             Ok(())
         })
     }
+}
+
+pub async fn reboot_system_interactive() -> Result<()> {
+    let conn = zbus::Connection::system()
+        .await
+        .map_err(|e| AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}")))?;
+    let proxy = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await
+    .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+    proxy
+        .call_with_flags::<_, _, ()>(
+            "Reboot",
+            zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH,
+            &(true,),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| AsusiusError::Backend(format!("Reboot cancelled or failed: {e}")))
 }
