@@ -4,98 +4,461 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! Fans & Thermal Sensors monitor page.
+//! Fans and temperatures monitor page: CPU/GPU fan cards with 2-min & session peaks,
+//! 4-series 120 s temperature chart (°C/°F unit-aware), and uncapped in-place sensor grid.
 
-use asusius_sys::sampler::TelemetrySnapshot;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+
+use asusius_sys::sampler::{StaticSystemInfo, TelemetrySnapshot};
 use gtk4::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
 
-use crate::charts::{Chart, ChartConfig, ChartSeriesSpec};
-use crate::pages::{clear_pref_group_rows, esc, kpi_card, monitor_scroll_page, pill_label};
+use crate::chartmath::SeriesRing;
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
+use crate::pages::{
+    action_button, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell,
+    PageContext,
+};
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_rpm, fmt_temp};
+use crate::viewmodels::{fmt_rpm, fmt_temp, gpu_vendor_title, temp_value};
 
-pub struct FanMonPage {
-    root: gtk4::ScrolledWindow,
-    cpu_fan_val: gtk4::Label,
-    cpu_fan_sub: gtk4::Label,
-    gpu_fan_val: gtk4::Label,
-    gpu_fan_sub: gtk4::Label,
-    temp_val: gtk4::Label,
-    temp_sub: gtk4::Label,
-    chart: Chart,
-    sensors_grp: adw::PreferencesGroup,
-    sensor_rows: Vec<gtk4::Widget>,
-}
+const WINDOW_S: f64 = 120.0;
 
-impl Default for FanMonPage {
-    fn default() -> Self {
-        Self::new()
+fn fmt_rpm_axis(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        "0".into()
+    } else {
+        let k = v / 1000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{:.0}k", k)
+        } else {
+            format!("{:.1}k", k)
+        }
     }
 }
 
-impl FanMonPage {
-    pub fn new() -> Self {
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-
-        let kpis = gtk4::FlowBox::new();
-        kpis.set_selection_mode(gtk4::SelectionMode::None);
-        kpis.set_homogeneous(true);
-        kpis.set_min_children_per_line(1);
-        kpis.set_max_children_per_line(3);
-        kpis.set_column_spacing(10);
-        kpis.set_row_spacing(10);
-
-        let (c1, cpu_fan_val, cpu_fan_sub) = kpi_card("CPU Fan", "–", "Session peak");
-        let (c2, gpu_fan_val, gpu_fan_sub) = kpi_card("GPU Fan", "–", "Session peak");
-        let (c3, temp_val, temp_sub) = kpi_card("CPU / NVMe Temp", "–", "Thermal zones");
-        for c in [&c1, &c2, &c3] {
-            kpis.insert(c, -1);
+fn ring_min_max(ring: &SeriesRing, min_t: Option<f64>) -> Option<(f64, f64)> {
+    let (ts, vs) = ring.to_slices();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for (t, v) in ts.into_iter().zip(vs) {
+        if let Some(mt) = min_t {
+            if t < mt {
+                continue;
+            }
         }
-        root_box.append(&kpis);
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
 
-        let chart_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        chart_box.add_css_class("monitor-panel");
-        let c_hdr = gtk4::Label::new(Some("Fan Speeds (RPM)"));
-        c_hdr.add_css_class("heading");
-        c_hdr.set_xalign(0.0);
+struct StatCells {
+    flow: gtk4::FlowBox,
+    cells: HashMap<String, (gtk4::Widget, gtk4::Label)>,
+}
+
+impl StatCells {
+    fn new(min_cols: u32, max_cols: u32) -> Self {
+        let flow = gtk4::FlowBox::new();
+        flow.set_selection_mode(gtk4::SelectionMode::None);
+        flow.set_homogeneous(true);
+        flow.set_min_children_per_line(min_cols.max(1));
+        flow.set_max_children_per_line(max_cols.max(1));
+        flow.set_column_spacing(10);
+        flow.set_row_spacing(10);
+        Self {
+            flow,
+            cells: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, key: &str, caption: &str, tooltip: Option<&str>) {
+        if self.cells.contains_key(key) {
+            return;
+        }
+        let (bx, val) = stat_cell(caption, "–", tooltip);
+        self.flow.insert(&bx, -1);
+        if let Some(child) = bx.parent() {
+            child.set_focusable(false);
+            self.cells.insert(key.to_string(), (child, val));
+        }
+    }
+
+    fn set(&self, key: &str, text: &str) {
+        if let Some((_, lbl)) = self.cells.get(key) {
+            if lbl.text() != text {
+                lbl.set_text(text);
+            }
+        }
+    }
+
+    fn show(&self, key: &str, visible: bool) {
+        if let Some((child, _)) = self.cells.get(key) {
+            child.set_visible(visible);
+        }
+    }
+
+    fn set_max_columns(&self, cols: u32) {
+        self.flow.set_max_children_per_line(cols.max(1));
+    }
+}
+
+struct FanCard {
+    val_lbl: gtk4::Label,
+    chart: Chart,
+    stats: StatCells,
+}
+
+impl FanCard {
+    fn new(title: &str, color: &'static str, temp_caption: &str) -> (gtk4::Box, Self) {
+        let (panel, _) = monitor_panel(title, None, None);
+
+        let big = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let val_lbl = gtk4::Label::new(Some("–"));
+        val_lbl.add_css_class("stat-value");
+        val_lbl.add_css_class("numeric");
+        val_lbl.set_xalign(0.0);
+        let unit_lbl = gtk4::Label::new(Some("rpm"));
+        unit_lbl.add_css_class("stat-unit");
+        unit_lbl.set_valign(gtk4::Align::End);
+        big.append(&val_lbl);
+        big.append(&unit_lbl);
+        panel.append(&big);
+
         let chart = Chart::new(
             ChartConfig {
+                window_s: WINDOW_S,
                 sample_interval_s: 0.5,
-                y_fixed: None,
+                y_fixed: Some((0.0, 7000.0)),
                 y_floor: Some(0.0),
                 min_span: 1000.0,
                 unit_suffix: " RPM".into(),
+                monitor: true,
+                ..ChartConfig::default()
+            },
+            vec![ChartSeriesSpec::new("rpm", color, true, false)],
+            360,
+            150,
+        );
+        chart.set_formatter(fmt_rpm_axis);
+        panel.append(chart.widget());
+
+        let mut stats = StatCells::new(2, 3);
+        stats.add("peak", "Peak (2 min)", None);
+        stats.add(
+            "share",
+            "Of session peak",
+            Some("The firmware does not report a maximum speed, so this is relative to the highest speed seen since the app started"),
+        );
+        stats.add("temp", temp_caption, None);
+        panel.append(&stats.flow);
+
+        (
+            panel,
+            Self {
+                val_lbl,
+                chart,
+                stats,
+            },
+        )
+    }
+}
+
+pub struct FanMonPage {
+    root: gtk4::ScrolledWindow,
+    ctx: PageContext,
+    header_box: gtk4::Box,
+    pills_box: gtk4::Box,
+    sub_lbl: gtk4::Label,
+    fans_flow: gtk4::FlowBox,
+    cpu_fan: FanCard,
+    gpu_fan: FanCard,
+    missing_note: gtk4::Label,
+    temp_chart: Chart,
+    sensors_grid: StatCells,
+    sensors_known: BTreeSet<String>,
+    session_peak_cpu: f64,
+    session_peak_gpu: f64,
+    temp_unit: String,
+    last_snap: Option<TelemetrySnapshot>,
+    dgpu_name: Option<String>,
+}
+
+impl FanMonPage {
+    pub fn new(ctx: PageContext) -> Self {
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
+
+        let (header_box, _title_lbl, sub_lbl, pills_box) = hero_header("Fans and temperatures", "");
+        let edit_btn = action_button(
+            "Edit fan curves",
+            "pill-button",
+            Some("document-edit-symbolic"),
+        );
+        let nav = Rc::clone(&ctx.navigate);
+        edit_btn.connect_clicked(move |_| {
+            (nav)("fans");
+        });
+        pills_box.append(&edit_btn);
+        body.append(&header_box);
+
+        let fans_flow = gtk4::FlowBox::new();
+        fans_flow.set_selection_mode(gtk4::SelectionMode::None);
+        fans_flow.set_homogeneous(true);
+        fans_flow.set_min_children_per_line(1);
+        fans_flow.set_max_children_per_line(2);
+        fans_flow.set_column_spacing(14);
+        fans_flow.set_row_spacing(14);
+
+        let (cpu_panel, cpu_fan) = FanCard::new("CPU fan", "primary", "CPU package");
+        let (gpu_panel, gpu_fan) = FanCard::new("GPU fan", "gold", "GPU");
+        fans_flow.insert(&cpu_panel, -1);
+        if let Some(c) = cpu_panel.parent() {
+            c.set_focusable(false);
+        }
+        fans_flow.insert(&gpu_panel, -1);
+        if let Some(c) = gpu_panel.parent() {
+            c.set_focusable(false);
+        }
+        body.append(&fans_flow);
+
+        let missing_note = monitor_note("");
+        missing_note.set_visible(false);
+        body.append(&missing_note);
+
+        // Temperatures 4-series panel + All sensors grid
+        let temp_legend = legend_widget(&[
+            ("CPU package", "rose", Some(&[])),
+            ("GPU", "gold", Some(&[6.0, 3.0])),
+            ("NVMe", "slate", Some(&[2.0, 2.0])),
+            ("Memory", "sage", Some(&[6.0, 2.0, 2.0, 2.0])),
+        ]);
+        let (temp_panel, _) = monitor_panel("Temperatures", None, Some(temp_legend.upcast_ref()));
+        let temp_chart = Chart::new(
+            ChartConfig {
+                window_s: WINDOW_S,
+                sample_interval_s: 0.5,
+                y_fixed: Some((20.0, 100.0)),
+                y_floor: Some(0.0),
+                min_span: 20.0,
+                unit_suffix: "°C".into(),
+                monitor: true,
                 ..ChartConfig::default()
             },
             vec![
-                ChartSeriesSpec::new("Fan 1", "primary", true, false),
-                ChartSeriesSpec::new("Fan 2", "gold", false, true),
+                ChartSeriesSpec::new("CPU", "rose", false, false),
+                ChartSeriesSpec::new("GPU", "gold", false, true).with_pattern(vec![6.0, 3.0]),
+                ChartSeriesSpec::new("NVMe", "slate", false, true).with_pattern(vec![2.0, 2.0]),
+                ChartSeriesSpec::new("Memory", "sage", false, true)
+                    .with_pattern(vec![6.0, 2.0, 2.0, 2.0]),
             ],
             420,
-            180,
+            170,
         );
-        chart_box.append(&c_hdr);
-        chart_box.append(chart.widget());
-        root_box.append(&chart_box);
+        Self::apply_temp_chart_formatter(&temp_chart, "C");
+        temp_panel.append(temp_chart.widget());
+        temp_panel.append(&monitor_note(
+            "The dGPU temperature is only read while it is awake. The fans are set by the firmware from its curve; edit the curves in Fan curves.",
+        ));
+        body.append(&temp_panel);
 
-        let sensors_grp = adw::PreferencesGroup::new();
-        sensors_grp.set_title("Hardware Thermal Sensors");
-        root_box.append(&sensors_grp);
+        // Uncapped All sensors panel
+        let (sensors_panel, _) = monitor_panel("All sensors", None, None);
+        let sensors_grid = StatCells::new(2, 4);
+        sensors_panel.append(&sensors_grid.flow);
+        body.append(&sensors_panel);
 
-        Self {
-            root: monitor_scroll_page(&root_box),
-            cpu_fan_val,
-            cpu_fan_sub,
-            gpu_fan_val,
-            gpu_fan_sub,
-            temp_val,
-            temp_sub,
-            chart,
-            sensors_grp,
-            sensor_rows: Vec::new(),
+        let mut page = Self {
+            root: monitor_scroll_page(&body),
+            ctx,
+            header_box,
+            pills_box,
+            sub_lbl,
+            fans_flow,
+            cpu_fan,
+            gpu_fan,
+            missing_note,
+            temp_chart,
+            sensors_grid,
+            sensors_known: BTreeSet::new(),
+            session_peak_cpu: 0.0,
+            session_peak_gpu: 0.0,
+            temp_unit: "C".into(),
+            last_snap: None,
+            dgpu_name: None,
+        };
+        page.sync_charts_and_peaks();
+        page
+    }
+
+    fn apply_temp_chart_formatter(chart: &Chart, unit: &str) {
+        let u = unit.to_string();
+        chart.set_formatter(move |v| {
+            let conv = temp_value(v, &u);
+            let sym = if u == "F" { "°F" } else { "°C" };
+            format!("{conv:.0}{sym}")
+        });
+    }
+
+    fn sync_charts_and_peaks(&mut self) -> (Option<f64>, Option<f64>) {
+        let store_arc = self.ctx.hub.telemetry_store();
+        let mut cpu_win_peak = None;
+        let mut gpu_win_peak = None;
+        if let Ok(store) = store_arc.lock() {
+            let now = store.latest_mono_t;
+            let min_t = (now > 0.0).then_some((now - WINDOW_S).max(0.0));
+            if let Some((_, max_w)) = ring_min_max(&store.fan_cpu, None) {
+                self.session_peak_cpu = self.session_peak_cpu.max(max_w);
+            }
+            if let Some((_, max_w)) = ring_min_max(&store.fan_gpu, None) {
+                self.session_peak_gpu = self.session_peak_gpu.max(max_w);
+            }
+            cpu_win_peak = ring_min_max(&store.fan_cpu, min_t).map(|(_, hi)| hi);
+            gpu_win_peak = ring_min_max(&store.fan_gpu, min_t).map(|(_, hi)| hi);
+
+            self.cpu_fan.chart.sync_from_rings(&[&store.fan_cpu]);
+            self.gpu_fan.chart.sync_from_rings(&[&store.fan_gpu]);
+            self.temp_chart.sync_from_rings(&[
+                &store.temp_cpu,
+                &store.dgpu_temp,
+                &store.temp_ssd,
+                &store.temp_pkg,
+            ]);
         }
+        (cpu_win_peak, gpu_win_peak)
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snap: &TelemetrySnapshot,
+        cpu_win_peak: Option<f64>,
+        gpu_win_peak: Option<f64>,
+    ) {
+        let cpu_rpm = snap
+            .fans
+            .cpu_fan_rpm
+            .or_else(|| snap.fans.rpms.get("cpu_fan").copied())
+            .or_else(|| snap.fans.rpms.values().next().copied());
+        let gpu_rpm = snap
+            .fans
+            .gpu_fan_rpm
+            .or_else(|| snap.fans.rpms.get("gpu_fan").copied())
+            .or_else(|| snap.fans.rpms.values().nth(1).copied());
+
+        if let Some(r) = cpu_rpm {
+            self.session_peak_cpu = self.session_peak_cpu.max(f64::from(r));
+        }
+        if let Some(r) = gpu_rpm {
+            self.session_peak_gpu = self.session_peak_gpu.max(f64::from(r));
+        }
+
+        // Update CPU fan card
+        self.cpu_fan
+            .val_lbl
+            .set_text(&cpu_rpm.map(|r| r.to_string()).unwrap_or_else(|| "–".into()));
+        let cpu_peak_2m = cpu_win_peak.map(|v| v.round().max(0.0) as u32);
+        self.cpu_fan
+            .stats
+            .set("peak", &fmt_rpm(cpu_peak_2m.or(cpu_rpm)));
+        let cpu_share = match (cpu_rpm, self.session_peak_cpu > 0.0) {
+            (Some(r), true) => format!("{:.0}%", (f64::from(r) / self.session_peak_cpu) * 100.0),
+            _ => "–".into(),
+        };
+        self.cpu_fan.stats.set("share", &cpu_share);
+        let cpu_t = snap.fans.cpu_temp_c.or(snap.cpu.temp_c);
+        self.cpu_fan
+            .stats
+            .set("temp", &fmt_temp(cpu_t, &self.temp_unit));
+
+        // Update GPU fan card
+        self.gpu_fan
+            .val_lbl
+            .set_text(&gpu_rpm.map(|r| r.to_string()).unwrap_or_else(|| "–".into()));
+        let gpu_peak_2m = gpu_win_peak.map(|v| v.round().max(0.0) as u32);
+        self.gpu_fan
+            .stats
+            .set("peak", &fmt_rpm(gpu_peak_2m.or(gpu_rpm)));
+        let gpu_share = match (gpu_rpm, self.session_peak_gpu > 0.0) {
+            (Some(r), true) => format!("{:.0}%", (f64::from(r) / self.session_peak_gpu) * 100.0),
+            _ => "–".into(),
+        };
+        self.gpu_fan.stats.set("share", &gpu_share);
+        let dgpu_t = snap.fans.dgpu_temp_c.or(snap.dgpu.temp_c);
+        let dgpu_t_txt = match dgpu_t {
+            Some(t) => fmt_temp(Some(t), &self.temp_unit),
+            None => "asleep".into(),
+        };
+        self.gpu_fan.stats.set("temp", &dgpu_t_txt);
+
+        // Missing-fan explanatory note
+        let mut missing = Vec::new();
+        if cpu_rpm.is_none() {
+            missing.push("CPU");
+        }
+        if gpu_rpm.is_none() {
+            missing.push("GPU");
+        }
+        if missing.is_empty() {
+            self.missing_note.set_visible(false);
+        } else {
+            let plural = if missing.len() == 1 { "" } else { "s" };
+            self.missing_note.set_text(&format!(
+                "No sensor for: {} fan{plural}.",
+                missing.join(", ")
+            ));
+            self.missing_note.set_visible(true);
+        }
+
+        // Uncapped All sensors grid updated in-place
+        let mut entries: Vec<(String, String, String)> = Vec::new();
+        entries.push((
+            "__cpu_pkg".into(),
+            "CPU package".into(),
+            fmt_temp(cpu_t, &self.temp_unit),
+        ));
+        let dgpu_title = gpu_vendor_title(
+            snap.dgpu.name.as_deref().or(self.dgpu_name.as_deref()),
+            "dGPU",
+        );
+        entries.push(("__dgpu".into(), dgpu_title, dgpu_t_txt));
+        for tr in &snap.fans.readings {
+            let key = format!("{}::{}", tr.source, tr.label);
+            let cap = if tr.source.is_empty() {
+                tr.label.clone()
+            } else {
+                format!("{} ({})", tr.label, tr.source)
+            };
+            entries.push((key, cap, fmt_temp(Some(tr.temp_c), &self.temp_unit)));
+        }
+
+        let active_keys: BTreeSet<String> = entries.iter().map(|(k, _, _)| k.clone()).collect();
+        for old in &self.sensors_known {
+            if !active_keys.contains(old) {
+                self.sensors_grid.show(old, false);
+            }
+        }
+        for (key, cap, val) in &entries {
+            if !self.sensors_known.contains(key) {
+                self.sensors_known.insert(key.clone());
+                self.sensors_grid.add(key, cap, None);
+            }
+            self.sensors_grid.show(key, true);
+            self.sensors_grid.set(key, val);
+        }
+
+        let n_fans = snap
+            .fans
+            .rpms
+            .len()
+            .max(usize::from(cpu_rpm.is_some()) + usize::from(gpu_rpm.is_some()));
+        let n_sensors = entries.len();
+        self.sub_lbl.set_text(&format!(
+            "{n_fans} fan{} · {n_sensors} temperature sensor{} · hwmon",
+            if n_fans == 1 { "" } else { "s" },
+            if n_sensors == 1 { "" } else { "s" }
+        ));
     }
 }
 
@@ -104,57 +467,79 @@ impl PageWidget for FanMonPage {
         self.root.clone().upcast()
     }
 
+    fn on_shown(&mut self) {
+        let (c_pk, g_pk) = self.sync_charts_and_peaks();
+        if let Some(snap) = self
+            .last_snap
+            .clone()
+            .or_else(|| self.ctx.hub.latest_telemetry())
+        {
+            self.apply_snapshot(&snap, c_pk, g_pk);
+            self.last_snap = Some(snap);
+        }
+    }
+
+    fn on_static_info(&mut self, info: &StaticSystemInfo) {
+        self.dgpu_name = info.dgpu_name.clone();
+    }
+
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
-        let mut iter = snap.fans.rpms.iter();
-        let first = iter.next();
-        let second = iter.next();
-
-        self.cpu_fan_val.set_text(&fmt_rpm(first.map(|(_, v)| *v)));
-        if let Some((k, _)) = first {
-            let peak = snap.fans.session_peaks.get(k).copied();
-            self.cpu_fan_sub
-                .set_text(&format!("{k} · Peak {}", fmt_rpm(peak)));
+        if self.temp_unit != temp_unit {
+            self.temp_unit = temp_unit.to_string();
+            Self::apply_temp_chart_formatter(&self.temp_chart, &self.temp_unit);
         }
+        self.last_snap = Some(snap.clone());
+        let (c_pk, g_pk) = self.sync_charts_and_peaks();
+        self.apply_snapshot(snap, c_pk, g_pk);
+    }
 
-        self.gpu_fan_val.set_text(&fmt_rpm(second.map(|(_, v)| *v)));
-        if let Some((k, _)) = second {
-            let peak = snap.fans.session_peaks.get(k).copied();
-            self.gpu_fan_sub
-                .set_text(&format!("{k} · Peak {}", fmt_rpm(peak)));
+    fn on_temp_unit_changed(&mut self, unit: &str) {
+        self.temp_unit = unit.to_string();
+        Self::apply_temp_chart_formatter(&self.temp_chart, &self.temp_unit);
+        if let Some(snap) = self.last_snap.clone() {
+            let (c_pk, g_pk) = self.sync_charts_and_peaks();
+            self.apply_snapshot(&snap, c_pk, g_pk);
         }
+    }
 
-        self.temp_val
-            .set_text(&fmt_temp(snap.fans.cpu_temp_c, temp_unit));
-        self.temp_sub.set_text(&format!(
-            "NVMe {} · Memory {}",
-            fmt_temp(snap.fans.nvme_temp_c, temp_unit),
-            fmt_temp(snap.fans.memory_temp_c, temp_unit)
-        ));
+    fn on_breakpoint(&mut self, level: u8) {
+        self.header_box.set_orientation(if level >= 2 {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.pills_box.set_halign(if level >= 2 {
+            gtk4::Align::Start
+        } else {
+            gtk4::Align::End
+        });
+        self.fans_flow
+            .set_max_children_per_line(if level >= 2 { 1 } else { 2 });
+        self.sensors_grid
+            .set_max_columns(if level >= 2 { 2 } else { 4 });
+    }
 
-        self.chart.push_values(
-            snap.ts,
-            &[
-                first.map(|(_, v)| f64::from(*v)).unwrap_or(f64::NAN),
-                second.map(|(_, v)| f64::from(*v)).unwrap_or(f64::NAN),
-            ],
-        );
+    fn save_state(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "session_peak": {
+                "cpu": self.session_peak_cpu,
+                "gpu": self.session_peak_gpu,
+            }
+        }))
+    }
 
-        clear_pref_group_rows(&self.sensors_grp, &mut self.sensor_rows);
-        for tr in snap.fans.readings.iter().take(24) {
-            let r = adw::ActionRow::new();
-            r.set_title(&esc(&tr.label));
-            r.set_subtitle(&esc(&tr.source));
-            let tone = if tr.temp_c >= 88.0 {
-                "err"
-            } else if tr.temp_c >= 75.0 {
-                "warn"
-            } else {
-                "dim"
-            };
-            r.add_suffix(&pill_label(&fmt_temp(Some(tr.temp_c), temp_unit), tone));
-            let w: gtk4::Widget = r.upcast();
-            self.sensors_grp.add(&w);
-            self.sensor_rows.push(w);
+    fn restore_state(&mut self, state: serde_json::Value) {
+        if let Some(peaks) = state.get("session_peak").and_then(|v| v.as_object()) {
+            if let Some(c) = peaks.get("cpu").and_then(|v| v.as_f64()) {
+                if c.is_finite() && c >= 0.0 {
+                    self.session_peak_cpu = self.session_peak_cpu.max(c);
+                }
+            }
+            if let Some(g) = peaks.get("gpu").and_then(|v| v.as_f64()) {
+                if g.is_finite() && g >= 0.0 {
+                    self.session_peak_gpu = self.session_peak_gpu.max(g);
+                }
+            }
         }
     }
 }
