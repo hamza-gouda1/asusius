@@ -4,145 +4,713 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! Discrete GPU monitor page: D3cold sleep card, NVML telemetry, wake culprits.
+//! Discrete GPU monitor page: D3cold-safe state banner, 120 s synced charts,
+//! hardware stat grid, named GPU processes table, and wake culprit scanner.
 
+use std::collections::HashMap;
+use std::fs;
 use std::rc::Rc;
 
-use asusius_sys::sampler::TelemetrySnapshot;
+use asusius_sys::nvml::DGPU_IDLE_BACKOFF_S;
+use asusius_sys::sampler::{DgpuSample, StaticSystemInfo, TelemetrySnapshot};
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::{Chart, ChartConfig, ChartSeriesSpec, Meter};
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
-    action_button, clear_pref_group_rows, esc, kpi_card, monitor_scroll_page, pill_label,
-    set_pill_tone, PageContext,
+    action_button, clear_pref_group_rows, esc, hero_header, monitor_note, monitor_panel,
+    monitor_scroll_page, pill_label, set_pill_tone, stat_cell, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_bytes, fmt_percent, fmt_temp, fmt_watts};
+use crate::viewmodels::{fmt_bytes, fmt_percent, fmt_rpm, fmt_temp, fmt_watts, gpu_vendor_title};
+
+const DGPU_LOST_TEXT: &str = "GPU unavailable: the NVIDIA driver lost the GPU (runtime power error). A restart usually recovers it.";
+const LINK_TIP: &str =
+    "Negotiated PCIe link, current vs maximum (read from sysfs only while awake)";
+
+struct StatCells {
+    flow: gtk4::FlowBox,
+    cells: HashMap<&'static str, (gtk4::Box, gtk4::Label)>,
+}
+
+impl StatCells {
+    fn new(specs: &[(&'static str, &'static str, Option<&'static str>)]) -> Self {
+        let flow = gtk4::FlowBox::new();
+        flow.set_selection_mode(gtk4::SelectionMode::None);
+        flow.set_homogeneous(true);
+        flow.set_min_children_per_line(2);
+        flow.set_max_children_per_line(4);
+        flow.set_column_spacing(10);
+        flow.set_row_spacing(10);
+
+        let mut cells = HashMap::with_capacity(specs.len());
+        for &(key, caption, tooltip) in specs {
+            let (bx, val) = stat_cell(caption, "–", tooltip);
+            flow.insert(&bx, -1);
+            if let Some(child) = bx.parent() {
+                child.set_focusable(false);
+                cells.insert(key, (bx, val));
+            }
+        }
+        Self { flow, cells }
+    }
+
+    fn set(&self, key: &str, text: &str) {
+        if let Some((_, lbl)) = self.cells.get(key) {
+            if lbl.text() != text {
+                lbl.set_text(text);
+            }
+        }
+    }
+
+    fn set_with_tooltip(&self, key: &str, text: &str, tooltip: Option<&str>) {
+        if let Some((bx, lbl)) = self.cells.get(key) {
+            if lbl.text() != text {
+                lbl.set_text(text);
+            }
+            bx.set_tooltip_text(tooltip);
+        }
+    }
+
+    fn set_max_columns(&self, cols: u32) {
+        self.flow.set_max_children_per_line(cols.max(1));
+    }
+}
+
+type GpuProcKey = Vec<(u32, String, String, String, String)>;
+
+struct ProcTable {
+    root: gtk4::Box,
+    empty: gtk4::Label,
+    pid_labels: Vec<gtk4::Label>,
+    last_key: Option<GpuProcKey>,
+    show_pid: bool,
+}
+
+impl ProcTable {
+    fn new() -> Self {
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        root.add_css_class("gpu-procs");
+        let empty = monitor_note("No processes reported.");
+        root.append(&empty);
+        Self {
+            root,
+            empty,
+            pid_labels: Vec::new(),
+            last_key: None,
+            show_pid: true,
+        }
+    }
+
+    fn set_show_pid(&mut self, show: bool) {
+        self.show_pid = show;
+        for lbl in &self.pid_labels {
+            lbl.set_visible(show);
+        }
+    }
+
+    fn set_rows(&mut self, rows: Vec<(u32, String, String, String, String)>) {
+        if self.last_key.as_ref() == Some(&rows) {
+            return;
+        }
+        self.last_key = Some(rows.clone());
+        self.pid_labels.clear();
+        while let Some(child) = self.root.first_child() {
+            self.root.remove(&child);
+        }
+        if rows.is_empty() {
+            self.root.append(&self.empty);
+            return;
+        }
+
+        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        head.add_css_class("gpu-procs-head");
+        let h_proc = make_cell_label("Process", &["stat-caption"], 0.0, None, true, true);
+        let h_pid = make_cell_label("PID", &["stat-caption"], 1.0, Some(6), false, false);
+        let h_type = make_cell_label("Type", &["stat-caption"], 1.0, Some(5), false, false);
+        let h_vram = make_cell_label("VRAM", &["stat-caption"], 1.0, Some(9), false, false);
+        let h_sm = make_cell_label("SM%", &["stat-caption"], 1.0, Some(6), false, false);
+        self.pid_labels.push(h_pid.clone());
+        head.append(&h_proc);
+        head.append(&h_pid);
+        head.append(&h_type);
+        head.append(&h_vram);
+        head.append(&h_sm);
+        self.root.append(&head);
+
+        for (pid, name, kind, vram, sm) in rows {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row.add_css_class("gpu-procs-row");
+            let c_name = make_cell_label(&name, &["numeric"], 0.0, None, true, true);
+            let c_pid = make_cell_label(
+                &pid.to_string(),
+                &["dim-label", "numeric"],
+                1.0,
+                Some(6),
+                false,
+                false,
+            );
+            let c_kind = make_cell_label(&kind, &["numeric"], 1.0, Some(5), false, false);
+            let c_vram = make_cell_label(&vram, &["numeric"], 1.0, Some(9), false, false);
+            let c_sm = make_cell_label(&sm, &["numeric"], 1.0, Some(6), false, false);
+            self.pid_labels.push(c_pid.clone());
+            row.append(&c_name);
+            row.append(&c_pid);
+            row.append(&c_kind);
+            row.append(&c_vram);
+            row.append(&c_sm);
+            self.root.append(&row);
+        }
+        self.set_show_pid(self.show_pid);
+    }
+}
+
+fn make_cell_label(
+    text: &str,
+    classes: &[&str],
+    xalign: f32,
+    width_chars: Option<i32>,
+    hexpand: bool,
+    wrap: bool,
+) -> gtk4::Label {
+    let lbl = gtk4::Label::new(Some(text));
+    for cls in classes {
+        lbl.add_css_class(cls);
+    }
+    lbl.set_xalign(xalign);
+    lbl.set_hexpand(hexpand);
+    if let Some(wc) = width_chars {
+        lbl.set_width_chars(wc);
+    }
+    if wrap {
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    }
+    lbl
+}
+
+fn read_proc_comm(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("pid {pid}"))
+}
+
+fn format_pcie_link(d: &DgpuSample) -> String {
+    let cur = match (d.pcie_gen, d.pcie_width) {
+        (Some(g), Some(w)) => Some(format!("Gen{g} ×{w}")),
+        (Some(g), None) => Some(format!("Gen{g}")),
+        (None, Some(w)) => Some(format!("×{w}")),
+        (None, None) => None,
+    };
+    let max = match (d.pcie_max_gen, d.pcie_max_width) {
+        (Some(g), Some(w)) => Some(format!("Gen{g} ×{w}")),
+        (Some(g), None) => Some(format!("Gen{g}")),
+        (None, Some(w)) => Some(format!("×{w}")),
+        (None, None) => None,
+    };
+    match (cur, max) {
+        (Some(c), Some(m)) => format!("{c} (max {m})"),
+        (Some(c), None) => c,
+        (None, Some(m)) => format!("(max {m})"),
+        (None, None) => "–".into(),
+    }
+}
+
+fn format_source(src: Option<&str>) -> &'static str {
+    match src {
+        Some("nvml") => "NVML via asusiusd IPC",
+        Some("nvidia-smi") => "nvidia-smi",
+        Some("fake") => "fake",
+        Some("idle-released") => "NVML via asusiusd IPC",
+        Some("cached") => "cached",
+        _ => "–",
+    }
+}
+
+fn monitor_chart_cfg(
+    y_fixed: Option<(f64, f64)>,
+    y_floor: Option<f64>,
+    min_span: f64,
+    unit_suffix: &str,
+    dense_grid: bool,
+) -> ChartConfig {
+    ChartConfig {
+        window_s: 120.0,
+        sample_interval_s: 0.5,
+        y_fixed,
+        y_floor,
+        min_span,
+        unit_suffix: unit_suffix.to_string(),
+        dense_grid,
+        monitor: true,
+        ..ChartConfig::default()
+    }
+}
 
 pub struct DgpuPage {
     root: gtk4::ScrolledWindow,
     ctx: PageContext,
-    power_pill: gtk4::Label,
-    gpu_val: gtk4::Label,
-    gpu_sub: gtk4::Label,
-    vram_val: gtk4::Label,
-    vram_sub: gtk4::Label,
-    temp_val: gtk4::Label,
-    temp_sub: gtk4::Label,
-    clock_val: gtk4::Label,
-    clock_sub: gtk4::Label,
-    vram_meter: Meter,
-    chart: Chart,
-    sleep_banner: adw::ActionRow,
-    procs_grp: adw::PreferencesGroup,
-    proc_rows: Vec<gtk4::Widget>,
+    header_box: gtk4::Box,
+    pills_box: gtk4::Box,
+    title_lbl: gtk4::Label,
+    sub_lbl: gtk4::Label,
+    state_pill: gtk4::Label,
+    banner_lbl: gtk4::Label,
+    util_chart: Chart,
+    vram_chart: Chart,
+    clocks_chart: Chart,
+    thermals_chart: Chart,
+    video_panel: gtk4::Box,
+    video_chart: Chart,
+    stats: StatCells,
+    procs: ProcTable,
     culprits_grp: adw::PreferencesGroup,
     culprit_rows: Vec<gtk4::Widget>,
+    temp_unit: String,
+    last_snap: Option<TelemetrySnapshot>,
+    last_active_dgpu: Option<DgpuSample>,
+    last_active_ts: Option<f64>,
+    idle_released_since: Option<f64>,
+    static_name: Option<String>,
+    static_driver: Option<String>,
+    static_pci: Option<String>,
+    static_vram_total: Option<u64>,
+    static_max_gr: Option<u32>,
+    video_seen: bool,
 }
 
 impl DgpuPage {
     pub fn new(ctx: PageContext) -> Self {
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
 
-        let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        let ttl = gtk4::Label::new(Some("Discrete GPU State"));
-        ttl.add_css_class("heading");
-        ttl.set_xalign(0.0);
-        ttl.set_hexpand(true);
-        ttl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        let power_pill = pill_label("Unknown", "dim");
-        let scan_btn = action_button("Scan Culprits", "", Some("edit-find-symbolic"));
-        scan_btn.set_tooltip_text(Some("Scan Wake Culprits"));
-        let hub = Rc::clone(&ctx.hub);
-        scan_btn.connect_clicked(move |_| {
-            hub.send(GuiCommand::FetchDgpuCulprits);
-        });
-        hdr.append(&ttl);
-        hdr.append(&power_pill);
-        hdr.append(&scan_btn);
-        root_box.append(&hdr);
+        let (header_box, title_lbl, sub_lbl, pills_box) =
+            hero_header(&gpu_vendor_title(None, "NVIDIA graphics"), "");
+        let state_pill = pill_label("Unknown", "dim");
+        pills_box.append(&state_pill);
+        body.append(&header_box);
 
-        let sleep_grp = adw::PreferencesGroup::new();
-        let sleep_banner = adw::ActionRow::new();
-        sleep_banner.set_title("dGPU suspended cleanly (D3cold)");
-        sleep_banner.set_subtitle(
-            "Nvidia runtime PM is in D3cold — Asusius does not wake the card with NVML.",
+        let banner_lbl = monitor_note("");
+        banner_lbl.add_css_class("monitor-callout");
+        banner_lbl.set_visible(false);
+        body.append(&banner_lbl);
+
+        // Utilisation % panel + stat_grid
+        let util_legend = legend_widget(&[("GPU", "primary", None)]);
+        let (util_panel, _) = monitor_panel("Utilisation", None, Some(util_legend.upcast_ref()));
+        let util_chart = Chart::new(
+            monitor_chart_cfg(Some((0.0, 100.0)), Some(0.0), 10.0, "%", true),
+            vec![ChartSeriesSpec::new("GPU", "primary", true, false)],
+            420,
+            170,
         );
-        sleep_banner.add_prefix(&gtk4::Image::from_icon_name("weather-clear-night-symbolic"));
-        sleep_banner.set_visible(false);
-        sleep_grp.add(&sleep_banner);
-        root_box.append(&sleep_grp);
+        util_panel.append(util_chart.widget());
 
-        let kpis = gtk4::FlowBox::new();
-        kpis.set_selection_mode(gtk4::SelectionMode::None);
-        kpis.set_homogeneous(true);
-        kpis.set_min_children_per_line(1);
-        kpis.set_max_children_per_line(4);
-        kpis.set_column_spacing(10);
-        kpis.set_row_spacing(10);
+        let stats = StatCells::new(&[
+            ("state", "State", None),
+            ("runtime", "Runtime PM", None),
+            ("link", "PCIe link", Some(LINK_TIP)),
+            ("driver", "Driver", None),
+            (
+                "pstate",
+                "Performance state",
+                Some("P0 fastest … P8/P12 idle"),
+            ),
+            ("temp", "Temperature", None),
+            ("power", "Power · limit", None),
+            ("fan", "GPU fan", None),
+            ("clocks", "Clocks", Some("Graphics / max graphics · Memory")),
+            ("source", "Telemetry source", None),
+            ("util", "GPU busy", None),
+            ("vram", "VRAM used", None),
+        ]);
+        util_panel.append(&stats.flow);
+        body.append(&util_panel);
 
-        let (c1, gpu_val, gpu_sub) = kpi_card("GPU Load", "–", "Enc / Dec");
-        let (c2, vram_val, vram_sub) = kpi_card("VRAM", "–", "Memory util");
-        let (c3, temp_val, temp_sub) = kpi_card("Temp & Power", "–", "Watts / Limit");
-        let (c4, clock_val, clock_sub) = kpi_card("Clocks", "–", "P-state");
-        for c in [&c1, &c2, &c3, &c4] {
-            kpis.insert(c, -1);
-        }
-        root_box.append(&kpis);
-
-        let chart_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        chart_box.add_css_class("monitor-panel");
-        let vram_meter = Meter::new(420, 8);
-        let chart = Chart::new(
-            ChartConfig {
-                sample_interval_s: 0.5,
-                ..ChartConfig::default()
-            },
+        // Conditional Video Encode / Decode panel
+        let video_legend = legend_widget(&[("Encode", "primary", None), ("Decode", "gold", None)]);
+        let (video_panel, _) = monitor_panel(
+            "Video Encode / Decode",
+            None,
+            Some(video_legend.upcast_ref()),
+        );
+        let video_chart = Chart::new(
+            monitor_chart_cfg(Some((0.0, 100.0)), Some(0.0), 10.0, "%", false),
             vec![
-                ChartSeriesSpec::new("Core %", "primary", true, false),
-                ChartSeriesSpec::new("Mem %", "gold", false, true),
+                ChartSeriesSpec::new("Encode", "primary", false, false),
+                ChartSeriesSpec::new("Decode", "gold", false, false),
             ],
             420,
-            175,
+            110,
         );
-        chart_box.append(vram_meter.widget());
-        chart_box.append(chart.widget());
-        root_box.append(&chart_box);
+        video_panel.append(video_chart.widget());
+        video_panel.set_visible(false);
+        body.append(&video_panel);
 
-        let procs_grp = adw::PreferencesGroup::new();
-        procs_grp.set_title("Active dGPU Processes (NVML)");
-        root_box.append(&procs_grp);
+        // VRAM usage % panel
+        let vram_legend = legend_widget(&[("VRAM usage", "slate", None)]);
+        let (vram_panel, _) = monitor_panel("VRAM usage", None, Some(vram_legend.upcast_ref()));
+        let vram_chart = Chart::new(
+            monitor_chart_cfg(Some((0.0, 100.0)), Some(0.0), 10.0, "%", true),
+            vec![ChartSeriesSpec::new("VRAM", "slate", true, false)],
+            420,
+            125,
+        );
+        vram_panel.append(vram_chart.widget());
+        body.append(&vram_panel);
 
-        let culprits_grp = adw::PreferencesGroup::new();
-        culprits_grp.set_title("dGPU Wake Culprits");
-        culprits_grp.set_description(Some(
-            "Inspect /dev/nvidia* open FDs without waking a suspended card.",
+        // Clocks MHz panel
+        let clocks_legend = legend_widget(&[
+            ("Graphics MHz", "primary", None),
+            ("Memory MHz", "gold", None),
+        ]);
+        let (clocks_panel, _) = monitor_panel("Clocks", None, Some(clocks_legend.upcast_ref()));
+        let clocks_chart = Chart::new(
+            monitor_chart_cfg(None, Some(0.0), 1000.0, " MHz", false),
+            vec![
+                ChartSeriesSpec::new("Graphics", "primary", true, false),
+                ChartSeriesSpec::new("Memory", "gold", false, false),
+            ],
+            420,
+            125,
+        );
+        clocks_panel.append(clocks_chart.widget());
+        body.append(&clocks_panel);
+
+        // Temperature & Power panel
+        let therm_legend =
+            legend_widget(&[("°C", "rose", Some(&[])), ("W", "gold", Some(&[5.0, 3.0]))]);
+        let (therm_panel, _) =
+            monitor_panel("Temperature & Power", None, Some(therm_legend.upcast_ref()));
+        let thermals_chart = Chart::new(
+            monitor_chart_cfg(None, Some(0.0), 40.0, "", false),
+            vec![
+                ChartSeriesSpec::new("Temp °C", "rose", false, false),
+                ChartSeriesSpec::new("Power W", "gold", false, true).with_pattern(vec![5.0, 3.0]),
+            ],
+            420,
+            125,
+        );
+        therm_panel.append(thermals_chart.widget());
+        body.append(&therm_panel);
+
+        // Processes panel
+        let (procs_panel, _) = monitor_panel("Processes using the dGPU", None, None);
+        let procs = ProcTable::new();
+        procs_panel.append(&procs.root);
+        procs_panel.append(&monitor_note(
+            "A process listed here with a few MiB (often the compositor) holds a context on the GPU; that alone can keep it from sleeping.",
         ));
-        root_box.append(&culprits_grp);
+        body.append(&procs_panel);
 
-        Self {
-            root: monitor_scroll_page(&root_box),
+        // Wake culprits panel
+        let scan_btn = action_button("Scan culprits", "pill-button", Some("edit-find-symbolic"));
+        scan_btn.set_tooltip_text(Some(
+            "Inspect /dev/nvidia* open file descriptors without waking a suspended card",
+        ));
+        let hub_scan = Rc::clone(&ctx.hub);
+        scan_btn.connect_clicked(move |_| {
+            hub_scan.send(GuiCommand::FetchDgpuCulprits);
+        });
+        let (culprits_panel, _) = monitor_panel("Wake culprits", None, Some(scan_btn.upcast_ref()));
+        let culprits_grp = adw::PreferencesGroup::new();
+        let init_row = adw::ActionRow::new();
+        init_row.set_title(&esc("No wake culprit scan run yet"));
+        init_row.set_subtitle(&esc(
+            "Click Scan culprits to inspect /dev/nvidia* without waking a suspended card.",
+        ));
+        let init_w: gtk4::Widget = init_row.upcast();
+        culprits_grp.add(&init_w);
+        culprits_panel.append(&culprits_grp);
+        body.append(&culprits_panel);
+
+        let mut page = Self {
+            root: monitor_scroll_page(&body),
             ctx,
-            power_pill,
-            gpu_val,
-            gpu_sub,
-            vram_val,
-            vram_sub,
-            temp_val,
-            temp_sub,
-            clock_val,
-            clock_sub,
-            vram_meter,
-            chart,
-            sleep_banner,
-            procs_grp,
-            proc_rows: Vec::new(),
+            header_box,
+            pills_box,
+            title_lbl,
+            sub_lbl,
+            state_pill,
+            banner_lbl,
+            util_chart,
+            vram_chart,
+            clocks_chart,
+            thermals_chart,
+            video_panel,
+            video_chart,
+            stats,
+            procs,
             culprits_grp,
-            culprit_rows: Vec::new(),
+            culprit_rows: vec![init_w],
+            temp_unit: "C".into(),
+            last_snap: None,
+            last_active_dgpu: None,
+            last_active_ts: None,
+            idle_released_since: None,
+            static_name: None,
+            static_driver: None,
+            static_pci: None,
+            static_vram_total: None,
+            static_max_gr: None,
+            video_seen: false,
+        };
+        page.sync_charts();
+        page
+    }
+
+    fn sync_charts(&mut self) {
+        let store_arc = self.ctx.hub.telemetry_store();
+        if let Ok(store) = store_arc.lock() {
+            let _ = store.latest_mono_t;
+            self.util_chart.sync_from_rings(&[&store.dgpu_util]);
+            self.vram_chart.sync_from_rings(&[&store.dgpu_vram_pct]);
+            self.clocks_chart
+                .sync_from_rings(&[&store.dgpu_gr_mhz, &store.dgpu_mem_mhz]);
+            self.thermals_chart
+                .sync_from_rings(&[&store.dgpu_temp, &store.dgpu_power]);
+            self.video_chart
+                .sync_from_rings(&[&store.dgpu_enc, &store.dgpu_dec]);
+            if !store.dgpu_enc.is_empty() || !store.dgpu_dec.is_empty() {
+                self.video_seen = true;
+            }
+        };
+    }
+
+    fn fill_active_metrics(&self, d: &DgpuSample, snap: &TelemetrySnapshot) {
+        self.stats.set("util", &fmt_percent(d.util_pct));
+        let v_used = d.vram_used_bytes;
+        let v_tot = d.vram_total_bytes.or(self.static_vram_total);
+        let vram_txt = match (v_used, v_tot) {
+            (Some(u), Some(t)) => format!("{} of {}", fmt_bytes(u), fmt_bytes(t)),
+            (Some(u), None) => fmt_bytes(u),
+            _ => "–".into(),
+        };
+        self.stats.set("vram", &vram_txt);
+
+        let gr_str = d
+            .gr_mhz
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "–".into());
+        let max_gr_str = d
+            .max_gr_mhz
+            .or(self.static_max_gr)
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "–".into());
+        let mem_str = d
+            .mem_mhz
+            .map(|m| format!("{m} MHz"))
+            .unwrap_or_else(|| "–".into());
+        self.stats.set(
+            "clocks",
+            &format!("{gr_str} / {max_gr_str} MHz · {mem_str}"),
+        );
+
+        self.stats.set("temp", &fmt_temp(d.temp_c, &self.temp_unit));
+        self.stats.set(
+            "power",
+            &format!("{} · {}", fmt_watts(d.power_w), fmt_watts(d.power_limit_w)),
+        );
+        self.stats.set(
+            "pstate",
+            &d.pstate
+                .map(|p| format!("P{p}"))
+                .unwrap_or_else(|| "–".into()),
+        );
+
+        let (fan_txt, fan_tip) = match d.fan_pct {
+            Some(pct) => (format!("{pct} %"), None),
+            None => match snap.fans.gpu_fan_rpm {
+                Some(rpm) => (
+                    format!("{} (laptop fan)", fmt_rpm(Some(rpm))),
+                    Some("Laptop GPUs report no fan to NVML; this is the GPU fan from the ASUS hwmon"),
+                ),
+                None => (
+                    "not reported".into(),
+                    Some("Laptop GPUs report no fan to NVML; this is the GPU fan from the ASUS hwmon"),
+                ),
+            },
+        };
+        self.stats.set_with_tooltip("fan", &fan_txt, fan_tip);
+        self.stats.set(
+            "driver",
+            d.driver_version
+                .as_deref()
+                .or(self.static_driver.as_deref())
+                .unwrap_or("–"),
+        );
+        self.stats.set("link", &format_pcie_link(d));
+    }
+
+    fn clear_active_metrics(&self) {
+        for key in ["util", "vram", "clocks", "temp", "power", "pstate", "fan"] {
+            self.stats.set(key, "–");
         }
+        self.stats
+            .set("driver", self.static_driver.as_deref().unwrap_or("–"));
+        self.stats.set("link", "–");
+    }
+
+    fn apply_snapshot(&mut self, snap: &TelemetrySnapshot) {
+        let d = &snap.dgpu;
+        let vendor = gpu_vendor_title(
+            d.name.as_deref().or(self.static_name.as_deref()),
+            "NVIDIA graphics",
+        );
+        let title = d
+            .name
+            .as_deref()
+            .or(self.static_name.as_deref())
+            .unwrap_or(&vendor);
+        if self.title_lbl.text() != title {
+            self.title_lbl.set_text(title);
+        }
+
+        let state_lbl = d.state_label.as_deref().unwrap_or("");
+        let rt = d.runtime_status.as_deref();
+        let ps = d.power_state.as_deref().unwrap_or("D3cold");
+
+        // 1. Driver lost / PCI runtime power error (checked before missing-backend)
+        if state_lbl == "lost" || rt == Some("error") {
+            self.sub_lbl.set_text(&format!(
+                "{vendor} is unavailable until the laptop restarts."
+            ));
+            set_pill_tone(&self.state_pill, "Driver lost", "err");
+            self.banner_lbl.set_text(DGPU_LOST_TEXT);
+            self.banner_lbl.set_visible(true);
+            self.stats.set("state", "Driver lost");
+            self.stats.set("runtime", "error · driver lost the GPU");
+            self.stats.set("source", format_source(d.source.as_deref()));
+            self.clear_active_metrics();
+            self.video_panel.set_visible(false);
+            self.procs.set_rows(Vec::new());
+            self.idle_released_since = None;
+            return;
+        }
+
+        // 2. Absent or unsupported
+        if !d.present || state_lbl == "unavailable" || state_lbl == "unsupported" {
+            self.sub_lbl.set_text(&format!(
+                "No readings from {vendor}. Check that the driver is installed and working, then reopen this page."
+            ));
+            set_pill_tone(&self.state_pill, "Unavailable", "warn");
+            self.banner_lbl.set_text(&format!(
+                "No readings from {vendor}. Check that the driver is installed and working, then reopen this page."
+            ));
+            self.banner_lbl.set_visible(true);
+            self.stats.set("state", "Unavailable");
+            self.stats.set("runtime", rt.unwrap_or("–"));
+            self.stats.set("source", "–");
+            self.clear_active_metrics();
+            self.video_panel.set_visible(false);
+            self.procs.set_rows(Vec::new());
+            self.idle_released_since = None;
+            return;
+        }
+
+        let pci_addr = d
+            .pci_addr
+            .as_deref()
+            .or(self.static_pci.as_deref())
+            .unwrap_or("PCI");
+        let src_label = format_source(d.source.as_deref());
+        self.sub_lbl
+            .set_text(&format!("{pci_addr} · read through {src_label}"));
+        self.stats.set(
+            "runtime",
+            &format!("{} · {ps}", rt.unwrap_or("no runtime PM")),
+        );
+        self.stats.set("source", src_label);
+
+        // 3. Sleeping (D3cold) — never poll or wake!
+        if state_lbl == "suspended" || state_lbl == "sleeping" || ps == "D3cold" || !d.active {
+            let pill_txt = if ps == "D3cold" || ps.is_empty() {
+                "Sleeping (D3cold)".to_string()
+            } else {
+                format!("Sleeping ({ps})")
+            };
+            set_pill_tone(&self.state_pill, &pill_txt, "ok");
+            self.stats.set("state", &pill_txt);
+            self.banner_lbl.set_text(&format!(
+                "The GPU is powered down ({ps}). Reading its sensors would wake it and cost battery, so nothing is queried until something else wakes it. Graphs resume then."
+            ));
+            self.banner_lbl.set_visible(true);
+            self.clear_active_metrics();
+            self.video_panel.set_visible(false);
+            self.procs.set_rows(Vec::new());
+            self.idle_released_since = None;
+            return;
+        }
+
+        // 4. Idle, released
+        if state_lbl == "idle-released" || d.source.as_deref() == Some("idle-released") {
+            let start = *self.idle_released_since.get_or_insert(snap.ts);
+            let elapsed = (snap.ts - start).max(0.0);
+            let left = (DGPU_IDLE_BACKOFF_S - elapsed).max(0.0);
+            let age = self
+                .last_active_ts
+                .map(|lt| (snap.ts - lt).max(0.0))
+                .unwrap_or(elapsed);
+
+            set_pill_tone(&self.state_pill, "Idle, released", "dim");
+            self.stats.set("state", "Idle, released");
+            self.banner_lbl.set_text(&format!(
+                "The GPU is awake but idle. Polling is paused so the driver can put it to sleep; next check in {left:.0} s. Figures below are from the last check, {age:.0} s ago."
+            ));
+            self.banner_lbl.set_visible(true);
+            if let Some(ref prev) = self.last_active_dgpu {
+                self.fill_active_metrics(prev, snap);
+            } else {
+                self.fill_active_metrics(d, snap);
+            }
+            self.video_panel.set_visible(false);
+            self.procs.set_rows(Vec::new());
+            return;
+        }
+
+        // 5. Awake
+        self.idle_released_since = None;
+        self.last_active_dgpu = Some(d.clone());
+        self.last_active_ts = Some(snap.ts);
+
+        set_pill_tone(&self.state_pill, "Awake", "ok");
+        self.stats.set("state", "Awake");
+        self.banner_lbl.set_visible(false);
+        self.fill_active_metrics(d, snap);
+
+        if d.enc_util_pct.is_some() || d.dec_util_pct.is_some() {
+            self.video_seen = true;
+        }
+        self.video_panel.set_visible(self.video_seen);
+
+        let mut sorted_procs = d.processes.clone();
+        sorted_procs.sort_by(|a, b| {
+            b.vram_bytes
+                .unwrap_or(0)
+                .cmp(&a.vram_bytes.unwrap_or(0))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        let rows: Vec<(u32, String, String, String, String)> = sorted_procs
+            .into_iter()
+            .take(16)
+            .map(|pr| {
+                let name = pr
+                    .name
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| read_proc_comm(pr.pid));
+                let kind = if pr.kind.is_empty() {
+                    "–".into()
+                } else {
+                    pr.kind
+                };
+                let vram = pr.vram_bytes.map(fmt_bytes).unwrap_or_else(|| "–".into());
+                (pr.pid, name, kind, vram, "–".into())
+            })
+            .collect();
+        self.procs.set_rows(rows);
     }
 }
 
@@ -152,112 +720,56 @@ impl PageWidget for DgpuPage {
     }
 
     fn on_shown(&mut self) {
+        self.sync_charts();
+        if let Some(snap) = self
+            .last_snap
+            .clone()
+            .or_else(|| self.ctx.hub.latest_telemetry())
+        {
+            self.apply_snapshot(&snap);
+            self.last_snap = Some(snap);
+        }
         self.ctx.hub.send(GuiCommand::FetchDgpuCulprits);
     }
 
+    fn on_static_info(&mut self, info: &StaticSystemInfo) {
+        self.static_name = info.dgpu_name.clone();
+        self.static_driver = info.dgpu_driver.clone();
+        self.static_pci = info.dgpu_pci_addr.clone();
+        self.static_vram_total = info.dgpu_vram_total_bytes;
+        self.static_max_gr = info.dgpu_max_gr_mhz;
+        if let Some(ref name) = info.dgpu_name {
+            self.title_lbl.set_text(name);
+        }
+    }
+
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
-        let pstate = snap.dgpu.power_state.as_deref().unwrap_or("–");
-        let suspended = pstate == "D3cold" || !snap.dgpu.active;
-        self.sleep_banner.set_visible(suspended);
-        set_pill_tone(
-            &self.power_pill,
-            &format!(
-                "{pstate} · {}",
-                snap.dgpu.runtime_status.as_deref().unwrap_or("–")
-            ),
-            if suspended { "ok" } else { "warn" },
-        );
+        self.temp_unit = temp_unit.to_string();
+        self.last_snap = Some(snap.clone());
+        self.sync_charts();
+        self.apply_snapshot(snap);
+    }
 
-        if suspended {
-            self.gpu_val.set_text(pstate);
-            self.gpu_sub.set_text("Suspended");
-            self.vram_val.set_text("0 B");
-            self.vram_sub.set_text(
-                &snap
-                    .dgpu
-                    .vram_total_bytes
-                    .map(fmt_bytes)
-                    .unwrap_or_else(|| "–".into()),
-            );
-            self.temp_val.set_text("–");
-            self.temp_sub.set_text("0.0 W");
-            self.clock_val.set_text("–");
-            self.clock_sub.set_text("Idle");
-            self.vram_meter.set_fraction(0.0, false);
-            return;
+    fn on_temp_unit_changed(&mut self, unit: &str) {
+        self.temp_unit = unit.to_string();
+        if let Some(snap) = self.last_snap.clone() {
+            self.apply_snapshot(&snap);
         }
+    }
 
-        self.gpu_val.set_text(&fmt_percent(snap.dgpu.util_pct));
-        self.gpu_sub.set_text(&format!(
-            "Enc {} · Dec {}",
-            fmt_percent(snap.dgpu.enc_util_pct),
-            fmt_percent(snap.dgpu.dec_util_pct)
-        ));
-        let v_used = snap.dgpu.vram_used_bytes.unwrap_or(0);
-        let v_tot = snap.dgpu.vram_total_bytes.unwrap_or(0);
-        self.vram_val.set_text(&fmt_bytes(v_used));
-        self.vram_sub.set_text(&format!("of {}", fmt_bytes(v_tot)));
-        if v_tot > 0 {
-            let frac = (v_used as f64 / v_tot as f64).clamp(0.0, 1.0);
-            self.vram_meter.set_fraction(frac, frac >= 0.9);
-        }
-
-        self.temp_val
-            .set_text(&fmt_temp(snap.dgpu.temp_c, temp_unit));
-        self.temp_sub.set_text(&format!(
-            "{} / {}",
-            fmt_watts(snap.dgpu.power_w),
-            fmt_watts(snap.dgpu.power_limit_w)
-        ));
-        self.clock_val.set_text(
-            &snap
-                .dgpu
-                .gr_mhz
-                .map(|m| format!("{m} MHz"))
-                .unwrap_or_else(|| "–".into()),
-        );
-        self.clock_sub.set_text(&format!(
-            "Mem {} MHz · P{}",
-            snap.dgpu
-                .mem_mhz
-                .map(|m| m.to_string())
-                .unwrap_or_else(|| "–".into()),
-            snap.dgpu
-                .pstate
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "–".into())
-        ));
-        self.chart.push_values(
-            snap.ts,
-            &[
-                snap.dgpu.util_pct.unwrap_or(f64::NAN),
-                snap.dgpu.mem_util_pct.unwrap_or(f64::NAN),
-            ],
-        );
-
-        clear_pref_group_rows(&self.procs_grp, &mut self.proc_rows);
-        if snap.dgpu.processes.is_empty() {
-            let r = adw::ActionRow::new();
-            r.set_title("No active compute/graphics clients");
-            let w: gtk4::Widget = r.upcast();
-            self.procs_grp.add(&w);
-            self.proc_rows.push(w);
+    fn on_breakpoint(&mut self, level: u8) {
+        self.header_box.set_orientation(if level >= 2 {
+            gtk4::Orientation::Vertical
         } else {
-            for proc_item in snap.dgpu.processes.iter().take(16) {
-                let r = adw::ActionRow::new();
-                r.set_title(&esc(&format!("PID {} ({})", proc_item.pid, proc_item.kind)));
-                r.add_suffix(&pill_label(
-                    &proc_item
-                        .vram_bytes
-                        .map(fmt_bytes)
-                        .unwrap_or_else(|| "–".into()),
-                    "dim",
-                ));
-                let w: gtk4::Widget = r.upcast();
-                self.procs_grp.add(&w);
-                self.proc_rows.push(w);
-            }
-        }
+            gtk4::Orientation::Horizontal
+        });
+        self.pills_box.set_halign(if level >= 2 {
+            gtk4::Align::Start
+        } else {
+            gtk4::Align::End
+        });
+        self.stats.set_max_columns(if level >= 2 { 2 } else { 4 });
+        self.procs.set_show_pid(level < 3);
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
@@ -265,8 +777,9 @@ impl PageWidget for DgpuPage {
             clear_pref_group_rows(&self.culprits_grp, &mut self.culprit_rows);
             if rep.culprits.is_empty() {
                 let r = adw::ActionRow::new();
-                r.set_title("No wake culprits detected");
+                r.set_title(&esc("No wake culprits detected"));
                 r.set_subtitle(&esc(&rep.note));
+                r.set_subtitle_lines(0);
                 let w: gtk4::Widget = r.upcast();
                 self.culprits_grp.add(&w);
                 self.culprit_rows.push(w);
@@ -274,11 +787,12 @@ impl PageWidget for DgpuPage {
                 for c in rep.culprits.iter().take(20) {
                     let r = adw::ActionRow::new();
                     r.set_title(&esc(&format!("{} (PID {})", c.name, c.pid)));
-                    r.set_subtitle(&esc(&format!(
-                        "{} · held: {}",
-                        c.reason,
+                    let held = if c.held_devices.is_empty() {
+                        "none".to_string()
+                    } else {
                         c.held_devices.join(", ")
-                    )));
+                    };
+                    r.set_subtitle(&esc(&format!("{} · held: {held}", c.reason)));
                     r.set_subtitle_lines(0);
                     r.add_suffix(&pill_label(
                         &format!("~{:.1} W", c.estimated_penalty_w),
