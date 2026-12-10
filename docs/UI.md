@@ -28,8 +28,15 @@ GTK 4 + Libadwaita 1.5 in pure Rust (`gtk4-rs`, `libadwaita-rs`, `#![forbid(unsa
 | `src/viewmodels.rs` | Display-free `NAV_ENTRIES`, `History`, `CurveGeometry`, formatting and threshold viewmodels |
 | `src/widgets.rs` | `FanCurveCanvas`, `KeyboardPreview`, `EffectSwatch`, `PaletteSwatch` (Cairo) |
 | `src/theme.rs`, `resources/` | Bordeaux GNOME palette, bundled CSS (`style.css`, `style-dark.css`, `style-popover*.css`), pre-rendered 128×128 PNG icon |
-| `src/pages/` | Native modules for all 21 Monitor and Control pages (`dashboard.rs`, `processes.rs`, `services.rs`, `cpu.rs`, `memory.rs`, `gpu.rs`, `fanmon.rs`, `storage.rs`, `network.rs`, `performance.rs`, `fans.rs`, `gpu_mode.rs`, `display.rs`, `gestures.rs`, `battery.rs`, `keyboard.rs`, `automation.rs`, `agent.rs`, `updates.rs`, `about.rs`) |
-| `src/qa.rs` | Opt-in `--features qa` headless audit (`63` checks), `smaps_rollup` + `/proc/self/maps` measurement, and multi-sweep leak soak harness (excluded from release binaries) |
+| `src/pages/` | Native modules for all 21 Monitor and Control pages (`dashboard.rs`, `processes.rs`, `services.rs`, `cpu.rs`, `memory.rs`, `dgpu.rs`, `igpu.rs`, `fanmon.rs`, `storage.rs`, `network.rs`, `performance.rs`, `fans.rs`, `gpu.rs`, `display.rs`, `gestures.rs`, `battery.rs`, `keyboard.rs`, `automation.rs`, `agent.rs`, `updates.rs`, `about.rs`) |
+| `src/qa.rs` | Opt-in `--features qa` headless audit (`63` checks), `--qa-screenshots`, `smaps_rollup` + `/proc/self/maps` measurement, and multi-sweep leak soak harness (excluded from release binaries) |
+
+## Keyboard & Navigation Shortcuts
+
+- **`Ctrl+K`**: Actionable Command Palette — search all 21 pages or run 13 quick actions (`quiet`, `balanced`, `performance`, `charge 80`, `charge 100`, `check updates`, `scan culprits`, `copy diagnostics`, `enable/disable game mode`, `restore scenario`, toggle `°C`/`°F`, cycle appearance).
+- **`Alt+1` … `Alt+9`**: Jump directly to the first nine Monitor pages (`Dashboard` through `Storage`).
+- **`Ctrl+R` / `F5`**: Trigger on-demand refresh on the active page.
+- **`[`, `]`, `,`, `.`, Arrow keys**: Navigate and adjust fan curve points directly on the Fan Curve canvas.
 
 `data/`: desktop file, metainfo, scalable app icon.
 

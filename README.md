@@ -43,15 +43,19 @@ low-memory daemon (`asusiusd`), and a GNOME Quick Settings toggle.
   (with End task), per-core CPU, memory, both GPUs, dGPU wake-culprit detection (`asusius culprits`),
   power scenarios (`asusius scenarios`), battery power analytics (`asusius analytics`), storage
   and network. Telemetry is checked against `top`, `free`, `sensors`, `nvidia-smi` and `upower`
-  ([PERFORMANCE.md](docs/PERFORMANCE.md)). The dGPU is never woken to read sensors.
-  Measured release Rust footprint on FX608JHR: `0.78 ms` CLI `--version`, `8.58 ms` `status --json`,
-  `2.31 MiB` PSS / `4.46 MiB` RSS for idle `asusiusd`, and `37.26 MiB` PSS / `69.77 MiB` RSS / `0.00 MiB`
-  SwapPss for `asusius-gui` (`72.02 MiB` peak RSS / `39.96 MiB` peak PSS across a 10-minute, 638-sweep
-  memory leak soak with `-10.02 MiB` drift and zero NVIDIA library mappings).
-- **Updates**: checks apt (with ~3 s concurrent HEAD/TLS repository pre-flight and per-package
+  ([PERFORMANCE.md](docs/PERFORMANCE.md)). The dGPU is never woken to read sensors, and per-core CPU
+  thermal throttling plus NVMe sysfs/SMART health are tracked natively.
+  Measured release Rust CLI startup on FX608JHR (`0.78 ms` `--version`, `8.58 ms` `status --json`),
+  idle `asusiusd` (`~2.3 MiB` PSS), and zero-`libnvidia` `asusius-gui` (~`77 MiB` RSS / `~41 MiB` PSS /
+  `0.00 MiB` `SwapPss`).
+- **Updates & Snapshots**: checks apt (with ~3 s concurrent HEAD/TLS repository pre-flight and per-package
   selection), dnf/dnf5, pacman, zypper inspection, snap (180 s interactive polkit auth timeout),
-  Flatpak and firmware, CVE/changelog inspection, applies supported updates and verifies each item
-  by comparing installed versions before and after.
+  Flatpak and firmware via GUI or `asusius updates check|apply`, with `"Security updates only"`
+  filtering, CVE/changelog inspection, pre-update JSON manifest export, and post-update version verification.
+- **Command Palette & Export**: `Ctrl+K` jumps to any of the 21 pages or runs 13 quick actions
+  (`quiet`, `balanced`, `performance`, `charge 80`, `check updates`, `scan culprits`, `copy diagnostics`,
+  Game Mode, temperature/theme toggles), `Alt+1–9` jumps to Monitor pages, and About exports one-click
+  anonymized JSON/Markdown system snapshots.
 - **Services**: start/stop/restart and enable/disable user and system services, with core units
   protected and systemd's own polkit prompt for system ones.
 - **CLI**: `asusius status | profile | limit | battery ...`, `--json`, `--dry-run` on every write.
