@@ -11,7 +11,8 @@ use asusius_core::automation::{slugify_rule_id, AutomationRule, RuleAction, Rule
 use asusius_core::config::{config_path, runtime_dir, state_dir, write_json_atomic, AppConfig};
 use asusius_core::ipc::IpcOp;
 use asusius_core::models::{
-    aura_direction_from_name, aura_speed_from_name, KbdEffect, PowerLimit, Profile,
+    aura_direction_from_name, aura_speed_from_name, find_aura_mood, KbdEffect, PowerLimit, Profile,
+    AURA_MOODS,
 };
 use asusius_sys::dbus::{DbusTransport, ZbusTransport};
 use asusius_sys::sysfs::SysfsBackend;
@@ -826,52 +827,6 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
     }
 }
 
-struct AuraMoodSpec {
-    id: &'static str,
-    title: &'static str,
-    effect: Option<&'static str>,
-    colour: &'static str,
-    brightness: u32,
-}
-
-const AURA_MOODS: &[AuraMoodSpec] = &[
-    AuraMoodSpec {
-        id: "bordeaux-atelier",
-        title: "Bordeaux Atelier",
-        effect: Some("accent"),
-        colour: "#9e2a47",
-        brightness: 2,
-    },
-    AuraMoodSpec {
-        id: "tuscan-brass",
-        title: "Tuscan Brass",
-        effect: Some("accent"),
-        colour: "#c79a4b",
-        brightness: 2,
-    },
-    AuraMoodSpec {
-        id: "profile-linked",
-        title: "Profile-Linked",
-        effect: Some("profile"),
-        colour: "#ffffff",
-        brightness: 2,
-    },
-    AuraMoodSpec {
-        id: "warm-study",
-        title: "Warm Study",
-        effect: Some("accent"),
-        colour: "#d9b89c",
-        brightness: 1,
-    },
-    AuraMoodSpec {
-        id: "stealth-off",
-        title: "Stealth Off",
-        effect: None,
-        colour: "#000000",
-        brightness: 0,
-    },
-];
-
 pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
     let mut cfg = AppConfig::load(None).unwrap_or_default();
     match args.sub {
@@ -1100,6 +1055,7 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                         json!({
                             "id": m.id,
                             "title": m.title,
+                            "subtitle": m.subtitle,
                             "effect": m.effect,
                             "colour": m.colour,
                             "brightness": m.brightness,
@@ -1117,7 +1073,7 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 };
                 return (0, out);
             }
-            let Some(m) = AURA_MOODS.iter().find(|m| m.id == name) else {
+            let Some(m) = find_aura_mood(&name) else {
                 return (1, format!("error: unknown mood '{name}' (use `asusius kbd mood list`)"));
             };
             cfg.effects.active = m.effect.map(ToString::to_string);

@@ -300,4 +300,16 @@ fn agent_services_and_updates_subcommands_roundtrip() {
         let (code, out) = run_with_sysfs(cli, sysfs.clone());
         assert_eq!(code, 0, "updates cmd {:?} failed: {out}", argv);
     }
+
+    // Aura Moods list + dry-run alias support + services --scope
+    for argv in [
+        &["asusius", "kbd", "mood", "list", "--json"][..],
+        &["asusius", "kbd", "mood", "bordeaux", "--dry-run", "--json"],
+        &["asusius", "kbd", "mood", "tuscan-brass", "--dry-run"],
+        &["asusius", "services", "list", "--scope", "user", "--json"],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let (code, out) = run_with_sysfs(cli, sysfs.clone());
+        assert_eq!(code, 0, "parity cmd {:?} failed: {out}", argv);
+    }
 }

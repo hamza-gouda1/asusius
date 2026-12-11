@@ -15,7 +15,9 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use asusius_core::config::{config_path, AppConfig};
-use asusius_core::models::{aura_mode_name, KbdEffect, KbdRgbState, Profile};
+use asusius_core::models::{
+    aura_mode_name, AuraMoodSpec, KbdEffect, KbdRgbState, Profile, AURA_MOODS,
+};
 use asusius_sys::sampler::TelemetrySnapshot;
 use asusius_sys::services::ServiceAction;
 use gtk4::glib;
@@ -775,6 +777,38 @@ impl KeyboardPage {
         preview.set_rgb([158, 42, 71], 3);
         g_prev.add(preview.widget());
 
+        // 1b. Curated Aura Moods
+        let g_moods = adw::PreferencesGroup::new();
+        g_moods.set_title("Aura moods");
+        g_moods.set_description(Some(
+            "One-click keyboard lighting themes paired cleanly with the Bordeaux Atelier palette.",
+        ));
+        let moods_flow = gtk4::FlowBox::new();
+        moods_flow.set_selection_mode(gtk4::SelectionMode::None);
+        moods_flow.set_homogeneous(false);
+        moods_flow.set_min_children_per_line(1);
+        moods_flow.set_max_children_per_line(5);
+        moods_flow.set_column_spacing(8);
+        moods_flow.set_row_spacing(6);
+        let mut mood_btns: Vec<(AuraMoodSpec, gtk4::Button)> = Vec::with_capacity(AURA_MOODS.len());
+        for &m in AURA_MOODS {
+            let btn = gtk4::Button::new();
+            btn.add_css_class("preset-chip");
+            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let rgb = parse_hex_color_rgb(m.colour).unwrap_or([158, 42, 71]);
+            let dot = ColorSwatch::new(rgb, 12);
+            inner.append(dot.widget());
+            inner.append(&gtk4::Label::new(Some(m.title)));
+            btn.set_child(Some(&inner));
+            btn.set_tooltip_text(Some(m.subtitle));
+            moods_flow.insert(&btn, -1);
+            if let Some(ch) = btn.parent() {
+                ch.set_focusable(false);
+            }
+            mood_btns.push((m, btn));
+        }
+        g_moods.add(&moods_flow);
+
         // 2. Backlight Brightness
         let g_bri = adw::PreferencesGroup::new();
         g_bri.set_title("Backlight");
@@ -1055,6 +1089,15 @@ impl KeyboardPage {
         });
         ui.palette_row.add_suffix(&pbox);
 
+        // Wire Curated Aura Moods
+        for (mood, btn) in mood_btns {
+            let ui_md = Rc::downgrade(&ui);
+            btn.connect_clicked(move |_| {
+                let Some(u) = ui_md.upgrade() else { return };
+                apply_aura_mood(&u, mood);
+            });
+        }
+
         // Wire brightness buttons
         for (lvl, btn) in bri_btns.into_iter().enumerate() {
             let ui_b = Rc::downgrade(&ui);
@@ -1258,7 +1301,7 @@ impl KeyboardPage {
         sync_hw_widgets(&ui, false);
 
         Self {
-            root: prefs_scroll_page(&[&g_prev, &g_bri, &ui.fx_grp, &ui.soft_grp]),
+            root: prefs_scroll_page(&[&g_prev, &g_moods, &g_bri, &ui.fx_grp, &ui.soft_grp]),
             ui,
         }
     }
@@ -1545,6 +1588,7 @@ fn sync_hw_widgets(ui: &Rc<UiRefs>, preview_hw: bool) {
     ui.speed_row.set_visible(ctl.speed);
     ui.dir_row.set_visible(ctl.direction);
     ui.apply_btn.set_sensitive(dirty);
+    ui.swatch.widget().set_visible(eff.mode != 0);
 
     describe_hw(ui);
     show_hw_preview(ui, preview_hw);
@@ -2056,6 +2100,67 @@ fn apply_software(ui: &Rc<UiRefs>) {
     } else {
         (ui.ctx.toast)(&format!("{title} on"));
     }
+}
+
+fn apply_aura_mood(ui: &Rc<UiRefs>, mood: AuraMoodSpec) {
+    let bri = mood.brightness.min(3);
+    let rgb = parse_hex_color_rgb(mood.colour).unwrap_or([158, 42, 71]);
+    ui.quiet_hw.set(true);
+    ui.brightness.set(bri);
+    if let Some(b) = ui.bri_btns.get(bri as usize) {
+        b.set_active(true);
+    }
+    ui.quiet_hw.set(false);
+    ui.ctx.hub.send(GuiCommand::SetKbdBrightness(bri));
+
+    let next_soft = mood.effect.map(ToString::to_string);
+    {
+        let mut s = ui.soft.borrow_mut();
+        s.selected = next_soft.clone();
+        if let Some(ref eff_id) = next_soft {
+            if eff_id == "accent" {
+                let m = s
+                    .values
+                    .entry("accent".into())
+                    .or_insert_with(|| default_params_map("accent"));
+                m.insert("colour".into(), Value::String(mood.colour.into()));
+                m.insert("breathe".into(), Value::Bool(false));
+            }
+        }
+    }
+
+    let soft_idx = next_soft
+        .as_deref()
+        .and_then(|id| SOFTWARE_EFFECTS.iter().position(|fx| fx.id == id))
+        .map(|i| (i + 1) as u32)
+        .unwrap_or(0);
+    ui.quiet_soft.set(true);
+    ui.soft_pick.set_selected(soft_idx);
+    ui.quiet_soft.set(false);
+    rebuild_soft_param_rows(ui);
+
+    if mood.effect == Some("accent") {
+        let mut f = ui.form.borrow_mut();
+        f.current.mode = 0;
+        f.current.colour1 = rgb;
+        let hw_eff = f.current.clone();
+        drop(f);
+        ui.ctx.hub.send(GuiCommand::SetKbdEffect(hw_eff));
+    }
+
+    ui.preview.set_rgb(rgb, bri);
+    sync_hud_pill(
+        ui,
+        rgb,
+        bri,
+        if mood.effect.is_some() {
+            Some(mood.title)
+        } else {
+            None
+        },
+    );
+    apply_software(ui);
+    (ui.ctx.toast)(&format!("Applied {} aura mood", mood.title));
 }
 
 fn render_soft_frame(ui: &Rc<UiRefs>) {

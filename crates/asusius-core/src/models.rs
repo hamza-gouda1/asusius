@@ -823,3 +823,69 @@ pub struct ChangelogEntry {
     #[serde(default)]
     pub fetched_ts: u64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuraMoodSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub effect: Option<&'static str>,
+    pub colour: &'static str,
+    pub brightness: u32,
+}
+
+pub const AURA_MOODS: &[AuraMoodSpec] = &[
+    AuraMoodSpec {
+        id: "bordeaux-atelier",
+        title: "Bordeaux Atelier",
+        subtitle: "Deep wine accent glow",
+        effect: Some("accent"),
+        colour: "#9e2a47",
+        brightness: 2,
+    },
+    AuraMoodSpec {
+        id: "tuscan-brass",
+        title: "Tuscan Brass",
+        subtitle: "Warm bronze studio glow",
+        effect: Some("accent"),
+        colour: "#c79a4b",
+        brightness: 2,
+    },
+    AuraMoodSpec {
+        id: "profile-linked",
+        title: "Profile-Linked",
+        subtitle: "Follows active power mode",
+        effect: Some("profile"),
+        colour: "#ffffff",
+        brightness: 2,
+    },
+    AuraMoodSpec {
+        id: "warm-study",
+        title: "Warm Study",
+        subtitle: "Soft low-brightness parchment",
+        effect: Some("accent"),
+        colour: "#d9b89c",
+        brightness: 1,
+    },
+    AuraMoodSpec {
+        id: "stealth-off",
+        title: "Stealth Off",
+        subtitle: "Backlight off",
+        effect: None,
+        colour: "#000000",
+        brightness: 0,
+    },
+];
+
+pub fn find_aura_mood(name: &str) -> Option<&'static AuraMoodSpec> {
+    let norm = name.trim().to_ascii_lowercase();
+    let canonical = match norm.as_str() {
+        "bordeaux" | "atelier" => "bordeaux-atelier",
+        "brass" | "tuscan" | "gold" => "tuscan-brass",
+        "profile" => "profile-linked",
+        "study" | "warm" => "warm-study",
+        "stealth" | "off" => "stealth-off",
+        other => other,
+    };
+    AURA_MOODS.iter().find(|m| m.id == canonical)
+}
