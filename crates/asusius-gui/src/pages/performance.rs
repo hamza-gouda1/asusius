@@ -22,8 +22,8 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    a11y_name, action_button, clear_pref_group_rows, confirm_dialog, esc, prefs_scroll_page,
-    PageContext,
+    a11y_name, action_button, clear_pref_group_rows, confirm_dialog, esc, pill_label,
+    prefs_scroll_page, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -171,7 +171,7 @@ struct UiRefs {
     ctx: PageContext,
 
     // Profile cards + live strip
-    profile_cards: Vec<(Profile, gtk4::ToggleButton, gtk4::Image)>,
+    profile_cards: Vec<(Profile, gtk4::ToggleButton, gtk4::Image, gtk4::Label)>,
     quiet_profile: Cell<bool>,
     live_strip: gtk4::FlowBox,
     live_temp_pill: gtk4::Label,
@@ -180,6 +180,8 @@ struct UiRefs {
 
     // Scenarios
     scen_group: adw::PreferencesGroup,
+    scen_btns: Vec<(&'static str, gtk4::Button)>,
+    active_scenario_id: RefCell<Option<String>>,
     custom_scen_rows: RefCell<Vec<gtk4::Widget>>,
 
     // Smart Game Mode
@@ -243,6 +245,11 @@ impl PerformancePage {
             spacer.set_hexpand(true);
             top.append(&spacer);
 
+            let active_pill = pill_label("Active", "accent");
+            active_pill.add_css_class("card-active-pill");
+            active_pill.set_visible(false);
+            top.append(&active_pill);
+
             let tick = gtk4::Image::from_icon_name("object-select-symbolic");
             tick.add_css_class("card-tick");
             tick.set_opacity(0.0);
@@ -259,7 +266,7 @@ impl PerformancePage {
             s_lbl.add_css_class("card-sub");
             s_lbl.set_xalign(0.0);
             s_lbl.set_wrap(true);
-            s_lbl.set_max_width_chars(22);
+            s_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
             bx.append(&s_lbl);
 
             let btn = gtk4::ToggleButton::new();
@@ -274,7 +281,7 @@ impl PerformancePage {
             if let Some(ch) = btn.parent() {
                 ch.set_focusable(false);
             }
-            profile_cards.push((prof, btn, tick));
+            profile_cards.push((prof, btn, tick, active_pill));
         }
         g_prof.add(&cards_flow);
 
@@ -336,21 +343,17 @@ impl PerformancePage {
         scen_flow.set_margin_start(12);
         scen_flow.set_margin_end(12);
 
+        let mut scen_btns = Vec::new();
         for (sid, lbl) in [
             ("quiet-study", "Quiet Study"),
             ("balanced", "Balanced"),
             ("docked-max", "Docked Max"),
         ] {
             let btn = action_button(lbl, "pill-button", None);
-            let hub_s = Rc::clone(&ctx.hub);
-            btn.connect_clicked(move |_| {
-                hub_s.send(GuiCommand::ApplyScenario(sid.to_string()));
-            });
+            scen_btns.push((sid, btn.clone()));
             scen_flow.append(&btn);
         }
         let restore_btn = action_button("Restore", "pill-button", None);
-        let hub_rs = Rc::clone(&ctx.hub);
-        restore_btn.connect_clicked(move |_| hub_rs.send(GuiCommand::RestoreScenario));
         scen_flow.append(&restore_btn);
 
         let mut ch = scen_flow.first_child();
@@ -438,6 +441,8 @@ impl PerformancePage {
             live_power_pill,
             live_gov_pill,
             scen_group,
+            scen_btns,
+            active_scenario_id: RefCell::new(None),
             custom_scen_rows: RefCell::new(Vec::new()),
             gm_enabled,
             gm_scenario,
@@ -465,8 +470,20 @@ impl PerformancePage {
             temp_unit: RefCell::new("C".into()),
         });
 
+        // Initialize active profile immediately from sysfs so card #1 isn't flat gray
+        if let Ok(initial_prof) = asusius_sys::sysfs::SysfsBackend::from_env().get_profile() {
+            ui.quiet_profile.set(true);
+            for (prof, btn, _, _) in &ui.profile_cards {
+                if *prof == initial_prof {
+                    btn.set_active(true);
+                }
+            }
+            ui.quiet_profile.set(false);
+            sync_profile_ticks(&ui);
+        }
+
         // Wire profile cards
-        for (prof, btn, _) in &ui.profile_cards {
+        for (prof, btn, _, _) in &ui.profile_cards {
             let ui_p = Rc::downgrade(&ui);
             let prof_c = *prof;
             btn.connect_toggled(move |b| {
@@ -477,6 +494,25 @@ impl PerformancePage {
                 }
             });
         }
+
+        // Wire scenario buttons with active pill feedback
+        for (sid, btn) in &ui.scen_btns {
+            let ui_s = Rc::downgrade(&ui);
+            let sid_str = (*sid).to_string();
+            btn.connect_clicked(move |_| {
+                let Some(u) = ui_s.upgrade() else { return };
+                *u.active_scenario_id.borrow_mut() = Some(sid_str.clone());
+                sync_scenario_buttons(&u);
+                u.ctx.hub.send(GuiCommand::ApplyScenario(sid_str.clone()));
+            });
+        }
+        let ui_rst = Rc::downgrade(&ui);
+        restore_btn.connect_clicked(move |_| {
+            let Some(u) = ui_rst.upgrade() else { return };
+            *u.active_scenario_id.borrow_mut() = None;
+            sync_scenario_buttons(&u);
+            u.ctx.hub.send(GuiCommand::RestoreScenario);
+        });
 
         // Wire Smart Game Mode Save button
         let ui_gm = Rc::downgrade(&ui);
@@ -511,9 +547,58 @@ impl PerformancePage {
 }
 
 fn sync_profile_ticks(ui: &UiRefs) {
-    for (_, btn, tick) in &ui.profile_cards {
-        tick.set_opacity(if btn.is_active() { 1.0 } else { 0.0 });
+    for (_, btn, tick, pill) in &ui.profile_cards {
+        let active = btn.is_active();
+        tick.set_opacity(if active { 1.0 } else { 0.0 });
+        pill.set_visible(active);
+        if active {
+            btn.add_css_class("profile-card-active");
+        } else {
+            btn.remove_css_class("profile-card-active");
+        }
     }
+}
+
+fn sync_scenario_buttons(ui: &UiRefs) {
+    let active_id = ui.active_scenario_id.borrow().clone();
+    for (sid, btn) in &ui.scen_btns {
+        if active_id.as_deref() == Some(*sid) {
+            btn.add_css_class("scenario-active");
+        } else {
+            btn.remove_css_class("scenario-active");
+        }
+    }
+}
+
+fn human_gov_epp(gov: Option<&str>, epp: Option<&str>) -> (String, String) {
+    let g_human = match gov {
+        Some("powersave") => "Dynamic CPU scaling",
+        Some("performance") => "Fixed max scaling",
+        Some("schedutil") => "Scheduler scaling",
+        Some(other) => other,
+        None => "",
+    };
+    let e_human = match epp {
+        Some("power") => Some("battery priority"),
+        Some("balance_power") => Some("efficiency balance"),
+        Some("balance_performance") => Some("balanced boost"),
+        Some("performance") => Some("max boost"),
+        Some(other) => Some(other),
+        None => None,
+    };
+    let label = match (g_human.is_empty(), e_human) {
+        (false, Some(e)) => format!("{g_human} · {e}"),
+        (false, None) => g_human.to_string(),
+        (true, Some(e)) => format!("Power bias · {e}"),
+        (true, None) => String::new(),
+    };
+    let tip = match (gov, epp) {
+        (Some(g), Some(e)) => format!("Kernel scaling governor: {g} ({e})"),
+        (Some(g), None) => format!("Kernel scaling governor: {g}"),
+        (None, Some(e)) => format!("Kernel energy_performance_preference: {e}"),
+        (None, None) => String::new(),
+    };
+    (label, tip)
 }
 
 fn set_live_pill(pill: &gtk4::Label, text: &str) {
@@ -543,15 +628,12 @@ fn render_live_strip(ui: &UiRefs) {
         .filter(|w| w.is_finite())
         .map(|w| format!("Package {w:.1} W"))
         .unwrap_or_default();
-    let gov = match (snap.cpu.governor.as_deref(), snap.cpu.epp.as_deref()) {
-        (Some(g), Some(e)) => format!("CPU governor · {g} ({e})"),
-        (Some(g), None) => format!("CPU governor · {g}"),
-        (None, Some(e)) => format!("CPU EPP · {e}"),
-        (None, None) => String::new(),
-    };
+    let (gov, gov_tip) = human_gov_epp(snap.cpu.governor.as_deref(), snap.cpu.epp.as_deref());
     set_live_pill(&ui.live_temp_pill, &temp);
     set_live_pill(&ui.live_power_pill, &power);
     set_live_pill(&ui.live_gov_pill, &gov);
+    ui.live_gov_pill
+        .set_tooltip_text((!gov_tip.is_empty()).then_some(gov_tip.as_str()));
     ui.live_strip
         .set_visible(!temp.is_empty() || !power.is_empty() || !gov.is_empty());
 }
@@ -894,6 +976,16 @@ impl PageWidget for PerformancePage {
     }
 
     fn on_shown(&mut self) {
+        if let Ok(cur) = asusius_sys::sysfs::SysfsBackend::from_env().get_profile() {
+            self.ui.quiet_profile.set(true);
+            for (prof, btn, _, _) in &self.ui.profile_cards {
+                if *prof == cur && !btn.is_active() {
+                    btn.set_active(true);
+                }
+            }
+            self.ui.quiet_profile.set(false);
+            sync_profile_ticks(&self.ui);
+        }
         self.ui.ctx.hub.send(GuiCommand::FetchCapabilities);
         self.ui.ctx.hub.send(GuiCommand::FetchPowerAndFirmware);
     }
@@ -917,7 +1009,7 @@ impl PageWidget for PerformancePage {
         if let Some(ref p_str) = status.profile {
             if let Ok(parsed) = Profile::parse(p_str) {
                 self.ui.quiet_profile.set(true);
-                for (prof, btn, _) in &self.ui.profile_cards {
+                for (prof, btn, _, _) in &self.ui.profile_cards {
                     if *prof == parsed && !btn.is_active() {
                         btn.set_active(true);
                     }
@@ -925,6 +1017,10 @@ impl PageWidget for PerformancePage {
                 self.ui.quiet_profile.set(false);
                 sync_profile_ticks(&self.ui);
             }
+        }
+        if *self.ui.active_scenario_id.borrow() != status.active_scenario {
+            *self.ui.active_scenario_id.borrow_mut() = status.active_scenario.clone();
+            sync_scenario_buttons(&self.ui);
         }
     }
 

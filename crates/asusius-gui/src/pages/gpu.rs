@@ -159,9 +159,12 @@ impl GpuPage {
 
         let modes_grp = adw::PreferencesGroup::new();
         modes_grp.set_title("GPU mode");
-        modes_grp.set_description(Some("Handled by supergfxd. Some switches need a restart."));
+        modes_grp.set_description(Some(
+            "Managed by supergfxd. Select a different mode below to enable Switch.",
+        ));
         let switch_btn = action_button("Switch…", "suggested-action", None);
         switch_btn.set_sensitive(false);
+        switch_btn.set_tooltip_text(Some("Select a different GPU mode below to switch"));
         modes_grp.set_header_suffix(Some(&switch_btn));
 
         let unavail_row = info_row("GPU switching unavailable", "", "dialog-warning-symbolic");
@@ -242,6 +245,12 @@ fn sync_switch_button(ui: &UiRefs) {
             _ => false,
         };
     ui.switch_btn.set_sensitive(sensitive);
+    let tip = match (ui.switching.get(), sensitive, target) {
+        (true, _, _) => "GPU mode switch in progress…".to_string(),
+        (false, true, Some(t)) => format!("Switch GPU mode to {}", gpu_mode_info(t).0),
+        _ => "Currently active mode — choose another option below to switch".to_string(),
+    };
+    ui.switch_btn.set_tooltip_text(Some(&tip));
 }
 
 fn trigger_switch(ui: &Rc<UiRefs>) {

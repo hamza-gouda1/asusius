@@ -37,3 +37,26 @@
 .prog-log { font-family: "@MONO@", monospace; font-size: 0.85em; opacity: 0.86; }
 .prog-bar > trough { min-height: 8px; border-radius: 999px; }
 .prog-bar > trough > progress { min-height: 8px; border-radius: 999px; background-color: @accent_bg_color; }
+
+/* Performance profile & scenario active hierarchy */
+.profile-card.profile-card-active,
+.profile-card:checked {
+  background-color: alpha(@accent_bg_color, 0.24);
+  border: 2px solid @accent_bg_color;
+  box-shadow: inset 0 0 0 1px alpha(@gold_color, 0.28);
+}
+.profile-card.profile-card-active .card-icon-badge,
+.profile-card:checked .card-icon-badge {
+  background-color: @accent_bg_color;
+  color: #ffffff;
+}
+.profile-card .card-active-pill {
+  font-size: 0.78em;
+  padding: 2px 8px;
+}
+button.scenario-active {
+  background-color: alpha(@accent_bg_color, 0.28);
+  border: 1px solid @accent_bg_color;
+  color: @window_fg_color;
+  font-weight: 700;
+}
