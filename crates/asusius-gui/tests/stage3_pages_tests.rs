@@ -1049,3 +1049,61 @@ fn fan_curve_safety_guardrails_and_avg_duty() {
         (Some("Very quiet curve — watch temps"), 8)
     );
 }
+
+#[test]
+fn battery_wear_guidance_and_history_exports() {
+    use asusius_gui::pages::battery::{
+        battery_wear_guidance, format_battery_history_csv, format_battery_history_json,
+    };
+    use asusius_sys::sysfs::BatteryHealthSummary;
+    use asusius_sys::upower::{HistoryPoint, PowerHistorySeries};
+
+    assert!(battery_wear_guidance(Some(95.0), Some(80)).contains("actively protecting"));
+    assert!(battery_wear_guidance(Some(95.0), Some(100)).contains("80% cap"));
+    assert!(battery_wear_guidance(Some(84.0), Some(80)).contains("Healthy capacity"));
+    assert!(battery_wear_guidance(Some(72.0), Some(100)).contains("Noticeable wear"));
+    assert!(battery_wear_guidance(Some(58.0), Some(80)).contains("battery service"));
+
+    let series = PowerHistorySeries {
+        percent: vec![HistoryPoint {
+            ts: 1_700_000_000.0,
+            value: 75.0,
+            state: 2,
+        }],
+        watts: vec![HistoryPoint {
+            ts: 1_700_000_000.0,
+            value: 14.5,
+            state: 2,
+        }],
+        voltage: vec![HistoryPoint {
+            ts: 1_700_000_000.0,
+            value: 16.25,
+            state: 2,
+        }],
+    };
+    let csv = format_battery_history_csv("BAT0", "24h", &series);
+    assert!(csv.contains("# device=BAT0, range=24h"));
+    assert!(csv.contains("series,timestamp_unix,value,state"));
+    assert!(csv.contains("percent,1700000000,75.0000,2"));
+    assert!(csv.contains("watts,1700000000,14.5000,2"));
+    assert!(csv.contains("voltage,1700000000,16.2500,2"));
+
+    let health = BatteryHealthSummary {
+        capacity_pct: Some(75),
+        health_pct: Some(96.0),
+        wear_pct: Some(4.0),
+        energy_full_wh: Some(86.4),
+        energy_full_design_wh: Some(90.0),
+        cycle_count: Some(42),
+        voltage_v: Some(16.25),
+        power_w: Some(14.5),
+        status: Some("Discharging".into()),
+        charge_limit: Some(80),
+    };
+    let json_txt = format_battery_history_json("BAT0", "24h", Some(&health), &series);
+    let val: serde_json::Value = serde_json::from_str(&json_txt).expect("valid export json");
+    assert_eq!(val["device"], "BAT0");
+    assert_eq!(val["range"], "24h");
+    assert_eq!(val["health"]["charge_limit"], 80);
+    assert_eq!(val["series"]["percent"][0]["value"], 75.0);
+}

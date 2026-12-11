@@ -14,9 +14,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::models::{validate_charge_limit, CapStatus, Capability};
 use asusius_sys::sampler::TelemetrySnapshot;
+use asusius_sys::sysfs::BatteryHealthSummary;
 use asusius_sys::upower::{
     HistoryPoint, HistoryRange, PowerDevice, PowerDeviceKind, PowerHistorySeries,
 };
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
@@ -63,6 +65,82 @@ fn health_label(health_pct: f64) -> &'static str {
     } else {
         "Worn"
     }
+}
+
+/// Concise plain-English longevity recommendation based on battery wear and charge limit.
+pub fn battery_wear_guidance(health_pct: Option<f64>, charge_limit: Option<i64>) -> &'static str {
+    let capped = charge_limit.is_some_and(|l| l <= 80);
+    match health_pct.filter(|v| v.is_finite()) {
+        Some(h) if h >= 90.0 => {
+            if capped {
+                "Minimal wear — your charge cap is actively protecting long-term battery health."
+            } else {
+                "Minimal wear — consider an 80% cap if mostly plugged in to slow aging."
+            }
+        }
+        Some(h) if h >= 80.0 => {
+            "Healthy capacity — keep charge capped at 80% when docked to preserve remaining life."
+        }
+        Some(h) if h >= 65.0 => {
+            "Noticeable wear — capping at 60–80% reduces high-voltage stress on aging cells."
+        }
+        Some(_) => "Consider battery service soon — keep charge capped and avoid deep discharges.",
+        None => {
+            if capped {
+                "Full charge vs. design capacity — charge limit helps slow long-term wear."
+            } else {
+                "Full charge vs. design capacity"
+            }
+        }
+    }
+}
+
+fn csv_escape_comment(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
+/// Format battery charge, power, and voltage history as an RFC-4180 CSV export.
+pub fn format_battery_history_csv(
+    device_name: &str,
+    range_label: &str,
+    series: &PowerHistorySeries,
+) -> String {
+    let mut out = format!(
+        "# device={}, range={}\nseries,timestamp_unix,value,state\n",
+        csv_escape_comment(device_name),
+        csv_escape_comment(range_label)
+    );
+    for (name, pts) in [
+        ("percent", &series.percent),
+        ("watts", &series.watts),
+        ("voltage", &series.voltage),
+    ] {
+        for pt in pts {
+            if pt.ts.is_finite() && pt.value.is_finite() {
+                out.push_str(&format!(
+                    "{name},{:.0},{:.4},{}\n",
+                    pt.ts, pt.value, pt.state
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Format battery health summary and history series as structured JSON.
+pub fn format_battery_history_json(
+    device_name: &str,
+    range_label: &str,
+    health: Option<&BatteryHealthSummary>,
+    series: &PowerHistorySeries,
+) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "device": device_name,
+        "range": range_label,
+        "health": health,
+        "series": series,
+    }))
+    .unwrap_or_default()
 }
 
 pub fn compute_power_budget(
@@ -349,6 +427,7 @@ struct UiRefs {
     pending_timer: RefCell<Option<glib::SourceId>>,
 
     // Health & analytics
+    h_row: adw::ActionRow,
     h_val: gtk4::Label,
     health_bar: gtk4::LevelBar,
     cap_val: gtk4::Label,
@@ -369,6 +448,7 @@ struct UiRefs {
     hist_head: gtk4::Box,
     hist_selector: gtk4::DropDown,
     range_flow: gtk4::FlowBox,
+    export_btn: adw::SplitButton,
     hist_chart: HistoryChart,
     hist_chart_holder: gtk4::Box,
     hist_legend: gtk4::Widget,
@@ -380,6 +460,8 @@ struct UiRefs {
     cur_range: Cell<HistoryRange>,
     hist_entries: RefCell<Vec<HistEntry>>,
     laptops: RefCell<Vec<PowerDevice>>,
+    last_health: RefCell<Option<BatteryHealthSummary>>,
+    last_series: RefCell<Option<PowerHistorySeries>>,
     rebuilding_selector: Cell<bool>,
     in_flight_single: Cell<bool>,
     agg_queue: RefCell<Vec<PowerDevice>>,
@@ -541,6 +623,21 @@ impl BatteryPage {
         hist_group.set_description(Some(
             "Positive power is discharge. Negative power is charging.",
         ));
+        let export_menu = gio::Menu::new();
+        export_menu.append(Some("Export CSV…"), Some("battery.export-csv"));
+        export_menu.append(Some("Export JSON…"), Some("battery.export-json"));
+        let export_btn = adw::SplitButton::new();
+        let export_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        export_inner.append(&gtk4::Image::from_icon_name("document-save-symbolic"));
+        export_inner.append(&gtk4::Label::new(Some("Export")));
+        export_btn.set_child(Some(&export_inner));
+        export_btn.set_menu_model(Some(&export_menu));
+        export_btn.set_valign(gtk4::Align::Center);
+        export_btn.set_sensitive(false);
+        export_btn.set_tooltip_text(Some(
+            "Export recorded charge, power, and voltage history (CSV or JSON)",
+        ));
+        hist_group.set_header_suffix(Some(&export_btn));
         let hist_tile = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         hist_tile.add_css_class("tile");
 
@@ -682,6 +779,7 @@ impl BatteryPage {
             limit_cap_avail: Cell::new(None),
             quiet: Cell::new(false),
             pending_timer: RefCell::new(None),
+            h_row,
             h_val,
             health_bar,
             cap_val,
@@ -698,6 +796,7 @@ impl BatteryPage {
             hist_head,
             hist_selector: hist_selector.clone(),
             range_flow,
+            export_btn: export_btn.clone(),
             hist_chart,
             hist_chart_holder,
             hist_legend,
@@ -708,6 +807,8 @@ impl BatteryPage {
             cur_range: Cell::new(HistoryRange::H24),
             hist_entries: RefCell::new(Vec::new()),
             laptops: RefCell::new(Vec::new()),
+            last_health: RefCell::new(None),
+            last_series: RefCell::new(None),
             rebuilding_selector: Cell::new(false),
             in_flight_single: Cell::new(false),
             agg_queue: RefCell::new(Vec::new()),
@@ -768,6 +869,70 @@ impl BatteryPage {
                 }
             });
         }
+
+        let export_history = {
+            let ui_ex = Rc::downgrade(&ui);
+            Rc::new(move |as_json: bool| {
+                let Some(u) = ui_ex.upgrade() else { return };
+                let Some(series) = u.last_series.borrow().clone() else {
+                    (u.ctx.toast)("No battery history loaded to export yet.");
+                    return;
+                };
+                let dev_name = current_hist_entry(&u)
+                    .map(|e| e.name)
+                    .unwrap_or_else(|| "Battery".to_string());
+                let range_lbl = match u.cur_range.get() {
+                    HistoryRange::H1 => "1h",
+                    HistoryRange::H6 => "6h",
+                    HistoryRange::H24 => "24h",
+                    HistoryRange::D7 => "7d",
+                };
+                let (ext, content) = if as_json {
+                    let h = u.last_health.borrow().clone();
+                    (
+                        "json",
+                        format_battery_history_json(&dev_name, range_lbl, h.as_ref(), &series),
+                    )
+                } else {
+                    (
+                        "csv",
+                        format_battery_history_csv(&dev_name, range_lbl, &series),
+                    )
+                };
+                let fd = gtk4::FileDialog::builder()
+                    .title("Export Battery History")
+                    .initial_name(format!("asusius-battery-history.{ext}"))
+                    .build();
+                let toast_cb = Rc::clone(&u.ctx.toast);
+                fd.save(Some(&u.ctx.window), gio::Cancellable::NONE, move |res| {
+                    if let Ok(file) = res {
+                        if let Some(path) = file.path() {
+                            match std::fs::write(&path, &content) {
+                                Ok(()) => toast_cb(&format!(
+                                    "Battery history exported to {}",
+                                    path.display()
+                                )),
+                                Err(e) => toast_cb(&format!("History export failed: {e}")),
+                            }
+                        }
+                    }
+                });
+            })
+        };
+
+        let ex_primary = Rc::clone(&export_history);
+        export_btn.connect_clicked(move |_| ex_primary(false));
+
+        let bat_actions = gio::SimpleActionGroup::new();
+        let ex_csv = Rc::clone(&export_history);
+        let a_csv = gio::SimpleAction::new("export-csv", None);
+        a_csv.connect_activate(move |_, _| ex_csv(false));
+        let ex_json = Rc::clone(&export_history);
+        let a_json = gio::SimpleAction::new("export-json", None);
+        a_json.connect_activate(move |_, _| ex_json(true));
+        bat_actions.add_action(&a_csv);
+        bat_actions.add_action(&a_json);
+        root.insert_action_group("battery", Some(&bat_actions));
 
         Self { root, ui }
     }
@@ -928,6 +1093,8 @@ fn set_history_available(ui: &UiRefs, have: bool, device_count_zero_upower_ok: b
         ui.hist_legend.set_visible(false);
         ui.hist_summary.set_visible(false);
         ui.hist_empty.set_visible(false);
+        *ui.last_series.borrow_mut() = None;
+        ui.export_btn.set_sensitive(false);
     } else {
         ui.hist_head.set_visible(true);
     }
@@ -1001,11 +1168,16 @@ fn render_history_series(
         ui.hist_legend.set_visible(false);
         ui.hist_summary.set_visible(false);
         ui.hist_chart.set_empty_text(msg);
+        *ui.last_series.borrow_mut() = None;
+        ui.export_btn.set_sensitive(false);
         for (_, lbl) in &ui.summary_rows {
             lbl.set_text("–");
         }
         return;
     }
+
+    *ui.last_series.borrow_mut() = Some(series.clone());
+    ui.export_btn.set_sensitive(true);
 
     if had_err {
         ui.hist_empty.set_text("Some history could not be loaded.");
@@ -1223,6 +1395,8 @@ impl PageWidget for BatteryPage {
         flush_charge_limit(&self.ui);
         self.ui.agg_queue.borrow_mut().clear();
         self.ui.agg_collected.borrow_mut().clear();
+        *self.ui.last_series.borrow_mut() = None;
+        self.ui.export_btn.set_sensitive(false);
         self.ui.in_flight_single.set(false);
     }
 
@@ -1331,6 +1505,7 @@ impl PageWidget for BatteryPage {
                 }
             }
             GuiEvent::BatteryAnalyticsLoaded { health, summary } => {
+                *self.ui.last_health.borrow_mut() = Some((**health).clone());
                 self.ui.last_voltage_v.set(health.voltage_v);
                 render_live_card(&self.ui);
 
@@ -1345,6 +1520,11 @@ impl PageWidget for BatteryPage {
                 } else if self.ui.limit_cap_avail.get() == Some(false) {
                     update_limit_availability(&self.ui, None);
                 }
+
+                self.ui.h_row.set_subtitle(&esc(battery_wear_guidance(
+                    health.health_pct,
+                    health.charge_limit,
+                )));
 
                 if let Some(hp) = health.health_pct.filter(|v| v.is_finite()) {
                     self.ui
