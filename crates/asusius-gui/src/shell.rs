@@ -92,6 +92,7 @@ struct WindowState {
     last_dmi: Option<DmiInfo>,
     last_caps: Option<BTreeMap<Capability, CapStatus>>,
     last_updates: Option<UpdatesReport>,
+    last_services_sys: Option<Vec<asusius_sys::services::ServiceUnit>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,6 +453,7 @@ impl QaWindowController {
             }
             st.lru_order.retain(|k| k != &key);
         }
+        st.last_services_sys = None;
         drop(st);
         if trimmed {
             self.state.borrow().app_resolver.trim_cache();
@@ -745,6 +747,7 @@ fn build_main_window_internal(
         last_dmi: None,
         last_caps: None,
         last_updates: None,
+        last_services_sys: None,
     }));
 
     // Initialize updates badge & cache from disk without blocking
@@ -1049,9 +1052,20 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
             }
         }
         let bp_lvl = current_breakpoint_level(&st.window, &st.bps);
+        let cached_svc = if key == "services" {
+            st.last_services_sys.clone()
+        } else {
+            None
+        };
         if let Some(new_page) = st.pages.get_mut(key) {
             new_page.on_shown();
             new_page.on_breakpoint(bp_lvl);
+            if let Some(units) = cached_svc {
+                new_page.on_event(&GuiEvent::ServicesLoaded {
+                    scope: asusius_sys::services::ServiceScope::System,
+                    units: Ok(units),
+                });
+            }
         }
         st.stack.set_visible_child_name(key);
         let dyn_title = st
@@ -1213,6 +1227,14 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
         GuiEvent::UpdatesChecked(Ok(rep)) => {
             apply_updates_badge(&st.updates_badge, rep.update_count());
             st.last_updates = Some(rep.clone());
+            for p in st.pages.values_mut() {
+                p.on_event(&ev);
+            }
+        }
+        GuiEvent::ServicesLoaded { scope, units: Ok(list) } => {
+            if *scope == asusius_sys::services::ServiceScope::System {
+                st.last_services_sys = Some(list.clone());
+            }
             for p in st.pages.values_mut() {
                 p.on_event(&ev);
             }

@@ -41,7 +41,7 @@ use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::fmt_duration;
 
-const MAX_ROWS: usize = 60;
+const INITIAL_ROWS: usize = 25;
 const STALE_H: f64 = 6.0;
 const FIRMWARE_MIN_BATTERY: u8 = 30;
 const TICK_MS: u64 = 250;
@@ -348,6 +348,7 @@ struct SharedState {
     prog_started: Option<Instant>,
     prog_lines: Vec<String>,
     prog_sources: BTreeMap<String, ProgSourceRow>,
+    show_all_sources: BTreeSet<String>,
 }
 
 struct UiRefs {
@@ -415,6 +416,7 @@ impl UpdatesPage {
             prog_started: None,
             prog_lines: Vec::new(),
             prog_sources: BTreeMap::new(),
+            show_all_sources: BTreeSet::new(),
         }));
 
         // Top Reboot Banner
@@ -862,7 +864,7 @@ impl PageWidget for UpdatesPage {
             .ctx
             .hub
             .send(GuiCommand::FetchUpdateHistory);
-        if should_check {
+        if should_check && self.ui.borrow().ctx.hub.claim_initial_updates_check() {
             trigger_check(&self.ui, false);
         }
         let running = self.ui.borrow().state.borrow().prog_running;
@@ -872,8 +874,18 @@ impl PageWidget for UpdatesPage {
     }
 
     fn on_hidden(&mut self) {
-        self.ui.borrow().state.borrow_mut().shown = false;
         stop_prog_timer(&self.ui);
+        let mut u = self.ui.borrow_mut();
+        let old_groups = std::mem::take(&mut u.dynamic_groups);
+        for w in old_groups {
+            u.prefs.remove(&w);
+        }
+        u.apt_probe_pill = None;
+        let mut st = u.state.borrow_mut();
+        st.shown = false;
+        st.history.clear();
+        st.history.shrink_to_fit();
+        st.history_loaded = false;
     }
 
     fn on_breakpoint(&mut self, level: u8) {
@@ -1544,6 +1556,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         last_diffs,
         bp_level,
         busy,
+        show_all_sources,
     ) = {
         let mut u = ui.borrow_mut();
         let old_groups = std::mem::take(&mut u.dynamic_groups);
@@ -1562,6 +1575,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             st.last_diffs.clone(),
             st.breakpoint_level,
             st.busy,
+            st.show_all_sources.clone(),
         )
     };
     if security_only {
@@ -1729,7 +1743,16 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             {
                 continue;
             }
-            let grp = build_source_group(ui, src, rep, &sel_snap, security_only, bp_level, now);
+            let grp = build_source_group(
+                ui,
+                src,
+                rep,
+                &sel_snap,
+                security_only,
+                bp_level,
+                now,
+                show_all_sources.contains(&src.source),
+            );
             add_dynamic_group(ui, grp);
         }
 
@@ -1781,6 +1804,7 @@ fn build_source_group(
     security_only: bool,
     bp_level: u8,
     now: f64,
+    show_all: bool,
 ) -> adw::PreferencesGroup {
     let g = adw::PreferencesGroup::new();
     g.set_title(&esc(source_title(&src.source)));
@@ -1909,15 +1933,31 @@ fn build_source_group(
             })
     });
 
-    for item in ordered.iter().take(MAX_ROWS) {
+    let limit = if show_all { ordered.len() } else { INITIAL_ROWS };
+    for item in ordered.iter().take(limit) {
         g.add(&build_item_row(ui, item, sel, bp_level));
     }
-    if ordered.len() > MAX_ROWS {
-        g.add(&info_row(
-            &format!("and {} more", ordered.len() - MAX_ROWS),
-            "All of them are included in Update.",
-            "view-more-symbolic",
-        ));
+    if ordered.len() > limit {
+        let more_n = ordered.len() - limit;
+        let more_row = adw::ActionRow::new();
+        more_row.set_title(&format!("and {more_n} more available"));
+        more_row.set_subtitle("All pending items are included when you choose Update.");
+        more_row.set_subtitle_lines(0);
+        more_row.add_prefix(&gtk4::Image::from_icon_name("view-more-symbolic"));
+        let show_btn = action_button(&format!("Show all {}", ordered.len()), "flat", None);
+        let ui_w = Rc::downgrade(ui);
+        let src_key = src.source.clone();
+        show_btn.connect_clicked(move |_| {
+            let Some(u) = ui_w.upgrade() else { return };
+            u.borrow()
+                .state
+                .borrow_mut()
+                .show_all_sources
+                .insert(src_key.clone());
+            render_page(&u);
+        });
+        more_row.add_suffix(&show_btn);
+        g.add(&more_row);
     }
     g
 }
@@ -2006,6 +2046,36 @@ fn build_item_row(
         }
     }
 
+    // Lightweight placeholder keeps the expander arrow visible while deferring
+    // heavy child rows (details, CVE pills, changelog, CLI hint) until expanded.
+    let placeholder = adw::ActionRow::new();
+    placeholder.set_title("Loading details…");
+    row.add_row(&placeholder);
+    row.set_enable_expansion(true);
+
+    let populated = Rc::new(Cell::new(false));
+    let ui_exp = Rc::downgrade(ui);
+    let item_c = item.clone();
+    row.connect_expanded_notify(move |exp_row| {
+        if !exp_row.is_expanded() || populated.get() {
+            return;
+        }
+        let Some(u) = ui_exp.upgrade() else { return };
+        populated.set(true);
+        exp_row.remove(&placeholder);
+        populate_item_details(&u, exp_row, &item_c);
+    });
+
+    row
+}
+
+fn populate_item_details(
+    ui: &Rc<RefCell<UiRefs>>,
+    row: &adw::ExpanderRow,
+    item: &UpdateItem,
+) {
+    let bl = item.blocker();
+    let compact = ui.borrow().state.borrow().breakpoint_level >= 3;
     let mut details = Vec::new();
     if compact {
         if item.security {
@@ -2163,8 +2233,6 @@ fn build_item_row(
         cmd_row.add_suffix(&copy);
         row.add_row(&cmd_row);
     }
-
-    row
 }
 
 trait BlockerExt {

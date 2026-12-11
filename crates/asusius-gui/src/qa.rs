@@ -688,7 +688,11 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
 
     for (idx, entry) in NAV_ENTRIES.iter().enumerate() {
         ctrl.navigate(entry.key);
-        settle_frames(ctrl, if entry.key == "processes" { 340 } else { 180 }).await;
+        let settle_ms = match entry.key {
+            "processes" | "services" => 400,
+            _ => 180,
+        };
+        settle_frames(ctrl, settle_ms).await;
         let p = out_dir.join(format!("dark-{:02}-{}.png", idx + 1, entry.key));
         if let Err(e) = capture_window_png(ctrl.window(), &p) {
             eprintln!("Screenshot failed {}: {e}", p.display());

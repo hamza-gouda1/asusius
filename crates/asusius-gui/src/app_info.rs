@@ -447,8 +447,6 @@ impl AppResolver {
     /// Trim transient resolution cache entries when parked/inactive while keeping the
     /// tiny pure-Rust `.desktop` index intact so directories never need rescanning.
     pub fn trim_cache(&self) {
-        if self.cache.borrow().len() > 64 {
-            self.cache.borrow_mut().clear();
-        }
+        self.cache.borrow_mut().clear();
     }
 }
