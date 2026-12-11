@@ -1556,7 +1556,6 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         last_diffs,
         bp_level,
         busy,
-        show_all_sources,
     ) = {
         let mut u = ui.borrow_mut();
         let old_groups = std::mem::take(&mut u.dynamic_groups);
@@ -1575,7 +1574,6 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             st.last_diffs.clone(),
             st.breakpoint_level,
             st.busy,
-            st.show_all_sources.clone(),
         )
     };
     if security_only {
@@ -1751,7 +1749,6 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
                 security_only,
                 bp_level,
                 now,
-                show_all_sources.contains(&src.source),
             );
             add_dynamic_group(ui, grp);
         }
@@ -1804,8 +1801,13 @@ fn build_source_group(
     security_only: bool,
     bp_level: u8,
     now: f64,
-    show_all: bool,
 ) -> adw::PreferencesGroup {
+    let show_all = ui
+        .borrow()
+        .state
+        .borrow()
+        .show_all_sources
+        .contains(&src.source);
     let g = adw::PreferencesGroup::new();
     g.set_title(&esc(source_title(&src.source)));
     let cap = source_caption(src, now);
