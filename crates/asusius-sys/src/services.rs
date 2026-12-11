@@ -412,6 +412,8 @@ pub struct SystemdDbusServices {
     cg_sys_root: PathBuf,
     files_cache: Mutex<BTreeMap<ServiceScope, UnitFilesMap>>,
     refresh_n: Mutex<u64>,
+    sys_conn: tokio::sync::OnceCell<zbus::Connection>,
+    user_conn: tokio::sync::OnceCell<zbus::Connection>,
 }
 
 impl Default for SystemdDbusServices {
@@ -426,15 +428,24 @@ impl SystemdDbusServices {
             cg_sys_root: sys_root,
             files_cache: Mutex::new(BTreeMap::new()),
             refresh_n: Mutex::new(0),
+            sys_conn: tokio::sync::OnceCell::new(),
+            user_conn: tokio::sync::OnceCell::new(),
         }
     }
 
-    async fn connect(scope: ServiceScope) -> Result<zbus::Connection> {
-        let res = match scope {
-            ServiceScope::System => zbus::Connection::system().await,
-            ServiceScope::User => zbus::Connection::session().await,
+    async fn connect(&self, scope: ServiceScope) -> Result<&zbus::Connection> {
+        let cell = match scope {
+            ServiceScope::System => &self.sys_conn,
+            ServiceScope::User => &self.user_conn,
         };
-        res.map_err(|e| AsusiusError::BackendUnavailable(format!("systemd bus unavailable: {e}")))
+        cell.get_or_try_init(|| async move {
+            match scope {
+                ServiceScope::System => zbus::Connection::system().await,
+                ServiceScope::User => zbus::Connection::session().await,
+            }
+            .map_err(|e| AsusiusError::BackendUnavailable(format!("systemd bus unavailable: {e}")))
+        })
+        .await
     }
 
     async fn fetch_unit_files(conn: &zbus::Connection) -> Result<UnitFilesMap> {
@@ -475,8 +486,8 @@ impl ServicesBackend for SystemdDbusServices {
         force_files: bool,
     ) -> ServiceFuture<'_, Result<Vec<ServiceUnit>>> {
         Box::pin(async move {
-            let conn = Self::connect(scope).await?;
-            let proxy = zbus::Proxy::new(&conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
+            let conn = self.connect(scope).await?;
+            let proxy = zbus::Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
                 .await
                 .map_err(|e| AsusiusError::Backend(e.to_string()))?;
             let rows: Vec<RawUnitTuple> = proxy
@@ -501,7 +512,7 @@ impl ServicesBackend for SystemdDbusServices {
                 force_files || empty || cur.is_multiple_of(10)
             };
             if need_files {
-                if let Ok(files) = Self::fetch_unit_files(&conn).await {
+                if let Ok(files) = Self::fetch_unit_files(conn).await {
                     if let Ok(mut guard) = self.files_cache.lock() {
                         guard.insert(scope, files);
                     }
@@ -515,76 +526,82 @@ impl ServicesBackend for SystemdDbusServices {
                 .unwrap_or_default();
 
             let uid = rustix::process::getuid().as_raw();
-            let cg_root = cgroup_root_under(&self.cg_sys_root, scope, uid);
-            let cg = cgroup_map(&cg_root, 4);
-            let cg_base = self.cg_sys_root.join("sys/fs/cgroup");
+            let cg_sys_root = self.cg_sys_root.clone();
+            let out = tokio::task::spawn_blocking(move || {
+                let cg_root = cgroup_root_under(&cg_sys_root, scope, uid);
+                let cg = cgroup_map(&cg_root, 4);
+                let cg_base = cg_sys_root.join("sys/fs/cgroup");
 
-            let mut seen = BTreeSet::new();
-            let mut out = Vec::with_capacity(rows.len() + files.len());
-            for (name, desc, load, active, sub, _follow, opath, _, _, _) in rows {
-                seen.insert(name.clone());
-                let tmpl = template_of(&name);
-                let (file_state, path) = files
-                    .get(&name)
-                    .or_else(|| files.get(&tmpl))
-                    .cloned()
-                    .unwrap_or_default();
-                let cg_dir = cg.get(&name);
-                let (mem, pid, tasks) = if active == "active" {
-                    cg_dir
-                        .map(|d| read_cgroup_stats(d))
-                        .unwrap_or((None, None, None))
-                } else {
-                    (None, None, None)
-                };
-                let cgroup_rel = cg_dir.and_then(|d| {
-                    d.strip_prefix(&cg_base)
-                        .ok()
-                        .map(|p| format!("/{}", p.to_string_lossy()))
-                });
-                let protected = is_core_protected_unit(&name, &path, scope);
-                out.push(ServiceUnit {
-                    unit_type: unit_type_of(&name),
-                    name,
-                    description: desc,
-                    load_state: load,
-                    active_state: active,
-                    sub_state: sub,
-                    unit_file_state: file_state,
-                    main_pid: pid,
-                    memory_bytes: mem,
-                    tasks_current: tasks,
-                    cgroup_path: cgroup_rel,
-                    path,
-                    object_path: opath.as_str().to_string(),
-                    scope,
-                    core_protected: protected,
-                });
-            }
-            for (name, (st, fpath)) in files {
-                if seen.contains(&name) || name.contains("@.") {
-                    continue;
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::with_capacity(rows.len() + files.len());
+                for (name, desc, load, active, sub, _follow, opath, _, _, _) in rows {
+                    seen.insert(name.clone());
+                    let tmpl = template_of(&name);
+                    let (file_state, path) = files
+                        .get(&name)
+                        .or_else(|| files.get(&tmpl))
+                        .cloned()
+                        .unwrap_or_default();
+                    let cg_dir = cg.get(&name);
+                    let (mem, pid, tasks) = if active == "active" {
+                        cg_dir
+                            .map(|d| read_cgroup_stats(d))
+                            .unwrap_or((None, None, None))
+                    } else {
+                        (None, None, None)
+                    };
+                    let cgroup_rel = cg_dir.and_then(|d| {
+                        d.strip_prefix(&cg_base)
+                            .ok()
+                            .map(|p| format!("/{}", p.to_string_lossy()))
+                    });
+                    let protected = is_core_protected_unit(&name, &path, scope);
+                    out.push(ServiceUnit {
+                        unit_type: unit_type_of(&name),
+                        name,
+                        description: desc,
+                        load_state: load,
+                        active_state: active,
+                        sub_state: sub,
+                        unit_file_state: file_state,
+                        main_pid: pid,
+                        memory_bytes: mem,
+                        tasks_current: tasks,
+                        cgroup_path: cgroup_rel,
+                        path,
+                        object_path: opath.as_str().to_string(),
+                        scope,
+                        core_protected: protected,
+                    });
                 }
-                let load = if st == "masked" { "masked" } else { "unloaded" };
-                let protected = is_core_protected_unit(&name, &fpath, scope);
-                out.push(ServiceUnit {
-                    unit_type: unit_type_of(&name),
-                    name,
-                    description: String::new(),
-                    load_state: load.into(),
-                    active_state: "inactive".into(),
-                    sub_state: "dead".into(),
-                    unit_file_state: st,
-                    main_pid: None,
-                    memory_bytes: None,
-                    tasks_current: None,
-                    cgroup_path: None,
-                    path: fpath,
-                    object_path: String::new(),
-                    scope,
-                    core_protected: protected,
-                });
-            }
+                for (name, (st, fpath)) in files {
+                    if seen.contains(&name) || name.contains("@.") {
+                        continue;
+                    }
+                    let load = if st == "masked" { "masked" } else { "unloaded" };
+                    let protected = is_core_protected_unit(&name, &fpath, scope);
+                    out.push(ServiceUnit {
+                        unit_type: unit_type_of(&name),
+                        name,
+                        description: String::new(),
+                        load_state: load.into(),
+                        active_state: "inactive".into(),
+                        sub_state: "dead".into(),
+                        unit_file_state: st,
+                        main_pid: None,
+                        memory_bytes: None,
+                        tasks_current: None,
+                        cgroup_path: None,
+                        path: fpath,
+                        object_path: String::new(),
+                        scope,
+                        core_protected: protected,
+                    });
+                }
+                out
+            })
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
             Ok(out)
         })
     }
@@ -602,11 +619,11 @@ impl ServicesBackend for SystemdDbusServices {
             if unit.object_path.is_empty() {
                 return details;
             }
-            let Ok(conn) = Self::connect(unit.scope).await else {
+            let Ok(conn) = self.connect(unit.scope).await else {
                 return details;
             };
             if let Ok(prop_proxy) = zbus::Proxy::new(
-                &conn,
+                conn,
                 SYSTEMD_BUS,
                 unit.object_path.as_str(),
                 "org.freedesktop.DBus.Properties",
@@ -661,7 +678,7 @@ impl ServicesBackend for SystemdDbusServices {
             if let Some(why) = refusal_reason(unit, action) {
                 return Err(AsusiusError::Validation(format!("{}: {why}", unit.name)));
             }
-            let conn = Self::connect(unit.scope).await?;
+            let conn = self.connect(unit.scope).await?;
             let method = match action {
                 ServiceAction::Start => "StartUnit",
                 ServiceAction::Stop => "StopUnit",
@@ -670,7 +687,7 @@ impl ServicesBackend for SystemdDbusServices {
                 ServiceAction::Disable => "DisableUnitFiles",
             };
             let interactive = unit.scope == ServiceScope::System;
-            let proxy = zbus::Proxy::new(&conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
+            let proxy = zbus::Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
                 .await
                 .map_err(|e| AsusiusError::Backend(e.to_string()))?;
             let flags: zbus::proxy::MethodFlags = if interactive {

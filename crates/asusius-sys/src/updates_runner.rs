@@ -622,6 +622,38 @@ pub fn parse_dpkg_holds(status_text: &str) -> BTreeSet<String> {
     held
 }
 
+/// Stream `/var/lib/dpkg/status` with a single reusable line buffer to collect held packages
+/// without loading the entire multi-megabyte status file into heap memory.
+pub fn parse_dpkg_holds_file(path: &Path) -> BTreeSet<String> {
+    use std::io::BufRead;
+    let mut held = BTreeSet::new();
+    let Ok(file) = fs::File::open(path) else {
+        return held;
+    };
+    let mut reader = std::io::BufReader::with_capacity(32 * 1024, file);
+    let mut line = String::with_capacity(256);
+    let mut cur_pkg: Option<String> = None;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if let Some(rest) = line.strip_prefix("Package: ") {
+            cur_pkg = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Status: ") {
+            if let Some(ref pkg) = cur_pkg {
+                if rest.split_whitespace().next() == Some("hold") {
+                    held.insert(pkg.clone());
+                }
+            }
+        } else if line.trim().is_empty() {
+            cur_pkg = None;
+        }
+    }
+    held
+}
+
 /// Parse `apt-get -s -o Debug::NoLocking=1 dist-upgrade` output into candidate `UpdateItem`s.
 pub fn parse_apt_sim_output(
     sim_text: &str,
@@ -1326,25 +1358,16 @@ impl SystemUpdatesRunner {
     async fn check_apt_or_distro(&self, root: &Path) -> SourceResult {
         let t0 = std::time::Instant::now();
         if which_bin("apt-get").is_some() {
-            let status_txt =
-                fs::read_to_string(root.join("var/lib/dpkg/status")).unwrap_or_default();
-            let holds = parse_dpkg_holds(&status_txt);
+            let holds = parse_dpkg_holds_file(&root.join("var/lib/dpkg/status"));
 
-            let safe_out = Command::new("apt-get")
+            let mut safe_names = BTreeSet::new();
+            if let Ok(s) = Command::new("apt-get")
                 .args(["-s", "-o", "Debug::NoLocking=1", "upgrade"])
                 .env("LC_ALL", "C.UTF-8")
                 .stdin(std::process::Stdio::null())
                 .output()
-                .await;
-            let dist_out = Command::new("apt-get")
-                .args(["-s", "-o", "Debug::NoLocking=1", "dist-upgrade"])
-                .env("LC_ALL", "C.UTF-8")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await;
-
-            let mut safe_names = BTreeSet::new();
-            if let Ok(ref s) = safe_out {
+                .await
+            {
                 if s.status.success() {
                     let stxt = String::from_utf8_lossy(&s.stdout);
                     for it in parse_apt_sim_output(&stxt, &holds, None) {
@@ -1352,6 +1375,12 @@ impl SystemUpdatesRunner {
                     }
                 }
             }
+            let dist_out = Command::new("apt-get")
+                .args(["-s", "-o", "Debug::NoLocking=1", "dist-upgrade"])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
 
             let mut res = SourceResult {
                 source: "apt".into(),
@@ -1457,6 +1486,7 @@ impl SystemUpdatesRunner {
                 }
             }
             res.duration_s = t0.elapsed().as_secs_f64();
+            crate::mem::trim_heap();
             return res;
         }
 
