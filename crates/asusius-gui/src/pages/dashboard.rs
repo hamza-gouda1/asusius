@@ -933,11 +933,19 @@ impl DashboardPage {
             cpu_foot.push_str(" · THROTTLING");
             self.cpu_card.set_badge(Some("Throttle"), "gold");
         } else if snap.cpu.throttle_events > 0 {
-            cpu_foot.push_str(&format!(" · {} throttle", snap.cpu.throttle_events));
+            let ev_txt = if snap.cpu.throttle_events >= 1_000 {
+                format!("{:.1}k", snap.cpu.throttle_events as f64 / 1_000.0)
+            } else {
+                snap.cpu.throttle_events.to_string()
+            };
+            cpu_foot.push_str(&format!(" · {ev_txt} boost limits (since boot)"));
             self.cpu_card.set_badge(None, "");
         } else {
             self.cpu_card.set_badge(None, "");
         }
+        self.cpu_card.box_.set_tooltip_text(Some(
+            "Kernel boost ceiling events since boot indicate normal turbo power/thermal limit hits under load unless Throttle is currently active.",
+        ));
         self.cpu_card.set_foot(&cpu_foot);
 
         // 2. Memory

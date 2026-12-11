@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use asusius_core::config::runtime_dir;
 use asusius_core::models::{CapStatus, Capability};
 use asusius_core::quirks::{DmiInfo, QuirkRegistry};
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
@@ -387,20 +388,63 @@ impl AboutPage {
         g_ident.add(&quirk_row);
 
         let daemon_row = adw::ActionRow::new();
-        daemon_row.set_title(&esc("Background daemon (asusiusd)"));
-        daemon_row.set_subtitle(&esc("Waiting for status…"));
+        daemon_row.set_title(&esc("Background service (asusiusd)"));
+        daemon_row.set_subtitle(&esc("Checking background service…"));
         daemon_row.set_subtitle_lines(0);
         g_ident.add(&daemon_row);
 
         let support_grp = adw::PreferencesGroup::new();
         support_grp.set_title("Hardware support");
         support_grp.set_description(Some(
-            "What this system exposes and which backend handles it.",
+            "Features exposed by this laptop and which backend manages each.",
         ));
         wrap_group_title(&support_grp);
 
-        let copy_btn = action_button("Copy diagnostics", "flat", Some("edit-copy-symbolic"));
-        copy_btn.set_valign(gtk4::Align::Center);
+        let g_snap = adw::PreferencesGroup::new();
+        g_snap.set_title(&esc("Diagnostics & Support"));
+        g_snap.set_description(Some(
+            "Re-probe hardware, copy plain-text diagnostics, or export an anonymized report.",
+        ));
+        wrap_group_title(&g_snap);
+
+        let refresh_caps_row = adw::ActionRow::new();
+        refresh_caps_row.set_title(&esc("Hardware capabilities"));
+        refresh_caps_row.set_subtitle(&esc(
+            "Re-checks firmware, sysfs, D-Bus services, and sensors",
+        ));
+        let refresh_caps_btn = action_button("Re-probe", "flat", Some("view-refresh-symbolic"));
+        let hub_rc = Rc::clone(&ctx.hub);
+        refresh_caps_btn.connect_clicked(move |_| hub_rc.send(GuiCommand::FetchCapabilities));
+        refresh_caps_row.add_suffix(&refresh_caps_btn);
+        g_snap.add(&refresh_caps_row);
+
+        let export_row = adw::ActionRow::new();
+        export_row.set_title(&esc("Diagnostics & Snapshot"));
+        export_row.set_subtitle(&esc(
+            "Automatically redacts hostname, username, home path, IPs, MACs, and serials",
+        ));
+        export_row.set_subtitle_lines(0);
+        let exp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        exp_box.set_valign(gtk4::Align::Center);
+        let copy_btn = action_button("Copy Diagnostics", "flat", Some("edit-copy-symbolic"));
+        let export_menu = gio::Menu::new();
+        export_menu.append(Some("Export as JSON…"), Some("about.export-json"));
+        export_menu.append(Some("Export as Markdown…"), Some("about.export-md"));
+        let export_btn = adw::SplitButton::new();
+        let export_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        export_inner.append(&gtk4::Image::from_icon_name("document-save-symbolic"));
+        export_inner.append(&gtk4::Label::new(Some("Export Report…")));
+        export_btn.set_child(Some(&export_inner));
+        export_btn.set_menu_model(Some(&export_menu));
+        export_btn.set_valign(gtk4::Align::Center);
+        export_btn.set_tooltip_text(Some(
+            "Save a redacted system snapshot (JSON by default, or Markdown from menu)",
+        ));
+        exp_box.append(&copy_btn);
+        exp_box.append(&export_btn);
+        export_row.add_suffix(&exp_box);
+        g_snap.add(&export_row);
+
         let dmi_c = Rc::downgrade(&last_dmi);
         let caps_c = Rc::downgrade(&last_caps);
         let prof_c = Rc::downgrade(&last_profile);
@@ -443,41 +487,8 @@ impl AboutPage {
                 toast_c("Could not access clipboard");
             }
         });
-        support_grp.set_header_suffix(Some(&copy_btn));
 
-        let g_snap = adw::PreferencesGroup::new();
-        g_snap.set_title(&esc("Diagnostics & Snapshot"));
-        g_snap.set_description(Some(
-            "Re-probe backends or export an anonymized system snapshot for bug reports.",
-        ));
-        wrap_group_title(&g_snap);
-
-        let refresh_caps_row = adw::ActionRow::new();
-        refresh_caps_row.set_title(&esc("Re-probe hardware capabilities"));
-        refresh_caps_row.set_subtitle(&esc(
-            "Checks sysfs, asusd, supergfxd, and firmware attributes",
-        ));
-        let refresh_caps_btn = action_button("Refresh", "flat", Some("view-refresh-symbolic"));
-        let hub_rc = Rc::clone(&ctx.hub);
-        refresh_caps_btn.connect_clicked(move |_| hub_rc.send(GuiCommand::FetchCapabilities));
-        refresh_caps_row.add_suffix(&refresh_caps_btn);
-        g_snap.add(&refresh_caps_row);
-
-        let export_row = adw::ActionRow::new();
-        export_row.set_title(&esc("Export redacted system snapshot"));
-        export_row.set_subtitle(&esc(
-            "Strips hostname, username, home path, IPs, MACs, and serials",
-        ));
-        let exp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        exp_box.set_valign(gtk4::Align::Center);
-        let export_json_btn = action_button("JSON…", "flat", Some("document-save-symbolic"));
-        let export_md_btn = action_button("Markdown…", "flat", Some("document-save-symbolic"));
-        exp_box.append(&export_json_btn);
-        exp_box.append(&export_md_btn);
-        export_row.add_suffix(&exp_box);
-        g_snap.add(&export_row);
-
-        for (btn, is_md) in [(export_json_btn, false), (export_md_btn, true)] {
+        let export_snapshot = {
             let dmi_w = Rc::downgrade(&last_dmi);
             let caps_w = Rc::downgrade(&last_caps);
             let stat_w = Rc::downgrade(&last_static);
@@ -485,7 +496,7 @@ impl AboutPage {
             let tele_w = Rc::downgrade(&last_tele);
             let win_w = ctx.window.downgrade();
             let toast_w = Rc::clone(&ctx.toast);
-            btn.connect_clicked(move |_| {
+            Rc::new(move |is_md: bool| {
                 let (Some(d_r), Some(c_r), Some(si_r), Some(st_r), Some(te_r), Some(win)) = (
                     dmi_w.upgrade(),
                     caps_w.upgrade(),
@@ -540,8 +551,11 @@ impl AboutPage {
                         }
                     }
                 });
-            });
-        }
+            })
+        };
+
+        let exp_click = Rc::clone(&export_snapshot);
+        export_btn.connect_clicked(move |_| exp_click(false));
 
         let g_proj = adw::PreferencesGroup::new();
         g_proj.set_title("Project");
@@ -578,8 +592,20 @@ impl AboutPage {
             g_proj.add(&r);
         }
 
+        let root = prefs_scroll_page(&[&g_hero, &g_ident, &g_snap, &support_grp, &g_proj]);
+        let about_actions = gio::SimpleActionGroup::new();
+        let exp_json_fn = Rc::clone(&export_snapshot);
+        let a_json = gio::SimpleAction::new("export-json", None);
+        a_json.connect_activate(move |_, _| exp_json_fn(false));
+        let exp_md_fn = Rc::clone(&export_snapshot);
+        let a_md = gio::SimpleAction::new("export-md", None);
+        a_md.connect_activate(move |_, _| exp_md_fn(true));
+        about_actions.add_action(&a_json);
+        about_actions.add_action(&a_md);
+        root.insert_action_group("about", Some(&about_actions));
+
         let mut page = Self {
-            root: prefs_scroll_page(&[&g_hero, &g_ident, &g_snap, &support_grp, &g_proj]),
+            root,
             ctx,
             quirk_row,
             daemon_row,
@@ -626,12 +652,61 @@ fn renderer_summary() -> String {
     plan.active_label
 }
 
+fn read_proc_rss_mib(pid: u32) -> Option<f64> {
+    if pid == 0 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024.0);
+        }
+    }
+    None
+}
+
+fn format_daemon_status_row(status: &DaemonStatus) -> (String, Option<String>) {
+    if status.running {
+        let mut parts = vec![format!("Running (PID {})", status.pid)];
+        if let Some(mib) = read_proc_rss_mib(status.pid) {
+            parts.push(format!("{mib:.1} MiB RAM"));
+        }
+        parts.push(format!("{} active rule(s)", status.active_rules.len()));
+        let eff = status.effects.effect.as_deref().unwrap_or("off");
+        parts.push(format!("effects: {eff}"));
+        let tip = format!(
+            "Background service asusiusd handles automation and lighting · no_new_privs={}",
+            status.no_new_privs
+        );
+        (parts.join(" · "), Some(tip))
+    } else {
+        (
+            "Stopped (background automation and keyboard effects paused)".to_string(),
+            None,
+        )
+    }
+}
+
 impl PageWidget for AboutPage {
     fn widget(&self) -> gtk4::Widget {
         self.root.clone().upcast()
     }
 
     fn on_shown(&mut self) {
+        if self.last_status.borrow().is_none() {
+            let status_path = runtime_dir().join("status.json");
+            let loaded = std::fs::read_to_string(&status_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<DaemonStatus>(&raw).ok());
+            if let Some(st) = loaded {
+                self.on_daemon_status(&st);
+            } else {
+                self.daemon_row.set_subtitle(&esc(
+                    "Stopped (background automation and keyboard effects paused)",
+                ));
+            }
+        }
         self.ctx.hub.send(GuiCommand::FetchCapabilities);
     }
 
@@ -650,18 +725,9 @@ impl PageWidget for AboutPage {
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
         *self.last_profile.borrow_mut() = status.profile.clone();
         *self.last_status.borrow_mut() = Some(status.clone());
-        let txt = if status.running {
-            format!(
-                "Running (PID {}) · no_new_privs={} · {} active rule(s) · effects={}",
-                status.pid,
-                status.no_new_privs,
-                status.active_rules.len(),
-                status.effects.effect.as_deref().unwrap_or("off"),
-            )
-        } else {
-            "Stopped or unreachable".to_string()
-        };
+        let (txt, tip) = format_daemon_status_row(status);
         self.daemon_row.set_subtitle(&esc(&txt));
+        self.daemon_row.set_tooltip_text(tip.as_deref());
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {

@@ -614,6 +614,70 @@ fn mark_active_badges(ui: &Rc<UiRefs>) {
     }
 }
 
+fn build_rule_when_then_body(
+    name: &str,
+    trigger_desc: &str,
+    actions: &[RuleAction],
+    priority: Option<i32>,
+) -> gtk4::Box {
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    vbox.set_hexpand(true);
+    vbox.set_valign(gtk4::Align::Center);
+
+    let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let title = gtk4::Label::new(Some(name));
+    title.add_css_class("heading");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    title.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    title_row.append(&title);
+    if let Some(prio) = priority {
+        let p_pill = pill_label(&format!("priority {prio}"), "dim");
+        p_pill.set_valign(gtk4::Align::Center);
+        title_row.append(&p_pill);
+    }
+    vbox.append(&title_row);
+
+    let when_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let when_pill = pill_label("When", "dim");
+    when_pill.set_valign(gtk4::Align::Center);
+    let when_lbl = gtk4::Label::new(Some(trigger_desc));
+    when_lbl.add_css_class("caption");
+    when_lbl.add_css_class("dim-label");
+    when_lbl.set_xalign(0.0);
+    when_lbl.set_hexpand(true);
+    when_lbl.set_wrap(true);
+    when_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    when_row.append(&when_pill);
+    when_row.append(&when_lbl);
+    vbox.append(&when_row);
+
+    let acts_txt = if actions.is_empty() {
+        "No action configured".to_string()
+    } else {
+        actions
+            .iter()
+            .map(RuleAction::describe)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let then_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let then_pill = pill_label("Then", "ok");
+    then_pill.set_valign(gtk4::Align::Center);
+    let then_lbl = gtk4::Label::new(Some(&acts_txt));
+    then_lbl.add_css_class("caption");
+    then_lbl.add_css_class("dim-label");
+    then_lbl.set_xalign(0.0);
+    then_lbl.set_hexpand(true);
+    then_lbl.set_wrap(true);
+    then_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    then_row.append(&then_pill);
+    then_row.append(&then_lbl);
+    vbox.append(&then_row);
+
+    vbox
+}
+
 fn rebuild_rules_and_suggestions(ui: &Rc<UiRefs>) {
     // 1. Rules
     {
@@ -626,20 +690,50 @@ fn rebuild_rules_and_suggestions(ui: &Rc<UiRefs>) {
     let active = ui.active_rule_ids.borrow().clone();
 
     for rule in &rules {
-        let mut sub = rule.summary();
-        if rule.priority != 50 {
-            sub.push_str(&format!(" · priority {}", rule.priority));
-        }
-        let row = adw::ActionRow::new();
-        row.set_title(&esc(&rule.name));
-        row.set_subtitle(&esc(&sub));
-        row.set_subtitle_lines(0);
-        row.set_activatable(true);
-        row.add_prefix(&gtk4::Image::from_icon_name(trigger_icon(&rule.trigger)));
+        let row = adw::PreferencesRow::new();
+        row.set_activatable(false);
 
+        let outer = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        outer.set_margin_top(10);
+        outer.set_margin_bottom(10);
+        outer.set_margin_start(14);
+        outer.set_margin_end(14);
+
+        let click_zone = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        click_zone.set_hexpand(true);
+        let ico = gtk4::Image::from_icon_name(trigger_icon(&rule.trigger));
+        ico.set_valign(gtk4::Align::Center);
+        click_zone.append(&ico);
+
+        let mid = build_rule_when_then_body(
+            &rule.name,
+            &rule.trigger.describe(),
+            &rule.actions,
+            if rule.priority != 50 {
+                Some(rule.priority)
+            } else {
+                None
+            },
+        );
+        click_zone.append(&mid);
+
+        let ui_ed = Rc::downgrade(ui);
+        let rid_ed = rule.id.clone();
+        let gesture = gtk4::GestureClick::new();
+        gesture.set_button(gtk4::gdk::BUTTON_PRIMARY);
+        gesture.connect_released(move |_, _, _, _| {
+            if let Some(u) = ui_ed.upgrade() {
+                open_rule_dialog(&u, Some(&rid_ed));
+            }
+        });
+        click_zone.add_controller(gesture);
+        outer.append(&click_zone);
+
+        let right_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        right_box.set_valign(gtk4::Align::Center);
         let badge = pill_label("Active", "accent");
         badge.set_visible(active.contains(&rule.id));
-        row.add_suffix(&badge);
+        right_box.append(&badge);
 
         let sw = gtk4::Switch::new();
         sw.set_active(rule.enabled);
@@ -668,16 +762,10 @@ fn rebuild_rules_and_suggestions(ui: &Rc<UiRefs>) {
                 persist_rules(&u, None);
             }
         });
-        row.add_suffix(&sw);
-        row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
-
-        let ui_ed = Rc::downgrade(ui);
-        let rid_ed = rule.id.clone();
-        row.connect_activated(move |_| {
-            if let Some(u) = ui_ed.upgrade() {
-                open_rule_dialog(&u, Some(&rid_ed));
-            }
-        });
+        right_box.append(&sw);
+        right_box.append(&gtk4::Image::from_icon_name("go-next-symbolic"));
+        outer.append(&right_box);
+        row.set_child(Some(&outer));
 
         let w: gtk4::Widget = row.upcast();
         ui.rules_grp.add(&w);
@@ -709,12 +797,24 @@ fn rebuild_rules_and_suggestions(ui: &Rc<UiRefs>) {
             continue;
         }
         shown_presets += 1;
-        let row = adw::ActionRow::new();
-        row.set_title(&esc(&prule.name));
-        row.set_subtitle(&esc(&prule.summary()));
-        row.set_subtitle_lines(0);
-        row.add_prefix(&gtk4::Image::from_icon_name(trigger_icon(&prule.trigger)));
+        let row = adw::PreferencesRow::new();
+        row.set_activatable(false);
+        let outer = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        outer.set_margin_top(10);
+        outer.set_margin_bottom(10);
+        outer.set_margin_start(14);
+        outer.set_margin_end(14);
+        let ico = gtk4::Image::from_icon_name(trigger_icon(&prule.trigger));
+        ico.set_valign(gtk4::Align::Center);
+        outer.append(&ico);
+        outer.append(&build_rule_when_then_body(
+            &prule.name,
+            &prule.trigger.describe(),
+            &prule.actions,
+            None,
+        ));
         let add_p_btn = action_button("Add", "flat", None);
+        add_p_btn.set_valign(gtk4::Align::Center);
         let ui_p = Rc::downgrade(ui);
         let p_clone = prule.clone();
         add_p_btn.connect_clicked(move |_| {
@@ -728,7 +828,8 @@ fn rebuild_rules_and_suggestions(ui: &Rc<UiRefs>) {
             }
             persist_rules(&u, Some(&format!("Added “{}”", next_rule.name)));
         });
-        row.add_suffix(&add_p_btn);
+        outer.append(&add_p_btn);
+        row.set_child(Some(&outer));
         let w: gtk4::Widget = row.upcast();
         ui.sugg_grp.add(&w);
         ui.sugg_rows.borrow_mut().push(w);

@@ -267,6 +267,7 @@ struct SvcPageInner {
     cv: gtk4::ColumnView,
     cols: HashMap<SvcCol, gtk4::ColumnViewColumn>,
     kind_dd: gtk4::DropDown,
+    load_spinner: gtk4::Spinner,
     summary: gtk4::Label,
     details_box: gtk4::Box,
     d_title: gtk4::Label,
@@ -325,13 +326,22 @@ impl ServicesPage {
         bar.append(&state_dd);
         outer.append(&bar);
 
-        let summary = gtk4::Label::new(Some("Loading units…"));
+        let summary_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let load_spinner = gtk4::Spinner::new();
+        load_spinner.set_spinning(false);
+        load_spinner.set_visible(false);
+        load_spinner.set_valign(gtk4::Align::Center);
+        summary_row.append(&load_spinner);
+
+        let summary = gtk4::Label::new(Some("Loading systemd units…"));
         summary.add_css_class("section-caption");
         summary.add_css_class("numeric");
         summary.set_xalign(0.0);
+        summary.set_hexpand(true);
         summary.set_wrap(true);
         summary.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        outer.append(&summary);
+        summary_row.append(&summary);
+        outer.append(&summary_row);
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let sel = gtk4::SingleSelection::new(Some(store.clone()));
@@ -506,6 +516,7 @@ impl ServicesPage {
             cv: cv.clone(),
             cols,
             kind_dd: kind_dd.clone(),
+            load_spinner,
             summary,
             details_box,
             d_title,
@@ -644,14 +655,27 @@ fn active_sort(st: &SvcPageInner) -> (SvcCol, bool) {
 }
 
 fn trigger_fetch(rc: &Rc<RefCell<SvcPageInner>>) {
-    let (busy, shown, scope, hub) = {
+    let (busy, shown, scope, empty, spinner, summary, hub) = {
         let st = rc.borrow();
-        (st.busy, st.shown, st.scope, Rc::clone(&st.ctx.hub))
+        (
+            st.busy,
+            st.shown,
+            st.scope,
+            st.units.is_empty(),
+            st.load_spinner.clone(),
+            st.summary.clone(),
+            Rc::clone(&st.ctx.hub),
+        )
     };
     if busy || !shown {
         return;
     }
     rc.borrow_mut().busy = true;
+    if empty {
+        spinner.set_visible(true);
+        spinner.set_spinning(true);
+        summary.set_text("Loading systemd units…");
+    }
     hub.send(GuiCommand::FetchServices(scope));
 }
 
@@ -663,6 +687,8 @@ fn switch_scope(rc: &Rc<RefCell<SvcPageInner>>, new_scope: ServiceScope) {
         }
         st.scope = new_scope;
         st.busy = false;
+        st.load_spinner.set_spinning(false);
+        st.load_spinner.set_visible(false);
         st.store.remove_all();
         st.rows.clear();
         st.units.clear();
@@ -778,6 +804,8 @@ fn rebuild_services(rc: &Rc<RefCell<SvcPageInner>>) {
     } else {
         format!("{all_total} unit{}", if all_total == 1 { "" } else { "s" })
     };
+    st.load_spinner.set_spinning(false);
+    st.load_spinner.set_visible(false);
     st.summary.set_text(&format!(
         "{shown_txt} · {all_running} running · {all_failed} failed · {} units",
         scope.as_str()
@@ -1014,6 +1042,8 @@ impl PageWidget for ServicesPage {
         let mut st = self.inner.borrow_mut();
         st.shown = false;
         st.busy = false;
+        st.load_spinner.set_spinning(false);
+        st.load_spinner.set_visible(false);
         st.store.remove_all();
         st.rows.clear();
         st.units.clear();
@@ -1039,10 +1069,16 @@ impl PageWidget for ServicesPage {
     fn on_event(&mut self, ev: &GuiEvent) {
         match ev {
             GuiEvent::ServicesLoaded { scope, units } => {
-                let (cur_scope, shown, summary, ctx) = {
+                let (cur_scope, shown, spinner, summary, ctx) = {
                     let mut st = self.inner.borrow_mut();
                     st.busy = false;
-                    (st.scope, st.shown, st.summary.clone(), st.ctx.clone())
+                    (
+                        st.scope,
+                        st.shown,
+                        st.load_spinner.clone(),
+                        st.summary.clone(),
+                        st.ctx.clone(),
+                    )
                 };
                 if *scope != cur_scope || !shown {
                     return;
@@ -1053,6 +1089,8 @@ impl PageWidget for ServicesPage {
                         rebuild_services(&self.inner);
                     }
                     Err(err) => {
+                        spinner.set_spinning(false);
+                        spinner.set_visible(false);
                         summary.set_label(&format!(
                             "The {} unit list could not be read from systemd. Try switching the scope or pressing Ctrl+R.",
                             cur_scope.as_str()

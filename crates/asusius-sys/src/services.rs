@@ -416,6 +416,21 @@ pub struct SystemdDbusServices {
     user_conn: tokio::sync::OnceCell<zbus::Connection>,
 }
 
+async fn systemd_proxy<'a>(
+    conn: &'a zbus::Connection,
+    path: &'a str,
+    iface: &'a str,
+) -> Result<zbus::Proxy<'a>> {
+    zbus::proxy::Builder::<zbus::Proxy<'_>>::new(conn)
+        .destination(SYSTEMD_BUS)
+        .path(path)
+        .interface(iface)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|e| AsusiusError::Backend(e.to_string()))
+}
+
 impl Default for SystemdDbusServices {
     fn default() -> Self {
         Self::with_sysfs_root(PathBuf::from("/"))
@@ -449,9 +464,7 @@ impl SystemdDbusServices {
     }
 
     async fn fetch_unit_files(conn: &zbus::Connection) -> Result<UnitFilesMap> {
-        let proxy = zbus::Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
-            .await
-            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let proxy = systemd_proxy(conn, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE).await?;
         let rows: Vec<(String, String)> = proxy
             .call("ListUnitFiles", &())
             .await
@@ -487,9 +500,7 @@ impl ServicesBackend for SystemdDbusServices {
     ) -> ServiceFuture<'_, Result<Vec<ServiceUnit>>> {
         Box::pin(async move {
             let conn = self.connect(scope).await?;
-            let proxy = zbus::Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let proxy = systemd_proxy(conn, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE).await?;
             let rows: Vec<RawUnitTuple> = proxy
                 .call("ListUnits", &())
                 .await
@@ -622,9 +633,8 @@ impl ServicesBackend for SystemdDbusServices {
             let Ok(conn) = self.connect(unit.scope).await else {
                 return details;
             };
-            if let Ok(prop_proxy) = zbus::Proxy::new(
+            if let Ok(prop_proxy) = systemd_proxy(
                 conn,
-                SYSTEMD_BUS,
                 unit.object_path.as_str(),
                 "org.freedesktop.DBus.Properties",
             )
@@ -687,9 +697,7 @@ impl ServicesBackend for SystemdDbusServices {
                 ServiceAction::Disable => "DisableUnitFiles",
             };
             let interactive = unit.scope == ServiceScope::System;
-            let proxy = zbus::Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let proxy = systemd_proxy(conn, SYSTEMD_PATH, SYSTEMD_MANAGER_IFACE).await?;
             let flags: zbus::proxy::MethodFlags = if interactive {
                 zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH
             } else {

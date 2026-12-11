@@ -689,7 +689,7 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
     for (idx, entry) in NAV_ENTRIES.iter().enumerate() {
         ctrl.navigate(entry.key);
         let settle_ms = match entry.key {
-            "processes" | "services" => 400,
+            "processes" | "services" | "about" => 600,
             _ => 180,
         };
         settle_frames(ctrl, settle_ms).await;
