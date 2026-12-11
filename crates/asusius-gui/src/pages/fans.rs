@@ -185,11 +185,7 @@ impl FansPage {
         frame.set_margin_top(12);
         frame.add_css_class("curve-frame");
 
-        // Live RPM / temp strip
-        let top_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        top_bar.set_margin_start(14);
-        top_bar.set_margin_end(14);
-        top_bar.set_margin_top(12);
+        // Live RPM / temp strip + mode pill inside one wrapping FlowBox so narrow layouts never overflow
         let live_strip = gtk4::FlowBox::new();
         live_strip.set_selection_mode(gtk4::SelectionMode::None);
         live_strip.set_homogeneous(false);
@@ -197,13 +193,18 @@ impl FansPage {
         live_strip.set_max_children_per_line(4);
         live_strip.set_column_spacing(6);
         live_strip.set_row_spacing(4);
+        live_strip.set_margin_start(14);
+        live_strip.set_margin_end(14);
+        live_strip.set_margin_top(12);
         live_strip.set_hexpand(true);
-        top_bar.append(&live_strip);
         let mode_pill = pill_label("Firmware automatic", "dim");
         mode_pill.set_valign(gtk4::Align::Center);
-        mode_pill.set_halign(gtk4::Align::End);
-        top_bar.append(&mode_pill);
-        frame.append(&top_bar);
+        mode_pill.set_halign(gtk4::Align::Start);
+        live_strip.append(&mode_pill);
+        if let Some(ch) = mode_pill.parent() {
+            ch.set_focusable(false);
+        }
+        frame.append(&live_strip);
 
         // Presets bar
         let presets_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -216,10 +217,11 @@ impl FansPage {
         let preset_flow = gtk4::FlowBox::new();
         preset_flow.set_selection_mode(gtk4::SelectionMode::None);
         preset_flow.set_homogeneous(false);
-        preset_flow.set_min_children_per_line(2);
+        preset_flow.set_min_children_per_line(1);
         preset_flow.set_max_children_per_line(4);
         preset_flow.set_column_spacing(6);
         preset_flow.set_row_spacing(4);
+        preset_flow.set_hexpand(true);
         let mut preset_btns = Vec::new();
         for preset in FanPreset::ALL {
             let pb = gtk4::Button::with_label(preset.label());
@@ -239,6 +241,9 @@ impl FansPage {
 
         let safety_pill = pill_label("", "warn");
         safety_pill.set_halign(gtk4::Align::Start);
+        safety_pill.set_wrap(true);
+        safety_pill.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        safety_pill.set_xalign(0.0);
         safety_pill.set_margin_start(14);
         safety_pill.set_margin_end(14);
         safety_pill.set_visible(false);
@@ -826,7 +831,8 @@ fn update_live_pills(ui: &Rc<UiRefs>, snap: &TelemetrySnapshot, temp_unit: &str)
             let l = gtk4::Label::new(None);
             l.add_css_class("live-pill");
             l.add_css_class("numeric");
-            l.set_width_chars(16);
+            l.set_halign(gtk4::Align::Start);
+            l.set_width_chars(12);
             l.set_xalign(0.0);
             ui.live_strip.append(&l);
             if let Some(ch) = l.parent() {
