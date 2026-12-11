@@ -1255,7 +1255,8 @@ impl SystemUpdatesRunner {
 
         let origins = discover_apt_origins(&root);
         let proxy = ProxyConfig::from_root_and_env(&root);
-        let preflight = if origins.is_empty() || is_fake {
+        let preflight = if origins.is_empty() || is_fake || (!refresh_metadata && !skip_unreachable)
+        {
             Vec::new()
         } else {
             probe_origins(&origins, &proxy, DEFAULT_PREFLIGHT_TIMEOUT).await
