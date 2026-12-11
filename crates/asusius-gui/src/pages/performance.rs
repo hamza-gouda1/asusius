@@ -320,7 +320,7 @@ impl PerformancePage {
 
         // 2. Power & thermal workflows
         let scen_group = adw::PreferencesGroup::new();
-        scen_group.set_title("Power & thermal workflows");
+        scen_group.set_title(&esc("Power & thermal workflows"));
         scen_group.set_description(Some(
             "Coordinated presets adjusting profile, fan curves, CPU boost, keyboard backlight, and charge cap together — with automatic snapshot and restore.",
         ));
@@ -379,6 +379,7 @@ impl PerformancePage {
             s_lbl.set_xalign(0.0);
             s_lbl.set_wrap(true);
             s_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            s_lbl.set_max_width_chars(28);
             bx.append(&s_lbl);
 
             let sum_lbl = gtk4::Label::new(Some(&workflow_card_summary(&sc)));
@@ -387,6 +388,7 @@ impl PerformancePage {
             sum_lbl.set_xalign(0.0);
             sum_lbl.set_wrap(true);
             sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            sum_lbl.set_max_width_chars(28);
             sum_lbl.set_margin_top(4);
             bx.append(&sum_lbl);
 
@@ -635,20 +637,18 @@ pub fn workflow_card_summary(sc: &PowerScenario) -> String {
     }
     match sc.turbo_boost {
         Some(false) => parts.push("Turbo boost off".into()),
-        Some(true) => {
-            let (epp_lbl, _) = human_gov_epp(None, sc.cpu_epp.as_deref());
-            if epp_lbl.is_empty() {
+        Some(true) | None => {
+            if let Some(epp) = sc.cpu_epp.as_deref() {
+                let lbl = match epp {
+                    "power" => "Battery priority",
+                    "balance_power" => "Efficiency balance",
+                    "balance_performance" => "Balanced boost",
+                    "performance" => "Max boost",
+                    other => other,
+                };
+                parts.push(lbl.into());
+            } else if sc.turbo_boost == Some(true) {
                 parts.push("Turbo boost on".into());
-            } else {
-                parts.push(epp_lbl);
-            }
-        }
-        None => {
-            if let Some(ref epp) = sc.cpu_epp {
-                let (epp_lbl, _) = human_gov_epp(None, Some(epp));
-                if !epp_lbl.is_empty() {
-                    parts.push(epp_lbl);
-                }
             }
         }
     }
