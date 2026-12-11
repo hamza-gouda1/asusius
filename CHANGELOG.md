@@ -4,6 +4,20 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-11
+
+### Added
+- **Dashboard Laptop Readiness & Workflows**: Added a plain-English Readiness strip with contextual 1-click actions on `Dashboard`, upgraded `Power & thermal workflows` into 3-across coordinated preset cards (`Quiet Study`, `Balanced`, `Docked Max`) with `Ctrl+K` Command Palette actions, and wired unsaved-draft navigation/close confirmation on `Fan curves`.
+- **dGPU Sleep Assistant (`GPU mode`, `NVIDIA graphics`)**: Classifies processes waking the discrete GPU into display-compositor handles vs user apps and offers guided one-click mitigation without opening NVML inside `asusius-gui`.
+- **Keyboard Aura Moods & Luminous Deck (`Keyboard`, `asusius kbd mood`)**: Upgraded `KeyboardPreview` with luminance scaling, chassis underglow, and `ESC`/`WASD` legends alongside one-click Bordeaux Atelier Aura Moods.
+- **Multi-Display Selector & Live GNOME VRR (`Display`)**: Added per-monitor selector for multi-screen setups and a live `org.gnome.mutter` `variable-refresh-rate` switch with non-GNOME fallback guidance.
+- **Fan Curve Safety Guardrails & Battery Export (`Fan curves`, `Battery`)**: Added thermal low-airflow safety guardrails and average duty readout on fan curves, plus battery wear longevity guidance and CSV/JSON history exports.
+- **Restored Full CLI Subcommand Parity (`asusius-cli`)**: Restored `limit`, `daemon`, `automation`, `kbd`, `agent`, `services` (`--user` / `--scope`), expanded `updates` subcommands, full `doctor` system/tools/services/extension matrix, GPU-enriched `telemetry`, and clean human formatting free of raw Rust `Debug` tokens.
+
+### Fixed
+- **Live `asusiusd` D3cold, Idle CPU & Swap Hygiene**: Replaced persistent `NvmlSession` holds with short-lived scoped probing (strictly `0` `/dev/nvidia*` FDs idle so `asusius culprits` never self-flags `asusiusd`), dropped idle static-RGB wakeups to `0 Hz` (`0.033%` CPU vs `1.1%`), and fixed `MemoryMax` swap thrashing (`0 kB` swap, `4.83 MiB` RSS).
+- **GUI Memory Stability & Zero Stderr Warnings**: Eliminated GTK `GtkLabel`/`AdwPreferencesGroup` width/markup stderr warnings (`0` bytes across `--qa-audit`, `--soak`, and `--qa-screenshots`), fixed process app-grouping/PWA dedup and instant `Services`/`About` loading, shared system/session `zbus` connections, skipped unnecessary TLS preflight on passive update checks, and trimmed parked caches (`75.27 MiB` RSS / `+0.97 MiB` drift across 5 live sweeps; `-2.86 MiB` drift over 10-minute `336`-sweep soak).
+
 ## [1.0.0] - 2026-12-09
 
 ### Added

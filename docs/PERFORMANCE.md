@@ -227,3 +227,18 @@ Key drivers of the **11.2× private heap reduction** (`208.2 MiB` -> `18.53 MiB`
    `charts.rs`, `widgets.rs`, `storage.rs`, and `agent.rs` break widget/closure reference
    cycles with `glib::clone!(#[weak] ...)`, pre-evict LRU pages before page construction,
    and return freed heap via `trim_heap()` (`mallopt` 4 KiB thresholds + `M_ARENA_MAX=1`).
+
+## v1.1.0 Live FX608JHR Benchmarks & Stability (2026-12-11)
+
+Verified side-by-side on the same ASUS TUF Gaming F16 (`FX608JHR`) laptop:
+
+| Metric / Workload | Python `f532e93` | Rust `v1.0.0` | Rust `v1.1.0` | Improvement |
+|---|---:|---:|---:|---|
+| CLI `--version` (median) | `77.17 ms` | `1.09 ms` | **`0.62 ms`** | `124.5×` faster than Python |
+| MCP `init` + `tools/list` | `58.38 ms` | `0.80 ms` | **`1.00 ms`** | `58.4×` faster than Python |
+| CLI `status` / `status --json` | `254.08 / 193.32 ms` | `5.47 / 5.99 ms` | **`5.34 / 5.22 ms`** | `47.6×` faster than Python |
+| `asusiusd` idle CPU (30s static) | — | `1.1%` (`1 Hz` RGB loop) | **`0.033%`** | `~33×` lower CPU |
+| `asusiusd` idle `/dev/nvidia*` FDs | — | `6` *(blocked D3cold)* | **`0`** | Full D3cold sleep restoration |
+| `asusiusd` RSS / Swap | — | `9.80 MiB` / `15.41 MiB` | **`4.83 MiB` / `0 kB`** | Eliminated swap spill |
+| GUI 5-sweep `--soak` Peak RSS / `Pss_Anon` / Drift | `173.73 / 108.75 / +10.23 MiB` | `79.50 / 27.20 / +6.49 MiB` | **`75.27 / 21.94 / +0.97 MiB`** | Bounded live soak |
+| GUI 10m `--soak` (`336` sweeps, `7,056` builds) | — | — | **Peak RSS `76.71 MiB` / Peak PSS `47.15 MiB` / Drift `-2.86 MiB`** | `0` stderr, `0` NVIDIA maps |

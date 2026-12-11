@@ -47,6 +47,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.1.0" date="2026-12-11">
+      <description>
+        <p>Eliminated persistent NVML file descriptors and idle CPU wakeups in asusiusd
+        (0.03% idle CPU and zero D3cold blocks), fixed the multi-sweep GUI memory drift
+        and GTK/Adwaita warnings, restored full CLI subcommand parity and clean formatting,
+        humanized technical hardware copy with a Dashboard Readiness summary, and added
+        dGPU Sleep Assistant, Keyboard Aura Moods, Power and Thermal Workflows,
+        multi-display VRR controls, fan safety guardrails, and battery history export.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-09">
       <description>
         <p>Replaced the Python GTK 4 UI with the pure-Rust asusius-gui control centre

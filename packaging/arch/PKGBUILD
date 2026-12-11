@@ -3,7 +3,7 @@
 # NOT yet built or tested on Arch. Build it in a clean chroot (extra-x86_64-build) before
 # submitting to the AUR.
 pkgname=asusius
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='Control app, daemon, CLI, and MCP server for ASUS TUF/ROG laptops'
 arch=('x86_64' 'aarch64')

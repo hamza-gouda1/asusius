@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -84,5 +84,8 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Fri Dec 11 2026 Hamza Gouda <hraafat357@gmail.com> - 1.1.0-1
+- Eliminate daemon D3cold NVML FD leaks and idle wakeups, restore full CLI subcommands, refine Atelier UX clarity, and add Workflows, Keyboard Aura Moods, dGPU Sleep Assistant, multi-display VRR toggle, fan safety guardrails, and battery history exports
+
 * Wed Dec 09 2026 Hamza Gouda <hraafat357@gmail.com> - 1.0.0-1
 - Replace Python GTK4 UI with pure-Rust asusius-gui and drop Python runtime dependencies
