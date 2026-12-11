@@ -26,7 +26,7 @@ use asusius_sys::apt_preflight::{
     discover_apt_origins, probe_origins, ProxyConfig, DEFAULT_PREFLIGHT_TIMEOUT,
 };
 use asusius_sys::culprits::{detect_dgpu_culprits_with, DgpuCulpritReport};
-use asusius_sys::dbus::{DbusTransport, ZbusTransport};
+use asusius_sys::dbus::{new_shared_bus, DbusTransport, SharedBusCell, ZbusTransport};
 use asusius_sys::disk::{scan_disk, DiskScanResult};
 use asusius_sys::display::{
     select_refresh_mode, DisplayConfigBackend, DisplayState, FakeDisplayConfig, MutterDisplayConfig,
@@ -612,8 +612,8 @@ impl GuiBackendHub {
             .name("asusius-bg".into())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .max_blocking_threads(4)
-                    .thread_keep_alive(Duration::from_secs(2))
+                    .max_blocking_threads(2)
+                    .thread_keep_alive(Duration::from_secs(1))
                     .enable_all()
                     .build()
                 else {
@@ -715,6 +715,7 @@ pub fn validate_signal_target(pid: u32, self_pid: u32) -> std::result::Result<()
 
 struct BackendCtx {
     sysfs: SysfsBackend,
+    sys_bus: SharedBusCell,
     dbus: tokio::sync::OnceCell<Option<ZbusTransport>>,
     sock_path: PathBuf,
     use_fake_world: bool,
@@ -748,7 +749,7 @@ impl BackendCtx {
             return None;
         }
         self.dbus
-            .get_or_init(|| async { ZbusTransport::system().await.ok() })
+            .get_or_init(|| async { ZbusTransport::from_shared_bus(&self.sys_bus).await.ok() })
             .await
             .as_ref()
     }
@@ -876,16 +877,23 @@ async fn run_bg_loop(
         let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(synth))).await;
     }
 
+    let sys_bus = new_shared_bus();
+    let session_bus = new_shared_bus();
     let ctx = Arc::new(BackendCtx {
-        services_real: SystemdDbusServices::with_sysfs_root(sysfs.root().to_path_buf()),
+        services_real: SystemdDbusServices::with_shared_buses(
+            sysfs.root().to_path_buf(),
+            Arc::clone(&sys_bus),
+            Arc::clone(&session_bus),
+        ),
         services_fake: FakeServicesBackend::default(),
-        display_real: MutterDisplayConfig::default(),
+        display_real: MutterDisplayConfig::with_shared_bus(Arc::clone(&session_bus)),
         display_fake: FakeDisplayConfig::default(),
-        upower_real: UPowerDbus::default(),
+        upower_real: UPowerDbus::with_shared_bus(Arc::clone(&sys_bus)),
         upower_fake: FakeUPower::default(),
         updates_real: SystemUpdatesRunner::default(),
         updates_fake: FakeUpdatesRunner::default(),
         sysfs: sysfs.clone(),
+        sys_bus,
         dbus: tokio::sync::OnceCell::new(),
         sock_path: sock_path.clone(),
         use_fake_world,
@@ -1267,6 +1275,7 @@ fn collect_and_send_processes(
     app_tracker.observe(&procs);
     let apps = app_tracker.rows().to_vec();
     let _ = ev_tx.try_send(GuiEvent::Processes { procs, apps });
+    asusius_sys::mem::trim_heap();
 }
 
 async fn handle_command(
@@ -1631,6 +1640,7 @@ async fn handle_command(
             let _ = ev_tx
                 .send(GuiEvent::DgpuCulpritsLoaded(Box::new(rep)))
                 .await;
+            asusius_sys::mem::trim_heap();
         }
         GuiCommand::StartDiskScan(root) => {
             ctx.disk_scan_cancel.store(false, Ordering::SeqCst);
@@ -2345,6 +2355,7 @@ async fn handle_upower_history(
                 .await;
         }
     }
+    asusius_sys::mem::trim_heap();
 }
 
 async fn run_extension_status(fake: bool) -> (bool, bool, String, String) {

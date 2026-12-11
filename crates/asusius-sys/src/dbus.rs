@@ -6,7 +6,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+pub type SharedBusCell = Arc<tokio::sync::OnceCell<zbus::Connection>>;
+
+pub fn new_shared_bus() -> SharedBusCell {
+    Arc::new(tokio::sync::OnceCell::new())
+}
+
+pub async fn get_or_connect_system(bus: &SharedBusCell) -> Result<&zbus::Connection> {
+    bus.get_or_try_init(zbus::Connection::system)
+        .await
+        .map_err(|e| AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}")))
+}
 
 use asusius_core::models::{
     aura_direction_from_name, aura_speed_from_name, FanCurve, GpuAction, GpuMode, GpuStatus,
@@ -254,10 +266,19 @@ impl ZbusTransport {
         let conn = zbus::Connection::system().await.map_err(|e| {
             AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}"))
         })?;
-        Ok(Self {
+        Ok(Self::from_connection(conn))
+    }
+
+    pub async fn from_shared_bus(bus: &SharedBusCell) -> Result<Self> {
+        let conn = get_or_connect_system(bus).await?;
+        Ok(Self::from_connection(conn.clone()))
+    }
+
+    pub fn from_connection(conn: zbus::Connection) -> Self {
+        Self {
             conn,
             aura_path_cache: tokio::sync::RwLock::new(None),
-        })
+        }
     }
 
     pub fn connection(&self) -> &zbus::Connection {

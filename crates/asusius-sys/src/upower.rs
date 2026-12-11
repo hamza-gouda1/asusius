@@ -18,6 +18,8 @@ use asusius_core::{AsusiusError, Result};
 use serde::{Deserialize, Serialize};
 use zbus::OwnedVariant;
 
+use crate::dbus::SharedBusCell;
+
 pub const UPOWER_BUS: &str = "org.freedesktop.UPower";
 pub const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 pub const UPOWER_DEVICE_IFACE: &str = "org.freedesktop.UPower.Device";
@@ -158,10 +160,14 @@ pub trait UPowerBackend: Send + Sync {
 
 #[derive(Default)]
 pub struct UPowerDbus {
-    sys_conn: tokio::sync::OnceCell<zbus::Connection>,
+    sys_conn: SharedBusCell,
 }
 
 impl UPowerDbus {
+    pub fn with_shared_bus(sys_conn: SharedBusCell) -> Self {
+        Self { sys_conn }
+    }
+
     async fn system_conn(&self) -> Result<&zbus::Connection> {
         self.sys_conn
             .get_or_try_init(|| async {

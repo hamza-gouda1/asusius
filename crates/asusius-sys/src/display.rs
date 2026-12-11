@@ -14,6 +14,8 @@ use asusius_core::{AsusiusError, Result};
 use serde::{Deserialize, Serialize};
 use zbus::OwnedVariant;
 
+use crate::dbus::SharedBusCell;
+
 pub const MUTTER_DISPLAY_BUS: &str = "org.gnome.Mutter.DisplayConfig";
 pub const MUTTER_DISPLAY_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
 pub const METHOD_TEMPORARY: u32 = 1;
@@ -212,10 +214,14 @@ type RawDisplayState = (
 
 #[derive(Default)]
 pub struct MutterDisplayConfig {
-    session_conn: tokio::sync::OnceCell<zbus::Connection>,
+    session_conn: SharedBusCell,
 }
 
 impl MutterDisplayConfig {
+    pub fn with_shared_bus(session_conn: SharedBusCell) -> Self {
+        Self { session_conn }
+    }
+
     async fn session_conn(&self) -> Result<&zbus::Connection> {
         self.session_conn
             .get_or_try_init(|| async {

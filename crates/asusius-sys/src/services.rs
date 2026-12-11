@@ -15,6 +15,8 @@ use asusius_core::{AsusiusError, Result};
 use serde::{Deserialize, Serialize};
 use zbus::OwnedVariant;
 
+use crate::dbus::{new_shared_bus, SharedBusCell};
+
 pub const SYSTEMD_BUS: &str = "org.freedesktop.systemd1";
 pub const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 pub const SYSTEMD_MANAGER_IFACE: &str = "org.freedesktop.systemd1.Manager";
@@ -412,8 +414,8 @@ pub struct SystemdDbusServices {
     cg_sys_root: PathBuf,
     files_cache: Mutex<BTreeMap<ServiceScope, UnitFilesMap>>,
     refresh_n: Mutex<u64>,
-    sys_conn: tokio::sync::OnceCell<zbus::Connection>,
-    user_conn: tokio::sync::OnceCell<zbus::Connection>,
+    sys_conn: SharedBusCell,
+    user_conn: SharedBusCell,
 }
 
 async fn systemd_proxy<'a>(
@@ -439,12 +441,20 @@ impl Default for SystemdDbusServices {
 
 impl SystemdDbusServices {
     pub fn with_sysfs_root(sys_root: PathBuf) -> Self {
+        Self::with_shared_buses(sys_root, new_shared_bus(), new_shared_bus())
+    }
+
+    pub fn with_shared_buses(
+        sys_root: PathBuf,
+        sys_conn: SharedBusCell,
+        user_conn: SharedBusCell,
+    ) -> Self {
         Self {
             cg_sys_root: sys_root,
             files_cache: Mutex::new(BTreeMap::new()),
             refresh_n: Mutex::new(0),
-            sys_conn: tokio::sync::OnceCell::new(),
-            user_conn: tokio::sync::OnceCell::new(),
+            sys_conn,
+            user_conn,
         }
     }
 
