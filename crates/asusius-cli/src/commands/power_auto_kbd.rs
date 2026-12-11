@@ -1,0 +1,1196 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use asusius_core::automation::{slugify_rule_id, AutomationRule, RuleAction, RuleTrigger};
+use asusius_core::config::{config_path, runtime_dir, state_dir, write_json_atomic, AppConfig};
+use asusius_core::ipc::IpcOp;
+use asusius_core::models::{
+    aura_direction_from_name, aura_speed_from_name, KbdEffect, PowerLimit, Profile,
+};
+use asusius_sys::dbus::{DbusTransport, ZbusTransport};
+use asusius_sys::sysfs::SysfsBackend;
+use clap::{Args, Subcommand};
+use serde_json::{json, Map, Value};
+
+use super::send_ipc_sync;
+
+#[derive(Args, Debug)]
+pub struct LimitArgs {
+    #[command(subcommand)]
+    pub sub: LimitSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LimitSub {
+    /// Set a firmware power limit (PL1/PL2/thermal) within bounds
+    Set {
+        name: String,
+        value: i64,
+        #[arg(long)]
+        clamp: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub sub: DaemonSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonSub {
+    Start {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Stop {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Restart {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Status,
+    Reload,
+    Install {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Uninstall {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct AutomationArgs {
+    #[command(subcommand)]
+    pub sub: AutomationSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AutomationSub {
+    List,
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        when: Option<String>,
+        #[arg(long = "do", value_name = "TYPE=VALUE")]
+        actions: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        priority: i32,
+        #[arg(long, default_value_t = 2)]
+        debounce: u32,
+        #[arg(long)]
+        no_restore: bool,
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long)]
+        rule_json: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Remove {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Enable {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Disable {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Test {
+        id: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value = "")]
+        state: String,
+    },
+    DryRun {
+        id: Option<String>,
+        #[arg(long, default_value = "")]
+        state: String,
+    },
+    Log {
+        #[arg(long, default_value_t = 25)]
+        tail: usize,
+    },
+    AddPreset {
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct KbdArgs {
+    #[command(subcommand)]
+    pub sub: KbdSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KbdSub {
+    Status,
+    Brightness {
+        level: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Hw {
+        mode: String,
+        #[arg(long, default_value = "#9e2a47")]
+        colour: String,
+        #[arg(long, default_value = "medium")]
+        speed: String,
+        #[arg(long, default_value = "left")]
+        direction: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Effect {
+        name: String,
+        #[arg(long = "param", value_name = "K=V")]
+        params: Vec<String>,
+        #[arg(long)]
+        notifications: Option<String>,
+        #[arg(long)]
+        start: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Mood {
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Off {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Flash {
+        #[arg(long, default_value = "#ffffff")]
+        colour: String,
+        #[arg(long, default_value_t = 2)]
+        flashes: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+pub fn run_limit(args: LimitArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
+    match args.sub {
+        LimitSub::Set {
+            name,
+            value,
+            clamp,
+            dry_run,
+        } => {
+            let lims = match sysfs.get_limits() {
+                Ok(l) => l,
+                Err(e) => return (1, format!("error: {e}")),
+            };
+            let found = lims
+                .into_iter()
+                .find(|l| l.name.eq_ignore_ascii_case(&name))
+                .unwrap_or(PowerLimit {
+                    name: name.clone(),
+                    display_name: name.clone(),
+                    current: None,
+                    default: None,
+                    min: None,
+                    max: None,
+                    increment: 1,
+                });
+            let target = if clamp {
+                found.clamp(value)
+            } else {
+                found.validate(value)
+            };
+            let target = match target {
+                Ok(v) => v,
+                Err(e) => return (1, format!("error: {e}")),
+            };
+            if !dry_run {
+                if let Err(e) = sysfs.set_limit(&found.name, target) {
+                    return (1, format!("error: {e}"));
+                }
+            }
+            let payload = json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "name": found.name,
+                "value": target,
+                "clamped": clamp && target != value,
+                "backend": "sysfs",
+            });
+            let out = if as_json {
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            } else {
+                format!(
+                    "{} {} {}{}",
+                    found.name,
+                    if dry_run { "would be set to" } else { "set to" },
+                    target,
+                    if clamp && target != value {
+                        " (clamped)"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            (0, out)
+        }
+    }
+}
+
+pub fn run_daemon(args: DaemonArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
+    let run_systemctl = |subargs: &[&str], dry_run: bool| -> (i32, String) {
+        if dry_run {
+            let p = json!({
+                "ok": true,
+                "dry_run": true,
+                "command": format!("systemctl --user {}", subargs.join(" ")),
+            });
+            return (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&p).unwrap_or_default()
+                } else {
+                    format!("would run: systemctl --user {}", subargs.join(" "))
+                },
+            );
+        }
+        if sysfs.is_fake() {
+            let p = json!({
+                "ok": true,
+                "dry_run": false,
+                "simulated": true,
+                "command": format!("systemctl --user {}", subargs.join(" ")),
+            });
+            return (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&p).unwrap_or_default()
+                } else {
+                    format!("asusiusd: {} (fake mode)", subargs.join(" "))
+                },
+            );
+        }
+        match Command::new("systemctl")
+            .arg("--user")
+            .args(subargs)
+            .output()
+        {
+            Ok(out) => {
+                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let ok = out.status.success();
+                let msg = if !txt.is_empty() {
+                    txt
+                } else if !err.is_empty() {
+                    err
+                } else if ok {
+                    format!("asusiusd: {}", subargs.join(" "))
+                } else {
+                    "systemctl failed".into()
+                };
+                let code = if ok { 0 } else { 1 };
+                let payload = json!({"ok": ok, "message": msg});
+                (
+                    code,
+                    if as_json {
+                        serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    } else {
+                        msg
+                    },
+                )
+            }
+            Err(e) => (1, format!("error: systemctl: {e}")),
+        }
+    };
+
+    match args.sub {
+        DaemonSub::Status => {
+            let ipc = send_ipc_sync(IpcOp::Status, json!({}));
+            let status_file = fs::read_to_string(runtime_dir().join("status.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let unit_state = if sysfs.is_fake() {
+                "inactive (fake)".to_string()
+            } else {
+                Command::new("systemctl")
+                    .args(["--user", "is-active", "asusiusd.service"])
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".into())
+            };
+            let (running, detail) = match (&ipc, &status_file) {
+                (Ok(v), _) => (v.get("running").and_then(|x| x.as_bool()).unwrap_or(true), v.clone()),
+                (Err(_), Some(v)) => (v.get("running").and_then(|x| x.as_bool()).unwrap_or(false), v.clone()),
+                (Err(_), None) => (unit_state == "active", json!({"running": unit_state == "active", "systemd": unit_state})),
+            };
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({
+                    "running": running,
+                    "systemd": unit_state,
+                    "status": detail,
+                }))
+                .unwrap_or_default()
+            } else {
+                let pid = detail.get("pid").and_then(|x| x.as_u64()).unwrap_or(0);
+                let prof = detail
+                    .get("profile")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("—");
+                let eff = detail
+                    .get("effects")
+                    .and_then(|e| e.get("active"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("off");
+                format!(
+                    "asusiusd: {} (systemd: {unit_state}, pid={pid}, profile={prof}, effect={eff})",
+                    if running { "running" } else { "stopped" }
+                )
+            };
+            (0, out)
+        }
+        DaemonSub::Start { dry_run } => run_systemctl(&["start", "asusiusd.service"], dry_run),
+        DaemonSub::Stop { dry_run } => run_systemctl(&["stop", "asusiusd.service"], dry_run),
+        DaemonSub::Restart { dry_run } => run_systemctl(&["restart", "asusiusd.service"], dry_run),
+        DaemonSub::Install { dry_run } => {
+            run_systemctl(&["enable", "--now", "asusiusd.service"], dry_run)
+        }
+        DaemonSub::Uninstall { dry_run } => {
+            run_systemctl(&["disable", "--now", "asusiusd.service"], dry_run)
+        }
+        DaemonSub::Reload => match send_ipc_sync(IpcOp::Reload, json!({})) {
+            Ok(data) => (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&json!({"ok": true, "reloaded": true, "data": data}))
+                        .unwrap_or_default()
+                } else {
+                    "asusiusd reloaded config".into()
+                },
+            ),
+            Err(_) => run_systemctl(&["reload-or-restart", "asusiusd.service"], false),
+        },
+    }
+}
+
+fn parse_trigger_spec(spec: &str) -> Result<Value, String> {
+    let s = spec.trim();
+    if s.eq_ignore_ascii_case("ac") {
+        return Ok(json!({"type": "power", "source": "ac"}));
+    }
+    if s.eq_ignore_ascii_case("battery") {
+        return Ok(json!({"type": "power", "source": "battery"}));
+    }
+    if let Some(rest) = s.strip_prefix("battery<") {
+        let n: u8 = rest
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid battery<N threshold: {s}"))?;
+        return Ok(json!({"type": "battery", "below": n}));
+    }
+    if let Some(rest) = s.strip_prefix("battery>") {
+        let n: u8 = rest
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid battery>N threshold: {s}"))?;
+        return Ok(json!({"type": "battery", "above": n}));
+    }
+    if let Some(rest) = s.strip_prefix("app=") {
+        let names: Vec<String> = rest
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if names.is_empty() {
+            return Err("app= requires at least one process name".into());
+        }
+        return Ok(json!({"type": "app", "names": names}));
+    }
+    if let Some(rest) = s.strip_prefix("profile=") {
+        let p = Profile::parse(rest.trim()).map_err(|e| e.to_string())?;
+        return Ok(json!({"type": "profile", "value": p.as_str()}));
+    }
+    if let Some(rest) = s.strip_prefix("time=") {
+        let (days, span) = if let Some((d, sp)) = rest.split_once('@') {
+            (
+                d.split(',')
+                    .map(|x| x.trim().to_ascii_lowercase())
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>(),
+                sp,
+            )
+        } else {
+            (
+                ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+                    .iter()
+                    .map(|x| (*x).to_string())
+                    .collect(),
+                rest,
+            )
+        };
+        let (start, end) = span
+            .split_once('-')
+            .ok_or_else(|| format!("schedule trigger expects HH:MM-HH:MM, got {s}"))?;
+        return Ok(json!({"type": "schedule", "days": days, "start": start.trim(), "end": end.trim()}));
+    }
+    Err(format!("unknown --when spec '{spec}'"))
+}
+
+fn parse_action_spec(spec: &str) -> Result<Value, String> {
+    let (k, v) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--do expects TYPE=VALUE, got '{spec}'"))?;
+    let key = k.trim();
+    let val = v.trim();
+    match key {
+        "profile" => Ok(json!({"type": "profile", "value": Profile::parse(val).map_err(|e| e.to_string())?.as_str()})),
+        "kbd_colour" | "kbd_color" => Ok(json!({"type": "kbd_colour", "colour": val})),
+        "kbd_effect" => {
+            if let Some((mode, col)) = val.split_once(':') {
+                Ok(json!({"type": "kbd_effect", "mode": mode.trim(), "colour": col.trim()}))
+            } else {
+                Ok(json!({"type": "kbd_effect", "mode": val}))
+            }
+        }
+        "kbd_brightness" => {
+            let n: u32 = val.parse().map_err(|_| format!("bad brightness '{val}'"))?;
+            Ok(json!({"type": "kbd_brightness", "value": n}))
+        }
+        "charge_limit" => {
+            let n: i64 = val.parse().map_err(|_| format!("bad charge_limit '{val}'"))?;
+            Ok(json!({"type": "charge_limit", "value": n}))
+        }
+        "panel_overdrive" => {
+            let on = matches!(val.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+            Ok(json!({"type": "panel_overdrive", "value": on}))
+        }
+        "ppd" => Ok(json!({"type": "ppd", "value": val})),
+        "effect" => Ok(json!({"type": "effect", "name": val})),
+        other => Err(format!("unknown action type '{other}'")),
+    }
+}
+
+pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
+    let mut cfg = AppConfig::load(None).unwrap_or_default();
+    let save_cfg = |c: &AppConfig, dry: bool| -> Result<(), String> {
+        c.validate().map_err(|e| e.to_string())?;
+        if !dry {
+            write_json_atomic(&config_path(), c, true).map_err(|e| e.to_string())?;
+            let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+        }
+        Ok(())
+    };
+
+    match args.sub {
+        AutomationSub::List => {
+            let rules = &cfg.automation.rules;
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({"enabled": cfg.automation.enabled, "rules": rules}))
+                    .unwrap_or_default()
+            } else if rules.is_empty() {
+                "no automation rules configured".into()
+            } else {
+                rules
+                    .iter()
+                    .enumerate()
+                    .map(|(i, rv)| {
+                        if let Ok(r) = AutomationRule::from_value(rv, i) {
+                            let st = if r.enabled { "on " } else { "off" };
+                            let acts: Vec<String> = r.actions.iter().map(RuleAction::describe).collect();
+                            format!(
+                                "[{st}] {:<18} {} | when: {} | do: {}",
+                                r.id,
+                                r.name,
+                                r.trigger.describe(),
+                                acts.join(", ")
+                            )
+                        } else {
+                            let id = rv.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+                            format!("[err] {id} (invalid rule)")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            (0, out)
+        }
+        AutomationSub::Add {
+            name,
+            id,
+            when,
+            actions,
+            priority,
+            debounce,
+            no_restore,
+            disabled,
+            rule_json,
+            dry_run,
+        } => {
+            let mut raw = if let Some(rj) = rule_json {
+                match serde_json::from_str::<Value>(&rj) {
+                    Ok(v) => v,
+                    Err(e) => return (1, format!("error: --rule-json: {e}")),
+                }
+            } else {
+                let Some(w) = when else {
+                    return (1, "error: pass --when and at least one --do (or --rule-json)".into());
+                };
+                if actions.is_empty() {
+                    return (1, "error: pass at least one --do TYPE=VALUE".into());
+                }
+                let trig = match parse_trigger_spec(&w) {
+                    Ok(t) => t,
+                    Err(e) => return (1, format!("error: {e}")),
+                };
+                let mut acts = Vec::with_capacity(actions.len());
+                for a in &actions {
+                    match parse_action_spec(a) {
+                        Ok(av) => acts.push(av),
+                        Err(e) => return (1, format!("error: {e}")),
+                    }
+                }
+                json!({
+                    "id": id.unwrap_or_else(|| slugify_rule_id(&name)),
+                    "name": name,
+                    "trigger": trig,
+                    "actions": acts,
+                    "priority": priority,
+                    "debounce_s": debounce,
+                    "restore": !no_restore,
+                    "enabled": !disabled,
+                })
+            };
+            if let Some(obj) = raw.as_object_mut() {
+                obj.entry("id")
+                    .or_insert_with(|| Value::String(slugify_rule_id(&name)));
+                obj.entry("name").or_insert_with(|| Value::String(name.clone()));
+            }
+            let rule = match AutomationRule::from_value(&raw, 0) {
+                Ok(r) => r,
+                Err(e) => return (1, format!("error: {e}")),
+            };
+            cfg.automation
+                .rules
+                .retain(|r| r.get("id").and_then(|x| x.as_str()) != Some(rule.id.as_str()));
+            cfg.automation.rules.push(rule.to_value());
+            if let Err(e) = save_cfg(&cfg, dry_run) {
+                return (1, format!("error: {e}"));
+            }
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({"ok": true, "dry_run": dry_run, "rule": rule.to_value()}))
+                    .unwrap_or_default()
+            } else {
+                format!(
+                    "{} {}: {}",
+                    if dry_run { "would add" } else { "added" },
+                    rule.id,
+                    rule.summary()
+                )
+            };
+            (0, out)
+        }
+        AutomationSub::Remove { ref id, dry_run }
+        | AutomationSub::Enable { ref id, dry_run }
+        | AutomationSub::Disable { ref id, dry_run } => {
+            let op = match &args.sub {
+                AutomationSub::Remove { .. } => "remove",
+                AutomationSub::Enable { .. } => "enable",
+                _ => "disable",
+            };
+            let mut found = false;
+            if op == "remove" {
+                let before = cfg.automation.rules.len();
+                cfg.automation
+                    .rules
+                    .retain(|r| r.get("id").and_then(|x| x.as_str()) != Some(id.as_str()));
+                found = cfg.automation.rules.len() != before;
+            } else {
+                for r in &mut cfg.automation.rules {
+                    if r.get("id").and_then(|x| x.as_str()) == Some(id.as_str()) {
+                        if let Some(obj) = r.as_object_mut() {
+                            obj.insert("enabled".into(), Value::Bool(op == "enable"));
+                            found = true;
+                        }
+                    }
+                }
+            }
+            if !found {
+                return (1, format!("error: no rule with id '{id}'"));
+            }
+            if let Err(e) = save_cfg(&cfg, dry_run) {
+                return (1, format!("error: {e}"));
+            }
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({"ok": true, "dry_run": dry_run, "id": id, "op": op}))
+                    .unwrap_or_default()
+            } else {
+                format!("{op}d {id}{}", if dry_run { " (dry-run)" } else { "" })
+            };
+            (0, out)
+        }
+        AutomationSub::Test { id, dry_run: _, state } | AutomationSub::DryRun { id, state } => {
+            let on_ac_real = sysfs.on_ac().unwrap_or(true);
+            let bat_pct_real = sysfs.read_battery_snapshot().0.unwrap_or(100);
+            let prof_real = sysfs
+                .get_profile()
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_else(|_| "balanced".into());
+            let mut on_ac = on_ac_real;
+            let mut battery = bat_pct_real;
+            let mut profile = prof_real;
+            let mut apps: Vec<String> = Vec::new();
+            for item in state.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((k, v)) = item.split_once('=') {
+                    match k.trim() {
+                        "ac" => on_ac = matches!(v.trim(), "1" | "true" | "yes" | "on"),
+                        "battery" => {
+                            if let Ok(n) = v.trim().parse::<u8>() {
+                                battery = n;
+                            }
+                        }
+                        "profile" => profile = v.trim().to_string(),
+                        "apps" | "app" => apps.push(v.trim().to_ascii_lowercase()),
+                        _ => {}
+                    }
+                }
+            }
+            let parsed = cfg
+                .automation
+                .rules
+                .iter()
+                .enumerate()
+                .filter_map(|(i, rv)| AutomationRule::from_value(rv, i).ok())
+                .filter(|r| id.as_ref().is_none_or(|want| &r.id == want))
+                .collect::<Vec<_>>();
+            if id.is_some() && parsed.is_empty() {
+                return (1, format!("error: no rule with id '{}'", id.unwrap_or_default()));
+            }
+            let eval: Vec<Value> = parsed
+                .iter()
+                .map(|r| {
+                    let matched = r.enabled
+                        && match &r.trigger {
+                            RuleTrigger::Power { source } => (source == "ac") == on_ac,
+                            RuleTrigger::Battery { below, above, .. } => {
+                                below.is_none_or(|b| battery < b) && above.is_none_or(|a| battery > a)
+                            }
+                            RuleTrigger::App { names } => names
+                                .iter()
+                                .any(|n| apps.iter().any(|a| a == &n.to_ascii_lowercase())),
+                            RuleTrigger::Profile { value } => value == &profile,
+                            RuleTrigger::Schedule { .. } => true,
+                        };
+                    json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "enabled": r.enabled,
+                        "matched": matched,
+                        "summary": r.summary(),
+                    })
+                })
+                .collect();
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "inputs": {"on_ac": on_ac, "battery": battery, "profile": profile, "apps": apps},
+                    "results": eval,
+                }))
+                .unwrap_or_default()
+            } else {
+                let mut lines = vec![format!(
+                    "inputs: ac={on_ac} battery={battery}% profile={profile}"
+                )];
+                for r in &eval {
+                    let m = if r["matched"].as_bool() == Some(true) {
+                        "MATCHES"
+                    } else {
+                        "idle   "
+                    };
+                    lines.push(format!(
+                        "{m} {}: {}",
+                        r["id"].as_str().unwrap_or("?"),
+                        r["summary"].as_str().unwrap_or("")
+                    ));
+                }
+                lines.join("\n")
+            };
+            (0, out)
+        }
+        AutomationSub::Log { tail } => {
+            let log_p = state_dir().join("automation.log");
+            let content = fs::read_to_string(&log_p).unwrap_or_default();
+            let all: Vec<&str> = content.lines().collect();
+            let start = all.len().saturating_sub(tail);
+            let slice: Vec<&str> = all[start..].to_vec();
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({"entries": slice})).unwrap_or_default()
+            } else if slice.is_empty() {
+                "automation log is empty".into()
+            } else {
+                slice.join("\n")
+            };
+            (0, out)
+        }
+        AutomationSub::AddPreset { name, dry_run } => {
+            let rule_val = match name.as_str() {
+                "silent-battery" => json!({
+                    "id": "silent-battery",
+                    "name": "Silent on Battery",
+                    "enabled": true,
+                    "trigger": {"type": "power", "source": "battery"},
+                    "actions": [
+                        {"type": "profile", "value": "quiet"},
+                        {"type": "kbd_brightness", "value": 1},
+                        {"type": "charge_limit", "value": 80}
+                    ],
+                    "priority": 40,
+                    "debounce_s": 2,
+                    "restore": true
+                }),
+                "docked-gaming" => json!({
+                    "id": "docked-gaming",
+                    "name": "Docked Max on AC",
+                    "enabled": true,
+                    "trigger": {"type": "power", "source": "ac"},
+                    "actions": [
+                        {"type": "profile", "value": "performance"},
+                        {"type": "kbd_brightness", "value": 3}
+                    ],
+                    "priority": 50,
+                    "debounce_s": 2,
+                    "restore": true
+                }),
+                "night-study" => json!({
+                    "id": "night-study",
+                    "name": "Night Study Dim",
+                    "enabled": true,
+                    "trigger": {"type": "schedule", "days": ["mon","tue","wed","thu","fri","sat","sun"], "start": "22:00", "end": "07:00"},
+                    "actions": [
+                        {"type": "profile", "value": "quiet"},
+                        {"type": "kbd_brightness", "value": 1}
+                    ],
+                    "priority": 30,
+                    "debounce_s": 5,
+                    "restore": true
+                }),
+                _ => {
+                    return (
+                        1,
+                        "error: unknown preset (available: silent-battery, docked-gaming, night-study)".into(),
+                    )
+                }
+            };
+            cfg.automation
+                .rules
+                .retain(|r| r.get("id").and_then(|x| x.as_str()) != Some(name.as_str()));
+            cfg.automation.rules.push(rule_val.clone());
+            if let Err(e) = save_cfg(&cfg, dry_run) {
+                return (1, format!("error: {e}"));
+            }
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({"ok": true, "dry_run": dry_run, "preset": rule_val}))
+                    .unwrap_or_default()
+            } else {
+                format!(
+                    "{} preset '{name}'",
+                    if dry_run { "would add" } else { "added" }
+                )
+            };
+            (0, out)
+        }
+    }
+}
+
+struct AuraMoodSpec {
+    id: &'static str,
+    title: &'static str,
+    effect: Option<&'static str>,
+    colour: &'static str,
+    brightness: u32,
+}
+
+const AURA_MOODS: &[AuraMoodSpec] = &[
+    AuraMoodSpec {
+        id: "bordeaux-atelier",
+        title: "Bordeaux Atelier",
+        effect: Some("accent"),
+        colour: "#9e2a47",
+        brightness: 2,
+    },
+    AuraMoodSpec {
+        id: "tuscan-brass",
+        title: "Tuscan Brass",
+        effect: Some("accent"),
+        colour: "#c79a4b",
+        brightness: 2,
+    },
+    AuraMoodSpec {
+        id: "profile-linked",
+        title: "Profile-Linked",
+        effect: Some("profile"),
+        colour: "#ffffff",
+        brightness: 2,
+    },
+    AuraMoodSpec {
+        id: "warm-study",
+        title: "Warm Study",
+        effect: Some("accent"),
+        colour: "#d9b89c",
+        brightness: 1,
+    },
+    AuraMoodSpec {
+        id: "stealth-off",
+        title: "Stealth Off",
+        effect: None,
+        colour: "#000000",
+        brightness: 0,
+    },
+];
+
+pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
+    let mut cfg = AppConfig::load(None).unwrap_or_default();
+    match args.sub {
+        KbdSub::Status => {
+            let bright = sysfs.get_kbd_brightness().ok();
+            let out = json!({
+                "brightness": bright.map(|b| b.0),
+                "max_brightness": bright.map(|b| b.1),
+                "software_effect": cfg.effects.active,
+                "notifications_flash": cfg.effects.notifications.enabled,
+            });
+            let text = if as_json {
+                serde_json::to_string_pretty(&out).unwrap_or_default()
+            } else {
+                let btxt = bright
+                    .map(|(v, m)| format!("{v}/{m}"))
+                    .unwrap_or_else(|| "—".into());
+                format!(
+                    "brightness: {btxt}\nsoftware_effect: {}\nnotifications_flash: {}",
+                    cfg.effects.active.as_deref().unwrap_or("off"),
+                    if cfg.effects.notifications.enabled {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                )
+            };
+            (0, text)
+        }
+        KbdSub::Brightness { level, dry_run } => {
+            if level > 3 {
+                return (1, "error: keyboard brightness must be 0..=3".into());
+            }
+            if !dry_run {
+                if let Err(e) = sysfs.set_kbd_brightness(level) {
+                    return (1, format!("error: {e}"));
+                }
+            }
+            let payload = json!({"ok": true, "dry_run": dry_run, "brightness": level});
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "keyboard brightness {} {level}",
+                        if dry_run { "would be set to" } else { "set to" }
+                    )
+                },
+            )
+        }
+        KbdSub::Hw {
+            mode,
+            colour,
+            speed,
+            direction,
+            dry_run,
+        } => {
+            let mode_id = match mode.to_ascii_lowercase().as_str() {
+                "static" => 0,
+                "breathe" | "breathing" => 1,
+                "cycle" | "color-cycle" => 2,
+                "rainbow" => 3,
+                "pulse" => 10,
+                other => {
+                    if let Ok(n) = other.parse::<u32>() {
+                        n
+                    } else {
+                        return (1, format!("error: unknown hardware aura mode '{mode}'"));
+                    }
+                }
+            };
+            let hex = colour.trim_start_matches('#');
+            if hex.len() != 6 || u32::from_str_radix(hex, 16).is_err() {
+                return (1, format!("error: expected #RRGGBB colour, got '{colour}'"));
+            }
+            let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(158);
+            let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(42);
+            let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(71);
+            let eff = KbdEffect {
+                mode: mode_id,
+                zone: 0,
+                colour1: [r, g, b],
+                colour2: [0, 0, 0],
+                speed: aura_speed_from_name(&speed),
+                direction: aura_direction_from_name(&direction),
+            };
+            if let Err(e) = eff.validate() {
+                return (1, format!("error: {e}"));
+            }
+            if !dry_run && !sysfs.is_fake() {
+                let res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .and_then(|rt| {
+                        rt.block_on(async {
+                            let tr = tokio::time::timeout(
+                                Duration::from_millis(900),
+                                ZbusTransport::system(),
+                            )
+                            .await
+                            .ok()?
+                            .ok()?;
+                            Some(tr.set_kbd_effect(&eff).await)
+                        })
+                    });
+                if let Some(Err(e)) = res {
+                    return (1, format!("error: {e}"));
+                }
+            }
+            let payload = json!({"ok": true, "dry_run": dry_run, "effect": eff});
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "hardware aura {} mode={mode} colour=#{hex}",
+                        if dry_run { "would apply" } else { "applied" }
+                    )
+                },
+            )
+        }
+        KbdSub::Effect {
+            name,
+            params,
+            notifications,
+            start,
+            dry_run,
+        } => {
+            let lower = name.to_ascii_lowercase();
+            let known = ["temperature", "audio", "ambient", "profile", "accent"];
+            if lower == "list" {
+                let rows: Vec<Value> = known
+                    .iter()
+                    .map(|n| json!({"name": n}))
+                    .collect();
+                let out = if as_json {
+                    serde_json::to_string_pretty(&rows).unwrap_or_default()
+                } else {
+                    "temperature\naudio\nambient\nprofile\naccent\noff".into()
+                };
+                return (0, out);
+            }
+            let target = if lower == "off" || lower == "none" {
+                None
+            } else if known.contains(&lower.as_str()) {
+                Some(lower)
+            } else {
+                return (
+                    1,
+                    format!(
+                        "error: unknown effect '{name}' (one of {}, off, list)",
+                        known.join(", ")
+                    ),
+                );
+            };
+            cfg.effects.active = target.clone();
+            if let Some(ref ef_name) = target {
+                if !params.is_empty() {
+                    let mut obj = cfg
+                        .effects
+                        .params
+                        .get(ef_name)
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_else(Map::new);
+                    for kv in &params {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            let val = if let Ok(i) = v.parse::<i64>() {
+                                json!(i)
+                            } else if let Ok(f) = v.parse::<f64>() {
+                                json!(f)
+                            } else if v == "true" || v == "false" {
+                                json!(v == "true")
+                            } else {
+                                json!(v)
+                            };
+                            obj.insert(k.trim().to_string(), val);
+                        }
+                    }
+                    cfg.effects
+                        .params
+                        .insert(ef_name.clone(), Value::Object(obj));
+                }
+            }
+            if let Some(ref notif) = notifications {
+                cfg.effects.notifications.enabled = notif.eq_ignore_ascii_case("on");
+            }
+            if !dry_run {
+                if let Err(e) = write_json_atomic(&config_path(), &cfg, true) {
+                    return (1, format!("error: {e}"));
+                }
+                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                if start && !sysfs.is_fake() {
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "start", "asusiusd.service"])
+                        .output();
+                }
+            }
+            let payload = json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "effects": cfg.effects,
+                "at": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            });
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "effect {} {}",
+                        if dry_run { "would set" } else { "set to" },
+                        target.as_deref().unwrap_or("off")
+                    )
+                },
+            )
+        }
+        KbdSub::Mood { name, dry_run } => {
+            if name == "list" {
+                let rows: Vec<Value> = AURA_MOODS
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "title": m.title,
+                            "effect": m.effect,
+                            "colour": m.colour,
+                            "brightness": m.brightness,
+                        })
+                    })
+                    .collect();
+                let out = if as_json {
+                    serde_json::to_string_pretty(&rows).unwrap_or_default()
+                } else {
+                    AURA_MOODS
+                        .iter()
+                        .map(|m| format!("{:<18} {} ({}, brightness={})", m.id, m.title, m.colour, m.brightness))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                return (0, out);
+            }
+            let Some(m) = AURA_MOODS.iter().find(|m| m.id == name) else {
+                return (1, format!("error: unknown mood '{name}' (use `asusius kbd mood list`)"));
+            };
+            cfg.effects.active = m.effect.map(ToString::to_string);
+            if let Some(eff_name) = m.effect {
+                if eff_name == "accent" {
+                    cfg.effects
+                        .params
+                        .insert("accent".into(), json!({"colour": m.colour}));
+                }
+            }
+            if !dry_run {
+                if let Err(e) = write_json_atomic(&config_path(), &cfg, true) {
+                    return (1, format!("error: {e}"));
+                }
+                let _ = sysfs.set_kbd_brightness(m.brightness);
+                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+            }
+            let payload = json!({"ok": true, "dry_run": dry_run, "mood": m.id, "brightness": m.brightness});
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "mood '{}' {} (brightness={})",
+                        m.id,
+                        if dry_run { "would apply" } else { "applied" },
+                        m.brightness
+                    )
+                },
+            )
+        }
+        KbdSub::Off { dry_run } => {
+            cfg.effects.active = None;
+            if !dry_run {
+                let _ = write_json_atomic(&config_path(), &cfg, true);
+                let _ = sysfs.set_kbd_brightness(0);
+                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+            }
+            let payload = json!({"ok": true, "dry_run": dry_run, "brightness": 0, "effect": Value::Null});
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!("keyboard {} off", if dry_run { "would turn" } else { "turned" })
+                },
+            )
+        }
+        KbdSub::Flash {
+            colour,
+            flashes,
+            dry_run,
+        } => {
+            cfg.effects.notifications.colour = colour.clone();
+            cfg.effects.notifications.flashes = flashes.clamp(1, 5);
+            if !dry_run {
+                let _ = write_json_atomic(&config_path(), &cfg, true);
+                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+            }
+            let payload = json!({"ok": true, "dry_run": dry_run, "colour": colour, "flashes": cfg.effects.notifications.flashes});
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "notification flash {} ({colour} x{})",
+                        if dry_run { "preview" } else { "configured" },
+                        cfg.effects.notifications.flashes
+                    )
+                },
+            )
+        }
+    }
+}

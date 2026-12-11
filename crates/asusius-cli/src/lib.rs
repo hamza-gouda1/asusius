@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod commands;
 pub mod mcp_server;
 
 use std::collections::BTreeMap;
@@ -66,6 +67,14 @@ pub enum Command {
     Scenarios(ScenarioArgs),
     /// Battery health & power analytics
     Analytics(AnalyticsArgs),
+    /// Power limits (write)
+    Limit(commands::power_auto_kbd::LimitArgs),
+    /// Manage the asusiusd background daemon
+    Daemon(commands::power_auto_kbd::DaemonArgs),
+    /// Automation rules (trigger -> actions)
+    Automation(commands::power_auto_kbd::AutomationArgs),
+    /// Keyboard backlight brightness, hardware aura, and software effects
+    Kbd(commands::power_auto_kbd::KbdArgs),
     /// Watch live daemon IPC events
     Watch,
     /// Update preflight & changelog utilities
@@ -863,6 +872,12 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                 }
             }
         },
+        Command::Limit(largs) => commands::power_auto_kbd::run_limit(largs, &sysfs, as_json),
+        Command::Daemon(dargs) => commands::power_auto_kbd::run_daemon(dargs, &sysfs, as_json),
+        Command::Automation(aargs) => {
+            commands::power_auto_kbd::run_automation(aargs, &sysfs, as_json)
+        }
+        Command::Kbd(kargs) => commands::power_auto_kbd::run_kbd(kargs, &sysfs, as_json),
         Command::Mcp(margs) => {
             if margs.print_config {
                 let (cmd, args) = resolve_mcp_launcher();
