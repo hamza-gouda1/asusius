@@ -23,7 +23,7 @@ use asusius_core::models::{
 };
 use asusius_sys::sampler::TelemetrySnapshot;
 use asusius_sys::updates_runner::{
-    item_is_waiting, item_repo, read_updates_cache, ApplySelection, UpdateProgress,
+    item_is_waiting, item_repo, read_updates_cache, ApplySelection, UpdateProgress, UpdateRunItem,
     UpdateRunRecord, UpdatesReport, VersionDiff,
 };
 use gtk4::glib;
@@ -42,9 +42,49 @@ use crate::shell::PageWidget;
 use crate::viewmodels::fmt_duration;
 
 const INITIAL_ROWS: usize = 25;
+const HISTORY_INITIAL_ITEMS: usize = 25;
 const STALE_H: f64 = 6.0;
 const FIRMWARE_MIN_BATTERY: u8 = 30;
 const TICK_MS: u64 = 250;
+
+pub fn truncate_history_text(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || collapsed.is_empty() {
+        return String::new();
+    }
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", prefix.trim_end())
+    } else {
+        prefix
+    }
+}
+
+pub fn shared_run_error(items: &[UpdateRunItem]) -> Option<String> {
+    let mut common: Option<&str> = None;
+    let mut err_count = 0usize;
+    for it in items {
+        let Some(raw) = it.error.as_deref() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        err_count += 1;
+        match common {
+            None => common = Some(trimmed),
+            Some(prev) if prev == trimmed => {}
+            Some(_) => return None,
+        }
+    }
+    if err_count >= 2 {
+        common.map(str::to_string)
+    } else {
+        None
+    }
+}
 
 const SOURCE_ORDER: &[&str] = &[
     "apt", "dnf", "pacman", "zypper", "snap", "flatpak", "fwupd", "firmware", "system", "repos",
@@ -378,6 +418,7 @@ struct UiRefs {
     prog_log: gtk4::Label,
     prog_log_sw: gtk4::ScrolledWindow,
     dynamic_groups: Vec<adw::PreferencesGroup>,
+    history_group: Option<adw::PreferencesGroup>,
     apt_probe_pill: Option<gtk4::Label>,
     prog_timer: Option<glib::SourceId>,
     state: Rc<RefCell<SharedState>>,
@@ -662,6 +703,7 @@ impl UpdatesPage {
             prog_log,
             prog_log_sw,
             dynamic_groups: Vec::new(),
+            history_group: None,
             apt_probe_pill: None,
             prog_timer: None,
             state,
@@ -890,6 +932,9 @@ impl PageWidget for UpdatesPage {
         for w in old_groups {
             u.prefs.remove(&w);
         }
+        if let Some(hg) = u.history_group.take() {
+            u.prefs.remove(&hg);
+        }
         u.apt_probe_pill = None;
         let mut st = u.state.borrow_mut();
         st.shown = false;
@@ -1015,13 +1060,16 @@ impl PageWidget for UpdatesPage {
                 }
             }
             GuiEvent::UpdateHistoryLoaded(recs) => {
-                {
+                let shown = {
                     let u_ref = self.ui.borrow();
                     let mut st = u_ref.state.borrow_mut();
                     st.history = recs.clone();
                     st.history_loaded = true;
+                    st.shown
+                };
+                if shown {
+                    refresh_history_group(&self.ui);
                 }
-                render_page(&self.ui);
             }
             _ => {}
         }
@@ -1066,6 +1114,9 @@ fn set_busy(ui: &Rc<RefCell<UiRefs>>, busy: bool, msg: Option<&str>) {
     u.all_btn.set_sensitive(!busy && can_all);
     for g in &u.dynamic_groups {
         g.set_sensitive(!busy);
+    }
+    if let Some(ref hg) = u.history_group {
+        hg.set_sensitive(!busy);
     }
     if busy {
         if let Some(txt) = msg {
@@ -1558,21 +1609,14 @@ fn show_changelog_dialog(
 }
 
 fn render_page(ui: &Rc<RefCell<UiRefs>>) {
-    let (
-        rep_opt,
-        mut sel_snap,
-        security_only,
-        history,
-        history_loaded,
-        hist_filter,
-        last_diffs,
-        bp_level,
-        busy,
-    ) = {
+    let (rep_opt, mut sel_snap, security_only, last_diffs, bp_level, busy) = {
         let mut u = ui.borrow_mut();
         let old_groups = std::mem::take(&mut u.dynamic_groups);
         for w in old_groups {
             u.prefs.remove(&w);
+        }
+        if let Some(hg) = u.history_group.take() {
+            u.prefs.remove(&hg);
         }
         u.apt_probe_pill = None;
         let st = u.state.borrow();
@@ -1580,9 +1624,6 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             st.report.clone(),
             st.selection.clone(),
             st.security_only,
-            st.history.clone(),
-            st.history_loaded,
-            st.hist_filter.clone(),
             st.last_diffs.clone(),
             st.breakpoint_level,
             st.busy,
@@ -1784,9 +1825,35 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         }
     }
 
-    // History group
-    let g_hist = build_history_group(ui, &history, history_loaded, hist_filter.as_deref(), now);
-    add_dynamic_group(ui, g_hist);
+    // History group (isolated refresh + lazy run item expansion)
+    refresh_history_group(ui);
+}
+
+fn refresh_history_group(ui: &Rc<RefCell<UiRefs>>) {
+    let (history, history_loaded, hist_filter, busy) = {
+        let mut u = ui.borrow_mut();
+        if let Some(hg) = u.history_group.take() {
+            u.prefs.remove(&hg);
+        }
+        let st = u.state.borrow();
+        (
+            st.history.clone(),
+            st.history_loaded,
+            st.hist_filter.clone(),
+            st.busy,
+        )
+    };
+    let g_hist = build_history_group(
+        ui,
+        &history,
+        history_loaded,
+        hist_filter.as_deref(),
+        now_unix(),
+    );
+    g_hist.set_sensitive(!busy);
+    let mut u = ui.borrow_mut();
+    u.prefs.add(&g_hist);
+    u.history_group = Some(g_hist);
 }
 
 fn add_dynamic_group(ui: &Rc<RefCell<UiRefs>>, widget: adw::PreferencesGroup) {
@@ -2298,7 +2365,7 @@ fn build_history_group(
             }
         };
         if changed {
-            render_page(&u);
+            refresh_history_group(&u);
         }
     });
     g.set_header_suffix(Some(&filt));
@@ -2409,7 +2476,7 @@ fn build_history_group(
         let row = adw::ExpanderRow::new();
         row.set_title(&esc(&title));
         row.set_subtitle(&esc(&sub));
-        row.set_subtitle_lines(0);
+        row.set_subtitle_lines(2);
         if fail_n > 0 {
             row.add_suffix(&pill_label(&format!("{fail_n} failed"), "err"));
         } else if !r.items.is_empty() {
@@ -2418,34 +2485,26 @@ fn build_history_group(
         if r.reboot_required {
             row.add_suffix(&pill_label("Restart", "warn"));
         }
-        for it in &r.items {
-            let mut text = format!(
-                "{} › {}",
-                it.old_version.as_deref().unwrap_or("?"),
-                it.new_version.as_deref().unwrap_or("?")
-            );
-            if let Some(ref err) = it.error {
-                text.push('\n');
-                text.push_str(err);
-            }
-            let ir = adw::ActionRow::new();
-            ir.set_title(&esc(&it.name));
-            ir.set_subtitle(&esc(&text));
-            ir.set_subtitle_lines(0);
-            let (lbl, tone) = if it.error.is_some() || it.status == "failed" || it.status == "error"
-            {
-                ("Failed", "err")
-            } else if it.status == "pending" {
-                ("Pending", "warn")
-            } else if it.status == "restart" {
-                ("Restart", "ok")
-            } else {
-                ("Installed", "ok")
-            };
-            ir.add_suffix(&pill_label(lbl, tone));
-            row.add_row(&ir);
+        if !r.items.is_empty() {
+            let placeholder = adw::ActionRow::new();
+            placeholder.set_title("Loading run items…");
+            row.add_row(&placeholder);
+            row.set_enable_expansion(true);
+
+            let populated = Rc::new(Cell::new(false));
+            let run_items = r.items.clone();
+            row.connect_expanded_notify(move |exp_row| {
+                if !exp_row.is_expanded() || populated.get() {
+                    return;
+                }
+                populated.set(true);
+                exp_row.remove(&placeholder);
+                populate_history_run_rows(exp_row, &run_items);
+            });
+        } else {
+            row.set_enable_expansion(false);
         }
-        if idx == 0 && r.finished_ts > now - 300.0 {
+        if idx == 0 && r.finished_ts > now - 300.0 && !r.items.is_empty() {
             row.set_expanded(true);
         }
         g.add(&row);
@@ -2457,4 +2516,91 @@ fn build_history_group(
         "dialog-information-symbolic",
     ));
     g
+}
+
+fn build_history_item_row(it: &UpdateRunItem, omit_shared_err: bool) -> adw::ActionRow {
+    let mut text = format!(
+        "{} › {}",
+        it.old_version.as_deref().unwrap_or("?"),
+        it.new_version.as_deref().unwrap_or("?")
+    );
+    let mut tooltip: Option<&str> = None;
+    if let Some(ref err) = it.error {
+        let trimmed = err.trim();
+        if !omit_shared_err && !trimmed.is_empty() {
+            let short = truncate_history_text(trimmed, 200);
+            if short.len() < trimmed.len() {
+                tooltip = Some(trimmed);
+            }
+            text.push('\n');
+            text.push_str(&short);
+        }
+    }
+    let ir = adw::ActionRow::new();
+    ir.set_title(&esc(&it.name));
+    ir.set_subtitle(&esc(&text));
+    ir.set_subtitle_lines(3);
+    if let Some(full) = tooltip {
+        ir.set_tooltip_text(Some(full));
+    }
+    let (lbl, tone) = if it.error.is_some() || it.status == "failed" || it.status == "error" {
+        ("Failed", "err")
+    } else if it.status == "pending" {
+        ("Pending", "warn")
+    } else if it.status == "restart" {
+        ("Restart", "ok")
+    } else {
+        ("Installed", "ok")
+    };
+    ir.add_suffix(&pill_label(lbl, tone));
+    ir
+}
+
+fn populate_history_run_rows(row: &adw::ExpanderRow, items: &[UpdateRunItem]) {
+    let common_err = shared_run_error(items);
+    if let Some(ref err_txt) = common_err {
+        let err_row = adw::ActionRow::new();
+        err_row.set_title("Error details");
+        let short = truncate_history_text(err_txt, 360);
+        err_row.set_subtitle(&esc(&short));
+        err_row.set_subtitle_lines(4);
+        if short != *err_txt {
+            err_row.set_tooltip_text(Some(err_txt));
+        }
+        err_row.add_prefix(&gtk4::Image::from_icon_name("dialog-warning-symbolic"));
+        row.add_row(&err_row);
+    }
+
+    let omit_shared = common_err.is_some();
+    for it in items.iter().take(HISTORY_INITIAL_ITEMS) {
+        row.add_row(&build_history_item_row(it, omit_shared));
+    }
+
+    if items.len() > HISTORY_INITIAL_ITEMS {
+        let remaining = items.len() - HISTORY_INITIAL_ITEMS;
+        let more_row = adw::ActionRow::new();
+        more_row.set_title(&format!(
+            "and {remaining} more package{} in this run",
+            if remaining == 1 { "" } else { "s" }
+        ));
+        more_row.set_subtitle("Click to expand the rest of this update run.");
+        more_row.set_subtitle_lines(2);
+        let btn = action_button(&format!("Show all {}", items.len()), "flat", None);
+        let exp_w = row.downgrade();
+        let more_w = more_row.downgrade();
+        let rest_items = items[HISTORY_INITIAL_ITEMS..].to_vec();
+        btn.connect_clicked(move |_| {
+            let Some(exp_row) = exp_w.upgrade() else {
+                return;
+            };
+            if let Some(mr) = more_w.upgrade() {
+                exp_row.remove(&mr);
+            }
+            for it in &rest_items {
+                exp_row.add_row(&build_history_item_row(it, omit_shared));
+            }
+        });
+        more_row.add_suffix(&btn);
+        row.add_row(&more_row);
+    }
 }

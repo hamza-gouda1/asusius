@@ -1107,3 +1107,47 @@ fn battery_wear_guidance_and_history_exports() {
     assert_eq!(val["health"]["charge_limit"], 80);
     assert_eq!(val["series"]["percent"][0]["value"], 75.0);
 }
+
+#[test]
+fn updates_history_lazy_expansion_and_shared_error_dedup() {
+    use asusius_gui::pages::updates::{shared_run_error, truncate_history_text};
+    use asusius_sys::updates_runner::UpdateRunItem;
+
+    let err_msg = "E: https://repo.protonvpn.com/debian stable/main amd64 python3-proton-vpn-api-core 6.3.0 is not (yet) available\n   Connection timed out";
+    let identical: Vec<UpdateRunItem> = (0..57)
+        .map(|i| UpdateRunItem {
+            id: format!("apt:pkg-{i}"),
+            source: "apt".into(),
+            name: format!("pkg-{i}"),
+            old_version: Some("1.0".into()),
+            new_version: Some("1.1".into()),
+            status: "failed".into(),
+            error: Some(err_msg.into()),
+        })
+        .collect();
+    let deduped = shared_run_error(&identical).expect("identical multi-item error should dedup");
+    assert!(deduped.contains("repo.protonvpn.com"));
+
+    let mut mixed = identical.clone();
+    mixed[5].error = Some("E: hash sum mismatch".into());
+    assert!(shared_run_error(&mixed).is_none());
+
+    assert!(shared_run_error(&identical[..1]).is_none());
+
+    let clamped = truncate_history_text(&"é ".repeat(150), 25);
+    assert!(clamped.ends_with('…'));
+    assert!(clamped.chars().count() <= 26);
+
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/pages/updates.rs"))
+        .expect("read updates.rs");
+    let fn_idx = src
+        .find("for (idx, r) in filtered.iter().take(15)")
+        .expect("history run loop present");
+    let end_idx = src[fn_idx..]
+        .find("fn build_history_item_row(")
+        .map(|off| fn_idx + off)
+        .expect("build_history_item_row present");
+    let body = &src[fn_idx..end_idx];
+    assert!(body.contains("connect_expanded_notify"));
+    assert!(!body.contains("for it in &r.items"));
+}
