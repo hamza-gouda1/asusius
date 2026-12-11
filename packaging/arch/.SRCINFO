@@ -21,6 +21,6 @@ pkgbase = asusius
 	optdepends = gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures
 	optdepends = power-profiles-daemon: fallback power profile switching when asusd is unavailable
 	source = https://github.com/hamza-gouda1/asusius/releases/download/v1.1.0/asusius-1.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 5f6724eb36bc0f6b7965610acde834a3cd38ac0cae798f0c2261773862e0f2c9
 
 pkgname = asusius
