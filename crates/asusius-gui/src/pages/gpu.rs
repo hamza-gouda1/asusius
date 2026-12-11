@@ -116,9 +116,11 @@ fn make_value_row(title: &str, numeric: bool) -> (adw::ActionRow, gtk4::Label) {
     }
     val.add_css_class("dim-label");
     val.set_xalign(1.0);
+    val.set_halign(gtk4::Align::End);
     val.set_valign(gtk4::Align::Center);
-    val.set_wrap(true);
-    val.set_wrap_mode(pango::WrapMode::WordChar);
+    val.set_wrap(false);
+    val.set_single_line_mode(true);
+    val.set_ellipsize(pango::EllipsizeMode::End);
     row.add_suffix(&val);
     (row, val)
 }

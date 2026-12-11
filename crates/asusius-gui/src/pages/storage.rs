@@ -1507,7 +1507,7 @@ impl StoragePage {
 
         let folder_row = adw::ActionRow::new();
         folder_row.set_title(&esc(&initial_folder));
-        folder_row.set_title_lines(1);
+        folder_row.set_title_lines(0);
         folder_row.set_tooltip_text(Some(&initial_folder));
         folder_row.set_subtitle(&esc("Pick any folder to map what is using the space"));
         folder_row.set_subtitle_lines(0);

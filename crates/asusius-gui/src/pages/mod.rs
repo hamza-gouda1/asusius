@@ -292,7 +292,7 @@ pub fn kpi_card(title: &str, init_val: &str, sub: &str) -> (gtk4::Box, gtk4::Lab
     s_lbl.add_css_class("stat-sub");
     s_lbl.set_xalign(0.0);
     s_lbl.set_wrap(true);
-    s_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    s_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
     pad.append(&t_lbl);
     pad.append(&v_lbl);

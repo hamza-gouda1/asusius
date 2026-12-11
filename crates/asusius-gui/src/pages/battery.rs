@@ -207,13 +207,11 @@ fn make_value_row(title: &str, subtitle: &str, numeric: bool) -> (adw::ActionRow
     }
     val.add_css_class("dim-label");
     val.set_xalign(1.0);
+    val.set_halign(gtk4::Align::End);
     val.set_valign(gtk4::Align::Center);
-    val.set_wrap(!numeric);
-    if !numeric {
-        val.set_wrap_mode(pango::WrapMode::WordChar);
-    } else {
-        val.set_single_line_mode(true);
-    }
+    val.set_wrap(false);
+    val.set_single_line_mode(true);
+    val.set_ellipsize(pango::EllipsizeMode::End);
     row.add_suffix(&val);
     (row, val)
 }
@@ -1053,7 +1051,7 @@ fn build_device_row(d: &PowerDevice) -> gtk4::Widget {
     let row = adw::ActionRow::new();
     row.set_title(&esc(&device_name(d)));
     row.set_subtitle(&esc(&device_subtitle(d)));
-    row.set_subtitle_lines(1);
+    row.set_subtitle_lines(0);
     let val = gtk4::Label::new(Some(&device_level_text(d)));
     val.add_css_class("numeric");
     val.add_css_class("dim-label");
