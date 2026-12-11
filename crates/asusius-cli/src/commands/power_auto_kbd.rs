@@ -346,9 +346,18 @@ pub fn run_daemon(args: DaemonArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32
                     .unwrap_or_else(|| "unknown".into())
             };
             let (running, detail) = match (&ipc, &status_file) {
-                (Ok(v), _) => (v.get("running").and_then(|x| x.as_bool()).unwrap_or(true), v.clone()),
-                (Err(_), Some(v)) => (v.get("running").and_then(|x| x.as_bool()).unwrap_or(false), v.clone()),
-                (Err(_), None) => (unit_state == "active", json!({"running": unit_state == "active", "systemd": unit_state})),
+                (Ok(v), _) => (
+                    v.get("running").and_then(|x| x.as_bool()).unwrap_or(true),
+                    v.clone(),
+                ),
+                (Err(_), Some(v)) => (
+                    v.get("running").and_then(|x| x.as_bool()).unwrap_or(false),
+                    v.clone(),
+                ),
+                (Err(_), None) => (
+                    unit_state == "active",
+                    json!({"running": unit_state == "active", "systemd": unit_state}),
+                ),
             };
             let out = if as_json {
                 serde_json::to_string_pretty(&json!({
@@ -388,8 +397,10 @@ pub fn run_daemon(args: DaemonArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32
             Ok(data) => (
                 0,
                 if as_json {
-                    serde_json::to_string_pretty(&json!({"ok": true, "reloaded": true, "data": data}))
-                        .unwrap_or_default()
+                    serde_json::to_string_pretty(
+                        &json!({"ok": true, "reloaded": true, "data": data}),
+                    )
+                    .unwrap_or_default()
                 } else {
                     "asusiusd reloaded config".into()
                 },
@@ -457,7 +468,9 @@ fn parse_trigger_spec(spec: &str) -> Result<Value, String> {
         let (start, end) = span
             .split_once('-')
             .ok_or_else(|| format!("schedule trigger expects HH:MM-HH:MM, got {s}"))?;
-        return Ok(json!({"type": "schedule", "days": days, "start": start.trim(), "end": end.trim()}));
+        return Ok(
+            json!({"type": "schedule", "days": days, "start": start.trim(), "end": end.trim()}),
+        );
     }
     Err(format!("unknown --when spec '{spec}'"))
 }
@@ -469,7 +482,9 @@ fn parse_action_spec(spec: &str) -> Result<Value, String> {
     let key = k.trim();
     let val = v.trim();
     match key {
-        "profile" => Ok(json!({"type": "profile", "value": Profile::parse(val).map_err(|e| e.to_string())?.as_str()})),
+        "profile" => Ok(
+            json!({"type": "profile", "value": Profile::parse(val).map_err(|e| e.to_string())?.as_str()}),
+        ),
         "kbd_colour" | "kbd_color" => Ok(json!({"type": "kbd_colour", "colour": val})),
         "kbd_effect" => {
             if let Some((mode, col)) = val.split_once(':') {
@@ -483,11 +498,16 @@ fn parse_action_spec(spec: &str) -> Result<Value, String> {
             Ok(json!({"type": "kbd_brightness", "value": n}))
         }
         "charge_limit" => {
-            let n: i64 = val.parse().map_err(|_| format!("bad charge_limit '{val}'"))?;
+            let n: i64 = val
+                .parse()
+                .map_err(|_| format!("bad charge_limit '{val}'"))?;
             Ok(json!({"type": "charge_limit", "value": n}))
         }
         "panel_overdrive" => {
-            let on = matches!(val.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+            let on = matches!(
+                val.to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            );
             Ok(json!({"type": "panel_overdrive", "value": on}))
         }
         "ppd" => Ok(json!({"type": "ppd", "value": val})),
@@ -511,8 +531,10 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
         AutomationSub::List => {
             let rules = &cfg.automation.rules;
             let out = if as_json {
-                serde_json::to_string_pretty(&json!({"enabled": cfg.automation.enabled, "rules": rules}))
-                    .unwrap_or_default()
+                serde_json::to_string_pretty(
+                    &json!({"enabled": cfg.automation.enabled, "rules": rules}),
+                )
+                .unwrap_or_default()
             } else if rules.is_empty() {
                 "no automation rules configured".into()
             } else {
@@ -522,7 +544,8 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                     .map(|(i, rv)| {
                         if let Ok(r) = AutomationRule::from_value(rv, i) {
                             let st = if r.enabled { "on " } else { "off" };
-                            let acts: Vec<String> = r.actions.iter().map(RuleAction::describe).collect();
+                            let acts: Vec<String> =
+                                r.actions.iter().map(RuleAction::describe).collect();
                             format!(
                                 "[{st}] {:<18} {} | when: {} | do: {}",
                                 r.id,
@@ -559,7 +582,10 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                 }
             } else {
                 let Some(w) = when else {
-                    return (1, "error: pass --when and at least one --do (or --rule-json)".into());
+                    return (
+                        1,
+                        "error: pass --when and at least one --do (or --rule-json)".into(),
+                    );
                 };
                 if actions.is_empty() {
                     return (1, "error: pass at least one --do TYPE=VALUE".into());
@@ -589,7 +615,8 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
             if let Some(obj) = raw.as_object_mut() {
                 obj.entry("id")
                     .or_insert_with(|| Value::String(slugify_rule_id(&name)));
-                obj.entry("name").or_insert_with(|| Value::String(name.clone()));
+                obj.entry("name")
+                    .or_insert_with(|| Value::String(name.clone()));
             }
             let rule = match AutomationRule::from_value(&raw, 0) {
                 Ok(r) => r,
@@ -603,8 +630,10 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                 return (1, format!("error: {e}"));
             }
             let out = if as_json {
-                serde_json::to_string_pretty(&json!({"ok": true, "dry_run": dry_run, "rule": rule.to_value()}))
-                    .unwrap_or_default()
+                serde_json::to_string_pretty(
+                    &json!({"ok": true, "dry_run": dry_run, "rule": rule.to_value()}),
+                )
+                .unwrap_or_default()
             } else {
                 format!(
                     "{} {}: {}",
@@ -647,14 +676,21 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                 return (1, format!("error: {e}"));
             }
             let out = if as_json {
-                serde_json::to_string_pretty(&json!({"ok": true, "dry_run": dry_run, "id": id, "op": op}))
-                    .unwrap_or_default()
+                serde_json::to_string_pretty(
+                    &json!({"ok": true, "dry_run": dry_run, "id": id, "op": op}),
+                )
+                .unwrap_or_default()
             } else {
                 format!("{op}d {id}{}", if dry_run { " (dry-run)" } else { "" })
             };
             (0, out)
         }
-        AutomationSub::Test { id, dry_run: _, state } | AutomationSub::DryRun { id, state } => {
+        AutomationSub::Test {
+            id,
+            dry_run: _,
+            state,
+        }
+        | AutomationSub::DryRun { id, state } => {
             let on_ac_real = sysfs.on_ac().unwrap_or(true);
             let bat_pct_real = sysfs.read_battery_snapshot().0.unwrap_or(100);
             let prof_real = sysfs
@@ -689,7 +725,10 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                 .filter(|r| id.as_ref().is_none_or(|want| &r.id == want))
                 .collect::<Vec<_>>();
             if id.is_some() && parsed.is_empty() {
-                return (1, format!("error: no rule with id '{}'", id.unwrap_or_default()));
+                return (
+                    1,
+                    format!("error: no rule with id '{}'", id.unwrap_or_default()),
+                );
             }
             let eval: Vec<Value> = parsed
                 .iter()
@@ -698,7 +737,8 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                         && match &r.trigger {
                             RuleTrigger::Power { source } => (source == "ac") == on_ac,
                             RuleTrigger::Battery { below, above, .. } => {
-                                below.is_none_or(|b| battery < b) && above.is_none_or(|a| battery > a)
+                                below.is_none_or(|b| battery < b)
+                                    && above.is_none_or(|a| battery > a)
                             }
                             RuleTrigger::App { names } => names
                                 .iter()
@@ -799,12 +839,11 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                     "debounce_s": 5,
                     "restore": true
                 }),
-                _ => {
-                    return (
-                        1,
-                        "error: unknown preset (available: silent-battery, docked-gaming, night-study)".into(),
-                    )
-                }
+                _ => return (
+                    1,
+                    "error: unknown preset (available: silent-battery, docked-gaming, night-study)"
+                        .into(),
+                ),
             };
             cfg.automation
                 .rules
@@ -814,8 +853,10 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
                 return (1, format!("error: {e}"));
             }
             let out = if as_json {
-                serde_json::to_string_pretty(&json!({"ok": true, "dry_run": dry_run, "preset": rule_val}))
-                    .unwrap_or_default()
+                serde_json::to_string_pretty(
+                    &json!({"ok": true, "dry_run": dry_run, "preset": rule_val}),
+                )
+                .unwrap_or_default()
             } else {
                 format!(
                     "{} preset '{name}'",
@@ -961,10 +1002,7 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
             let lower = name.to_ascii_lowercase();
             let known = ["temperature", "audio", "ambient", "profile", "accent"];
             if lower == "list" {
-                let rows: Vec<Value> = known
-                    .iter()
-                    .map(|n| json!({"name": n}))
-                    .collect();
+                let rows: Vec<Value> = known.iter().map(|n| json!({"name": n})).collect();
                 let out = if as_json {
                     serde_json::to_string_pretty(&rows).unwrap_or_default()
                 } else {
@@ -1067,14 +1105,22 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 } else {
                     AURA_MOODS
                         .iter()
-                        .map(|m| format!("{:<18} {} ({}, brightness={})", m.id, m.title, m.colour, m.brightness))
+                        .map(|m| {
+                            format!(
+                                "{:<18} {} ({}, brightness={})",
+                                m.id, m.title, m.colour, m.brightness
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
                 return (0, out);
             }
             let Some(m) = find_aura_mood(&name) else {
-                return (1, format!("error: unknown mood '{name}' (use `asusius kbd mood list`)"));
+                return (
+                    1,
+                    format!("error: unknown mood '{name}' (use `asusius kbd mood list`)"),
+                );
             };
             cfg.effects.active = m.effect.map(ToString::to_string);
             if let Some(eff_name) = m.effect {
@@ -1091,7 +1137,8 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 let _ = sysfs.set_kbd_brightness(m.brightness);
                 let _ = send_ipc_sync(IpcOp::Reload, json!({}));
             }
-            let payload = json!({"ok": true, "dry_run": dry_run, "mood": m.id, "brightness": m.brightness});
+            let payload =
+                json!({"ok": true, "dry_run": dry_run, "mood": m.id, "brightness": m.brightness});
             (
                 0,
                 if as_json {
@@ -1113,13 +1160,17 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 let _ = sysfs.set_kbd_brightness(0);
                 let _ = send_ipc_sync(IpcOp::Reload, json!({}));
             }
-            let payload = json!({"ok": true, "dry_run": dry_run, "brightness": 0, "effect": Value::Null});
+            let payload =
+                json!({"ok": true, "dry_run": dry_run, "brightness": 0, "effect": Value::Null});
             (
                 0,
                 if as_json {
                     serde_json::to_string_pretty(&payload).unwrap_or_default()
                 } else {
-                    format!("keyboard {} off", if dry_run { "would turn" } else { "turned" })
+                    format!(
+                        "keyboard {} off",
+                        if dry_run { "would turn" } else { "turned" }
+                    )
                 },
             )
         }

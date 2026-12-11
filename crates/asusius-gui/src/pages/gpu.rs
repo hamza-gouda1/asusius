@@ -504,9 +504,7 @@ impl PageWidget for GpuPage {
                 clear_pref_group_rows(&self.ui.dgpu_grp, &mut self.ui.closeable_rows.borrow_mut());
                 let analysis = classify_dgpu_culprits(rep);
                 self.ui.assistant_row.set_title(&esc(&analysis.headline));
-                self.ui
-                    .assistant_row
-                    .set_subtitle(&esc(&analysis.guidance));
+                self.ui.assistant_row.set_subtitle(&esc(&analysis.guidance));
                 self.ui
                     .quiet_btn
                     .set_visible(rep.present && rep.dgpu_active);

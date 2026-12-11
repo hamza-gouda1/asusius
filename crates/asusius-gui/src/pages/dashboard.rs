@@ -197,10 +197,9 @@ fn compute_readiness(
             Some(format!("{n} update{}", if n == 1 { "" } else { "s" })),
             Some(ReadinessTarget::Updates),
         ),
-        _ if primary_target != ReadinessTarget::Fans && is_warn => (
-            Some("Adjust fans".into()),
-            Some(ReadinessTarget::Fans),
-        ),
+        _ if primary_target != ReadinessTarget::Fans && is_warn => {
+            (Some("Adjust fans".into()), Some(ReadinessTarget::Fans))
+        }
         _ => (None, None),
     };
 

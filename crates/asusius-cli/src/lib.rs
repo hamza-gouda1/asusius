@@ -27,8 +27,8 @@ use asusius_sys::sysfs::SysfsBackend;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 
-pub use commands::updates::{UpdatesArgs, UpdatesSub};
 use crate::mcp_server::McpServer;
+pub use commands::updates::{UpdatesArgs, UpdatesSub};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -554,7 +554,10 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                             "profile": s.profile.as_str(),
                             "charge_limit": s.charge_limit,
                         });
-                        (0, serde_json::to_string_pretty(&payload).unwrap_or_default())
+                        (
+                            0,
+                            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                        )
                     }
                     None => (1, format!("error: unknown scenario '{id}'")),
                 },
@@ -603,7 +606,10 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                         restored = true;
                     }
                     let payload = json!({"ok": true, "dry_run": dry_run, "restored": restored});
-                    (0, serde_json::to_string_pretty(&payload).unwrap_or_default())
+                    (
+                        0,
+                        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                    )
                 }
             }
         }
@@ -621,7 +627,8 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             let out = if as_json || fmt == "json" {
                 serde_json::to_string_pretty(&summary).unwrap_or_default()
             } else if fmt == "csv" {
-                let mut rows = vec!["ts,on_ac,battery_pct,watts,dgpu_active,profile,scenario".to_string()];
+                let mut rows =
+                    vec!["ts,on_ac,battery_pct,watts,dgpu_active,profile,scenario".to_string()];
                 for s in &samples {
                     rows.push(format!(
                         "{:.0},{},{},{},{},{},{}",
@@ -785,7 +792,11 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         let mut ext_dirs = Vec::new();
         if let Ok(xdg) = env::var("XDG_DATA_HOME") {
             if !xdg.is_empty() {
-                ext_dirs.push(Path::new(&xdg).join("gnome-shell/extensions").join(ext_uuid));
+                ext_dirs.push(
+                    Path::new(&xdg)
+                        .join("gnome-shell/extensions")
+                        .join(ext_uuid),
+                );
             }
         }
         if let Ok(home) = env::var("HOME") {
@@ -799,9 +810,7 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         }
         ext_dirs.push(Path::new("/usr/share/gnome-shell/extensions").join(ext_uuid));
         ext_dirs.push(Path::new("/usr/local/share/gnome-shell/extensions").join(ext_uuid));
-        let extension_installed = ext_dirs
-            .iter()
-            .any(|d| d.join("metadata.json").is_file());
+        let extension_installed = ext_dirs.iter().any(|d| d.join("metadata.json").is_file());
 
         let ppd_active = probe_systemctl_active("power-profiles-daemon.service", false)
             .filter(|s| s == "active")
@@ -980,7 +989,8 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
         report["matched_quirk"]["family"].as_str().unwrap_or("?")
     ));
     if let Some(tools) = report["tools"].as_object() {
-        let opt_s = |k: &str| -> &str { tools.get(k).and_then(|v| v.as_str()).unwrap_or("missing") };
+        let opt_s =
+            |k: &str| -> &str { tools.get(k).and_then(|v| v.as_str()).unwrap_or("missing") };
         lines.push(format!(
             "Tools: asusctl={} | supergfxctl={} | gnome-shell={}",
             opt_s("asusctl"),

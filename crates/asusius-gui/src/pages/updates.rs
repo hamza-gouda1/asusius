@@ -1750,15 +1750,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             {
                 continue;
             }
-            let grp = build_source_group(
-                ui,
-                src,
-                rep,
-                &sel_snap,
-                security_only,
-                bp_level,
-                now,
-            );
+            let grp = build_source_group(ui, src, rep, &sel_snap, security_only, bp_level, now);
             add_dynamic_group(ui, grp);
         }
 
@@ -1944,7 +1936,11 @@ fn build_source_group(
             })
     });
 
-    let limit = if show_all { ordered.len() } else { INITIAL_ROWS };
+    let limit = if show_all {
+        ordered.len()
+    } else {
+        INITIAL_ROWS
+    };
     for item in ordered.iter().take(limit) {
         g.add(&build_item_row(ui, item, sel, bp_level));
     }
@@ -2080,11 +2076,7 @@ fn build_item_row(
     row
 }
 
-fn populate_item_details(
-    ui: &Rc<RefCell<UiRefs>>,
-    row: &adw::ExpanderRow,
-    item: &UpdateItem,
-) {
+fn populate_item_details(ui: &Rc<RefCell<UiRefs>>, row: &adw::ExpanderRow, item: &UpdateItem) {
     let bl = item.blocker();
     let compact = ui.borrow().state.borrow().breakpoint_level >= 3;
     let mut details = Vec::new();

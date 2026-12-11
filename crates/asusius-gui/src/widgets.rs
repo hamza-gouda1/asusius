@@ -1043,7 +1043,13 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
                 1.0,
                 1.0,
                 1.0,
-                if glow > 0.3 { 0.28 } else if cell.tag.is_wasd() { 0.14 } else { 0.08 },
+                if glow > 0.3 {
+                    0.28
+                } else if cell.tag.is_wasd() {
+                    0.14
+                } else {
+                    0.08
+                },
             );
             cr.set_line_width(1.0);
             let _ = cr.stroke();

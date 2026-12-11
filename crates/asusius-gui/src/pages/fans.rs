@@ -536,7 +536,12 @@ impl PageWidget for FansPage {
     }
 
     fn has_unsaved_changes(&self) -> bool {
-        self.ui.state.borrow().drafts.values().any(FanDraft::is_dirty)
+        self.ui
+            .state
+            .borrow()
+            .drafts
+            .values()
+            .any(FanDraft::is_dirty)
     }
 
     fn discard_unsaved_changes(&mut self) {
@@ -708,10 +713,7 @@ fn update_dirty_and_readout(ui: &Rc<UiRefs>) {
     let (dirty, any_custom) = {
         let st = ui.state.borrow();
         let dirty = st.drafts.values().any(FanDraft::is_dirty);
-        let custom = st
-            .drafts
-            .get(&st.fan)
-            .is_some_and(|d| d.draft_enabled);
+        let custom = st.drafts.get(&st.fan).is_some_and(|d| d.draft_enabled);
         (dirty, custom)
     };
     ui.apply_btn.set_sensitive(dirty);

@@ -323,7 +323,11 @@ impl DgpuPage {
                 Some("P0 fastest … P8/P12 idle"),
             ),
             ("temp", "Temperature", None),
-            ("power", "Power", Some("Current draw and sustained power limit")),
+            (
+                "power",
+                "Power",
+                Some("Current draw and sustained power limit"),
+            ),
             ("fan", "GPU fan", None),
             (
                 "clocks",

@@ -223,7 +223,14 @@ fn automation_kbd_and_daemon_lifecycle_work_end_to_end() {
         &["asusius", "kbd", "brightness", "1"][..],
         &["asusius", "kbd", "mood", "list", "--json"],
         &["asusius", "kbd", "mood", "bordeaux-atelier", "--json"],
-        &["asusius", "kbd", "effect", "profile", "--notifications", "on"],
+        &[
+            "asusius",
+            "kbd",
+            "effect",
+            "profile",
+            "--notifications",
+            "on",
+        ],
         &[
             "asusius",
             "kbd",
@@ -260,7 +267,15 @@ fn agent_services_and_updates_subcommands_roundtrip() {
 
     // Agent grant / status / schema / revoke
     for argv in [
-        &["asusius", "agent", "grant", "control-basic", "--for", "1h", "--json"][..],
+        &[
+            "asusius",
+            "agent",
+            "grant",
+            "control-basic",
+            "--for",
+            "1h",
+            "--json",
+        ][..],
         &["asusius", "agent", "status", "--json"],
         &["asusius", "agent", "pending", "--json"],
         &["asusius", "agent", "audit", "--tail", "5"],
@@ -283,7 +298,9 @@ fn agent_services_and_updates_subcommands_roundtrip() {
     for argv in [
         &["asusius", "updates", "list"][..],
         &["asusius", "updates", "check", "--json"],
-        &["asusius", "updates", "refresh", "--source", "firmware", "--json"],
+        &[
+            "asusius", "updates", "refresh", "--source", "firmware", "--json",
+        ],
         &["asusius", "updates", "changelog", "bash"],
         &["asusius", "updates", "history", "--since", "7d"],
         &[

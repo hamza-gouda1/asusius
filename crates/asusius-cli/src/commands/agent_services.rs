@@ -206,7 +206,13 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
             } else {
                 let st_txt = standing.map_or_else(
                     || "none".into(),
-                    |g| format!("{} for {}", g.level.as_str(), fmt_remaining(g.expires_at - now)),
+                    |g| {
+                        format!(
+                            "{} for {}",
+                            g.level.as_str(),
+                            fmt_remaining(g.expires_at - now)
+                        )
+                    },
                 );
                 format!(
                     "AI assistant access: {}\nlevel: {} (effective {})\nstanding grant: {st_txt}\nhigh-risk tools: {}\npending requests: {pending_n}",
@@ -320,7 +326,14 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
         }
         AgentSub::Approve { id } => match decide_approval(&app_p, &id, true, now) {
             Ok(e) => {
-                let _ = append_owner_audit(&aud_p, &e.tool, "approve", e.params.clone(), json!({"id": &e.id}), now);
+                let _ = append_owner_audit(
+                    &aud_p,
+                    &e.tool,
+                    "approve",
+                    e.params.clone(),
+                    json!({"id": &e.id}),
+                    now,
+                );
                 let out = if as_json {
                     serde_json::to_string_pretty(&e).unwrap_or_default()
                 } else {
@@ -332,7 +345,14 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
         },
         AgentSub::Deny { id } => match decide_approval(&app_p, &id, false, now) {
             Ok(e) => {
-                let _ = append_owner_audit(&aud_p, &e.tool, "deny", e.params.clone(), json!({"id": &e.id}), now);
+                let _ = append_owner_audit(
+                    &aud_p,
+                    &e.tool,
+                    "deny",
+                    e.params.clone(),
+                    json!({"id": &e.id}),
+                    now,
+                );
                 let out = if as_json {
                     serde_json::to_string_pretty(&e).unwrap_or_default()
                 } else {
@@ -441,7 +461,11 @@ pub fn run_services(args: ServicesArgs, sysfs: &SysfsBackend, as_json: bool) -> 
                 })
                 .collect();
             match sort.as_str() {
-                "state" => rows.sort_by(|a, b| a.active_state.cmp(&b.active_state).then(a.name.cmp(&b.name))),
+                "state" => rows.sort_by(|a, b| {
+                    a.active_state
+                        .cmp(&b.active_state)
+                        .then(a.name.cmp(&b.name))
+                }),
                 "memory" => rows.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes.unwrap_or(0))),
                 "pid" => rows.sort_by_key(|a| std::cmp::Reverse(a.main_pid.unwrap_or(0))),
                 _ => rows.sort_by(|a, b| a.name.cmp(&b.name)),
@@ -451,10 +475,10 @@ pub fn run_services(args: ServicesArgs, sysfs: &SysfsBackend, as_json: bool) -> 
             } else {
                 rows.iter()
                     .map(|u| {
-                        let mem = u
-                            .memory_bytes
-                            .filter(|&b| b > 0)
-                            .map_or_else(|| "–".into(), |b| format!("{:.1} MiB", b as f64 / 1_048_576.0));
+                        let mem = u.memory_bytes.filter(|&b| b > 0).map_or_else(
+                            || "–".into(),
+                            |b| format!("{:.1} MiB", b as f64 / 1_048_576.0),
+                        );
                         let pid = u.main_pid.map_or_else(String::new, |p| p.to_string());
                         format!(
                             "{:<46} {:<10} {:<10} {:>7} {:>10}  {}",

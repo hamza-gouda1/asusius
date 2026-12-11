@@ -215,10 +215,7 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
             )
         }
         UpdatesSub::Refresh { source } => {
-            let wanted: Vec<String> = source
-                .iter()
-                .map(|s| norm_source(s).to_string())
-                .collect();
+            let wanted: Vec<String> = source.iter().map(|s| norm_source(s).to_string()).collect();
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -261,7 +258,9 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
                 return (1, format!("error: invalid package name '{pkg}'"));
             }
             let text = if sysfs.is_fake() {
-                format!("{pkg} (fake-version) unstable; urgency=low\n  * Simulated changelog entry.")
+                format!(
+                    "{pkg} (fake-version) unstable; urgency=low\n  * Simulated changelog entry."
+                )
             } else {
                 let out = Command::new("apt-get")
                     .args(["changelog", &pkg])
@@ -320,10 +319,8 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
                 Ok(r) => r,
                 Err(e) => return (1, format!("error: {e}")),
             };
-            let srcs_norm: Vec<String> = source
-                .iter()
-                .map(|s| norm_source(s).to_string())
-                .collect();
+            let srcs_norm: Vec<String> =
+                source.iter().map(|s| norm_source(s).to_string()).collect();
             let mut sel = ApplySelection {
                 dry_run,
                 ..Default::default()
@@ -331,7 +328,8 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
             for src in &rep.sources {
                 for it in &src.items {
                     let match_sec = !security_only || it.security;
-                    let match_src = srcs_norm.is_empty() || srcs_norm.iter().any(|s| s == &it.source);
+                    let match_src =
+                        srcs_norm.is_empty() || srcs_norm.iter().any(|s| s == &it.source);
                     let match_id = id.is_empty() || id.iter().any(|want| want == &it.id);
                     if !match_sec || !match_src || !match_id {
                         sel.excluded_ids.insert(it.id.clone());
@@ -376,7 +374,10 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0);
-            let cutoff = since.as_deref().and_then(parse_since_window).map(|w| now - w);
+            let cutoff = since
+                .as_deref()
+                .and_then(parse_since_window)
+                .map(|w| now - w);
             let src_norm = source.as_deref().map(norm_source);
             let mut runs = store.read(src_norm, cutoff);
             runs.truncate(limit);
