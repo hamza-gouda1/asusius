@@ -60,6 +60,8 @@ pub enum UpdatesSub {
         source: Vec<String>,
         #[arg(long)]
         id: Vec<String>,
+        #[arg(long = "exclude-repo")]
+        exclude_repo: Vec<String>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -289,6 +291,7 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
             security_only,
             source,
             id,
+            exclude_repo,
             dry_run,
             yes,
         } => {
@@ -322,6 +325,7 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
             let srcs_norm: Vec<String> =
                 source.iter().map(|s| norm_source(s).to_string()).collect();
             let mut sel = ApplySelection {
+                excluded_repos: exclude_repo.into_iter().collect(),
                 dry_run,
                 ..Default::default()
             };

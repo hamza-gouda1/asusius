@@ -95,6 +95,33 @@ const HIST_SOURCES: &[&str] = &["apt", "snap", "flatpak", "fwupd", "system"];
 const FIRMWARE_WARNING: &str =
     "Keep the charger connected and do not turn the laptop off while firmware updates install.";
 
+pub fn items_outside_repos(
+    report: &UpdatesReport,
+    failed_repos: &[String],
+    security_only: bool,
+) -> (Vec<UpdateItem>, BTreeSet<String>) {
+    let mut retry_items = Vec::new();
+    let mut excluded_ids = BTreeSet::new();
+    for item in report.items() {
+        if !item_selectable(item) {
+            continue;
+        }
+        let from_failed = item_repo(item).is_some_and(|origin| {
+            let origin_low = origin.to_ascii_lowercase();
+            failed_repos.iter().any(|host| {
+                let h = host.to_ascii_lowercase();
+                origin_low == h || origin_low.contains(&h)
+            })
+        });
+        if from_failed {
+            excluded_ids.insert(item.id.clone());
+        } else if !security_only || item.security {
+            retry_items.push(item.clone());
+        }
+    }
+    (retry_items, excluded_ids)
+}
+
 pub fn toggle_item_selection(excluded: &mut BTreeSet<String>, id: &str, selected: bool) {
     if selected {
         excluded.remove(id);
@@ -378,6 +405,8 @@ struct SharedState {
     history_loaded: bool,
     hist_filter: Option<String>,
     last_diffs: Vec<VersionDiff>,
+    last_apply_error: Option<String>,
+    last_failed_repos: Vec<String>,
     last_telemetry: Option<TelemetrySnapshot>,
     security_only: bool,
     shown: bool,
@@ -446,6 +475,8 @@ impl UpdatesPage {
             history_loaded: false,
             hist_filter: None,
             last_diffs: Vec::new(),
+            last_apply_error: None,
+            last_failed_repos: Vec::new(),
             last_telemetry: initial_tele,
             security_only: false,
             shown: false,
@@ -1042,13 +1073,27 @@ impl PageWidget for UpdatesPage {
             GuiEvent::UpdateProgress(p) => {
                 handle_progress_event(&self.ui, p);
             }
-            GuiEvent::UpdatesApplied { diffs, ok, summary } => {
+            GuiEvent::UpdatesApplied {
+                diffs,
+                ok,
+                summary,
+                error_detail,
+                failed_repos,
+            } => {
                 end_progress_panel(&self.ui);
                 set_busy(&self.ui, false, None);
                 {
                     let u_ref = self.ui.borrow();
                     let mut st = u_ref.state.borrow_mut();
                     st.last_diffs = diffs.clone();
+                    if *ok {
+                        st.last_apply_error = None;
+                        st.last_failed_repos.clear();
+                    } else {
+                        st.last_apply_error =
+                            error_detail.clone().or_else(|| Some(summary.clone()));
+                        st.last_failed_repos = failed_repos.clone();
+                    }
                     st.selection.install_with_deps_ids.clear();
                     (u_ref.ctx.toast)(summary);
                 }
@@ -1491,6 +1536,12 @@ fn confirm_and_apply(
     let rep_c = rep.clone();
     confirm_dialog(&parent, &heading, &body, confirm_lbl, still_fw, move || {
         let Some(u) = ui_w.upgrade() else { return };
+        {
+            let u_ref = u.borrow();
+            let mut st = u_ref.state.borrow_mut();
+            st.last_apply_error = None;
+            st.last_failed_repos.clear();
+        }
         let wanted_ids: BTreeSet<String> = items.iter().map(|i| i.id.clone()).collect();
         let mut sel = base_sel.clone();
         for it in rep_c.items() {
@@ -1609,7 +1660,16 @@ fn show_changelog_dialog(
 }
 
 fn render_page(ui: &Rc<RefCell<UiRefs>>) {
-    let (rep_opt, mut sel_snap, security_only, last_diffs, bp_level, busy) = {
+    let (
+        rep_opt,
+        mut sel_snap,
+        security_only,
+        last_diffs,
+        last_apply_error,
+        last_failed_repos,
+        bp_level,
+        busy,
+    ) = {
         let mut u = ui.borrow_mut();
         let old_groups = std::mem::take(&mut u.dynamic_groups);
         for w in old_groups {
@@ -1625,6 +1685,8 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             st.selection.clone(),
             st.security_only,
             st.last_diffs.clone(),
+            st.last_apply_error.clone(),
+            st.last_failed_repos.clone(),
             st.breakpoint_level,
             st.busy,
         )
@@ -1752,6 +1814,75 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
     }
 
     drop(u);
+
+    // Last update failure recovery banner (if the latest apply failed)
+    if let Some(ref err_txt) = last_apply_error {
+        let g_fail = adw::PreferencesGroup::new();
+        g_fail.set_title("Last update failed");
+        let r1 = adw::ActionRow::new();
+        r1.set_title(if !last_failed_repos.is_empty() {
+            "Unreachable repository blocked updates"
+        } else {
+            "Update stopped before installing"
+        });
+        r1.set_subtitle(&esc(&truncate_history_text(err_txt, 320)));
+        r1.set_subtitle_lines(4);
+        r1.set_tooltip_text(Some(err_txt));
+        r1.add_prefix(&gtk4::Image::from_icon_name("dialog-warning-symbolic"));
+        let dismiss_btn = action_button("Dismiss", "flat", None);
+        let ui_dis = Rc::downgrade(ui);
+        dismiss_btn.connect_clicked(move |_| {
+            let Some(u) = ui_dis.upgrade() else { return };
+            {
+                let u_ref = u.borrow();
+                let mut st = u_ref.state.borrow_mut();
+                st.last_apply_error = None;
+                st.last_failed_repos.clear();
+            }
+            render_page(&u);
+        });
+        r1.add_suffix(&dismiss_btn);
+        g_fail.add(&r1);
+
+        if !last_failed_repos.is_empty() {
+            if let Some(ref rep) = rep_opt {
+                let (retry_items, failing_ids) =
+                    items_outside_repos(rep, &last_failed_repos, security_only);
+                if !retry_items.is_empty() {
+                    let r2 = adw::ActionRow::new();
+                    let n = retry_items.len();
+                    r2.set_title(&esc(&format!(
+                        "Install the other {n} update{} without {}",
+                        if n == 1 { "" } else { "s" },
+                        last_failed_repos.join(", ")
+                    )));
+                    r2.set_subtitle("Unchecks failing repo packages so the rest can install now.");
+                    r2.set_subtitle_lines(0);
+                    let retry_btn =
+                        action_button(&format!("Retry ({n})"), "suggested-action", None);
+                    let ui_ret = Rc::downgrade(ui);
+                    let rep_c = rep.clone();
+                    retry_btn.connect_clicked(move |_| {
+                        let Some(u) = ui_ret.upgrade() else { return };
+                        {
+                            let u_ref = u.borrow();
+                            let mut st = u_ref.state.borrow_mut();
+                            for fid in &failing_ids {
+                                st.selection.excluded_ids.insert(fid.clone());
+                            }
+                            st.last_apply_error = None;
+                            st.last_failed_repos.clear();
+                        }
+                        render_page(&u);
+                        confirm_and_apply(&u, &rep_c, retry_items.clone(), false);
+                    });
+                    r2.add_suffix(&retry_btn);
+                    g_fail.add(&r2);
+                }
+            }
+        }
+        add_dynamic_group(ui, g_fail);
+    }
 
     // Post-apply VersionDiffs group (if any from this session)
     if !last_diffs.is_empty() {

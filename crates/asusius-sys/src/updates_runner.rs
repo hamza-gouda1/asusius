@@ -101,6 +101,30 @@ pub fn item_repo(item: &UpdateItem) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+/// Extract unique lowercase APT repository hostnames referenced by HTTP/HTTPS URLs
+/// inside an APT or PackageKit error message, preserving first-seen order.
+pub fn extract_failed_apt_hosts(error_text: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut hosts = Vec::new();
+    for raw in error_text.split_whitespace() {
+        let token = raw
+            .trim_start_matches(['(', '[', '<', '\'', '"'])
+            .trim_end_matches([')', ']', '>', ',', ';', '.', '\'', '"']);
+        if !token.starts_with("http://") && !token.starts_with("https://") {
+            continue;
+        }
+        if let Ok(url) = url::Url::parse(token) {
+            if let Some(host) = url.host_str() {
+                let lower = host.to_ascii_lowercase();
+                if !lower.is_empty() && seen.insert(lower.clone()) {
+                    hosts.push(lower);
+                }
+            }
+        }
+    }
+    hosts
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct UpdatesReport {
     pub checked_ts: f64,

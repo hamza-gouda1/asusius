@@ -1173,3 +1173,61 @@ fn runtime_guards_history_append_to_fake_world_to_avoid_duplicates() {
         "store.append(&rec) in runtime.rs must be guarded by ctx.use_fake_world"
     );
 }
+
+#[test]
+fn updates_items_outside_repos_filters_failing_origin_and_respects_security() {
+    use asusius_core::models::{SourceResult, UpdateItem};
+    use asusius_gui::pages::updates::items_outside_repos;
+    use asusius_sys::updates_runner::UpdatesReport;
+    use std::collections::BTreeMap;
+
+    let mk = |id: &str, origin: &str, sec: bool| UpdateItem {
+        id: id.into(),
+        source: "apt".into(),
+        name: id.into(),
+        current: Some("1.0".into()),
+        available: Some("1.1".into()),
+        size: Some(100),
+        security: sec,
+        description: String::new(),
+        needs_reboot: false,
+        apply_method: "packagekit".into(),
+        kind: "package".into(),
+        extra: BTreeMap::from([("origin".into(), serde_json::json!(origin))]),
+    };
+
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![
+                mk("apt:proton-vpn-cli:all", "repo.protonvpn.com", false),
+                mk("apt:cups:amd64", "security.ubuntu.com", true),
+                mk("apt:tar:amd64", "nl.mirrors.clouvider.net", false),
+            ],
+            info: BTreeMap::new(),
+            duration_s: 0.1,
+        }],
+        reboot_required: false,
+        reboot_reasons: Vec::new(),
+        preflight: Vec::new(),
+        fake: true,
+    };
+
+    let (retry, excl) = items_outside_repos(&rep, &["repo.protonvpn.com".into()], false);
+    assert_eq!(excl.len(), 1);
+    assert!(excl.contains("apt:proton-vpn-cli:all"));
+    assert_eq!(
+        retry.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec!["apt:cups:amd64", "apt:tar:amd64"]
+    );
+
+    let (sec_only, _) = items_outside_repos(&rep, &["repo.protonvpn.com".into()], true);
+    assert_eq!(
+        sec_only.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec!["apt:cups:amd64"]
+    );
+}

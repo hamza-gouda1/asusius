@@ -10,9 +10,9 @@ use asusius_sys::dbus::{DbusTransport, MockDbusTransport};
 use asusius_sys::nvml::NvmlSession;
 use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
 use asusius_sys::updates_runner::{
-    diff_package_versions, filter_selected_items, item_is_waiting, ApplySelection,
-    FakeUpdatesRunner, UpdateRunItem, UpdateRunRecord, UpdateSource, UpdatesHistoryStore,
-    UpdatesReport, UpdatesRunner,
+    diff_package_versions, extract_failed_apt_hosts, filter_selected_items, item_is_waiting,
+    ApplySelection, FakeUpdatesRunner, UpdateRunItem, UpdateRunRecord, UpdateSource,
+    UpdatesHistoryStore, UpdatesReport, UpdatesRunner,
 };
 use proptest::prelude::*;
 use tempfile::tempdir;
@@ -363,4 +363,20 @@ proptest! {
         let diffs = diff_package_versions(&before, &after);
         prop_assert_eq!(diffs.len(), usize::from(a1 != a2));
     }
+}
+
+#[test]
+fn extract_failed_apt_hosts_parses_unique_lowercase_hosts_in_order() {
+    let real_err = "\
+E: https://repo.protonvpn.com/debian stable/main amd64 python3-proton-vpn-api-core amd64 6.3.0 is not (yet) available (Could not wait for server fd - select (11: Resource temporarily unavailable) [IP: 104.26.4.35 443])\n\
+E: https://repo.protonvpn.com/debian stable/main all proton-vpn-cli all 1.1.3 is not (yet) available\n\
+E: http://PPA.Example.ORG:8080/ubuntu/pool/main/f/foo_1.0.deb (404 Not Found)";
+    assert_eq!(
+        extract_failed_apt_hosts(real_err),
+        vec![
+            "repo.protonvpn.com".to_string(),
+            "ppa.example.org".to_string(),
+        ]
+    );
+    assert!(extract_failed_apt_hosts("PackageKit transaction cancelled by user").is_empty());
 }

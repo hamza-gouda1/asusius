@@ -46,9 +46,9 @@ use asusius_sys::services::{
 };
 use asusius_sys::sysfs::{write_via_helper_async, BatteryHealthSummary, SysfsBackend};
 use asusius_sys::updates_runner::{
-    default_updates_history_path, diff_package_versions, write_updates_cache, ApplySelection,
-    FakeUpdatesRunner, SystemUpdatesRunner, UpdateProgress, UpdateRunRecord, UpdatesHistoryStore,
-    UpdatesReport, UpdatesRunner, VersionDiff,
+    default_updates_history_path, diff_package_versions, extract_failed_apt_hosts,
+    write_updates_cache, ApplySelection, FakeUpdatesRunner, SystemUpdatesRunner, UpdateProgress,
+    UpdateRunRecord, UpdatesHistoryStore, UpdatesReport, UpdatesRunner, VersionDiff,
 };
 use asusius_sys::upower::{
     FakeUPower, HistoryPoint, HistoryRange, LocalVoltageStore, PowerDevice, PowerHistorySeries,
@@ -268,6 +268,8 @@ pub enum GuiEvent {
         diffs: Vec<VersionDiff>,
         ok: bool,
         summary: String,
+        error_detail: Option<String>,
+        failed_repos: Vec<String>,
     },
     UpdateHistoryLoaded(Vec<UpdateRunRecord>),
     CapabilitiesLoaded {
@@ -2196,26 +2198,61 @@ async fn handle_command(
                         .items
                         .iter()
                         .all(|i| i.error.is_none() && i.status != "error" && i.status != "failed");
+                    let mut failed_repos = Vec::new();
+                    let mut seen_hosts = std::collections::BTreeSet::new();
+                    let mut error_detail: Option<String> = None;
+                    if !all_ok {
+                        for it in &rec.items {
+                            if let Some(ref err) = it.error {
+                                let trimmed = err.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if error_detail.is_none() {
+                                    error_detail = Some(trimmed.to_string());
+                                }
+                                for host in extract_failed_apt_hosts(trimmed) {
+                                    if seen_hosts.insert(host.clone()) {
+                                        failed_repos.push(host);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let summary = if all_ok {
+                        format!("Updated {} item(s)", rec.items.len())
+                    } else if !failed_repos.is_empty() {
+                        format!("Update failed: {} unreachable", failed_repos.join(", "))
+                    } else {
+                        format!("{} item(s) had errors", rec.items.len())
+                    };
                     let _ = ev_tx
                         .send(GuiEvent::UpdatesApplied {
                             diffs,
                             ok: all_ok,
-                            summary: if all_ok {
-                                format!("Updated {} item(s)", rec.items.len())
-                            } else {
-                                format!("{} item(s) had errors", rec.items.len())
-                            },
+                            summary,
+                            error_detail,
+                            failed_repos,
                         })
                         .await;
                     let hist = store.read(None, None);
                     let _ = ev_tx.send(GuiEvent::UpdateHistoryLoaded(hist)).await;
                 }
                 Err(e) => {
+                    let e_str = e.to_string();
+                    let failed_repos = extract_failed_apt_hosts(&e_str);
+                    let summary = if !failed_repos.is_empty() {
+                        format!("Update failed: {} unreachable", failed_repos.join(", "))
+                    } else {
+                        e_str.clone()
+                    };
                     let _ = ev_tx
                         .send(GuiEvent::UpdatesApplied {
                             diffs: Vec::new(),
                             ok: false,
-                            summary: e.to_string(),
+                            summary,
+                            error_detail: Some(e_str),
+                            failed_repos,
                         })
                         .await;
                 }
