@@ -928,3 +928,66 @@ preset_validation_matrix! {
     pvm_1 => 1,
     pvm_2 => 2,
 }
+
+#[test]
+fn display_monitor_dropdown_and_mutter_vrr_helpers() {
+    use asusius_gui::pages::display::{monitor_dropdown_label, toggle_mutter_feature};
+    use asusius_sys::display::MonitorInfo;
+
+    let builtin = MonitorInfo {
+        connector: "eDP-1".into(),
+        vendor: "AUO".into(),
+        product: "F16".into(),
+        serial: String::new(),
+        display_name: "Built-in Display".into(),
+        is_builtin: true,
+        is_primary: true,
+        scale: 1.0,
+        transform: 0,
+        x: 0,
+        y: 0,
+        vrr_supported: true,
+        modes: Vec::new(),
+    };
+    assert_eq!(monitor_dropdown_label(&builtin), "Built-in display (eDP-1)");
+
+    let ext = MonitorInfo {
+        connector: "DP-1".into(),
+        vendor: "DEL".into(),
+        product: "U2723QE".into(),
+        serial: String::new(),
+        display_name: "Dell 27\"".into(),
+        is_builtin: false,
+        is_primary: true,
+        scale: 1.0,
+        transform: 0,
+        x: 1920,
+        y: 0,
+        vrr_supported: false,
+        modes: Vec::new(),
+    };
+    assert_eq!(monitor_dropdown_label(&ext), "Dell 27\" (DP-1) · Primary");
+
+    let ext_empty = MonitorInfo {
+        display_name: String::new(),
+        is_primary: false,
+        ..ext
+    };
+    assert_eq!(monitor_dropdown_label(&ext_empty), "DP-1");
+
+    let cur = vec!["scale-monitor-framebuffer".into()];
+    let added = toggle_mutter_feature(&cur, "variable-refresh-rate", true);
+    assert_eq!(
+        added,
+        vec![
+            "scale-monitor-framebuffer".to_string(),
+            "variable-refresh-rate".to_string()
+        ]
+    );
+    // Idempotent enable does not duplicate
+    let added2 = toggle_mutter_feature(&added, "variable-refresh-rate", true);
+    assert_eq!(added2, added);
+
+    let removed = toggle_mutter_feature(&added2, "variable-refresh-rate", false);
+    assert_eq!(removed, vec!["scale-monitor-framebuffer".to_string()]);
+}

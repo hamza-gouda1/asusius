@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use asusius_sys::display::{DisplayState, MonitorInfo};
+use gtk4::gio;
 use gtk4::pango;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -19,6 +20,53 @@ use libadwaita::prelude::*;
 use crate::pages::{action_button, esc, info_row, prefs_scroll_page, PageContext};
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
+
+const MUTTER_SCHEMA: &str = "org.gnome.mutter";
+const MUTTER_EXP_KEY: &str = "experimental-features";
+const MUTTER_VRR_FLAG: &str = "variable-refresh-rate";
+
+pub fn monitor_dropdown_label(m: &MonitorInfo) -> String {
+    let base = if m.is_builtin {
+        format!("Built-in display ({})", m.connector)
+    } else {
+        let name = m.display_name.trim();
+        if name.is_empty() || name == m.connector {
+            m.connector.clone()
+        } else {
+            format!("{name} ({})", m.connector)
+        }
+    };
+    if m.is_primary && !m.is_builtin {
+        format!("{base} · Primary")
+    } else {
+        base
+    }
+}
+
+pub fn toggle_mutter_feature(current: &[String], feature: &str, enable: bool) -> Vec<String> {
+    let mut out: Vec<String> = current
+        .iter()
+        .filter(|s| s.as_str() != feature)
+        .cloned()
+        .collect();
+    if enable {
+        out.push(feature.to_string());
+    }
+    out
+}
+
+fn mutter_vrr_settings() -> Option<gio::Settings> {
+    let src = gio::SettingsSchemaSource::default()?;
+    let schema = src.lookup(MUTTER_SCHEMA, true)?;
+    if !schema.has_key(MUTTER_EXP_KEY) {
+        return None;
+    }
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    ))
+}
 
 fn pick_primary_monitor(state: &DisplayState) -> Option<&MonitorInfo> {
     state
@@ -38,6 +86,7 @@ struct PendingRateUndo {
 struct UiRefs {
     ctx: PageContext,
     panel_grp: adw::PreferencesGroup,
+    monitor_row: adw::ComboRow,
     res_val: gtk4::Label,
     rate_row: adw::PreferencesRow,
     rate_body: gtk4::Box,
@@ -45,8 +94,11 @@ struct UiRefs {
     overdrive_row: adw::SwitchRow,
     msg_row: adw::ActionRow,
     vrr_row: adw::ActionRow,
+    vrr_switch: adw::SwitchRow,
 
     last_state: RefCell<Option<DisplayState>>,
+    selected_connector: RefCell<Option<String>>,
+    monitor_connectors: RefCell<Vec<String>>,
     quiet: Cell<bool>,
     last_od: Cell<Option<bool>>,
     od_write_pending: Cell<Option<bool>>,
@@ -69,6 +121,11 @@ impl DisplayPage {
             hub_r.send(GuiCommand::FetchPanelOverdrive);
         });
         panel_grp.set_header_suffix(Some(&ref_btn));
+
+        let monitor_row = adw::ComboRow::new();
+        monitor_row.set_title(&esc("Display"));
+        monitor_row.set_subtitle(&esc("Choose which connected monitor to adjust"));
+        monitor_row.set_visible(false);
 
         let res_row = adw::ActionRow::new();
         res_row.set_title(&esc("Resolution"));
@@ -124,6 +181,7 @@ impl DisplayPage {
         );
         msg_row.set_visible(false);
 
+        panel_grp.add(&monitor_row);
         panel_grp.add(&res_row);
         panel_grp.add(&rate_row);
         panel_grp.add(&overdrive_row);
@@ -131,11 +189,16 @@ impl DisplayPage {
 
         let vrr_grp = adw::PreferencesGroup::new();
         vrr_grp.set_title("Variable refresh rate");
+        let vrr_switch = adw::SwitchRow::new();
+        vrr_switch.set_title(&esc("Variable Refresh Rate (GNOME)"));
+        vrr_switch.set_subtitle_lines(0);
+        vrr_switch.set_visible(false);
         let vrr_row = info_row(
             "Enable in desktop settings",
             "On GNOME 46+ enable the “variable-refresh-rate” Mutter feature and choose it in Settings › Displays; on KDE Plasma, Sway, or Hyprland turn on Adaptive Sync in your compositor settings.",
             "preferences-desktop-display-symbolic",
         );
+        vrr_grp.add(&vrr_switch);
         vrr_grp.add(&vrr_row);
 
         let root = prefs_scroll_page(&[&panel_grp, &vrr_grp]);
@@ -143,6 +206,7 @@ impl DisplayPage {
         let ui = Rc::new(UiRefs {
             ctx,
             panel_grp,
+            monitor_row: monitor_row.clone(),
             res_val,
             rate_row,
             rate_body,
@@ -150,12 +214,68 @@ impl DisplayPage {
             overdrive_row: overdrive_row.clone(),
             msg_row,
             vrr_row,
+            vrr_switch: vrr_switch.clone(),
             last_state: RefCell::new(None),
+            selected_connector: RefCell::new(None),
+            monitor_connectors: RefCell::new(Vec::new()),
             quiet: Cell::new(false),
             last_od: Cell::new(None),
             od_write_pending: Cell::new(None),
             pending_rate_undo: RefCell::new(None),
         });
+
+        let ui_mon = Rc::downgrade(&ui);
+        monitor_row.connect_selected_notify(move |dd| {
+            let Some(u) = ui_mon.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let conn = u.monitor_connectors.borrow().get(idx).cloned();
+            if let Some(c) = conn {
+                *u.selected_connector.borrow_mut() = Some(c);
+                if let Some(st) = u.last_state.borrow().clone() {
+                    apply_display_state(&u, &st);
+                }
+            }
+        });
+
+        let ui_vrr = Rc::downgrade(&ui);
+        vrr_switch.connect_active_notify(move |sw| {
+            let Some(u) = ui_vrr.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let enable = sw.is_active();
+            let Some(gs) = mutter_vrr_settings() else {
+                return;
+            };
+            let cur: Vec<String> = gs
+                .strv(MUTTER_EXP_KEY)
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
+            let next = toggle_mutter_feature(&cur, MUTTER_VRR_FLAG, enable);
+            let refs: Vec<&str> = next.iter().map(String::as_str).collect();
+            match gs.set_strv(MUTTER_EXP_KEY, refs) {
+                Ok(()) => {
+                    let msg = if enable {
+                        "GNOME VRR enabled — choose Variable Refresh Rate in Settings › Displays"
+                    } else {
+                        "GNOME VRR experimental feature disabled"
+                    };
+                    (u.ctx.toast)(msg);
+                }
+                Err(e) => {
+                    u.quiet.set(true);
+                    sw.set_active(!enable);
+                    u.quiet.set(false);
+                    (u.ctx.toast)(&format!("Could not update GNOME VRR setting: {e}"));
+                }
+            }
+        });
+
+        sync_vrr_controls(&ui, None);
 
         let ui_od = Rc::downgrade(&ui);
         overdrive_row.connect_active_notify(move |s| {
@@ -179,6 +299,29 @@ fn clear_rate_box(rate_box: &gtk4::Box) {
     }
 }
 
+fn sync_vrr_controls(ui: &UiRefs, mon_vrr_supported: Option<bool>) {
+    if let Some(gs) = mutter_vrr_settings() {
+        let enabled = gs
+            .strv(MUTTER_EXP_KEY)
+            .iter()
+            .any(|s| s.as_str() == MUTTER_VRR_FLAG);
+        ui.quiet.set(true);
+        ui.vrr_switch.set_active(enabled);
+        ui.quiet.set(false);
+        let sub = match mon_vrr_supported {
+            Some(true) => "This display supports Variable Refresh Rate. Turning this on exposes VRR in GNOME Settings › Displays.",
+            Some(false) => "This panel did not report VRR support, but enabling this exposes Variable Refresh Rate in Settings › Displays for capable monitors.",
+            None => "Enables experimental Variable Refresh Rate in GNOME Settings › Displays.",
+        };
+        ui.vrr_switch.set_subtitle(&esc(sub));
+        ui.vrr_switch.set_visible(true);
+        ui.vrr_row.set_visible(false);
+    } else {
+        ui.vrr_switch.set_visible(false);
+        ui.vrr_row.set_visible(true);
+    }
+}
+
 fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
     ui.msg_row.set_visible(false);
     ui.msg_row.set_tooltip_text(None);
@@ -186,14 +329,49 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
 
     clear_rate_box(&ui.rate_box);
 
-    let Some(mon) = pick_primary_monitor(state) else {
+    if state.monitors.len() > 1 {
+        let labels: Vec<String> = state.monitors.iter().map(monitor_dropdown_label).collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let conns: Vec<String> = state.monitors.iter().map(|m| m.connector.clone()).collect();
+        let cur_conn = ui.selected_connector.borrow().clone();
+        let sel_idx = cur_conn
+            .as_deref()
+            .and_then(|c| conns.iter().position(|x| x == c))
+            .or_else(|| {
+                pick_primary_monitor(state)
+                    .and_then(|pm| conns.iter().position(|x| x == &pm.connector))
+            })
+            .unwrap_or(0);
+        *ui.monitor_connectors.borrow_mut() = conns;
+        ui.quiet.set(true);
+        ui.monitor_row
+            .set_model(Some(&gtk4::StringList::new(&label_refs)));
+        ui.monitor_row.set_selected(sel_idx as u32);
+        ui.quiet.set(false);
+        ui.monitor_row.set_visible(true);
+    } else {
+        ui.monitor_row.set_visible(false);
+        ui.monitor_connectors.borrow_mut().clear();
+    }
+
+    let sel_conn = ui.selected_connector.borrow().clone();
+    let mon_opt = sel_conn
+        .as_deref()
+        .and_then(|c| state.monitors.iter().find(|m| m.connector == c))
+        .or_else(|| pick_primary_monitor(state));
+
+    let Some(mon) = mon_opt else {
         ui.rate_row.set_sensitive(false);
         ui.res_val.set_text("–");
+        sync_vrr_controls(ui, None);
         return;
     };
+    *ui.selected_connector.borrow_mut() = Some(mon.connector.clone());
+
     let Some(cur) = mon.current_mode() else {
         ui.rate_row.set_sensitive(false);
         ui.res_val.set_text("–");
+        sync_vrr_controls(ui, Some(mon.vrr_supported));
         return;
     };
 
@@ -255,6 +433,7 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
     } else {
         "Enable in desktop settings"
     }));
+    sync_vrr_controls(ui, Some(mon.vrr_supported));
 }
 
 impl PageWidget for DisplayPage {
@@ -263,6 +442,7 @@ impl PageWidget for DisplayPage {
     }
 
     fn on_shown(&mut self) {
+        sync_vrr_controls(&self.ui, None);
         self.ui.ctx.hub.send(GuiCommand::FetchDisplayState);
         self.ui.ctx.hub.send(GuiCommand::FetchPanelOverdrive);
     }
