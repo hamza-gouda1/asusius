@@ -63,6 +63,8 @@ pub enum AgentSub {
 pub struct ServicesArgs {
     #[arg(long, global = true)]
     pub user: bool,
+    #[arg(long, global = true, value_parser = ["system", "user"])]
+    pub scope: Option<String>,
     #[command(subcommand)]
     pub sub: Option<ServicesSub>,
 }
@@ -385,7 +387,7 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
 }
 
 pub fn run_services(args: ServicesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
-    let scope = if args.user {
+    let scope = if args.user || args.scope.as_deref() == Some("user") {
         ServiceScope::User
     } else {
         ServiceScope::System

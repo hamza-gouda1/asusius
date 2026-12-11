@@ -496,6 +496,7 @@ impl KeyTag {
 
     fn label(self) -> Option<&'static str> {
         match self {
+            Self::Esc => Some("ESC"),
             Self::W => Some("W"),
             Self::A => Some("A"),
             Self::S => Some("S"),
@@ -1066,12 +1067,13 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
             );
             let _ = cr.fill();
         } else if let Some(lbl) = cell.tag.label() {
-            if cell.w >= 12.0 && cell.h >= 10.5 {
-                let lay = wasd_layout.get_or_insert_with(|| {
-                    let l = new_layout(cr);
-                    l.set_font_description(Some(&mono_font_desc(7.5, true)));
-                    l
-                });
+            if cell.w >= 11.0 && cell.h >= 8.0 {
+                let is_multi = lbl.len() > 1;
+                let lay = wasd_layout.get_or_insert_with(|| new_layout(cr));
+                lay.set_font_description(Some(&mono_font_desc(
+                    if is_multi { 6.0 } else { 7.5 },
+                    true,
+                )));
                 lay.set_text(lbl);
                 let (tw, th) = lay.pixel_size();
                 let luma = 0.299 * kr + 0.587 * kg + 0.114 * kb;

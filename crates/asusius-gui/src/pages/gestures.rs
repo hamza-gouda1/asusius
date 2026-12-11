@@ -54,7 +54,7 @@ pub const GESTURE_ROWS: [(&str, &str, Option<&str>); 10] = [
     (
         "gesture-swipe3-down",
         "Three-finger swipe down",
-        Some("Only fires on the desktop: while the overview is up the shell closes it itself"),
+        Some("Desktop only; closing the overview uses built-in shell swipes"),
     ),
     ("gesture-swipe3-left", "Three-finger swipe left", None),
     ("gesture-swipe3-right", "Three-finger swipe right", None),

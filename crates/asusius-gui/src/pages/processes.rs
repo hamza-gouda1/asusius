@@ -2177,9 +2177,13 @@ impl PageWidget for ProcessesPage {
             st.sec_app_keys.clear();
             st.sec_flat_keys.clear();
             st.app_rows.clear();
+            st.app_rows.shrink_to_fit();
             st.app_proc_rows.clear();
+            st.app_proc_rows.shrink_to_fit();
             st.flat_rows.clear();
+            st.flat_rows.shrink_to_fit();
             st.last_procs.clear();
+            st.last_procs.shrink_to_fit();
         }
     }
 

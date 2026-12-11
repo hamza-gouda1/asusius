@@ -70,7 +70,7 @@ fn cpu_vendor_meta(
         (
             pstate_cap,
             "k10temp / ACPI package sensor",
-            "Package power is unavailable: the kernel restricts energy counters to root or this AMD CPU does not expose powercap / hwmon energy.",
+            "Package power is unavailable: the kernel restricts CPU energy counters to root or this CPU model does not report them.",
         )
     } else {
         let pstate_cap = if dl.contains("intel") {
@@ -81,7 +81,7 @@ fn cpu_vendor_meta(
         (
             pstate_cap,
             "coretemp Package thermal sensor",
-            "Package power is not measured: the kernel restricts energy counters to root or this CPU does not expose /sys/class/powercap.",
+            "Package power is not measured: the kernel restricts CPU energy counters to root or this CPU model does not report them.",
         )
     }
 }

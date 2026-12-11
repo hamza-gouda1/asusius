@@ -290,7 +290,7 @@ impl IgpuPage {
             ),
             (
                 "clients",
-                "Active apps (DRM)",
+                "Active apps",
                 Some("Processes with active GPU render/video handles"),
             ),
             ("throttle", "Throttling", Some("throttle_reason_status")),

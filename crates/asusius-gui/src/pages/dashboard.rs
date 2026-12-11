@@ -514,6 +514,7 @@ pub struct DashboardPage {
     readiness_target1: Rc<Cell<ReadinessTarget>>,
     readiness_target2: Rc<Cell<Option<ReadinessTarget>>>,
     dgpu_culprit_count: Option<usize>,
+    dgpu_culprits_requested: bool,
     updates_count: Option<usize>,
     cpu_card: MetricCard,
     mem_card: MetricCard,
@@ -957,6 +958,7 @@ impl DashboardPage {
             readiness_target1,
             readiness_target2,
             dgpu_culprit_count: None,
+            dgpu_culprits_requested: false,
             updates_count: None,
             cpu_card,
             mem_card,
@@ -1630,6 +1632,18 @@ impl PageWidget for DashboardPage {
         if self.temp_unit != temp_unit {
             self.temp_unit = temp_unit.to_string();
             self.sync_temp_labels();
+        }
+        let dgpu_awake = snap.dgpu.present
+            && (snap.dgpu.runtime_status.as_deref() == Some("active")
+                || snap.dgpu.state_label.as_deref() == Some("awake"));
+        if dgpu_awake {
+            if !self.dgpu_culprits_requested && self.dgpu_culprit_count.is_none() {
+                self.dgpu_culprits_requested = true;
+                self.ctx.hub.send(GuiCommand::FetchDgpuCulprits);
+            }
+        } else {
+            self.dgpu_culprits_requested = false;
+            self.dgpu_culprit_count = None;
         }
         self.last_snap = Some(snap.clone());
         self.render_telemetry(snap);

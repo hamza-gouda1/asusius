@@ -447,28 +447,28 @@ impl RuleAction {
     pub fn describe(&self) -> String {
         match self.action_type.as_str() {
             "profile" => format!(
-                "Profile -> {}",
+                "Profile: {}",
                 self.params
                     .get("value")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
             ),
             "kbd_colour" => format!(
-                "Keyboard -> {}",
+                "Keyboard: {}",
                 self.params
                     .get("colour")
                     .and_then(|v| v.as_str())
                     .unwrap_or("#9e2a47")
             ),
             "kbd_brightness" => format!(
-                "Keyboard brightness -> {}",
+                "Keyboard brightness: {}",
                 self.params
                     .get("value")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0)
             ),
             "charge_limit" => format!(
-                "Charge limit -> {}%",
+                "Charge limit: {}%",
                 self.params
                     .get("value")
                     .and_then(|v| v.as_i64())
@@ -480,10 +480,10 @@ impl RuleAction {
                     .get("value")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                format!("Panel overdrive -> {}", if on { "On" } else { "Off" })
+                format!("Panel overdrive: {}", if on { "On" } else { "Off" })
             }
             "ppd" => format!(
-                "PPD -> {}",
+                "Power mode: {}",
                 self.params
                     .get("value")
                     .and_then(|v| v.as_str())
@@ -496,9 +496,9 @@ impl RuleAction {
                     .and_then(|v| v.as_str())
                     .unwrap_or("off");
                 if name == "off" {
-                    "Keyboard effect -> Off".into()
+                    "Keyboard effect: Off".into()
                 } else {
-                    format!("Keyboard effect -> {name}")
+                    format!("Keyboard effect: {name}")
                 }
             }
             "kbd_effect" => "Keyboard hardware effect".into(),

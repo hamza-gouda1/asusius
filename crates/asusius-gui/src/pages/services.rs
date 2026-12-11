@@ -691,9 +691,12 @@ fn switch_scope(rc: &Rc<RefCell<SvcPageInner>>, new_scope: ServiceScope) {
         st.load_spinner.set_visible(false);
         st.store.remove_all();
         st.rows.clear();
+        st.rows.shrink_to_fit();
         st.units.clear();
+        st.units.shrink_to_fit();
         st.selected = None;
         st.extra_meta.clear();
+        st.extra_meta.shrink_to_fit();
         (true, st.details_box.clone())
     };
     details_box.set_visible(false);
@@ -1046,9 +1049,12 @@ impl PageWidget for ServicesPage {
         st.load_spinner.set_visible(false);
         st.store.remove_all();
         st.rows.clear();
+        st.rows.shrink_to_fit();
         st.units.clear();
+        st.units.shrink_to_fit();
         st.selected = None;
         st.extra_meta.clear();
+        st.extra_meta.shrink_to_fit();
         st.details_box.set_visible(false);
     }
 
