@@ -13,18 +13,21 @@ use std::rc::Rc;
 
 use asusius_sys::nvml::DGPU_IDLE_BACKOFF_S;
 use asusius_sys::sampler::{DgpuSample, StaticSystemInfo, TelemetrySnapshot};
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
-    action_button, clear_pref_group_rows, esc, hero_header, monitor_note, monitor_panel,
-    monitor_scroll_page, pill_label, set_pill_tone, stat_cell, PageContext,
+    action_button, clear_pref_group_rows, confirm_dialog, esc, hero_header, monitor_note,
+    monitor_panel, monitor_scroll_page, pill_label, set_pill_tone, stat_cell, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_bytes, fmt_percent, fmt_rpm, fmt_temp, fmt_watts, gpu_vendor_title};
+use crate::viewmodels::{
+    classify_dgpu_culprits, fmt_bytes, fmt_percent, fmt_rpm, fmt_temp, fmt_watts, gpu_vendor_title,
+};
 
 const DGPU_LOST_TEXT: &str = "GPU unavailable: the NVIDIA driver lost the GPU (runtime power error). A restart usually recovers it.";
 const LINK_TIP: &str =
@@ -780,33 +783,79 @@ impl PageWidget for DgpuPage {
     fn on_event(&mut self, ev: &GuiEvent) {
         if let GuiEvent::DgpuCulpritsLoaded(rep) = ev {
             clear_pref_group_rows(&self.culprits_grp, &mut self.culprit_rows);
-            if rep.culprits.is_empty() {
+            let analysis = classify_dgpu_culprits(rep);
+            let diag = adw::ActionRow::new();
+            diag.set_title(&esc(&analysis.headline));
+            diag.set_subtitle(&esc(&analysis.guidance));
+            diag.set_subtitle_lines(0);
+            if rep.dgpu_active {
+                let mode_btn = action_button("GPU mode…", "flat", None);
+                let nav = Rc::clone(&self.ctx.navigate);
+                mode_btn.connect_clicked(move |_| nav("gpu"));
+                diag.add_suffix(&mode_btn);
+            }
+            let diag_w: gtk4::Widget = diag.upcast();
+            self.culprits_grp.add(&diag_w);
+            self.culprit_rows.push(diag_w);
+
+            for c in analysis.all.iter().take(20) {
                 let r = adw::ActionRow::new();
-                r.set_title(&esc("No wake culprits detected"));
-                r.set_subtitle(&esc(&rep.note));
+                r.set_title(&esc(&format!("{} (PID {})", c.name, c.pid)));
+                let held = if c.held_devices.is_empty() {
+                    "none".to_string()
+                } else {
+                    c.held_devices.join(", ")
+                };
+                let role_note = if c.is_compositor {
+                    "Compositor display handle"
+                } else if c.is_closeable_user_app {
+                    "Closeable user app"
+                } else {
+                    "System service"
+                };
+                r.set_subtitle(&esc(&format!("{role_note} · {} · held: {held}", c.reason)));
                 r.set_subtitle_lines(0);
+                if c.is_compositor {
+                    r.add_suffix(&pill_label("Compositor", "dim"));
+                } else {
+                    r.add_suffix(&pill_label(&format!("~{:.1} W", c.penalty_w), "warn"));
+                }
+                if c.is_closeable_user_app {
+                    let close_btn = action_button("Close", "destructive-action", None);
+                    let win_c = self.ctx.window.clone();
+                    let hub_c = Rc::clone(&self.ctx.hub);
+                    let pid = c.pid;
+                    let name_c = c.name.clone();
+                    close_btn.connect_clicked(move |_| {
+                        let hub_k = Rc::clone(&hub_c);
+                        let name_k = name_c.clone();
+                        confirm_dialog(
+                            &win_c,
+                            &format!("Close {name_k}?"),
+                            &format!(
+                                "Sends a polite quit signal (SIGTERM) to {name_k} (PID {pid}) so it can exit and allow the discrete GPU to enter D3cold sleep."
+                            ),
+                            "Close app",
+                            true,
+                            move || {
+                                hub_k.send(GuiCommand::SignalProcess {
+                                    pid,
+                                    starttime: 0,
+                                    force_kill: false,
+                                });
+                                let hub_re = Rc::clone(&hub_k);
+                                glib::timeout_add_local_once(
+                                    std::time::Duration::from_millis(1200),
+                                    move || hub_re.send(GuiCommand::FetchDgpuCulprits),
+                                );
+                            },
+                        );
+                    });
+                    r.add_suffix(&close_btn);
+                }
                 let w: gtk4::Widget = r.upcast();
                 self.culprits_grp.add(&w);
                 self.culprit_rows.push(w);
-            } else {
-                for c in rep.culprits.iter().take(20) {
-                    let r = adw::ActionRow::new();
-                    r.set_title(&esc(&format!("{} (PID {})", c.name, c.pid)));
-                    let held = if c.held_devices.is_empty() {
-                        "none".to_string()
-                    } else {
-                        c.held_devices.join(", ")
-                    };
-                    r.set_subtitle(&esc(&format!("{} · held: {held}", c.reason)));
-                    r.set_subtitle_lines(0);
-                    r.add_suffix(&pill_label(
-                        &format!("~{:.1} W", c.estimated_penalty_w),
-                        "warn",
-                    ));
-                    let w: gtk4::Widget = r.upcast();
-                    self.culprits_grp.add(&w);
-                    self.culprit_rows.push(w);
-                }
             }
         }
     }

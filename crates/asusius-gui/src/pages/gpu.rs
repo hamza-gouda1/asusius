@@ -12,8 +12,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use asusius_core::models::{GpuAction, GpuMode, GpuStatus};
+use asusius_core::models::{GpuAction, GpuMode, GpuStatus, Profile};
 use asusius_sys::sampler::TelemetrySnapshot;
+use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -25,7 +26,7 @@ use crate::pages::{
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_temp, fmt_watts};
+use crate::viewmodels::{classify_dgpu_culprits, fmt_temp, fmt_watts};
 
 const GPU_UI_ORDER: [GpuMode; 6] = [
     GpuMode::Integrated,
@@ -140,8 +141,12 @@ struct UiRefs {
     power_val: gtk4::Label,
     temp_val: gtk4::Label,
     draw_val: gtk4::Label,
+    dgpu_grp: adw::PreferencesGroup,
     culprit_row: adw::ActionRow,
     culprit_val: gtk4::Label,
+    assistant_row: adw::ActionRow,
+    quiet_btn: gtk4::Button,
+    closeable_rows: RefCell<Vec<gtk4::Widget>>,
 
     last_snap: RefCell<Option<TelemetrySnapshot>>,
     temp_unit: RefCell<String>,
@@ -185,6 +190,20 @@ impl GpuPage {
         for r in [&power_row, &temp_row, &draw_row, &culprit_row] {
             dgpu_grp.add(r);
         }
+
+        let assistant_row = info_row(
+            "Sleep Assistant",
+            "Scan culprits to see whether your desktop compositor or closeable user apps keep the dGPU awake.",
+            "night-light-symbolic",
+        );
+        let quiet_btn = action_button("Quiet profile", "pill-button", None);
+        quiet_btn.set_tooltip_text(Some("Switch power profile to Quiet to save battery"));
+        quiet_btn.set_visible(false);
+        let hub_q = Rc::clone(&ctx.hub);
+        quiet_btn.connect_clicked(move |_| hub_q.send(GuiCommand::SetProfile(Profile::Quiet)));
+        assistant_row.add_suffix(&quiet_btn);
+        dgpu_grp.add(&assistant_row);
+
         dgpu_grp.add(&info_row(
             "Battery tip",
             "A sleeping dGPU uses almost no power. Asusius only reads its sensors while it is awake.",
@@ -212,8 +231,12 @@ impl GpuPage {
             power_val,
             temp_val,
             draw_val,
+            dgpu_grp,
             culprit_row,
             culprit_val,
+            assistant_row,
+            quiet_btn,
+            closeable_rows: RefCell::new(Vec::new()),
             last_snap: RefCell::new(None),
             temp_unit: RefCell::new("C".into()),
         });
@@ -478,6 +501,16 @@ impl PageWidget for GpuPage {
                 }
             }
             GuiEvent::DgpuCulpritsLoaded(rep) => {
+                clear_pref_group_rows(&self.ui.dgpu_grp, &mut self.ui.closeable_rows.borrow_mut());
+                let analysis = classify_dgpu_culprits(rep);
+                self.ui.assistant_row.set_title(&esc(&analysis.headline));
+                self.ui
+                    .assistant_row
+                    .set_subtitle(&esc(&analysis.guidance));
+                self.ui
+                    .quiet_btn
+                    .set_visible(rep.present && rep.dgpu_active);
+
                 if !rep.present {
                     self.ui.culprit_val.set_text("None");
                     self.ui.culprit_row.set_subtitle("");
@@ -499,6 +532,50 @@ impl PageWidget for GpuPage {
                             .map(|c| format!("{} ({})", c.name, c.pid))
                             .collect();
                         self.ui.culprit_row.set_subtitle(&esc(&summary.join(", ")));
+                    }
+
+                    for app in analysis.closeable_apps.iter().take(5) {
+                        let row = adw::ActionRow::new();
+                        row.set_title(&esc(&format!("{} (PID {})", app.name, app.pid)));
+                        row.set_subtitle(&esc(&format!(
+                            "User app keeping GPU awake · ~{:.1} W",
+                            app.penalty_w
+                        )));
+                        row.set_subtitle_lines(0);
+                        let close_btn = action_button("Close app", "destructive-action", None);
+                        let win_c = self.ui.ctx.window.clone();
+                        let hub_c = Rc::clone(&self.ui.ctx.hub);
+                        let pid = app.pid;
+                        let name_c = app.name.clone();
+                        close_btn.connect_clicked(move |_| {
+                            let hub_k = Rc::clone(&hub_c);
+                            let name_k = name_c.clone();
+                            confirm_dialog(
+                                &win_c,
+                                &format!("Close {name_k}?"),
+                                &format!(
+                                    "Sends a polite quit signal (SIGTERM) to {name_k} (PID {pid}) so it can save work and release the NVIDIA GPU."
+                                ),
+                                "Close app",
+                                true,
+                                move || {
+                                    hub_k.send(GuiCommand::SignalProcess {
+                                        pid,
+                                        starttime: 0,
+                                        force_kill: false,
+                                    });
+                                    let hub_re = Rc::clone(&hub_k);
+                                    glib::timeout_add_local_once(
+                                        std::time::Duration::from_millis(1200),
+                                        move || hub_re.send(GuiCommand::FetchDgpuCulprits),
+                                    );
+                                },
+                            );
+                        });
+                        row.add_suffix(&close_btn);
+                        let w: gtk4::Widget = row.upcast();
+                        self.ui.dgpu_grp.add(&w);
+                        self.ui.closeable_rows.borrow_mut().push(w);
                     }
                 }
             }

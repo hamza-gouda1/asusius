@@ -1480,10 +1480,15 @@ async fn handle_command(
             starttime,
             force_kill,
         } => {
+            let exp_start = if starttime == 0 {
+                None
+            } else {
+                Some(starttime)
+            };
             let res = signal_process_safe(
                 ctx.sysfs.root(),
                 pid,
-                Some(starttime),
+                exp_start,
                 force_kill,
                 ctx.use_fake_world || ctx.sysfs.is_fake(),
             );

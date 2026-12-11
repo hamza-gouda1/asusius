@@ -8,6 +8,7 @@
 //! treemap/sunburst disk geometry, WCAG ink picking, and the 21-page navigation registry.
 
 use asusius_core::models::{aura_mode_name, FanPoint, KbdEffect, TUF_DEVICE_TYPE};
+use asusius_sys::culprits::DgpuCulpritReport;
 
 use crate::palette::wcag_contrast_ratio;
 
@@ -1099,5 +1100,224 @@ pub fn kbd_controls(mode: u32, device_type: Option<u32>, blend: bool) -> KbdCont
         colour1_title: if two { "Colour 1" } else { "Colour" },
         summary,
         breathe,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassifiedCulprit {
+    pub pid: u32,
+    pub name: String,
+    pub reason: String,
+    pub penalty_w: f64,
+    pub held_devices: Vec<String>,
+    pub is_compositor: bool,
+    pub is_closeable_user_app: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DgpuWakeAnalysis {
+    pub headline: String,
+    pub guidance: String,
+    pub compositor_names: Vec<String>,
+    pub closeable_apps: Vec<ClassifiedCulprit>,
+    pub all: Vec<ClassifiedCulprit>,
+}
+
+pub fn is_compositor_or_display_server(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "gnome-shell"
+            | "xwayland"
+            | "mutter"
+            | "kwin_wayland"
+            | "kwin_x11"
+            | "sway"
+            | "hyprland"
+            | "xorg"
+            | "plasmashell"
+            | "weston"
+            | "labwc"
+    )
+}
+
+pub fn is_system_service_proc(pid: u32, name: &str) -> bool {
+    if pid <= 10 {
+        return true;
+    }
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "systemd" | "dbus-daemon" | "dbus-broker" | "nvidia-persistenced" | "supergfxd" | "asusd"
+    )
+}
+
+pub fn classify_dgpu_culprits(rep: &DgpuCulpritReport) -> DgpuWakeAnalysis {
+    if !rep.present {
+        return DgpuWakeAnalysis {
+            headline: "No NVIDIA discrete GPU detected".into(),
+            guidance: "This laptop is running solely on integrated graphics.".into(),
+            compositor_names: Vec::new(),
+            closeable_apps: Vec::new(),
+            all: Vec::new(),
+        };
+    }
+    if !rep.dgpu_active {
+        return DgpuWakeAnalysis {
+            headline: "GPU is asleep (D3cold)".into(),
+            guidance: "Drawing ~0 W. Apps are not keeping the discrete GPU powered on.".into(),
+            compositor_names: Vec::new(),
+            closeable_apps: Vec::new(),
+            all: Vec::new(),
+        };
+    }
+
+    let mut compositor_names = Vec::new();
+    let mut closeable_apps = Vec::new();
+    let mut all = Vec::with_capacity(rep.culprits.len());
+    for c in &rep.culprits {
+        let is_comp = is_compositor_or_display_server(&c.name);
+        let is_sys = is_system_service_proc(c.pid, &c.name);
+        let closeable = !is_comp && !is_sys && c.pid > 0;
+        let item = ClassifiedCulprit {
+            pid: c.pid,
+            name: c.name.clone(),
+            reason: c.reason.clone(),
+            penalty_w: c.estimated_penalty_w,
+            held_devices: c.held_devices.clone(),
+            is_compositor: is_comp,
+            is_closeable_user_app: closeable,
+        };
+        if is_comp && !compositor_names.contains(&c.name) {
+            compositor_names.push(c.name.clone());
+        }
+        if closeable {
+            closeable_apps.push(item.clone());
+        }
+        all.push(item);
+    }
+
+    let (headline, guidance) = if all.is_empty() {
+        (
+            "GPU is briefly awake".to_string(),
+            "No active process handles remain; it should enter D3cold sleep within a few seconds."
+                .to_string(),
+        )
+    } else if closeable_apps.is_empty() && !compositor_names.is_empty() {
+        (
+            format!(
+                "Desktop compositor holding GPU ({})",
+                compositor_names.join(", ")
+            ),
+            "In Hybrid mode the display server keeps a lightweight handle open. Switch to Integrated mode when unplugged for maximum battery life.".to_string(),
+        )
+    } else if !closeable_apps.is_empty() {
+        let n = closeable_apps.len();
+        let mut msg = format!(
+            "{n} background or desktop app{} holding the dGPU open.",
+            if n == 1 { " is" } else { "s are" }
+        );
+        if !compositor_names.is_empty() {
+            msg.push_str(&format!(
+                " Compositor processes ({}) also hold display handles.",
+                compositor_names.join(", ")
+            ));
+        }
+        (
+            format!(
+                "{n} user app{} keeping GPU awake",
+                if n == 1 { "" } else { "s" }
+            ),
+            msg,
+        )
+    } else {
+        (
+            format!("{} process(es) holding GPU awake", all.len()),
+            rep.note.clone(),
+        )
+    };
+
+    DgpuWakeAnalysis {
+        headline,
+        guidance,
+        compositor_names,
+        closeable_apps,
+        all,
+    }
+}
+
+#[cfg(test)]
+mod dgpu_assistant_tests {
+    use super::*;
+    use asusius_sys::culprits::WakeCulprit;
+
+    #[test]
+    fn classifies_compositor_vs_closeable_user_apps() {
+        let rep = DgpuCulpritReport {
+            present: true,
+            pci_addr: Some("0000:01:00.0".into()),
+            runtime_status: Some("active".into()),
+            power_state: Some("D0".into()),
+            dgpu_active: true,
+            on_ac: Some(false),
+            power_w: Some(4.2),
+            culprits: vec![
+                WakeCulprit {
+                    pid: 1001,
+                    name: "gnome-shell".into(),
+                    cmdline: "gnome-shell".into(),
+                    app_id: None,
+                    vram_bytes: None,
+                    nvml_kind: None,
+                    held_devices: vec!["/dev/nvidia0".into()],
+                    estimated_penalty_w: 4.2,
+                    reason: "DRM".into(),
+                },
+                WakeCulprit {
+                    pid: 4512,
+                    name: "blender".into(),
+                    cmdline: "blender".into(),
+                    app_id: Some("blender.desktop".into()),
+                    vram_bytes: Some(512_000_000),
+                    nvml_kind: Some("C".into()),
+                    held_devices: vec!["/dev/nvidiactl".into()],
+                    estimated_penalty_w: 4.2,
+                    reason: "CUDA".into(),
+                },
+            ],
+            note: String::new(),
+        };
+        let out = classify_dgpu_culprits(&rep);
+        assert_eq!(out.compositor_names, vec!["gnome-shell"]);
+        assert_eq!(out.closeable_apps.len(), 1);
+        assert_eq!(out.closeable_apps[0].name, "blender");
+        assert!(out.headline.contains("1 user app"));
+    }
+
+    #[test]
+    fn reports_compositor_only_cleanly() {
+        let rep = DgpuCulpritReport {
+            present: true,
+            pci_addr: None,
+            runtime_status: Some("active".into()),
+            power_state: Some("D0".into()),
+            dgpu_active: true,
+            on_ac: Some(true),
+            power_w: Some(3.1),
+            culprits: vec![WakeCulprit {
+                pid: 2222,
+                name: "Xwayland".into(),
+                cmdline: "Xwayland".into(),
+                app_id: None,
+                vram_bytes: None,
+                nvml_kind: None,
+                held_devices: vec!["/dev/nvidia0".into()],
+                estimated_penalty_w: 3.1,
+                reason: "held".into(),
+            }],
+            note: String::new(),
+        };
+        let out = classify_dgpu_culprits(&rep);
+        assert!(out.closeable_apps.is_empty());
+        assert!(out.headline.contains("Desktop compositor"));
+        assert!(out.guidance.contains("Integrated"));
     }
 }
