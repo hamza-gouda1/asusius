@@ -27,6 +27,10 @@ fn main() {
         .unwrap_or(false);
 
     let cli = if invoked_as_mcp {
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            println!("usage: asusius-mcp [--print-config]");
+            return;
+        }
         Cli {
             json: false,
             command: Command::Mcp(McpArgs {
