@@ -1257,6 +1257,14 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
     let mut app_proc_map = std::mem::take(&mut st.app_proc_rows);
     let mut flat_map = std::mem::take(&mut st.flat_rows);
 
+    struct MergedAppBucket<'a> {
+        primary_id: String,
+        resolved: crate::app_info::ResolvedApp,
+        members: Vec<&'a ProcEntry>,
+        seen_pids: HashSet<u32>,
+    }
+    let mut merged_buckets: BTreeMap<String, MergedAppBucket<'_>> = BTreeMap::new();
+
     for (app_id, members) in &grouped {
         let launched = members.iter().any(|m| {
             m.unit.as_deref().is_some_and(|u| {
@@ -1271,16 +1279,34 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
         else {
             continue;
         };
+        let bucket_key = canonical_app_bucket_key(&resolved);
+        let entry = merged_buckets
+            .entry(bucket_key)
+            .or_insert_with(|| MergedAppBucket {
+                primary_id: app_id.clone(),
+                resolved: resolved.clone(),
+                members: Vec::new(),
+                seen_pids: HashSet::new(),
+            });
+        for m in members {
+            if entry.seen_pids.insert(m.pid) {
+                entry.members.push(*m);
+            }
+        }
+    }
 
+    for (bucket_key, bucket) in merged_buckets {
+        let resolved = bucket.resolved;
+        let members = bucket.members;
         let name_lower = resolved.display_name.to_ascii_lowercase();
-        let app_lower = app_id.to_ascii_lowercase();
+        let app_lower = bucket.primary_id.to_ascii_lowercase();
         let matches = query.is_empty()
             || name_lower.contains(&query)
             || app_lower.contains(&query)
             || members.iter().any(|m| {
                 m.name.to_ascii_lowercase().contains(&query) || m.pid.to_string().contains(&query)
             });
-        for m in members {
+        for m in &members {
             assigned_pids.insert(m.pid);
         }
         if !matches {
@@ -1288,14 +1314,14 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
         }
 
         let row_rc = app_rows_map
-            .entry(app_id.clone())
+            .entry(bucket_key.clone())
             .or_insert_with(|| {
                 let mut r = ProcRowData::new(
-                    RowKey::App(app_id.clone()),
-                    format!("app:{app_id}"),
+                    RowKey::App(bucket_key.clone()),
+                    format!("app:{bucket_key}"),
                     RowKind::App,
                 );
-                r.cmd = app_id.clone();
+                r.cmd = bucket.primary_id.clone();
                 Rc::new(RefCell::new(r))
             })
             .clone();
@@ -1304,10 +1330,10 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
             r.name = resolved.display_name;
             r.icon = resolved.icon;
         }
-        live_app_ids.insert(app_id.clone());
+        live_app_ids.insert(bucket_key);
         fill_group(
             &row_rc,
-            members,
+            &members,
             &mut app_proc_map,
             &mut live_app_kids,
             sort_col,
@@ -2318,5 +2344,65 @@ impl ProcessesPage {
         st.app_proc_rows.clear();
         st.flat_rows.clear();
         st.last_procs.clear();
+    }
+}
+
+pub fn canonical_app_bucket_key(resolved: &crate::app_info::ResolvedApp) -> String {
+    if let Some(ref did) = resolved.desktop_id {
+        let trimmed = did.trim();
+        if !trimmed.is_empty() {
+            return format!("desktop:{}", trimmed.to_ascii_lowercase());
+        }
+    }
+    format!("name:{}", resolved.display_name.trim().to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_info::{AppResolver, ResolvedApp};
+
+    #[test]
+    fn pwa_split_scopes_merge_into_single_app_bucket() {
+        let a = ResolvedApp {
+            display_name: "ChatGPT".into(),
+            icon: None,
+            desktop_id: Some("chrome-chatgpt.desktop".into()),
+        };
+        let b = ResolvedApp {
+            display_name: "ChatGPT".into(),
+            icon: None,
+            desktop_id: Some("chrome-chatgpt.desktop".into()),
+        };
+        assert_eq!(canonical_app_bucket_key(&a), canonical_app_bucket_key(&b));
+
+        let c = ResolvedApp {
+            display_name: "ChatGPT".into(),
+            icon: None,
+            desktop_id: None,
+        };
+        let d = ResolvedApp {
+            display_name: "chatgpt".into(),
+            icon: None,
+            desktop_id: None,
+        };
+        assert_eq!(canonical_app_bucket_key(&c), canonical_app_bucket_key(&d));
+    }
+
+    #[test]
+    fn unrelated_cgroup_not_misattributed_to_asusius() {
+        let resolver = AppResolver::new();
+        let res = resolver.resolve_app(
+            "org.gnome.Ptyxis",
+            Some("asusius-gui"),
+            Some("/usr/bin/asusius-gui"),
+            true,
+        );
+        if let Some(r) = res {
+            assert_ne!(
+                r.desktop_id.as_deref(),
+                Some("io.github.hamzagouda.Asusius.desktop")
+            );
+        }
     }
 }

@@ -324,7 +324,8 @@ impl AppResolver {
         let mut found: Option<ResolvedApp> = None;
 
         if OWN_APP_KEYS.contains(&nk.as_str())
-            || proc_name.is_some_and(|p| p.to_ascii_lowercase().starts_with("asusius"))
+            || ((nk.is_empty() || nk == "asusius")
+                && proc_name.is_some_and(|p| p.to_ascii_lowercase().starts_with("asusius")))
         {
             let own_id = format!("{OWN_APP_ID}.desktop");
             self.ensure_index();
@@ -350,26 +351,47 @@ impl AppResolver {
         self.ensure_index();
         if let Some(ref idx_map) = *self.index.borrow() {
             let tail = raw_id.rsplit('.').next();
-            let mut probe_keys = vec![Self::norm_app_key(raw_id), nk.clone()];
+            let mut primary_keys = vec![Self::norm_app_key(raw_id), nk.clone()];
             if let Some(t) = tail {
-                probe_keys.push(Self::norm_app_key(t));
+                primary_keys.push(Self::norm_app_key(t));
             }
-            if let Some(pn) = proc_name {
-                probe_keys.push(Self::norm_app_key(pn));
-            }
-            if let Some(cmd) = cmdline {
-                if let Some(bin) = cmd.split_whitespace().next() {
-                    if let Some(base) = Path::new(bin).file_name().and_then(|s| s.to_str()) {
-                        probe_keys.push(Self::norm_app_key(base));
-                    }
-                }
-            }
-            for k in probe_keys {
+            for k in &primary_keys {
                 if !k.is_empty() {
-                    if let Some(&idx) = idx_map.keys.get(&k) {
+                    if let Some(&idx) = idx_map.keys.get(k) {
                         if let Some(entry) = idx_map.entries.get(idx) {
                             found = Some(entry.to_resolved());
                             break;
+                        }
+                    }
+                }
+            }
+            if found.is_none() {
+                let mut proc_keys = Vec::new();
+                if let Some(pn) = proc_name {
+                    proc_keys.push(Self::norm_app_key(pn));
+                }
+                if let Some(cmd) = cmdline {
+                    if let Some(bin) = cmd.split_whitespace().next() {
+                        if let Some(base) = Path::new(bin).file_name().and_then(|s| s.to_str()) {
+                            proc_keys.push(Self::norm_app_key(base));
+                        }
+                    }
+                }
+                let own_desktop = format!("{OWN_APP_ID}.desktop");
+                for k in proc_keys {
+                    if !k.is_empty() {
+                        if let Some(&idx) = idx_map.keys.get(&k) {
+                            if let Some(entry) = idx_map.entries.get(idx) {
+                                // Never let a child `asusius*` process hijack an unrelated cgroup scope
+                                if launched
+                                    && !nk.is_empty()
+                                    && entry.desktop_id.as_deref() == Some(own_desktop.as_str())
+                                {
+                                    continue;
+                                }
+                                found = Some(entry.to_resolved());
+                                break;
+                            }
                         }
                     }
                 }
