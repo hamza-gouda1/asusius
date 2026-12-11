@@ -540,3 +540,65 @@ gm_no_match_sys_daemons!(gm_ign_dbus, "dbus-daemon");
 gm_no_match_sys_daemons!(gm_ign_nm, "NetworkManager");
 gm_no_match_sys_daemons!(gm_ign_pipewire, "pipewire");
 gm_no_match_sys_daemons!(gm_ign_gnome_shell, "gnome-shell");
+
+#[test]
+fn fd_free_dgpu_sm_and_analytics_never_open_nvml_session() {
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    setup_fake_sys(&sys_dir);
+    mk(
+        &sys_dir,
+        "sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+        "active\n",
+    );
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let mut sm = asusius_sys::nvml::DgpuStateMachine::new_fd_free(false);
+    let mut sampler = AnalyticsSampler::new(&st_dir).with_interval(10.0);
+    let s = sampler
+        .maybe_sample_with_sm(&sysfs, &mut sm, None, 100.0)
+        .unwrap();
+    assert!(s.dgpu_active);
+    assert!(!sm.is_session_open());
+}
+
+#[test]
+fn static_rgb_effects_schedule_zero_idle_timer_wakeups() {
+    let mut cfg = EffectsConfig {
+        active: Some("profile".into()),
+        ..Default::default()
+    };
+    assert_eq!(asusiusd::rgb_timer_interval(&cfg, false), None);
+
+    cfg.active = Some("static".into());
+    assert_eq!(asusiusd::rgb_timer_interval(&cfg, false), None);
+
+    cfg.active = Some("night".into());
+    assert_eq!(asusiusd::rgb_timer_interval(&cfg, false), None);
+
+    cfg.active = Some("accent".into());
+    assert_eq!(asusiusd::rgb_timer_interval(&cfg, false), None);
+
+    // Flash or animated effects DO arm a bounded timer
+    assert!(asusiusd::rgb_timer_interval(&cfg, true).is_some());
+    cfg.active = Some("breathe".into());
+    assert!(asusiusd::rgb_timer_interval(&cfg, false).is_some());
+}
+
+#[test]
+fn idle_house_interval_backs_off_when_game_mode_and_rules_are_idle() {
+    let mut cfg = asusius_core::config::AppConfig::default();
+    cfg.game_mode.enabled = false;
+    cfg.automation.enabled = false;
+    let eng = asusiusd::automation_engine::AutomationEngine::default();
+    assert_eq!(
+        asusiusd::idle_house_interval(&cfg, &eng),
+        Duration::from_secs(10)
+    );
+
+    cfg.game_mode.enabled = true;
+    assert_eq!(
+        asusiusd::idle_house_interval(&cfg, &eng),
+        Duration::from_secs(1)
+    );
+}

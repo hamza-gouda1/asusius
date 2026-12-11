@@ -46,7 +46,7 @@ use crate::automation_engine::{
 };
 use crate::game_mode::{GameModeController, GameModeTransition};
 use crate::ipc_server::{bind_locked_ipc_socket, serve_client, IpcCommandHandler, SubscriberHub};
-use crate::rgb::{effect_max_fps, EffectsStatus, RgbInputs, RgbRunner};
+use crate::rgb::{effect_max_fps, is_animated_effect, EffectsStatus, RgbInputs, RgbRunner};
 use crate::scheduler::UpdateScheduler;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -312,7 +312,7 @@ impl DaemonRouter {
         wake_notify: Arc<Notify>,
     ) -> Self {
         let gm = GameModeController::new(&st_dir);
-        let dgpu_sm = DgpuStateMachine::with_probes(!sysfs.is_fake());
+        let dgpu_sm = DgpuStateMachine::new_fd_free(!sysfs.is_fake());
         Self {
             sysfs,
             cfg_path,
@@ -611,6 +611,26 @@ impl IpcCommandHandler for DaemonRouter {
     }
 }
 
+pub fn rgb_timer_interval(eff_cfg: &EffectsConfig, flash_active: bool) -> Option<Duration> {
+    if is_animated_effect(eff_cfg) || flash_active {
+        let ms = (1000.0 / effect_max_fps(eff_cfg))
+            .round()
+            .clamp(16.0, 1000.0) as u64;
+        Some(Duration::from_millis(ms))
+    } else {
+        None
+    }
+}
+
+pub fn idle_house_interval(cfg: &AppConfig, eng: &AutomationEngine) -> Duration {
+    let has_enabled_rules = cfg.automation.enabled && eng.rules().iter().any(|r| r.enabled);
+    if cfg.game_mode.enabled || has_enabled_rules {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
 pub fn now_unix_s() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -667,7 +687,7 @@ pub async fn run_daemon(
     sync_automation_from_cfg(&mut init_auto, &init_cfg);
     let auto_eng = Arc::new(Mutex::new(init_auto));
 
-    let dgpu_sm = Arc::new(Mutex::new(DgpuStateMachine::with_probes(!sysfs.is_fake())));
+    let dgpu_sm = Arc::new(Mutex::new(DgpuStateMachine::new_fd_free(!sysfs.is_fake())));
     let effect_override = Arc::new(std::sync::Mutex::new(None::<String>));
 
     let mut rgb = RgbRunner::new(st_dir);
@@ -675,7 +695,7 @@ pub async fn run_daemon(
 
     let mut analytics = AnalyticsSampler::new(st_dir);
     let mut scheduler = UpdateScheduler::load(st_dir);
-    let mut tracker = StatusTracker::new(status_path, 5.0);
+    let mut tracker = StatusTracker::new(status_path, 30.0);
     let mut walker = ProcessWalker::new();
     let mut cpu_sampler = CpuTotalSampler::new();
     let allow_subproc = !sysfs.is_fake();
@@ -747,27 +767,24 @@ pub async fn run_daemon(
     let mut sigint = signal(SignalKind::interrupt()).ok();
     let mut sighup = signal(SignalKind::hangup()).ok();
     let mut ext_rx = shutdown_rx;
-    let mut house_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut next_house_at = tokio::time::Instant::now() + Duration::from_secs(1);
     let mut last_fx_status = rgb.status().clone();
     let mut last_dgpu_active = shared_status.lock().await.dgpu_active;
     let mut prev_cfg_snapshot = cfg.lock().await.clone();
+    let mut last_rgb_profile: Option<String> = None;
+    let mut last_rgb_cfg: Option<EffectsConfig> = None;
+    wake_notify.notify_one();
 
     loop {
         let rgb_active = {
             let g = cfg.lock().await;
             let (eff_cfg, _) = effective_effects(&g.effects, &effect_override);
-            let has_fx = eff_cfg
-                .active
-                .as_deref()
-                .is_some_and(|s| !s.is_empty() && s != "off");
-            if has_fx || rgb.is_flash_active(now_unix_s()) {
-                let ms = (1000.0 / effect_max_fps(&eff_cfg))
-                    .round()
-                    .clamp(16.0, 1000.0) as u64;
-                Some(Duration::from_millis(ms))
-            } else {
-                None
-            }
+            rgb_timer_interval(&eff_cfg, rgb.is_flash_active(now_unix_s()))
+        };
+        let house_cadence = {
+            let g = cfg.lock().await;
+            let eng = auto_eng.lock().await;
+            idle_house_interval(&g, &eng)
         };
 
         tokio::select! {
@@ -835,6 +852,8 @@ pub async fn run_daemon(
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
                 let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
                 let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
+                last_rgb_profile = cur_st.profile.clone();
+                last_rgb_cfg = Some(eff_cfg);
                 let mut fx = rgb.status().clone();
                 fx.is_override = fx.is_override || is_ov;
                 if fx != last_fx_status {
@@ -873,6 +892,8 @@ pub async fn run_daemon(
                 let mut cur_st = shared_status.lock().await.clone();
                 let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
                 let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
+                last_rgb_profile = cur_st.profile.clone();
+                last_rgb_cfg = Some(eff_cfg);
                 let mut fx = rgb.status().clone();
                 fx.is_override = fx.is_override || is_ov;
                 if fx != last_fx_status {
@@ -888,7 +909,8 @@ pub async fn run_daemon(
                     *shared_status.lock().await = cur_st;
                 }
             }
-            _ = house_tick.tick() => {
+            _ = tokio::time::sleep_until(next_house_at) => {
+                next_house_at = tokio::time::Instant::now() + house_cadence;
                 let now = now_unix_s();
                 let now_mono = mono_start.elapsed().as_secs_f64();
                 let cur_prev = cfg.lock().await.clone();
@@ -962,8 +984,17 @@ pub async fn run_daemon(
                 }
 
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
-                let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
-                let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
+                let rgb_needs_tick = is_animated_effect(&eff_cfg)
+                    || eff_cfg.active.as_deref() == Some("night")
+                    || rgb.is_flash_active(now)
+                    || cur_st.profile != last_rgb_profile
+                    || last_rgb_cfg.as_ref() != Some(&eff_cfg);
+                if rgb_needs_tick {
+                    let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
+                    let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
+                    last_rgb_profile = cur_st.profile.clone();
+                    last_rgb_cfg = Some(eff_cfg);
+                }
                 let mut fx = rgb.status().clone();
                 fx.is_override = fx.is_override || is_ov;
                 if fx != last_fx_status {

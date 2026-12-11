@@ -467,6 +467,7 @@ pub struct DgpuStateMachine {
     session: NvmlSession,
     smi_fallback: NvidiaSmiFallbackProvider,
     allow_real_probes: bool,
+    use_in_process_nvml: bool,
     idle_streak: u32,
     idle_released_until: f64,
     cached_name: Option<String>,
@@ -491,6 +492,7 @@ impl DgpuStateMachine {
             session: NvmlSession::new(),
             smi_fallback: NvidiaSmiFallbackProvider::default(),
             allow_real_probes,
+            use_in_process_nvml: true,
             idle_streak: 0,
             idle_released_until: 0.0,
             cached_name: None,
@@ -498,6 +500,20 @@ impl DgpuStateMachine {
             cached_vram_total: None,
             cached_max_gr_mhz: None,
         }
+    }
+
+    /// Create an FD-free state machine for long-lived daemons: never `dlopen`s
+    /// `libnvidia-ml.so.1` or holds `/dev/nvidia*` descriptors, delegating active-only
+    /// reads to short-lived `nvidia-smi` child processes so `D3cold` is never blocked.
+    pub fn new_fd_free(allow_real_probes: bool) -> Self {
+        Self {
+            use_in_process_nvml: false,
+            ..Self::with_probes(allow_real_probes)
+        }
+    }
+
+    pub fn is_session_open(&self) -> bool {
+        self.session.is_open()
     }
 
     pub fn shutdown_if_open(&self) {
@@ -577,10 +593,13 @@ impl DgpuStateMachine {
             };
         }
 
-        let snap = self
-            .session
-            .query_active(pci_addr)
-            .or_else(|| self.smi_fallback.query_active(pci_addr));
+        let snap = if self.use_in_process_nvml {
+            self.session
+                .query_active(pci_addr)
+                .or_else(|| self.smi_fallback.query_active(pci_addr))
+        } else {
+            self.smi_fallback.query_active(pci_addr)
+        };
 
         if let Some(mut s) = snap {
             if let Some(ref n) = s.name {

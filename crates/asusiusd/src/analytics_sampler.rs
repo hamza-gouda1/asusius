@@ -54,16 +54,19 @@ impl AnalyticsSampler {
         })
     }
 
-    /// Capture one power telemetry sample using the daemon's shared `DgpuStateMachine`.
+    /// Capture one power telemetry sample without touching NVML or holding GPU FDs.
+    /// Reads pure sysfs `power/runtime_status` so background analytics never wake `D3cold`.
     pub fn maybe_sample_with_sm(
         &mut self,
         sysfs: &SysfsBackend,
-        dgpu_sm: &mut DgpuStateMachine,
+        _dgpu_sm: &mut DgpuStateMachine,
         active_scenario: Option<&str>,
         now_s: f64,
     ) -> Option<PowerSample> {
         self.sample_inner(sysfs, active_scenario, now_s, |dev| {
-            dgpu_sm.sample(&dev.dir, &dev.addr, now_s).active
+            read_trimmed(&dev.dir.join("power/runtime_status"))
+                .map(|s| s == "active")
+                .unwrap_or(false)
         })
     }
 
