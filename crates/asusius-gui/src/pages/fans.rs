@@ -535,6 +535,20 @@ impl PageWidget for FansPage {
         self.root.clone().upcast()
     }
 
+    fn has_unsaved_changes(&self) -> bool {
+        self.ui.state.borrow().drafts.values().any(FanDraft::is_dirty)
+    }
+
+    fn discard_unsaved_changes(&mut self) {
+        {
+            let mut st = self.ui.state.borrow_mut();
+            for d in st.drafts.values_mut() {
+                d.revert();
+            }
+        }
+        show_active_fan(&self.ui);
+    }
+
     fn on_shown(&mut self) {
         let p = self.ui.state.borrow().profile;
         self.ui.ctx.hub.send(GuiCommand::FetchFanCurves(p));

@@ -302,7 +302,7 @@ impl IgpuPage {
         }
         util_panel.append(&stats.flow);
         util_panel.append(&monitor_note(
-            "Utilisation is summed from the per-client engine time the DRM driver (i915 / xe / amdgpu) publishes in /proc/<pid>/fdinfo, for processes this app may read (your session). The iGPU shares system memory.",
+            "Utilisation reflects graphics work across apps in your user session. Integrated graphics shares system RAM.",
         ));
         body.append(&util_panel);
 

@@ -163,7 +163,7 @@ fn explain_unavailable(cap: Option<&CapStatus>, has_raw_limits: bool) -> String 
     if has_raw_limits {
         "Firmware exposes the limits but no readable values.".into()
     } else {
-        "Kernel asus-armoury power limits unavailable on this model/driver.".into()
+        "Adjustable CPU/GPU power limits are not exposed by this laptop's firmware.".into()
     }
 }
 

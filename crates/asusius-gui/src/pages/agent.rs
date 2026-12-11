@@ -261,15 +261,18 @@ impl AgentPage {
 
         // 1. Access group
         let access_g = adw::PreferencesGroup::new();
-        access_g.set_title("Agent access");
+        access_g.set_title("AI Assistant access");
         access_g.set_description(Some(
-            "MCP clients and scripts run “asusius mcp” as you, with no extra privileges. Reads are allowed by default; every change is a dry run until you approve it, and everything is logged.",
+            "Let AI coding assistants and local scripts read laptop stats or propose safe adjustments. Reads work by default; every setting change waits for your approval first, and every action is logged.",
         ));
         let revoke_btn = action_button("Revoke all", "destructive-action", None);
+        revoke_btn.set_tooltip_text(Some(
+            "Turn off assistant access immediately, cancel waiting prompts, and clear temporary approvals",
+        ));
         access_g.set_header_suffix(Some(&revoke_btn));
 
         let master_sw = adw::SwitchRow::new();
-        master_sw.set_title("Allow agent access");
+        master_sw.set_title("Allow AI assistant access");
         master_sw.add_prefix(&gtk4::Image::from_icon_name("channel-secure-symbolic"));
         access_g.add(&master_sw);
 
@@ -283,31 +286,31 @@ impl AgentPage {
         access_g.add(&level_help_row);
 
         let high_sw = adw::SwitchRow::new();
-        high_sw.set_title("High-risk tools");
+        high_sw.set_title("High-risk hardware actions");
         high_sw.set_subtitle(
-            "Fan curves, GPU mode, power limits, restore defaults. Each call needs your approval.",
+            "Fan curves, GPU mode, power limits, and factory defaults. Even when auto-approval is on, each request asks you first.",
         );
         high_sw.set_subtitle_lines(0);
         access_g.add(&high_sw);
 
         // 2. Pending approvals group
         let pending_g = adw::PreferencesGroup::new();
-        pending_g.set_title("Waiting for you");
+        pending_g.set_title("Waiting for your approval");
         pending_g.set_description(Some(
-            "Requests show the exact values that would be sent. The reason is the agent's own words.",
+            "Requests preview exact values before anything changes on your hardware.",
         ));
         let pending_empty = info_row(
             "Nothing waiting",
-            "Requests from agents appear here and as a notification.",
+            "Requests from connected assistants appear here and in system notifications.",
             "emblem-ok-symbolic",
         );
         pending_g.add(&pending_empty);
 
         // 3. Standing approval group
         let standing_g = adw::PreferencesGroup::new();
-        standing_g.set_title("Approve automatically");
+        standing_g.set_title("Temporary auto-approval");
         standing_g.set_description(Some(
-            "For a while, basic changes from agents apply without asking. High-risk tools always ask.",
+            "Allow routine tweaks (profiles, keyboard brightness) without prompting. High-risk hardware changes always ask.",
         ));
         let st_row = adw::ActionRow::new();
         st_row.set_title("Standing approval");
@@ -326,8 +329,8 @@ impl AgentPage {
 
         // 4. Activity (Audit log) group
         let activity_g = adw::PreferencesGroup::new();
-        activity_g.set_title("Activity");
-        activity_g.set_description(Some("The audit log, newest first."));
+        activity_g.set_title("Activity log");
+        activity_g.set_description(Some("Recent requests and decisions, newest first."));
         let activity_list = gtk4::ListBox::new();
         activity_list.set_selection_mode(gtk4::SelectionMode::None);
         activity_list.add_css_class("boxed-list");
@@ -340,16 +343,16 @@ impl AgentPage {
 
         let activity_empty = info_row(
             "No activity yet",
-            "Connect a client to see its calls.",
+            "Connect an AI assistant to inspect read or write history.",
             "document-open-recent-symbolic",
         );
         activity_g.add(&activity_empty);
 
-        // 5. Connect a client group
+        // 5. Connect an assistant group
         let connect_g = adw::PreferencesGroup::new();
-        connect_g.set_title("Connect a client");
+        connect_g.set_title("Connect an AI assistant");
         let cmd_row = adw::ActionRow::new();
-        cmd_row.set_title("Command");
+        cmd_row.set_title("MCP server command");
         cmd_row.set_subtitle("asusius mcp");
         cmd_row.add_css_class("property");
         cmd_row.add_prefix(&gtk4::Image::from_icon_name("utilities-terminal-symbolic"));
@@ -357,8 +360,8 @@ impl AgentPage {
         cmd_row.add_suffix(&copy_cfg_btn);
         connect_g.add(&cmd_row);
         connect_g.add(&info_row(
-            "Speaks the Model Context Protocol over stdio",
-            "Tools, resources and prompts are declared directly over MCP; scripts can use “asusius agent …” and “--json” instead.",
+            "Works with Model Context Protocol (MCP) clients",
+            "Runs locally with your normal user permissions. Scripts can also use `asusius agent` with `--json`.",
             "dialog-information-symbolic",
         ));
 

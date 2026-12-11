@@ -921,7 +921,7 @@ fn set_history_available(ui: &UiRefs, have: bool, device_count_zero_upower_ok: b
         ui.hist_note.set_text(if device_count_zero_upower_ok {
             "No battery devices reported."
         } else {
-            "History needs UPower."
+            "Charge history requires the desktop power service (UPower)."
         });
         ui.hist_head.set_visible(false);
         ui.hist_chart_holder.set_visible(false);

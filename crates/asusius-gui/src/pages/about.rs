@@ -675,10 +675,11 @@ fn format_daemon_status_row(status: &DaemonStatus) -> (String, Option<String>) {
         parts.push(format!("{} active rule(s)", status.active_rules.len()));
         let eff = status.effects.effect.as_deref().unwrap_or("off");
         parts.push(format!("effects: {eff}"));
-        let tip = format!(
-            "Background service asusiusd handles automation and lighting · no_new_privs={}",
-            status.no_new_privs
-        );
+        let tip = if status.no_new_privs {
+            "Background service asusiusd handles automation and lighting (running sandboxed without privilege escalation)".to_string()
+        } else {
+            "Background service asusiusd handles automation and lighting".to_string()
+        };
         (parts.join(" · "), Some(tip))
     } else {
         (

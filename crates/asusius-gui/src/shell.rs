@@ -57,6 +57,10 @@ pub trait PageWidget {
         None
     }
     fn restore_state(&mut self, _state: serde_json::Value) {}
+    fn has_unsaved_changes(&self) -> bool {
+        false
+    }
+    fn discard_unsaved_changes(&mut self) {}
 }
 
 struct WindowState {
@@ -93,6 +97,8 @@ struct WindowState {
     last_caps: Option<BTreeMap<Capability, CapStatus>>,
     last_updates: Option<UpdatesReport>,
     last_services_sys: Option<Vec<asusius_sys::services::ServiceUnit>>,
+    bypass_unsaved_prompt: bool,
+    suppress_row_select: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,12 +410,14 @@ pub struct QaWindowController {
 #[cfg(feature = "qa")]
 impl QaWindowController {
     pub fn navigate(&self, key: &str) {
+        self.state.borrow_mut().bypass_unsaved_prompt = true;
         let sb = self.state.borrow().sidebar_list.clone();
         if let Some(row) = find_sidebar_row(&sb, key) {
             sb.select_row(Some(&row));
         } else {
             navigate_to(&self.state, key);
         }
+        self.state.borrow_mut().bypass_unsaved_prompt = false;
     }
 
     pub fn resize(&self, width: i32, height: i32) {
@@ -463,6 +471,7 @@ impl QaWindowController {
     }
 
     pub fn close(&self) {
+        self.state.borrow_mut().bypass_unsaved_prompt = true;
         self.window.close();
     }
 
@@ -748,6 +757,8 @@ fn build_main_window_internal(
         last_caps: None,
         last_updates: None,
         last_services_sys: None,
+        bypass_unsaved_prompt: false,
+        suppress_row_select: false,
     }));
 
     // Initialize updates badge & cache from disk without blocking
@@ -780,15 +791,117 @@ fn build_main_window_internal(
     let sv3 = sync_pause;
     win.connect_map(move |w| sv3(w));
 
-    // Row selection navigation
+    // Row selection navigation with unsaved-draft guard
     let st_sel = Rc::clone(&state);
-    sidebar_list.connect_row_selected(move |_, row| {
+    sidebar_list.connect_row_selected(move |sb, row| {
         if let Some(r) = row {
             let key = r.widget_name().to_string();
-            if find_nav_entry(&key).is_some() {
-                navigate_to(&st_sel, &key);
+            if find_nav_entry(&key).is_none() {
+                return;
             }
+            let (suppress, bypass, prev, has_dirty, win) = {
+                let st = st_sel.borrow();
+                let dirty = !st.bypass_unsaved_prompt
+                    && st.active_key != key
+                    && st
+                        .pages
+                        .get(&st.active_key)
+                        .is_some_and(|p| p.has_unsaved_changes());
+                (
+                    st.suppress_row_select,
+                    st.bypass_unsaved_prompt,
+                    st.active_key.clone(),
+                    dirty,
+                    st.window.clone(),
+                )
+            };
+            if suppress {
+                return;
+            }
+            if bypass || !has_dirty {
+                navigate_to(&st_sel, &key);
+                return;
+            }
+            let st_dlg = Rc::clone(&st_sel);
+            let sb_c = sb.clone();
+            let prev_title = find_nav_entry(&prev).map(|e| e.title).unwrap_or("this page");
+            let dlg = adw::AlertDialog::new(
+                Some("Discard unsaved changes?"),
+                Some(&format!(
+                    "You have unapplied changes on {prev_title}. Switch pages anyway and discard them?"
+                )),
+            );
+            dlg.add_response("stay", "Stay");
+            dlg.add_response("discard", "Discard changes");
+            dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+            dlg.set_default_response(Some("stay"));
+            dlg.set_close_response("stay");
+            let key_c = key.clone();
+            dlg.connect_response(None, move |_, resp| {
+                if resp == "discard" {
+                    {
+                        let mut st = st_dlg.borrow_mut();
+                        if let Some(p) = st.pages.get_mut(&prev) {
+                            p.discard_unsaved_changes();
+                        }
+                    }
+                    navigate_to(&st_dlg, &key_c);
+                } else {
+                    st_dlg.borrow_mut().suppress_row_select = true;
+                    if let Some(old_row) = find_sidebar_row(&sb_c, &prev) {
+                        sb_c.select_row(Some(&old_row));
+                    }
+                    st_dlg.borrow_mut().suppress_row_select = false;
+                }
+            });
+            dlg.present(Some(&win));
         }
+    });
+
+    // Window close guard for unsaved changes
+    let st_close = Rc::clone(&state);
+    win.connect_close_request(move |w| {
+        let (bypass, has_dirty, active_key) = {
+            let st = st_close.borrow();
+            let dirty = st
+                .pages
+                .get(&st.active_key)
+                .is_some_and(|p| p.has_unsaved_changes());
+            (st.bypass_unsaved_prompt, dirty, st.active_key.clone())
+        };
+        if bypass || !has_dirty {
+            return glib::Propagation::Proceed;
+        }
+        let page_title = find_nav_entry(&active_key)
+            .map(|e| e.title)
+            .unwrap_or("this page");
+        let dlg = adw::AlertDialog::new(
+            Some("Discard unsaved changes?"),
+            Some(&format!(
+                "Your unapplied edits on {page_title} will be lost if you close Asusius."
+            )),
+        );
+        dlg.add_response("stay", "Stay");
+        dlg.add_response("discard", "Discard & Close");
+        dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dlg.set_default_response(Some("stay"));
+        dlg.set_close_response("stay");
+        let st_c = Rc::clone(&st_close);
+        let w_c = w.clone();
+        dlg.connect_response(None, move |_, resp| {
+            if resp == "discard" {
+                {
+                    let mut st = st_c.borrow_mut();
+                    if let Some(p) = st.pages.get_mut(&active_key) {
+                        p.discard_unsaved_changes();
+                    }
+                    st.bypass_unsaved_prompt = true;
+                }
+                w_c.close();
+            }
+        });
+        dlg.present(Some(w));
+        glib::Propagation::Stop
     });
 
     // Window actions: profile switch, jump, refresh, shortcuts, about
