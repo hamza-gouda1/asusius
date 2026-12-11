@@ -2187,7 +2187,11 @@ async fn handle_command(
                         rec.diffs.clone()
                     };
                     let store = UpdatesHistoryStore::new(default_updates_history_path());
-                    let _ = store.append(&rec);
+                    // `SystemUpdatesRunner::apply_with_progress` already appends non-dry-run records;
+                    // only append here for FakeUpdatesRunner so real runs are never double-logged.
+                    if ctx.use_fake_world {
+                        let _ = store.append(&rec);
+                    }
                     let all_ok = rec
                         .items
                         .iter()

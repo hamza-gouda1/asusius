@@ -1151,3 +1151,25 @@ fn updates_history_lazy_expansion_and_shared_error_dedup() {
     assert!(body.contains("connect_expanded_notify"));
     assert!(!body.contains("for it in &r.items"));
 }
+
+#[test]
+fn runtime_guards_history_append_to_fake_world_to_avoid_duplicates() {
+    let rt_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/runtime.rs"))
+        .expect("read runtime.rs");
+    let apply_idx = rt_src
+        .find("GuiCommand::ApplyUpdates { report, selection }")
+        .expect("ApplyUpdates arm present");
+    let end_idx = rt_src[apply_idx..]
+        .find("GuiCommand::FetchUpdateHistory")
+        .map(|off| apply_idx + off)
+        .expect("FetchUpdateHistory arm present");
+    let tail = &rt_src[apply_idx..end_idx];
+    let append_idx = tail
+        .find("store.append(&rec)")
+        .expect("store.append present");
+    let prefix = &tail[append_idx.saturating_sub(240)..append_idx];
+    assert!(
+        prefix.contains("if ctx.use_fake_world"),
+        "store.append(&rec) in runtime.rs must be guarded by ctx.use_fake_world"
+    );
+}
