@@ -43,6 +43,28 @@ flowboxchild.card-child:focus-visible .card-go { opacity: 0.55; }
   padding: 12px 14px; border-radius: 12px; font-size: 0.92em;
   background-color: alpha(@gold_color, 0.14);
 }
+.readiness-card {
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid alpha(@window_fg_color, 0.10);
+  background-color: mix(@card_bg_color, @window_fg_color, 0.02);
+}
+.readiness-card.tone-ok {
+  border-color: alpha(@success_color, 0.36);
+  background-color: mix(@card_bg_color, @success_color, 0.06);
+}
+.readiness-card.tone-warn {
+  border-color: alpha(@warning_color, 0.44);
+  background-color: mix(@card_bg_color, @warning_color, 0.08);
+}
+.readiness-card.tone-err {
+  border-color: alpha(@error_color, 0.48);
+  background-color: mix(@card_bg_color, @error_color, 0.09);
+}
+.readiness-summary {
+  font-size: 0.98em;
+  font-weight: 600;
+}
 .pill-button { border-radius: 999px; padding: 2px 12px; }
 .fs-mount { font-weight: 700; }
 

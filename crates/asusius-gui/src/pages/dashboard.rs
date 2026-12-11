@@ -18,7 +18,7 @@ use gtk4::prelude::*;
 
 use crate::chartmath::SeriesRing;
 use crate::charts::{Chart, ChartConfig, ChartSeriesSpec};
-use crate::pages::{hero_header, monitor_scroll_page, PageContext};
+use crate::pages::{hero_header, monitor_scroll_page, set_pill_tone, PageContext};
 use crate::prefs::{load_prefs, save_prefs};
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent, SharedTelemetryStore};
 use crate::shell::PageWidget;
@@ -33,6 +33,186 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 enum SetupAction {
     OpenAbout,
     StartDaemon,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReadinessTarget {
+    Gpu,
+    Updates,
+    Battery,
+    QuietProfile,
+    Fans,
+    Performance,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ReadinessSummary {
+    badge: &'static str,
+    tone: &'static str,
+    line: String,
+    primary_lbl: &'static str,
+    primary_target: ReadinessTarget,
+    secondary_lbl: Option<String>,
+    secondary_target: Option<ReadinessTarget>,
+}
+
+fn short_dgpu_name(snap: &TelemetrySnapshot, static_info: Option<&StaticSystemInfo>) -> String {
+    let raw = snap
+        .dgpu
+        .name
+        .as_deref()
+        .or_else(|| static_info.and_then(|s| s.dgpu_name.as_deref()))
+        .unwrap_or("dGPU");
+    let s = raw
+        .replace("NVIDIA GeForce ", "")
+        .replace(" Laptop GPU", "")
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        "dGPU".into()
+    } else {
+        s
+    }
+}
+
+fn compute_readiness(
+    snap: Option<&TelemetrySnapshot>,
+    static_info: Option<&StaticSystemInfo>,
+    prof: Option<Profile>,
+    charge_limit: Option<i64>,
+    dgpu_culprits: Option<usize>,
+    updates_count: Option<usize>,
+    temp_unit: &str,
+) -> ReadinessSummary {
+    let Some(s) = snap else {
+        return ReadinessSummary {
+            badge: "Ready",
+            tone: "ok",
+            line: "Collecting live hardware telemetry…".into(),
+            primary_lbl: "Tune power",
+            primary_target: ReadinessTarget::Performance,
+            secondary_lbl: None,
+            secondary_target: None,
+        };
+    };
+
+    let unit_sym = if temp_unit == "F" { "°F" } else { "°C" };
+    let mut parts: Vec<String> = Vec::new();
+
+    if let Some(p) = prof {
+        let (title, _) = profile_display_info(Some(p.as_str()));
+        parts.push(format!("{title} mode"));
+    }
+
+    let cpu_t = s.fans.cpu_temp_c.or(s.cpu.temp_c);
+    let mut is_alert = false;
+    let mut is_warn = false;
+    if let Some(tc) = cpu_t {
+        let t_disp = temp_value(tc, temp_unit).round();
+        if s.cpu.throttle_active || tc >= 88.0 {
+            is_alert = true;
+            parts.push(format!("Hot ({t_disp:.0} {unit_sym})"));
+        } else if tc >= 72.0 {
+            is_warn = true;
+            parts.push(format!("Warm ({t_disp:.0} {unit_sym})"));
+        } else {
+            parts.push(format!("Cool ({t_disp:.0} {unit_sym})"));
+        }
+    }
+
+    let discharging = s
+        .battery
+        .status
+        .as_deref()
+        .is_some_and(|st| st.eq_ignore_ascii_case("discharging"));
+    if s.battery.present {
+        if let Some(lim) = charge_limit.or(s.battery.charge_limit).filter(|&l| l <= 85) {
+            parts.push(format!("Battery protected at {lim}%"));
+        } else if let Some(pct) = s.battery.percent {
+            if pct <= 20 && discharging {
+                is_warn = true;
+                parts.push(format!("Low battery ({pct}%)"));
+            } else {
+                parts.push(format!("Battery {pct}%"));
+            }
+        }
+    }
+
+    let mut dgpu_awake = false;
+    if s.dgpu.present {
+        let dname = short_dgpu_name(s, static_info);
+        let rt = s.dgpu.runtime_status.as_deref().unwrap_or("");
+        let sl = s.dgpu.state_label.as_deref().unwrap_or("");
+        if sl == "lost" || rt == "error" {
+            is_alert = true;
+            parts.push(format!("{dname} unavailable"));
+        } else if rt == "suspended" || sl == "suspended" {
+            parts.push(format!("{dname} sleeping"));
+        } else if rt == "active" || sl == "awake" {
+            dgpu_awake = true;
+            if discharging {
+                is_warn = true;
+            }
+            if let Some(n) = dgpu_culprits.filter(|&c| c > 0) {
+                parts.push(format!(
+                    "{dname} awake ({n} app{})",
+                    if n == 1 { "" } else { "s" }
+                ));
+            } else {
+                parts.push(format!("{dname} awake"));
+            }
+        }
+    }
+
+    let (badge, tone) = if is_alert {
+        ("Hot / Alert", "err")
+    } else if is_warn {
+        ("Attention", "warn")
+    } else {
+        ("Ready", "ok")
+    };
+
+    let (primary_lbl, primary_target) = if dgpu_awake && discharging {
+        ("Check GPU sleep", ReadinessTarget::Gpu)
+    } else if s.cpu.throttle_active || cpu_t.is_some_and(|t| t >= 85.0) {
+        if prof != Some(Profile::Quiet) {
+            ("Switch to Quiet", ReadinessTarget::QuietProfile)
+        } else {
+            ("Open Fan Curves", ReadinessTarget::Fans)
+        }
+    } else if dgpu_awake {
+        ("GPU activity", ReadinessTarget::Gpu)
+    } else if charge_limit
+        .or(s.battery.charge_limit)
+        .is_none_or(|l| l > 90)
+        && s.battery.present
+    {
+        ("Protect battery", ReadinessTarget::Battery)
+    } else {
+        ("Tune power", ReadinessTarget::Performance)
+    };
+
+    let (secondary_lbl, secondary_target) = match updates_count {
+        Some(n) if n > 0 && primary_target != ReadinessTarget::Updates => (
+            Some(format!("{n} update{}", if n == 1 { "" } else { "s" })),
+            Some(ReadinessTarget::Updates),
+        ),
+        _ if primary_target != ReadinessTarget::Fans && is_warn => (
+            Some("Adjust fans".into()),
+            Some(ReadinessTarget::Fans),
+        ),
+        _ => (None, None),
+    };
+
+    ReadinessSummary {
+        badge,
+        tone,
+        line: parts.join(" · "),
+        primary_lbl,
+        primary_target,
+        secondary_lbl,
+        secondary_target,
+    }
 }
 
 struct MiniMetric {
@@ -325,6 +505,16 @@ pub struct DashboardPage {
     setup_body: gtk4::Label,
     setup_btn: gtk4::Button,
     setup_action: Rc<RefCell<Option<SetupAction>>>,
+    readiness_card: gtk4::Box,
+    readiness_badge: gtk4::Label,
+    readiness_lbl: gtk4::Label,
+    readiness_btns: gtk4::Box,
+    readiness_btn1: gtk4::Button,
+    readiness_btn2: gtk4::Button,
+    readiness_target1: Rc<Cell<ReadinessTarget>>,
+    readiness_target2: Rc<Cell<Option<ReadinessTarget>>>,
+    dgpu_culprit_count: Option<usize>,
+    updates_count: Option<usize>,
     cpu_card: MetricCard,
     mem_card: MetricCard,
     dgpu_card: MetricCard,
@@ -356,6 +546,41 @@ impl DashboardPage {
         let (hdr, _title_lbl, caption_lbl, _pills_hdr) =
             hero_header("Overview", "Live readings, last two minutes");
         root_box.append(&hdr);
+
+        // Laptop Readiness cockpit bar
+        let readiness_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        readiness_card.add_css_class("readiness-card");
+        readiness_card.add_css_class("tone-ok");
+        readiness_card.set_valign(gtk4::Align::Center);
+
+        let readiness_left = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        readiness_left.set_hexpand(true);
+        readiness_left.set_valign(gtk4::Align::Center);
+        let readiness_badge = gtk4::Label::new(Some("Ready"));
+        readiness_badge.add_css_class("pill");
+        readiness_badge.add_css_class("ok");
+        readiness_badge.set_valign(gtk4::Align::Center);
+        let readiness_lbl = gtk4::Label::new(Some("Collecting live hardware telemetry…"));
+        readiness_lbl.add_css_class("readiness-summary");
+        readiness_lbl.set_xalign(0.0);
+        readiness_lbl.set_hexpand(true);
+        readiness_lbl.set_wrap(true);
+        readiness_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        readiness_left.append(&readiness_badge);
+        readiness_left.append(&readiness_lbl);
+        readiness_card.append(&readiness_left);
+
+        let readiness_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        readiness_btns.set_valign(gtk4::Align::Center);
+        let readiness_btn1 = gtk4::Button::with_label("Tune power");
+        readiness_btn1.add_css_class("pill-button");
+        let readiness_btn2 = gtk4::Button::with_label("Updates");
+        readiness_btn2.add_css_class("pill-button");
+        readiness_btn2.set_visible(false);
+        readiness_btns.append(&readiness_btn1);
+        readiness_btns.append(&readiness_btn2);
+        readiness_card.append(&readiness_btns);
+        root_box.append(&readiness_card);
 
         // 4 clickable .quick-pill buttons
         let pills_flow = gtk4::FlowBox::new();
@@ -594,8 +819,41 @@ impl DashboardPage {
         let charge_limit = Rc::new(Cell::new(None));
         let toggling_bat = Rc::new(Cell::new(false));
         let setup_action = Rc::new(RefCell::new(None));
+        let readiness_target1 = Rc::new(Cell::new(ReadinessTarget::Performance));
+        let readiness_target2 = Rc::new(Cell::new(None));
         let last_caps = Rc::new(RefCell::new(None));
         let last_daemon = Rc::new(RefCell::new(None));
+
+        // Wire Readiness cockpit buttons
+        {
+            let t1 = Rc::clone(&readiness_target1);
+            let nav = Rc::clone(&ctx.navigate);
+            let hub = Rc::clone(&ctx.hub);
+            readiness_btn1.connect_clicked(move |_| match t1.get() {
+                ReadinessTarget::Gpu => nav("gpu"),
+                ReadinessTarget::Updates => nav("updates"),
+                ReadinessTarget::Battery => nav("battery"),
+                ReadinessTarget::Fans => nav("fans"),
+                ReadinessTarget::Performance => nav("performance"),
+                ReadinessTarget::QuietProfile => hub.send(GuiCommand::SetProfile(Profile::Quiet)),
+            });
+        }
+        {
+            let t2 = Rc::clone(&readiness_target2);
+            let nav = Rc::clone(&ctx.navigate);
+            let hub = Rc::clone(&ctx.hub);
+            readiness_btn2.connect_clicked(move |_| match t2.get() {
+                Some(ReadinessTarget::Gpu) => nav("gpu"),
+                Some(ReadinessTarget::Updates) => nav("updates"),
+                Some(ReadinessTarget::Battery) => nav("battery"),
+                Some(ReadinessTarget::Fans) => nav("fans"),
+                Some(ReadinessTarget::Performance) => nav("performance"),
+                Some(ReadinessTarget::QuietProfile) => {
+                    hub.send(GuiCommand::SetProfile(Profile::Quiet))
+                }
+                None => {}
+            });
+        }
 
         // Wire quick pills
         {
@@ -690,6 +948,16 @@ impl DashboardPage {
             setup_body,
             setup_btn,
             setup_action,
+            readiness_card,
+            readiness_badge,
+            readiness_lbl,
+            readiness_btns,
+            readiness_btn1,
+            readiness_btn2,
+            readiness_target1,
+            readiness_target2,
+            dgpu_culprit_count: None,
+            updates_count: None,
             cpu_card,
             mem_card,
             dgpu_card,
@@ -1185,6 +1453,44 @@ impl DashboardPage {
 
         drop(store_guard);
         self.update_pills();
+        self.update_readiness();
+    }
+
+    fn update_readiness(&self) {
+        let prof = *self.profile_state.borrow();
+        let lim = self.charge_limit.get();
+        let r = compute_readiness(
+            self.last_snap.as_ref(),
+            self.last_static.as_ref(),
+            prof,
+            lim,
+            self.dgpu_culprit_count,
+            self.updates_count,
+            &self.temp_unit,
+        );
+        for cls in ["tone-ok", "tone-warn", "tone-err"] {
+            self.readiness_card.remove_css_class(cls);
+        }
+        self.readiness_card
+            .add_css_class(&format!("tone-{}", r.tone));
+        set_pill_tone(&self.readiness_badge, r.badge, r.tone);
+        if self.readiness_lbl.text() != r.line {
+            self.readiness_lbl.set_text(&r.line);
+        }
+        if self.readiness_btn1.label().as_deref() != Some(r.primary_lbl) {
+            self.readiness_btn1.set_label(r.primary_lbl);
+        }
+        self.readiness_target1.set(r.primary_target);
+        if let (Some(lbl2), Some(tgt2)) = (r.secondary_lbl, r.secondary_target) {
+            if self.readiness_btn2.label().as_deref() != Some(lbl2.as_str()) {
+                self.readiness_btn2.set_label(&lbl2);
+            }
+            self.readiness_target2.set(Some(tgt2));
+            self.readiness_btn2.set_visible(true);
+        } else {
+            self.readiness_target2.set(None);
+            self.readiness_btn2.set_visible(false);
+        }
     }
 
     fn render_dgpu_card(&self, snap: &TelemetrySnapshot) {
@@ -1302,6 +1608,13 @@ impl PageWidget for DashboardPage {
         self.ctx.hub.send(GuiCommand::FetchGpuStatus);
         self.ctx.hub.send(GuiCommand::FetchCapabilities);
         self.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
+        if self
+            .last_snap
+            .as_ref()
+            .is_some_and(|s| s.dgpu.runtime_status.as_deref() == Some("active"))
+        {
+            self.ctx.hub.send(GuiCommand::FetchDgpuCulprits);
+        }
         self.sync_setup_card();
         self.update_pills();
     }
@@ -1335,7 +1648,22 @@ impl PageWidget for DashboardPage {
             }
         }
         self.update_pills();
+        self.update_readiness();
         self.sync_setup_card();
+    }
+
+    fn on_breakpoint(&mut self, level: u8) {
+        let narrow = level >= 2;
+        self.readiness_card.set_orientation(if narrow {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.readiness_btns.set_halign(if narrow {
+            gtk4::Align::Start
+        } else {
+            gtk4::Align::End
+        });
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
@@ -1353,6 +1681,18 @@ impl PageWidget for DashboardPage {
                 if let Some(ref snap) = self.last_snap.clone() {
                     self.render_telemetry(snap);
                 }
+            }
+            GuiEvent::UpdatesChecked(Ok(rep)) => {
+                self.updates_count = Some(rep.update_count());
+                self.update_readiness();
+            }
+            GuiEvent::DgpuCulpritsLoaded(rep) => {
+                self.dgpu_culprit_count = if rep.dgpu_active {
+                    Some(rep.culprits.len())
+                } else {
+                    Some(0)
+                };
+                self.update_readiness();
             }
             GuiEvent::ActionOk(_) | GuiEvent::ActionErr(_) => {
                 self.toggling_bat.set(false);
@@ -1380,5 +1720,65 @@ impl PageWidget for DashboardPage {
 
     fn on_refresh(&mut self) {
         self.on_shown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_reports_calm_protected_sleeping_state() {
+        let mut snap = TelemetrySnapshot::default();
+        snap.cpu.temp_c = Some(48.0);
+        snap.battery.present = true;
+        snap.battery.percent = Some(75);
+        snap.battery.charge_limit = Some(75);
+        snap.dgpu.present = true;
+        snap.dgpu.name = Some("NVIDIA GeForce RTX 5050 Laptop GPU".into());
+        snap.dgpu.runtime_status = Some("suspended".into());
+
+        let r = compute_readiness(
+            Some(&snap),
+            None,
+            Some(Profile::Balanced),
+            Some(75),
+            None,
+            Some(2),
+            "C",
+        );
+        assert_eq!(r.badge, "Ready");
+        assert_eq!(r.tone, "ok");
+        assert!(r.line.contains("Balanced mode"));
+        assert!(r.line.contains("Cool (48 °C)"));
+        assert!(r.line.contains("Battery protected at 75%"));
+        assert!(r.line.contains("RTX 5050 sleeping"));
+        assert_eq!(r.secondary_lbl.as_deref(), Some("2 updates"));
+    }
+
+    #[test]
+    fn readiness_flags_dgpu_awake_on_battery_and_hot_thermal() {
+        let mut snap = TelemetrySnapshot::default();
+        snap.cpu.temp_c = Some(91.0);
+        snap.cpu.throttle_active = true;
+        snap.battery.present = true;
+        snap.battery.percent = Some(50);
+        snap.battery.status = Some("Discharging".into());
+        snap.dgpu.present = true;
+        snap.dgpu.runtime_status = Some("active".into());
+
+        let r = compute_readiness(
+            Some(&snap),
+            None,
+            Some(Profile::Performance),
+            Some(100),
+            Some(3),
+            None,
+            "C",
+        );
+        assert_eq!(r.badge, "Hot / Alert");
+        assert_eq!(r.tone, "err");
+        assert!(r.line.contains("3 apps"));
+        assert_eq!(r.primary_target, ReadinessTarget::Gpu);
     }
 }
