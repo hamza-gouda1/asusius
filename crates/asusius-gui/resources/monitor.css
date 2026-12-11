@@ -14,8 +14,9 @@
 flowboxchild.card-child { padding: 0; border-radius: 16px; outline-offset: 2px; }
 flowboxchild.card-child:hover > .metric-card,
 flowboxchild.card-child:focus-visible > .metric-card {
-  border-color: alpha(@accent_bg_color, 0.45);
-  background-color: mix(@card_bg_color, @accent_bg_color, 0.04);
+  border-color: alpha(@accent_bg_color, 0.48);
+  background-color: mix(@card_bg_color, @accent_bg_color, 0.045);
+  box-shadow: inset 0 1px 0 alpha(@gold_color, 0.16);
 }
 flowboxchild.card-child:active > .metric-card { background-color: mix(@card_bg_color, @accent_bg_color, 0.08); }
 .metric-card { padding: 20px 18px 14px 18px; }
