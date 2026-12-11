@@ -6,20 +6,25 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asusius_core::models::RepoProbeResult;
 use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{lookup_host, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-pub const DEFAULT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DEFAULT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
+const HAPPY_EYEBALLS_MAX_CANDIDATES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AptSourceEntry {
@@ -261,6 +266,92 @@ fn build_tls_config() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
+/// Interleave IPv6 and IPv4 socket addresses `[v6_0, v4_0, v6_1, v4_1, ...]`
+/// per RFC 8305 so a blackholed address family never stalls connection setup.
+pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let max_len = v6.len().max(v4.len());
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    for i in 0..max_len {
+        if let Some(a) = v6.get(i) {
+            out.push(*a);
+        }
+        if let Some(a) = v4.get(i) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// Race interleaved candidate socket addresses with staggered 150ms delays.
+pub async fn connect_happy_eyeballs_addrs(addrs: Vec<SocketAddr>) -> Result<TcpStream, String> {
+    let candidates: Vec<SocketAddr> = interleave_addrs(addrs)
+        .into_iter()
+        .take(HAPPY_EYEBALLS_MAX_CANDIDATES)
+        .collect();
+    if candidates.is_empty() {
+        return Err("no resolved addresses".into());
+    }
+    let mut futs = FuturesUnordered::new();
+    for (idx, addr) in candidates.into_iter().enumerate() {
+        futs.push(async move {
+            if idx > 0 {
+                tokio::time::sleep(HAPPY_EYEBALLS_STAGGER * idx as u32).await;
+            }
+            TcpStream::connect(addr)
+                .await
+                .map_err(|e| format!("{addr}: {e}"))
+        });
+    }
+    let mut last_err = String::from("connect failed");
+    while let Some(res) = futs.next().await {
+        match res {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(format!("connect failed: {last_err}"))
+}
+
+async fn connect_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, String> {
+    let resolved: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS lookup failed: {e}"))?
+        .collect();
+    connect_happy_eyeballs_addrs(resolved).await
+}
+
+async fn send_https_head(
+    stream: TcpStream,
+    host: &str,
+    path: &str,
+    tls_config: Arc<rustls::ClientConfig>,
+) -> Result<u16, String> {
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|_| format!("invalid TLS host {host:?}"))?;
+    let connector = TlsConnector::from(tls_config);
+    let mut tls_stream = connector
+        .connect(server_name, stream)
+        .await
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    let req = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n"
+    );
+    tls_stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    read_http_status(&mut tls_stream).await
+}
+
 pub async fn probe_single_origin(
     entry: &AptSourceEntry,
     proxy_url: Option<&str>,
@@ -283,9 +374,20 @@ pub async fn probe_single_origin(
             let p_url = Url::parse(px).map_err(|e| format!("invalid proxy URL: {e}"))?;
             let p_host = p_url.host_str().ok_or_else(|| "proxy missing host".to_string())?;
             let p_port = p_url.port_or_known_default().unwrap_or(3128);
-            let mut stream = TcpStream::connect((p_host, p_port))
+            let mut stream = connect_happy_eyeballs(p_host, p_port)
                 .await
-                .map_err(|e| format!("proxy connect failed: {e}"))?;
+                .map_err(|e| format!("proxy {e}"))?;
+            if entry.scheme == "https" {
+                let req = format!(
+                    "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: asusius-preflight\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+                let status = read_http_connect_status(&mut stream).await?;
+                if !(200..300).contains(&status) {
+                    return Ok(status);
+                }
+                return send_https_head(stream, &host, path, tls_config).await;
+            }
             let req = format!(
                 "HEAD {} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n",
                 entry.uri
@@ -294,26 +396,10 @@ pub async fn probe_single_origin(
             return read_http_status(&mut stream).await;
         }
 
-        let stream = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("connect failed: {e}"))?;
+        let stream = connect_happy_eyeballs(&host, port).await?;
 
         if entry.scheme == "https" {
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| format!("invalid TLS host {host:?}"))?;
-            let connector = TlsConnector::from(tls_config);
-            let mut tls_stream = connector
-                .connect(server_name, stream)
-                .await
-                .map_err(|e| format!("TLS handshake failed: {e}"))?;
-            let req = format!(
-                "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n"
-            );
-            tls_stream
-                .write_all(req.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            read_http_status(&mut tls_stream).await
+            send_https_head(stream, &host, path, tls_config).await
         } else {
             let mut plain = stream;
             let req = format!(
@@ -364,13 +450,33 @@ pub async fn probe_single_origin(
     }
 }
 
+async fn read_http_connect_status(stream: &mut TcpStream) -> Result<u16, String> {
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while buf.len() < 4096 {
+        let n = stream.read(&mut byte).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") || buf.ends_with(b"\n\n") {
+            break;
+        }
+    }
+    parse_http_status_bytes(&buf)
+}
+
 async fn read_http_status<S: AsyncReadExt + Unpin>(stream: &mut S) -> Result<u16, String> {
     let mut buf = [0u8; 512];
     let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-    if n == 0 {
+    parse_http_status_bytes(&buf[..n])
+}
+
+fn parse_http_status_bytes(buf: &[u8]) -> Result<u16, String> {
+    if buf.is_empty() {
         return Err("empty HTTP response".into());
     }
-    let head = std::str::from_utf8(&buf[..n]).map_err(|_| "non-UTF8 status line".to_string())?;
+    let head = std::str::from_utf8(buf).map_err(|_| "non-UTF8 status line".to_string())?;
     let first_line = head
         .lines()
         .next()

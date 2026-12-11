@@ -33,7 +33,7 @@ pub enum UpdatesSub {
     },
     /// Probe APT HTTP/HTTPS repository reachability
     Preflight {
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 5)]
         timeout: u64,
     },
     /// Check all configured update sources and refresh the cache

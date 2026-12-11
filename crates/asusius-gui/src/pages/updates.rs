@@ -623,7 +623,7 @@ impl UpdatesPage {
         let skip_row = adw::ActionRow::new();
         skip_row.set_title("Skip unreachable repos");
         skip_row.set_subtitle(
-            "Probe configured APT repositories (~3 s) before refresh and skip stalled mirrors",
+            "Probe configured APT repositories (~5 s) before refresh and skip stalled mirrors",
         );
         skip_row.set_subtitle_lines(0);
         skip_row.add_prefix(&gtk4::Image::from_icon_name(

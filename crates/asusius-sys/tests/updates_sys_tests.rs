@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use asusius_core::models::AdvisoryKind;
 use asusius_sys::apt_preflight::{
-    discover_apt_origins, parse_deb822_sources, parse_legacy_list, probe_origins, ProxyConfig,
+    connect_happy_eyeballs_addrs, discover_apt_origins, interleave_addrs, parse_deb822_sources,
+    parse_legacy_list, probe_origins, ProxyConfig, DEFAULT_PREFLIGHT_TIMEOUT,
 };
 use asusius_sys::changelog::{build_changelog_entry, is_valid_package_name};
 use asusius_sys::snapd::{
@@ -151,6 +152,53 @@ async fn apt_preflight_isolates_hung_server_within_timeout_without_delaying_heal
         .as_deref()
         .unwrap_or("")
         .contains("Timed out"));
+}
+
+#[test]
+fn interleave_addrs_balances_ipv6_and_ipv4() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 26, 4, 35)), 443);
+    let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 26, 5, 35)), 443);
+    let v6_a = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x20, 0, 0, 0, 0x681a, 0x423)),
+        443,
+    );
+    let mixed = interleave_addrs(vec![v4_a, v4_b, v6_a]);
+    assert_eq!(mixed, vec![v6_a, v4_a, v4_b]);
+
+    let v4_only = interleave_addrs(vec![v4_a, v4_b]);
+    assert_eq!(v4_only, vec![v4_a, v4_b]);
+
+    let v6_only = interleave_addrs(vec![v6_a]);
+    assert_eq!(v6_only, vec![v6_a]);
+    assert_eq!(DEFAULT_PREFLIGHT_TIMEOUT, Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn happy_eyeballs_races_past_unreachable_address_to_healthy_listener() {
+    let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_addr = healthy.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move { healthy.accept().await.is_ok() });
+
+    // Grab an unused local port and drop its listener so the IPv6/IPv4 address refuses/fails first.
+    let dead = TcpListener::bind("[::1]:0").await.ok();
+    let addrs = if let Some(dl) = dead {
+        let dead_addr = dl.local_addr().unwrap();
+        drop(dl);
+        vec![dead_addr, healthy_addr]
+    } else {
+        let dead4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead4_addr = dead4.local_addr().unwrap();
+        drop(dead4);
+        vec![dead4_addr, healthy_addr]
+    };
+
+    let stream = connect_happy_eyeballs_addrs(addrs)
+        .await
+        .expect("happy eyeballs should fall back to healthy listener");
+    assert_eq!(stream.peer_addr().unwrap(), healthy_addr);
+    assert!(accept_task.await.unwrap());
 }
 
 #[test]
