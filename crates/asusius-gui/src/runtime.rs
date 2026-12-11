@@ -278,7 +278,7 @@ pub enum GuiEvent {
     ActionErr(String),
 }
 
-const TELEMETRY_RING_CAP: usize = 320;
+const TELEMETRY_RING_CAP: usize = 240;
 
 fn push_opt_ring(ring: &mut SeriesRing, t: f64, val: Option<f64>) {
     if let Some(v) = val.filter(|x| x.is_finite()) {
@@ -854,6 +854,7 @@ async fn run_bg_loop(
     let mut walker = ProcessWalker::new();
     let mut app_tracker =
         AppMemoryTracker::new(std::process::id(), Some(crate::theme::APP_ID.to_string()));
+    let mut had_processes = false;
 
     let info = match &fake_world {
         Some(fw) => fw.static_info(),
@@ -995,17 +996,27 @@ async fn run_bg_loop(
                 last_igpu_clients = snap.igpu.clients.clone();
                 let _ = ev_tx.try_send(GuiEvent::Telemetry(Box::new(snap)));
 
-                if want_processes.load(Ordering::Relaxed) && (now - last_proc_poll) >= 2.0 {
-                    last_proc_poll = now;
-                    collect_and_send_processes(
-                        &ctx,
-                        &mut walker,
-                        &mut app_tracker,
-                        now,
-                        &last_dgpu_procs,
-                        last_dgpu_util,
-                        &last_igpu_clients,
-                        &ev_tx,
+                if want_processes.load(Ordering::Relaxed) {
+                    had_processes = true;
+                    if (now - last_proc_poll) >= 2.0 {
+                        last_proc_poll = now;
+                        collect_and_send_processes(
+                            &ctx,
+                            &mut walker,
+                            &mut app_tracker,
+                            now,
+                            &last_dgpu_procs,
+                            last_dgpu_util,
+                            &last_igpu_clients,
+                            &ev_tx,
+                        );
+                    }
+                } else if had_processes {
+                    had_processes = false;
+                    walker = ProcessWalker::new();
+                    app_tracker = AppMemoryTracker::new(
+                        std::process::id(),
+                        Some(crate::theme::APP_ID.to_string()),
                     );
                 }
 

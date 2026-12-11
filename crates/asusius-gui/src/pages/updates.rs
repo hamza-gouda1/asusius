@@ -893,6 +893,9 @@ impl PageWidget for UpdatesPage {
         u.apt_probe_pill = None;
         let mut st = u.state.borrow_mut();
         st.shown = false;
+        if !st.prog_running {
+            st.report = None;
+        }
         st.history.clear();
         st.history.shrink_to_fit();
         st.history_loaded = false;
