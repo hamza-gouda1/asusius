@@ -662,6 +662,27 @@ fn capture_window_png(win: &adw::ApplicationWindow, path: &Path) -> Result<(), S
         .map_err(|e| format!("save_to_png failed: {e}"))
 }
 
+async fn capture_window_png_retry(
+    ctrl: &crate::shell::QaWindowController,
+    path: &Path,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        if attempt > 0 {
+            ctrl.window().queue_draw();
+            glib::timeout_future(Duration::from_millis(80)).await;
+        }
+        match capture_window_png(ctrl.window(), path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.contains("snapshot produced empty render node") && attempt < 3 => {
+                last_err = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
+
 async fn settle_frames(ctrl: &crate::shell::QaWindowController, wait_ms: u64) {
     ctrl.window().queue_draw();
     let _ = wait_for_allocation(ctrl, Duration::from_millis(wait_ms), Duration::from_secs(2)).await;
@@ -694,7 +715,7 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
         };
         settle_frames(ctrl, settle_ms).await;
         let p = out_dir.join(format!("dark-{:02}-{}.png", idx + 1, entry.key));
-        if let Err(e) = capture_window_png(ctrl.window(), &p) {
+        if let Err(e) = capture_window_png_retry(ctrl, &p).await {
             eprintln!("Screenshot failed {}: {e}", p.display());
             ok = false;
         }
@@ -717,7 +738,7 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
         ctrl.navigate(key);
         settle_frames(ctrl, if key == "processes" { 300 } else { 160 }).await;
         let p = out_dir.join(format!("light-{key}.png"));
-        if let Err(e) = capture_window_png(ctrl.window(), &p) {
+        if let Err(e) = capture_window_png_retry(ctrl, &p).await {
             eprintln!("Screenshot failed {}: {e}", p.display());
             ok = false;
         }
@@ -730,7 +751,7 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
         ctrl.navigate(key);
         settle_frames(ctrl, if key == "processes" { 320 } else { 180 }).await;
         let p = out_dir.join(format!("narrow-{key}.png"));
-        if let Err(e) = capture_window_png(ctrl.window(), &p) {
+        if let Err(e) = capture_window_png_retry(ctrl, &p).await {
             eprintln!("Screenshot failed {}: {e}", p.display());
             ok = false;
         }

@@ -480,6 +480,7 @@ impl QaWindowController {
             st.lru_order.retain(|k| k != &key);
         }
         st.last_services_sys = None;
+        st.last_updates = None;
         drop(st);
         if trimmed {
             self.state.borrow().app_resolver.trim_cache();

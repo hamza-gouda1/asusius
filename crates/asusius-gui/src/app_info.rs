@@ -466,9 +466,11 @@ impl AppResolver {
             .unwrap_or_default()
     }
 
-    /// Trim transient resolution cache entries when parked/inactive while keeping the
-    /// tiny pure-Rust `.desktop` index intact so directories never need rescanning.
+    /// Trim cached resolutions, desktop index, and launchable list when parked/inactive
+    /// so directories are only held in memory when actively needed.
     pub fn trim_cache(&self) {
         self.cache.borrow_mut().clear();
+        *self.index.borrow_mut() = None;
+        *self.launchable.borrow_mut() = None;
     }
 }
