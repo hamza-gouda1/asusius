@@ -110,6 +110,7 @@ struct UiRefs {
     live_strip: gtk4::FlowBox,
     live_pills: RefCell<BTreeMap<String, gtk4::Label>>,
     mode_pill: gtk4::Label,
+    safety_pill: gtk4::Label,
     readout: gtk4::Label,
     canvas: FanCurveCanvas,
     status: adw::ActionRow,
@@ -236,11 +237,21 @@ impl FansPage {
         presets_bar.append(&preset_flow);
         frame.append(&presets_bar);
 
+        let safety_pill = pill_label("", "warn");
+        safety_pill.set_halign(gtk4::Align::Start);
+        safety_pill.set_margin_start(14);
+        safety_pill.set_margin_end(14);
+        safety_pill.set_visible(false);
+        frame.append(&safety_pill);
+
         let readout = gtk4::Label::new(Some("Click a point on the curve to edit it"));
         readout.add_css_class("curve-readout");
         readout.add_css_class("numeric");
         readout.set_xalign(0.0);
+        readout.set_wrap(true);
+        readout.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         readout.set_margin_start(14);
+        readout.set_margin_end(14);
         readout.set_margin_top(2);
         frame.append(&readout);
 
@@ -302,6 +313,7 @@ impl FansPage {
             live_strip,
             live_pills: RefCell::new(BTreeMap::new()),
             mode_pill,
+            safety_pill,
             readout,
             canvas: canvas.clone(),
             status,
@@ -468,8 +480,26 @@ impl FansPage {
             }
             let names: Vec<&str> = dirty_curves.iter().map(|c| c.fan.as_str()).collect();
             let joined = names.join(" and ");
+            let mut warnings = Vec::new();
+            for c in &dirty_curves {
+                if c.points.len() >= 8 {
+                    let mut arr = FanPreset::Balanced.points();
+                    arr.copy_from_slice(&c.points[..8]);
+                    if let (Some(w), _) = check_curve_safety(&arr, c.enabled) {
+                        warnings.push(format!("{} ({w})", c.fan));
+                    }
+                }
+            }
+            let warn_note = if warnings.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nSafety notice: {} — consider raising high-temperature fan points.",
+                    warnings.join("; ")
+                )
+            };
             let body = format!(
-                "Writes the {joined} fan curve for the {} profile. A curve that is too low can let the laptop run hot; the firmware still protects itself at its thermal limit.",
+                "Writes the {joined} fan curve for the {} profile. A curve that is too low can let the laptop run hot; the firmware still protects itself at its thermal limit.{warn_note}",
                 prof.cli_name()
             );
             let ui_go = Rc::downgrade(&u);
@@ -655,6 +685,7 @@ impl PageWidget for FansPage {
                     self.ui.status.set_subtitle(&esc(msg));
                     self.ui.status.set_tooltip_text(Some(e));
                     self.ui.status.set_visible(true);
+                    self.ui.safety_pill.set_visible(false);
                     self.ui.readout.set_label("");
                     self.ui.apply_btn.set_sensitive(false);
                     self.ui.revert_btn.set_sensitive(false);
@@ -728,6 +759,26 @@ fn update_dirty_and_readout(ui: &Rc<UiRefs>) {
     update_readout(ui);
 }
 
+/// Inspect an 8-point fan curve for potentially unsafe low high-temperature airflow
+/// and compute its rounded average fan duty percentage (`0..=100`).
+pub fn check_curve_safety(pts: &[FanPoint; 8], enabled: bool) -> (Option<&'static str>, u32) {
+    let sum: f64 = pts.iter().map(|p| pwm_to_pct(p.pwm)).sum();
+    let avg_pct = (sum / (pts.len() as f64)).round().clamp(0.0, 100.0) as u32;
+    if !enabled {
+        return (None, avg_pct);
+    }
+    if pts.iter().any(|p| p.temp >= 90 && pwm_to_pct(p.pwm) < 50.0) {
+        return (Some("Low airflow above 90 °C"), avg_pct);
+    }
+    if pts.iter().any(|p| p.temp >= 80 && pwm_to_pct(p.pwm) < 30.0) {
+        return (Some("Low airflow above 80 °C"), avg_pct);
+    }
+    if pts.iter().all(|p| pwm_to_pct(p.pwm) < 15.0) {
+        return (Some("Very quiet curve — watch temps"), avg_pct);
+    }
+    (None, avg_pct)
+}
+
 fn update_readout(ui: &Rc<UiRefs>) {
     let st = ui.state.borrow();
     if let Some(d) = st.drafts.get(&st.fan) {
@@ -735,12 +786,24 @@ fn update_readout(ui: &Rc<UiRefs>) {
         let (t_lo, t_hi) = d.limits_for(idx);
         let pt = d.draft_points[idx];
         let pct = pwm_to_pct(pt.pwm).round() as i64;
+        let (warn_opt, avg_pct) = check_curve_safety(&d.draft_points, d.draft_enabled);
         ui.readout.set_label(&format!(
-            "Point {} of 8  ·  bounds {t_lo}–{t_hi} °C  ·  {} °C › {pct}%",
+            "Point {} of 8  ·  bounds {t_lo}–{t_hi} °C  ·  {} °C › {pct}%  ·  Avg {avg_pct}%",
             idx + 1,
             pt.temp
         ));
+        if let Some(msg) = warn_opt {
+            set_pill_tone(&ui.safety_pill, msg, "warn");
+            ui.safety_pill.set_tooltip_text(Some(
+                "Thermal safety guardrail: higher duty above 80–90 °C keeps sustained boost cooler. Firmware thermal protection always remains active.",
+            ));
+            ui.safety_pill.set_visible(true);
+        } else {
+            ui.safety_pill.set_visible(false);
+            ui.safety_pill.set_tooltip_text(None);
+        }
     } else {
+        ui.safety_pill.set_visible(false);
         ui.readout.set_label("");
     }
 }

@@ -991,3 +991,61 @@ fn display_monitor_dropdown_and_mutter_vrr_helpers() {
     let removed = toggle_mutter_feature(&added2, "variable-refresh-rate", false);
     assert_eq!(removed, vec!["scale-monitor-framebuffer".to_string()]);
 }
+
+#[test]
+fn fan_curve_safety_guardrails_and_avg_duty() {
+    use asusius_core::models::FanPoint;
+    use asusius_gui::pages::fans::check_curve_safety;
+    use asusius_gui::viewmodels::FanPreset;
+
+    let bal = FanPreset::Balanced.points();
+    let (warn_dis, avg_dis) = check_curve_safety(&bal, false);
+    assert_eq!(warn_dis, None);
+    assert!((10..=90).contains(&avg_dis), "avg={avg_dis}");
+
+    let (warn_bal, avg_bal) = check_curve_safety(&bal, true);
+    assert_eq!(warn_bal, None);
+    assert_eq!(avg_bal, avg_dis);
+
+    // >= 90 C with < 50% duty
+    let hot90 = [
+        FanPoint { temp: 30, pwm: 26 },
+        FanPoint { temp: 45, pwm: 51 },
+        FanPoint { temp: 55, pwm: 77 },
+        FanPoint { temp: 65, pwm: 102 },
+        FanPoint { temp: 75, pwm: 102 },
+        FanPoint { temp: 85, pwm: 102 },
+        FanPoint { temp: 92, pwm: 102 }, // 40%
+        FanPoint { temp: 98, pwm: 110 }, // 43%
+    ];
+    assert_eq!(
+        check_curve_safety(&hot90, true).0,
+        Some("Low airflow above 90 °C")
+    );
+
+    // >= 80 C with < 30% duty (while >= 90 C has >= 50%)
+    let hot80 = [
+        FanPoint { temp: 30, pwm: 26 },
+        FanPoint { temp: 45, pwm: 26 },
+        FanPoint { temp: 55, pwm: 51 },
+        FanPoint { temp: 65, pwm: 51 },
+        FanPoint { temp: 75, pwm: 51 },
+        FanPoint { temp: 82, pwm: 51 },  // 20%
+        FanPoint { temp: 90, pwm: 153 }, // 60%
+        FanPoint { temp: 98, pwm: 204 }, // 80%
+    ];
+    assert_eq!(
+        check_curve_safety(&hot80, true).0,
+        Some("Low airflow above 80 °C")
+    );
+
+    // All points < 15% below 80 C
+    let whisper: [FanPoint; 8] = std::array::from_fn(|i| FanPoint {
+        temp: 30 + (i as i64) * 6,
+        pwm: 20, // ~8%
+    });
+    assert_eq!(
+        check_curve_safety(&whisper, true),
+        (Some("Very quiet curve — watch temps"), 8)
+    );
+}
