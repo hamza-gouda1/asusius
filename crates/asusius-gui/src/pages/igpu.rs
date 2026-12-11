@@ -285,10 +285,14 @@ impl IgpuPage {
             ("range", "Range", Some("min – max MHz")),
             (
                 "awake_rc6",
-                "Awake / RC6",
-                Some("Share of time awake vs RC6 power-gated"),
+                "Active / Deep sleep",
+                Some("Share of time awake vs RC6 deep power-gating"),
             ),
-            ("clients", "DRM clients", None),
+            (
+                "clients",
+                "Active apps (DRM)",
+                Some("Processes with active GPU render/video handles"),
+            ),
             ("throttle", "Throttling", Some("throttle_reason_status")),
             ("link", "PCIe link", Some(LINK_TIP)),
             ("driver", "Driver", None),
@@ -463,8 +467,19 @@ impl IgpuPage {
             ig.throttling.join(", ")
         };
         self.stats.set("throttle", &thr_txt);
-        self.stats
-            .set("link", ig.pcie_link.as_deref().unwrap_or("–"));
+        let show_link = ig.pcie_link.as_deref().is_some_and(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("unknown")
+                && !t.starts_with("Unknown")
+                && !t.ends_with("x0")
+                && !t.ends_with("×0")
+        });
+        self.stats.show("link", show_link);
+        if show_link {
+            self.stats
+                .set("link", ig.pcie_link.as_deref().unwrap_or("–"));
+        }
         self.stats.set("driver", drv);
         self.stats
             .set("temp", &fmt_temp(ig.temp_c, &self.temp_unit));

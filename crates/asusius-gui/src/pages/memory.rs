@@ -379,36 +379,31 @@ impl MemoryPage {
 
         // Left: RAM History panel
         let (ram_panel, _) = monitor_panel("RAM history", None, None);
-        let ram_controls = gtk4::FlowBox::new();
-        ram_controls.set_selection_mode(gtk4::SelectionMode::None);
-        ram_controls.set_homogeneous(false);
-        ram_controls.set_max_children_per_line(5);
-        ram_controls.set_column_spacing(4);
-        ram_controls.set_row_spacing(4);
+        let ram_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         ram_controls.set_valign(gtk4::Align::Center);
+        ram_controls.set_halign(gtk4::Align::Start);
 
+        let view_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        view_group.add_css_class("linked");
         let mut view_btns = HashMap::new();
         for (k, lbl) in [("breakdown", "Breakdown"), ("usage", "Usage")] {
             let b = gtk4::ToggleButton::with_label(lbl);
-            b.add_css_class("pill-button");
             b.set_active(k == "breakdown");
-            ram_controls.insert(&b, -1);
-            if let Some(child) = b.parent() {
-                child.set_focusable(false);
-            }
+            view_group.append(&b);
             view_btns.insert(k, b);
         }
+        ram_controls.append(&view_group);
+
+        let range_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        range_group.add_css_class("linked");
         let mut range_btns = HashMap::new();
         for (secs, lbl) in [(60u32, "1 min"), (120, "2 min"), (300, "5 min")] {
             let b = gtk4::ToggleButton::with_label(lbl);
-            b.add_css_class("pill-button");
             b.set_active(secs == 120);
-            ram_controls.insert(&b, -1);
-            if let Some(child) = b.parent() {
-                child.set_focusable(false);
-            }
+            range_group.append(&b);
             range_btns.insert(secs, b);
         }
+        ram_controls.append(&range_group);
         ram_panel.append(&ram_controls);
 
         let ram_chart = Chart::new(

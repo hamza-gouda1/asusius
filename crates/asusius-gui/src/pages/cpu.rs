@@ -19,7 +19,9 @@ use crate::pages::{
 use crate::prefs::load_prefs;
 use crate::runtime::SharedTelemetryStore;
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_duration, fmt_mhz, fmt_temp, fmt_watts, temp_value};
+use crate::viewmodels::{
+    fmt_duration, fmt_mhz, fmt_temp, fmt_watts, human_epp, human_gov, temp_value,
+};
 
 const WINDOW_S: f64 = 120.0;
 
@@ -486,8 +488,15 @@ impl CpuPage {
                 .map(fmt_count_rate)
                 .unwrap_or_else(|| "–".into()),
         );
-        let gov_str = if snap.cpu.policy_groups.len() >= 2 {
-            snap.cpu
+        let raw_gov_tip;
+        let gov_str = if snap.cpu.policy_groups.is_empty() {
+            let gv = snap.cpu.governor.as_deref().unwrap_or("–");
+            let ep = snap.cpu.epp.as_deref().unwrap_or("–");
+            raw_gov_tip = format!("Governor: {gv} · Energy Performance Preference: {ep}");
+            format!("{} · {}", human_gov(gv), human_epp(ep))
+        } else {
+            let full: Vec<String> = snap
+                .cpu
                 .policy_groups
                 .iter()
                 .map(|g| {
@@ -496,19 +505,32 @@ impl CpuPage {
                     if g.cpus.is_empty() {
                         format!("{gv} · {ep}")
                     } else {
-                        format!("{gv} · {ep} ({})", g.cpus)
+                        format!("{gv} · {ep} (CPUs {})", g.cpus)
                     }
                 })
-                .collect::<Vec<_>>()
-                .join(" · ")
-        } else {
-            format!(
-                "{} · {}",
-                snap.cpu.governor.as_deref().unwrap_or("–"),
-                snap.cpu.epp.as_deref().unwrap_or("–")
-            )
+                .collect();
+            raw_gov_tip = full.join("\n");
+
+            let mut uniq: Vec<(&str, &str)> = Vec::new();
+            for g in &snap.cpu.policy_groups {
+                let gv = g.governor.as_deref().unwrap_or("–");
+                let ep = g.epp.as_deref().unwrap_or("–");
+                if !uniq.contains(&(gv, ep)) {
+                    uniq.push((gv, ep));
+                }
+            }
+            if uniq.len() == 1 {
+                let (gv, ep) = uniq[0];
+                format!("{} · {}", human_gov(gv), human_epp(ep))
+            } else {
+                uniq.iter()
+                    .map(|(gv, ep)| format!("{} · {}", human_gov(gv), human_epp(ep)))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            }
         };
         self.stat_vals[9].set_text(&gov_str);
+        set_stat_cell_tooltip(&self.stat_vals[9], &raw_gov_tip);
 
         if snap.cpu.package_power_w.is_none() || snap.cpu.rapl_root_only {
             self.rapl_note.set_text(rapl_msg);

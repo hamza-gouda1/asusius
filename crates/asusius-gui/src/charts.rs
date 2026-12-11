@@ -572,8 +572,21 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             if b - a == 1 {
                 let px = gl + xs[a] * pw;
                 let py = px_y(ys[a]);
+                let _ = cr.save();
+                cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.42);
+                cr.set_line_width(1.25);
+                cr.set_dash(&[4.0, 4.0], 0.0);
+                cr.move_to(gl, py);
+                cr.line_to(gl + pw, py);
+                let _ = cr.stroke();
+                let _ = cr.restore();
+
+                cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.22);
+                cr.arc(px, py, 5.0, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+
                 cr.set_source_rgba(col.r, col.g, col.b, col.a);
-                cr.arc(px, py, 2.0, 0.0, std::f64::consts::TAU);
+                cr.arc(px, py, 2.6, 0.0, std::f64::consts::TAU);
                 let _ = cr.fill();
                 continue;
             }

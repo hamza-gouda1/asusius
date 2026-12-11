@@ -320,9 +320,13 @@ impl DgpuPage {
                 Some("P0 fastest … P8/P12 idle"),
             ),
             ("temp", "Temperature", None),
-            ("power", "Power · limit", None),
+            ("power", "Power", Some("Current draw and sustained power limit")),
             ("fan", "GPU fan", None),
-            ("clocks", "Clocks", Some("Graphics / max graphics · Memory")),
+            (
+                "clocks",
+                "Clocks",
+                Some("Core clock (max boost) · Memory clock"),
+            ),
             ("source", "Telemetry source", None),
             ("util", "GPU busy", None),
             ("vram", "VRAM used", None),
@@ -506,14 +510,15 @@ impl DgpuPage {
             .unwrap_or_else(|| "–".into());
         self.stats.set(
             "clocks",
-            &format!("{gr_str} / {max_gr_str} MHz · {mem_str}"),
+            &format!("Core {gr_str} MHz (Boost {max_gr_str}) · VRAM {mem_str}"),
         );
 
         self.stats.set("temp", &fmt_temp(d.temp_c, &self.temp_unit));
-        self.stats.set(
-            "power",
-            &format!("{} · {}", fmt_watts(d.power_w), fmt_watts(d.power_limit_w)),
-        );
+        let power_txt = match d.power_limit_w {
+            Some(lim) => format!("{} (Limit {})", fmt_watts(d.power_w), fmt_watts(Some(lim))),
+            None => format!("{} (Limit N/A)", fmt_watts(d.power_w)),
+        };
+        self.stats.set("power", &power_txt);
         self.stats.set(
             "pstate",
             &d.pstate

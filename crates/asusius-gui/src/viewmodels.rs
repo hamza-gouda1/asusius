@@ -250,6 +250,27 @@ pub fn profile_display_info(raw: Option<&str>) -> (&'static str, &'static str) {
     }
 }
 
+pub fn human_gov(gov: &str) -> &str {
+    match gov {
+        "powersave" => "Dynamic",
+        "performance" => "Max fixed",
+        "schedutil" => "Schedutil",
+        "ondemand" => "On-demand",
+        "conservative" => "Conservative",
+        other => other,
+    }
+}
+
+pub fn human_epp(epp: &str) -> &str {
+    match epp {
+        "power" => "Battery",
+        "balance_power" => "Efficiency",
+        "balance_performance" => "Balanced",
+        "performance" => "Max boost",
+        other => other,
+    }
+}
+
 pub fn battery_icon_name(pct: Option<u8>, status: Option<&str>) -> &'static str {
     let charging = status
         .map(|s| s.eq_ignore_ascii_case("charging"))
