@@ -210,116 +210,158 @@ type RawDisplayState = (
     HashMap<String, OwnedVariant>,
 );
 
-pub struct MutterDisplayConfig;
+#[derive(Default)]
+pub struct MutterDisplayConfig {
+    session_conn: tokio::sync::OnceCell<zbus::Connection>,
+}
+
+impl MutterDisplayConfig {
+    async fn session_conn(&self) -> Result<&zbus::Connection> {
+        self.session_conn
+            .get_or_try_init(|| async {
+                zbus::Connection::session().await.map_err(|e| {
+                    AsusiusError::BackendUnavailable(format!("session bus unavailable: {e}"))
+                })
+            })
+            .await
+    }
+    pub async fn get_state_on(&self, conn: &zbus::Connection) -> Result<DisplayState> {
+        let proxy = zbus::Proxy::new(
+            conn,
+            MUTTER_DISPLAY_BUS,
+            MUTTER_DISPLAY_PATH,
+            MUTTER_DISPLAY_BUS,
+        )
+        .await
+        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let (serial, raw_mons, raw_logical, _props): RawDisplayState = proxy
+            .call("GetCurrentState", &())
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+
+        let mut logical = Vec::with_capacity(raw_logical.len());
+        let mut coords = HashMap::<String, (i32, i32, f64, u32, bool)>::new();
+        for (x, y, scale, transform, primary, specs, _lp) in raw_logical {
+            let conns: Vec<String> = specs.into_iter().map(|s| s.0).collect();
+            for c in &conns {
+                coords.insert(c.clone(), (x, y, scale, transform, primary));
+            }
+            logical.push(LogicalMonitorSpec {
+                x,
+                y,
+                scale,
+                transform,
+                is_primary: primary,
+                connectors: conns,
+            });
+        }
+
+        let mut monitors = Vec::with_capacity(raw_mons.len());
+        for ((connector, vendor, product, serialno), raw_modes, props) in raw_mons {
+            let mut vrr = props
+                .get("is-vrr-allowed")
+                .and_then(|v| bool::try_from(v.clone()).ok())
+                .unwrap_or(false);
+            let mut modes = Vec::with_capacity(raw_modes.len());
+            for (id, w, h, r, ps, scales, mp) in raw_modes {
+                let is_current = mp
+                    .get("is-current")
+                    .and_then(|v| bool::try_from(v.clone()).ok())
+                    .unwrap_or(false);
+                let is_preferred = mp
+                    .get("is-preferred")
+                    .and_then(|v| bool::try_from(v.clone()).ok())
+                    .unwrap_or(false);
+                let is_var = mp
+                    .get("refresh-rate-mode")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .is_some_and(|s| s == "variable");
+                if is_var {
+                    vrr = true;
+                    if !is_current {
+                        continue;
+                    }
+                }
+                modes.push(DisplayMode {
+                    id,
+                    width: w.max(0) as u32,
+                    height: h.max(0) as u32,
+                    refresh_hz: r,
+                    preferred_scale: ps,
+                    supported_scales: scales,
+                    is_current,
+                    is_preferred,
+                });
+            }
+            let display_name = props
+                .get("display-name")
+                .and_then(|v| String::try_from(v.clone()).ok())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{vendor} {product}").trim().to_string());
+            let is_builtin = props
+                .get("is-builtin")
+                .and_then(|v| bool::try_from(v.clone()).ok())
+                .unwrap_or(false);
+            let (x, y, scale, transform, is_primary) = coords
+                .get(&connector)
+                .copied()
+                .unwrap_or((0, 0, 1.0, 0, false));
+            monitors.push(MonitorInfo {
+                connector,
+                vendor,
+                product,
+                serial: serialno,
+                display_name,
+                is_builtin,
+                is_primary,
+                scale,
+                transform,
+                x,
+                y,
+                vrr_supported: vrr,
+                modes,
+            });
+        }
+
+        Ok(DisplayState {
+            serial,
+            monitors,
+            logical,
+        })
+    }
+
+    pub async fn set_mode_on(
+        &self,
+        conn: &zbus::Connection,
+        state: &DisplayState,
+        connector: &str,
+        mode_id: &str,
+    ) -> Result<()> {
+        let logical = build_apply_config(state, connector, mode_id)?;
+        let proxy = zbus::Proxy::new(
+            conn,
+            MUTTER_DISPLAY_BUS,
+            MUTTER_DISPLAY_PATH,
+            MUTTER_DISPLAY_BUS,
+        )
+        .await
+        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let empty_props: HashMap<String, OwnedVariant> = HashMap::new();
+        proxy
+            .call::<_, _, ()>(
+                "ApplyMonitorsConfig",
+                &(state.serial, METHOD_PERSISTENT, logical, empty_props),
+            )
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))
+    }
+}
 
 impl DisplayConfigBackend for MutterDisplayConfig {
     fn get_state(&self) -> DisplayFuture<'_, Result<DisplayState>> {
         Box::pin(async move {
-            let conn = zbus::Connection::session().await.map_err(|e| {
-                AsusiusError::BackendUnavailable(format!("session bus unavailable: {e}"))
-            })?;
-            let proxy = zbus::Proxy::new(
-                &conn,
-                MUTTER_DISPLAY_BUS,
-                MUTTER_DISPLAY_PATH,
-                MUTTER_DISPLAY_BUS,
-            )
-            .await
-            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-            let (serial, raw_mons, raw_logical, _props): RawDisplayState = proxy
-                .call("GetCurrentState", &())
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-
-            let mut logical = Vec::with_capacity(raw_logical.len());
-            let mut coords = HashMap::<String, (i32, i32, f64, u32, bool)>::new();
-            for (x, y, scale, transform, primary, specs, _lp) in raw_logical {
-                let conns: Vec<String> = specs.into_iter().map(|s| s.0).collect();
-                for c in &conns {
-                    coords.insert(c.clone(), (x, y, scale, transform, primary));
-                }
-                logical.push(LogicalMonitorSpec {
-                    x,
-                    y,
-                    scale,
-                    transform,
-                    is_primary: primary,
-                    connectors: conns,
-                });
-            }
-
-            let mut monitors = Vec::with_capacity(raw_mons.len());
-            for ((connector, vendor, product, serialno), raw_modes, props) in raw_mons {
-                let mut vrr = props
-                    .get("is-vrr-allowed")
-                    .and_then(|v| bool::try_from(v.clone()).ok())
-                    .unwrap_or(false);
-                let mut modes = Vec::with_capacity(raw_modes.len());
-                for (id, w, h, r, ps, scales, mp) in raw_modes {
-                    let is_current = mp
-                        .get("is-current")
-                        .and_then(|v| bool::try_from(v.clone()).ok())
-                        .unwrap_or(false);
-                    let is_preferred = mp
-                        .get("is-preferred")
-                        .and_then(|v| bool::try_from(v.clone()).ok())
-                        .unwrap_or(false);
-                    let is_var = mp
-                        .get("refresh-rate-mode")
-                        .and_then(|v| String::try_from(v.clone()).ok())
-                        .is_some_and(|s| s == "variable");
-                    if is_var {
-                        vrr = true;
-                        if !is_current {
-                            continue;
-                        }
-                    }
-                    modes.push(DisplayMode {
-                        id,
-                        width: w.max(0) as u32,
-                        height: h.max(0) as u32,
-                        refresh_hz: r,
-                        preferred_scale: ps,
-                        supported_scales: scales,
-                        is_current,
-                        is_preferred,
-                    });
-                }
-                let display_name = props
-                    .get("display-name")
-                    .and_then(|v| String::try_from(v.clone()).ok())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("{vendor} {product}").trim().to_string());
-                let is_builtin = props
-                    .get("is-builtin")
-                    .and_then(|v| bool::try_from(v.clone()).ok())
-                    .unwrap_or(false);
-                let (x, y, scale, transform, is_primary) = coords
-                    .get(&connector)
-                    .copied()
-                    .unwrap_or((0, 0, 1.0, 0, false));
-                monitors.push(MonitorInfo {
-                    connector,
-                    vendor,
-                    product,
-                    serial: serialno,
-                    display_name,
-                    is_builtin,
-                    is_primary,
-                    scale,
-                    transform,
-                    x,
-                    y,
-                    vrr_supported: vrr,
-                    modes,
-                });
-            }
-
-            Ok(DisplayState {
-                serial,
-                monitors,
-                logical,
-            })
+            let conn = self.session_conn().await?;
+            self.get_state_on(conn).await
         })
     }
 
@@ -330,26 +372,8 @@ impl DisplayConfigBackend for MutterDisplayConfig {
         mode_id: &'a str,
     ) -> DisplayFuture<'a, Result<()>> {
         Box::pin(async move {
-            let logical = build_apply_config(state, connector, mode_id)?;
-            let conn = zbus::Connection::session().await.map_err(|e| {
-                AsusiusError::BackendUnavailable(format!("session bus unavailable: {e}"))
-            })?;
-            let proxy = zbus::Proxy::new(
-                &conn,
-                MUTTER_DISPLAY_BUS,
-                MUTTER_DISPLAY_PATH,
-                MUTTER_DISPLAY_BUS,
-            )
-            .await
-            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-            let empty_props: HashMap<String, OwnedVariant> = HashMap::new();
-            proxy
-                .call::<_, _, ()>(
-                    "ApplyMonitorsConfig",
-                    &(state.serial, METHOD_PERSISTENT, logical, empty_props),
-                )
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))
+            let conn = self.session_conn().await?;
+            self.set_mode_on(conn, state, connector, mode_id).await
         })
     }
 }

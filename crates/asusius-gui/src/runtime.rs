@@ -580,6 +580,7 @@ pub struct GuiBackendHub {
     sampling_paused: Arc<AtomicBool>,
     disk_scan_cancel: Arc<AtomicBool>,
     updates_cancel: Arc<AtomicBool>,
+    updates_auto_checked: Arc<AtomicBool>,
     mem_history: Arc<std::sync::Mutex<MemHistory>>,
     telemetry_store: Arc<std::sync::Mutex<SharedTelemetryStore>>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -594,6 +595,7 @@ impl GuiBackendHub {
         let sampling_paused = Arc::new(AtomicBool::new(false));
         let disk_scan_cancel = Arc::new(AtomicBool::new(false));
         let updates_cancel = Arc::new(AtomicBool::new(false));
+        let updates_auto_checked = Arc::new(AtomicBool::new(false));
         let mem_history = Arc::new(std::sync::Mutex::new(MemHistory::default()));
         let telemetry_store = Arc::new(std::sync::Mutex::new(SharedTelemetryStore::default()));
 
@@ -610,6 +612,8 @@ impl GuiBackendHub {
             .name("asusius-bg".into())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .max_blocking_threads(4)
+                    .thread_keep_alive(Duration::from_secs(2))
                     .enable_all()
                     .build()
                 else {
@@ -627,6 +631,7 @@ impl GuiBackendHub {
             sampling_paused,
             disk_scan_cancel,
             updates_cancel,
+            updates_auto_checked,
             mem_history,
             telemetry_store,
             join,
@@ -652,6 +657,12 @@ impl GuiBackendHub {
 
     pub fn set_sampling_paused(&self, paused: bool) {
         self.sampling_paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn claim_initial_updates_check(&self) -> bool {
+        self.updates_auto_checked
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     pub fn telemetry_store(&self) -> Arc<std::sync::Mutex<SharedTelemetryStore>> {
@@ -718,6 +729,17 @@ struct BackendCtx {
     disk_scan_cancel: Arc<AtomicBool>,
     updates_cancel: Arc<AtomicBool>,
     fake_gpu_status: std::sync::Mutex<GpuStatus>,
+    in_flight_updates: AtomicBool,
+    in_flight_services: AtomicBool,
+    in_flight_upower: AtomicBool,
+    in_flight_display: AtomicBool,
+    in_flight_caps: AtomicBool,
+    in_flight_culprits: AtomicBool,
+    in_flight_gpu_status: AtomicBool,
+    in_flight_power_fw: AtomicBool,
+    in_flight_kbd: AtomicBool,
+    in_flight_fans: AtomicBool,
+    last_updates_auto: std::sync::Mutex<Option<Instant>>,
 }
 
 impl BackendCtx {
@@ -729,6 +751,38 @@ impl BackendCtx {
             .get_or_init(|| async { ZbusTransport::system().await.ok() })
             .await
             .as_ref()
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_enter<'a>(flag: &'a AtomicBool) -> Option<InFlightGuard<'a>> {
+    flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| InFlightGuard(flag))
+}
+
+fn synthesize_daemon_status(sysfs: &SysfsBackend) -> DaemonStatus {
+    let dgpu_active = sysfs
+        .display_devices()
+        .into_iter()
+        .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"))
+        .and_then(|d| asusius_sys::sysfs::read_trimmed(&d.dir.join("power/runtime_status")))
+        .is_some_and(|s| s == "active");
+    DaemonStatus {
+        running: false,
+        pid: 0,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        profile: sysfs.get_profile().ok().map(|p| p.as_str().to_string()),
+        battery_threshold: sysfs.get_battery_threshold().ok(),
+        dgpu_active,
+        ..Default::default()
     }
 }
 
@@ -808,18 +862,25 @@ async fn run_bg_loop(
     let _ = ev_tx.send(GuiEvent::StaticInfo(Box::new(info))).await;
 
     let status_path = runtime_dir().join("status.json");
+    let mut last_sent_status: Option<DaemonStatus> = None;
     if let Ok(raw) = std::fs::read_to_string(&status_path) {
         if let Ok(st) = serde_json::from_str::<DaemonStatus>(&raw) {
+            last_sent_status = Some(st.clone());
             let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
         }
+    }
+    if last_sent_status.is_none() {
+        let synth = synthesize_daemon_status(&sysfs);
+        last_sent_status = Some(synth.clone());
+        let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(synth))).await;
     }
 
     let ctx = Arc::new(BackendCtx {
         services_real: SystemdDbusServices::with_sysfs_root(sysfs.root().to_path_buf()),
         services_fake: FakeServicesBackend::default(),
-        display_real: MutterDisplayConfig,
+        display_real: MutterDisplayConfig::default(),
         display_fake: FakeDisplayConfig::default(),
-        upower_real: UPowerDbus,
+        upower_real: UPowerDbus::default(),
         upower_fake: FakeUPower::default(),
         updates_real: SystemUpdatesRunner::default(),
         updates_fake: FakeUpdatesRunner::default(),
@@ -836,6 +897,17 @@ async fn run_bg_loop(
             pending_action: None,
             dgpu_power: Some("suspended".into()),
         }),
+        in_flight_updates: AtomicBool::new(false),
+        in_flight_services: AtomicBool::new(false),
+        in_flight_upower: AtomicBool::new(false),
+        in_flight_display: AtomicBool::new(false),
+        in_flight_caps: AtomicBool::new(false),
+        in_flight_culprits: AtomicBool::new(false),
+        in_flight_gpu_status: AtomicBool::new(false),
+        in_flight_power_fw: AtomicBool::new(false),
+        in_flight_kbd: AtomicBool::new(false),
+        in_flight_fans: AtomicBool::new(false),
+        last_updates_auto: std::sync::Mutex::new(None),
     });
 
     let sub_task = if !use_fake_world && !sysfs.is_fake() {
@@ -938,12 +1010,14 @@ async fn run_bg_loop(
                 }
 
                 if tick_count.is_multiple_of(2) {
+                    let mut emitted = false;
                     if now >= ipc_backoff_until && sock_path.exists() {
                         match query_daemon_status(&sock_path).await {
                             Ok(st) => {
                                 ipc_backoff_s = 0.5;
+                                last_sent_status = Some(st.clone());
                                 let _ = ev_tx.try_send(GuiEvent::DaemonStatus(Box::new(st)));
-                                continue;
+                                emitted = true;
                             }
                             Err(_) => {
                                 ipc_backoff_until = now + ipc_backoff_s;
@@ -951,9 +1025,20 @@ async fn run_bg_loop(
                             }
                         }
                     }
-                    if let Ok(raw) = std::fs::read_to_string(&status_path) {
-                        if let Ok(st) = serde_json::from_str::<DaemonStatus>(&raw) {
-                            let _ = ev_tx.try_send(GuiEvent::DaemonStatus(Box::new(st)));
+                    if !emitted {
+                        if let Ok(raw) = std::fs::read_to_string(&status_path) {
+                            if let Ok(st) = serde_json::from_str::<DaemonStatus>(&raw) {
+                                last_sent_status = Some(st.clone());
+                                let _ = ev_tx.try_send(GuiEvent::DaemonStatus(Box::new(st)));
+                                emitted = true;
+                            }
+                        }
+                    }
+                    if !emitted {
+                        let synth = synthesize_daemon_status(&sysfs);
+                        if last_sent_status.as_ref() != Some(&synth) {
+                            last_sent_status = Some(synth.clone());
+                            let _ = ev_tx.try_send(GuiEvent::DaemonStatus(Box::new(synth)));
                         }
                     }
                 }
@@ -1251,6 +1336,9 @@ async fn handle_command(
             .await;
         }
         GuiCommand::FetchKbdState => {
+            let Some(_g) = try_enter(&ctx.in_flight_kbd) else {
+                return;
+            };
             let bri = ctx.sysfs.get_kbd_brightness().unwrap_or((3, 3));
             let rgb = if ctx.use_fake_world || ctx.sysfs.is_fake() {
                 let fx = KbdEffect::default();
@@ -1430,6 +1518,9 @@ async fn handle_command(
             notify_res(ev_tx, res).await;
         }
         GuiCommand::FetchServices(scope) => {
+            let Some(_g) = try_enter(&ctx.in_flight_services) else {
+                return;
+            };
             let res = if ctx.use_fake_world {
                 ctx.services_fake.list_units(scope, false).await
             } else {
@@ -1441,6 +1532,7 @@ async fn handle_command(
                     units: res.map_err(|e| e.to_string()),
                 })
                 .await;
+            asusius_sys::mem::trim_heap();
         }
         GuiCommand::ServiceAction {
             scope,
@@ -1479,6 +1571,9 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::FetchDgpuCulprits => {
+            let Some(_g) = try_enter(&ctx.in_flight_culprits) else {
+                return;
+            };
             let rep = if ctx.use_fake_world {
                 DgpuCulpritReport {
                     present: true,
@@ -1534,6 +1629,9 @@ async fn handle_command(
             ctx.disk_scan_cancel.store(true, Ordering::SeqCst);
         }
         GuiCommand::FetchDisplayState => {
+            let Some(_g) = try_enter(&ctx.in_flight_display) else {
+                return;
+            };
             let res = if ctx.use_fake_world {
                 ctx.display_fake.get_state().await
             } else {
@@ -1663,6 +1761,9 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::FetchGpuStatus => {
+            let Some(_g) = try_enter(&ctx.in_flight_gpu_status) else {
+                return;
+            };
             let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
                 ctx.fake_gpu_status
                     .lock()
@@ -1710,6 +1811,9 @@ async fn handle_command(
             }
         }
         GuiCommand::FetchFanCurves(profile) => {
+            let Some(_g) = try_enter(&ctx.in_flight_fans) else {
+                return;
+            };
             let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
                 ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
             } else if let Some(d) = ctx.dbus().await {
@@ -1756,6 +1860,9 @@ async fn handle_command(
             }
         }
         GuiCommand::FetchPowerAndFirmware => {
+            let Some(_g) = try_enter(&ctx.in_flight_power_fw) else {
+                return;
+            };
             let (limits, attrs, cfg) = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
                 (Vec::new(), Vec::new(), AppConfig::default())
             } else {
@@ -1910,6 +2017,21 @@ async fn handle_command(
             notify_res(ev_tx, res).await;
         }
         GuiCommand::CheckUpdates => {
+            let recent_check = ctx
+                .last_updates_auto
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+            if recent_check {
+                if let Some(rep) = asusius_sys::updates_runner::read_updates_cache() {
+                    let _ = ev_tx.send(GuiEvent::UpdatesChecked(Ok(rep))).await;
+                }
+                return;
+            }
+            let Some(_g) = try_enter(&ctx.in_flight_updates) else {
+                return;
+            };
             let res = if ctx.use_fake_world {
                 ctx.updates_fake.check(ctx.sysfs.root()).await
             } else {
@@ -1919,14 +2041,21 @@ async fn handle_command(
                 }
                 r
             };
+            if let Ok(mut guard) = ctx.last_updates_auto.lock() {
+                *guard = Some(Instant::now());
+            }
             let _ = ev_tx
                 .send(GuiEvent::UpdatesChecked(res.map_err(|e| e.to_string())))
                 .await;
+            asusius_sys::mem::trim_heap();
         }
         GuiCommand::RefreshUpdates {
             refresh_metadata,
             skip_unreachable,
         } => {
+            let Some(_g) = try_enter(&ctx.in_flight_updates) else {
+                return;
+            };
             let res = if ctx.use_fake_world {
                 ctx.updates_fake.check(ctx.sysfs.root()).await
             } else {
@@ -1939,9 +2068,13 @@ async fn handle_command(
                 }
                 r
             };
+            if let Ok(mut guard) = ctx.last_updates_auto.lock() {
+                *guard = Some(Instant::now());
+            }
             let _ = ev_tx
                 .send(GuiEvent::UpdatesChecked(res.map_err(|e| e.to_string())))
                 .await;
+            asusius_sys::mem::trim_heap();
         }
         GuiCommand::CancelUpdates => {
             ctx.updates_cancel.store(true, Ordering::SeqCst);
@@ -2064,6 +2197,9 @@ async fn handle_command(
             let _ = ev_tx.send(GuiEvent::UpdateHistoryLoaded(hist)).await;
         }
         GuiCommand::FetchCapabilities => {
+            let Some(_g) = try_enter(&ctx.in_flight_caps) else {
+                return;
+            };
             let (dmi, caps) = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
                 let mut fc = BTreeMap::new();
                 fc.insert(Capability::Profile, CapStatus::ok());
@@ -2114,6 +2250,9 @@ async fn handle_upower_history(
     range: HistoryRange,
     requested_dev: Option<String>,
 ) {
+    let Some(_g) = try_enter(&ctx.in_flight_upower) else {
+        return;
+    };
     let dev_res = if ctx.use_fake_world {
         ctx.upower_fake.enumerate_devices().await
     } else {

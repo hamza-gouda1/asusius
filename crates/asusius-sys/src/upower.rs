@@ -156,9 +156,21 @@ pub trait UPowerBackend: Send + Sync {
     ) -> UPowerFuture<'a, Result<PowerHistorySeries>>;
 }
 
-pub struct UPowerDbus;
+#[derive(Default)]
+pub struct UPowerDbus {
+    sys_conn: tokio::sync::OnceCell<zbus::Connection>,
+}
 
 impl UPowerDbus {
+    async fn system_conn(&self) -> Result<&zbus::Connection> {
+        self.sys_conn
+            .get_or_try_init(|| async {
+                zbus::Connection::system().await.map_err(|e| {
+                    AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}"))
+                })
+            })
+            .await
+    }
     fn prop_f64(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<f64> {
         props
             .get(key)
@@ -223,70 +235,97 @@ impl UPowerDbus {
     }
 }
 
+impl UPowerDbus {
+    pub async fn enumerate_devices_on(&self, conn: &zbus::Connection) -> Result<Vec<PowerDevice>> {
+        let mgr = zbus::Proxy::new(conn, UPOWER_BUS, UPOWER_PATH, UPOWER_BUS)
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let mut paths: Vec<String> = mgr
+            .call::<_, _, Vec<zbus::OwnedObjectPath>>("EnumerateDevices", &())
+            .await
+            .map_err(|e| AsusiusError::BackendUnavailable(e.to_string()))?
+            .into_iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !paths.iter().any(|p| p == DISPLAY_DEVICE_PATH) {
+            paths.push(DISPLAY_DEVICE_PATH.into());
+        }
+
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Ok(prop_proxy) = zbus::Proxy::new(
+                conn,
+                UPOWER_BUS,
+                path.as_str(),
+                "org.freedesktop.DBus.Properties",
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(props) = prop_proxy
+                .call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &(UPOWER_DEVICE_IFACE,))
+                .await
+            else {
+                continue;
+            };
+            let type_id = Self::prop_u32(&props, "Type").unwrap_or(0);
+            let state_id = Self::prop_u32(&props, "State").unwrap_or(0);
+            let power_supply = Self::prop_bool(&props, "PowerSupply");
+            out.push(PowerDevice {
+                kind: classify_upower_device(type_id, power_supply, &path),
+                object_path: path,
+                native_path: Self::prop_str(&props, "NativePath"),
+                model: Self::prop_str(&props, "Model"),
+                vendor: Self::prop_str(&props, "Vendor"),
+                serial: Self::prop_str(&props, "Serial"),
+                is_present: Self::prop_bool(&props, "IsPresent"),
+                is_rechargeable: Self::prop_bool(&props, "IsRechargeable"),
+                power_supply,
+                percentage: Self::prop_f64(&props, "Percentage").filter(|&v| v >= 0.0),
+                state: upower_state_text(state_id).into(),
+                energy_wh: Self::prop_f64(&props, "Energy").filter(|&v| v >= 0.0),
+                energy_full_wh: Self::prop_f64(&props, "EnergyFull").filter(|&v| v >= 0.0),
+                energy_full_design_wh: Self::prop_f64(&props, "EnergyFullDesign")
+                    .filter(|&v| v >= 0.0),
+                energy_rate_w: Self::prop_f64(&props, "EnergyRate").filter(|&v| v >= 0.0),
+                voltage_v: Self::prop_f64(&props, "Voltage").filter(|&v| v >= 0.0),
+                time_to_empty_s: Self::prop_i64(&props, "TimeToEmpty").filter(|&t| t > 0),
+                time_to_full_s: Self::prop_i64(&props, "TimeToFull").filter(|&t| t > 0),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_history_on(
+        &self,
+        conn: &zbus::Connection,
+        device_path: &str,
+        range: HistoryRange,
+    ) -> Result<PowerHistorySeries> {
+        let span = range.timespan_secs();
+        let res = range.resolution_pts();
+        let (percent_res, watts_res, voltage_res) = tokio::join!(
+            Self::fetch_series(conn, device_path, "charge", span, res),
+            Self::fetch_series(conn, device_path, "rate", span, res),
+            Self::fetch_series(conn, device_path, "voltage", span, res),
+        );
+        let percent = percent_res?;
+        let watts = watts_res.unwrap_or_default();
+        let voltage = voltage_res.unwrap_or_default();
+        Ok(PowerHistorySeries {
+            percent,
+            watts,
+            voltage,
+        })
+    }
+}
+
 impl UPowerBackend for UPowerDbus {
     fn enumerate_devices(&self) -> UPowerFuture<'_, Result<Vec<PowerDevice>>> {
         Box::pin(async move {
-            let conn = zbus::Connection::system().await.map_err(|e| {
-                AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}"))
-            })?;
-            let mgr = zbus::Proxy::new(&conn, UPOWER_BUS, UPOWER_PATH, UPOWER_BUS)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-            let mut paths: Vec<String> = mgr
-                .call::<_, _, Vec<zbus::OwnedObjectPath>>("EnumerateDevices", &())
-                .await
-                .map_err(|e| AsusiusError::BackendUnavailable(e.to_string()))?
-                .into_iter()
-                .map(|p| p.as_str().to_string())
-                .collect();
-            if !paths.iter().any(|p| p == DISPLAY_DEVICE_PATH) {
-                paths.push(DISPLAY_DEVICE_PATH.into());
-            }
-
-            let mut out = Vec::with_capacity(paths.len());
-            for path in paths {
-                let Ok(prop_proxy) = zbus::Proxy::new(
-                    &conn,
-                    UPOWER_BUS,
-                    path.as_str(),
-                    "org.freedesktop.DBus.Properties",
-                )
-                .await
-                else {
-                    continue;
-                };
-                let Ok(props) = prop_proxy
-                    .call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &(UPOWER_DEVICE_IFACE,))
-                    .await
-                else {
-                    continue;
-                };
-                let type_id = Self::prop_u32(&props, "Type").unwrap_or(0);
-                let state_id = Self::prop_u32(&props, "State").unwrap_or(0);
-                let power_supply = Self::prop_bool(&props, "PowerSupply");
-                out.push(PowerDevice {
-                    kind: classify_upower_device(type_id, power_supply, &path),
-                    object_path: path,
-                    native_path: Self::prop_str(&props, "NativePath"),
-                    model: Self::prop_str(&props, "Model"),
-                    vendor: Self::prop_str(&props, "Vendor"),
-                    serial: Self::prop_str(&props, "Serial"),
-                    is_present: Self::prop_bool(&props, "IsPresent"),
-                    is_rechargeable: Self::prop_bool(&props, "IsRechargeable"),
-                    power_supply,
-                    percentage: Self::prop_f64(&props, "Percentage").filter(|&v| v >= 0.0),
-                    state: upower_state_text(state_id).into(),
-                    energy_wh: Self::prop_f64(&props, "Energy").filter(|&v| v >= 0.0),
-                    energy_full_wh: Self::prop_f64(&props, "EnergyFull").filter(|&v| v >= 0.0),
-                    energy_full_design_wh: Self::prop_f64(&props, "EnergyFullDesign")
-                        .filter(|&v| v >= 0.0),
-                    energy_rate_w: Self::prop_f64(&props, "EnergyRate").filter(|&v| v >= 0.0),
-                    voltage_v: Self::prop_f64(&props, "Voltage").filter(|&v| v >= 0.0),
-                    time_to_empty_s: Self::prop_i64(&props, "TimeToEmpty").filter(|&t| t > 0),
-                    time_to_full_s: Self::prop_i64(&props, "TimeToFull").filter(|&t| t > 0),
-                });
-            }
-            Ok(out)
+            let conn = self.system_conn().await?;
+            self.enumerate_devices_on(conn).await
         })
     }
 
@@ -296,24 +335,8 @@ impl UPowerBackend for UPowerDbus {
         range: HistoryRange,
     ) -> UPowerFuture<'a, Result<PowerHistorySeries>> {
         Box::pin(async move {
-            let conn = zbus::Connection::system().await.map_err(|e| {
-                AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}"))
-            })?;
-            let span = range.timespan_secs();
-            let res = range.resolution_pts();
-            let (percent_res, watts_res, voltage_res) = tokio::join!(
-                Self::fetch_series(&conn, device_path, "charge", span, res),
-                Self::fetch_series(&conn, device_path, "rate", span, res),
-                Self::fetch_series(&conn, device_path, "voltage", span, res),
-            );
-            let percent = percent_res?;
-            let watts = watts_res.unwrap_or_default();
-            let voltage = voltage_res.unwrap_or_default();
-            Ok(PowerHistorySeries {
-                percent,
-                watts,
-                voltage,
-            })
+            let conn = self.system_conn().await?;
+            self.get_history_on(conn, device_path, range).await
         })
     }
 }
