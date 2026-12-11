@@ -958,11 +958,66 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         })
         .collect();
 
+    let mut tools = Value::Null;
+    if !sysfs.is_fake() {
+        let helper_path = [
+            "/usr/local/libexec/asusius-helper",
+            "/usr/libexec/asusius-helper",
+            "/usr/lib/asusius/asusius-helper",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .map(|p| p.to_string());
+
+        let ext_uuid = "asusius-quick@hamza-gouda";
+        let mut ext_dirs = Vec::new();
+        if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                ext_dirs.push(Path::new(&xdg).join("gnome-shell/extensions").join(ext_uuid));
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            if !home.is_empty() {
+                ext_dirs.push(
+                    Path::new(&home)
+                        .join(".local/share/gnome-shell/extensions")
+                        .join(ext_uuid),
+                );
+            }
+        }
+        ext_dirs.push(Path::new("/usr/share/gnome-shell/extensions").join(ext_uuid));
+        ext_dirs.push(Path::new("/usr/local/share/gnome-shell/extensions").join(ext_uuid));
+        let extension_installed = ext_dirs
+            .iter()
+            .any(|d| d.join("metadata.json").is_file());
+
+        let ppd_active = probe_systemctl_active("power-profiles-daemon.service", false)
+            .filter(|s| s == "active")
+            .or_else(|| probe_systemctl_active("tuned-ppd.service", false));
+
+        tools = json!({
+            "asusctl": probe_cmd_first_line("asusctl", &["--version"], ctx),
+            "supergfxctl": probe_cmd_first_line("supergfxctl", &["--version"], ctx),
+            "gnome_shell": probe_cmd_first_line("gnome-shell", &["--version"], ctx),
+            "polkit_helper": helper_path,
+            "extension_installed": extension_installed,
+            "services": {
+                "asusd": probe_systemctl_active("asusd.service", false),
+                "supergfxd": probe_systemctl_active("supergfxd.service", false),
+                "power_profiles": ppd_active,
+                "asusiusd": probe_systemctl_active("asusiusd.service", true),
+            }
+        });
+    }
+
     let raw = json!({
         "asusius_version": VERSION,
         "mode": if sysfs.is_fake() { "fake" } else { "hardware" },
         "os": read_os_pretty(sysfs.root()),
         "kernel": read_kernel_release(),
+        "machine": env::consts::ARCH,
+        "desktop": env::var("XDG_CURRENT_DESKTOP").ok().map(|s| redact_hardware_report(&s, ctx)),
+        "session_type": env::var("XDG_SESSION_TYPE").ok().map(|s| redact_hardware_report(&s, ctx)),
         "dmi": {
             "sys_vendor": redact_hardware_report(&dmi.sys_vendor, ctx),
             "product_name": redact_hardware_report(&dmi.product_name, ctx),
@@ -977,6 +1032,7 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "firmware_driver": quirk.firmware_driver,
             "rgb_topology": quirk.rgb_topology,
         },
+        "tools": tools,
         "gpus": gpus,
         "capabilities": cap_map,
     });
@@ -985,18 +1041,63 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
     serde_json::from_str(&scrubbed).unwrap_or(raw)
 }
 
+fn probe_cmd_first_line(bin: &str, args: &[&str], ctx: &RedactContext) -> Option<String> {
+    let out = std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return None;
+    }
+    Some(redact_hardware_report(first, ctx))
+}
+
+fn probe_systemctl_active(unit: &str, user: bool) -> Option<String> {
+    let mut cmd = std::process::Command::new("systemctl");
+    if user {
+        cmd.arg("--user");
+    }
+    let out = cmd
+        .args(["is-active", unit])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let el = err.lines().next().unwrap_or("").trim();
+        if el.is_empty() {
+            return None;
+        }
+        return Some(el.to_string());
+    }
+    Some(line.to_string())
+}
+
 fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
     if dargs.reset_quirks {
-        let plan = json!({
-            "action": "reset_quirks",
-            "dry_run": dargs.dry_run,
-            "profile": "balanced",
-            "clear_scenario_snapshot": true,
-        });
+        let override_path = config_dir().join("quirks.json");
+        let existed = override_path.exists();
         if !dargs.dry_run {
+            let _ = fs::remove_file(&override_path);
             let _ = sysfs.set_profile(Profile::Balanced);
             let _ = fs::remove_file(state_dir().join("active-scenario.json"));
         }
+        let plan = json!({
+            "action": "reset_quirks",
+            "dry_run": dargs.dry_run,
+            "removed": existed,
+            "path": override_path.display().to_string(),
+            "profile": "balanced",
+            "clear_scenario_snapshot": true,
+        });
         return (0, serde_json::to_string_pretty(&plan).unwrap_or_default());
     }
 
@@ -1019,7 +1120,7 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
              - **Vendor / Model:** {} {} (`{}`)\n\
              - **BIOS:** {}\n\
              - **Matched Quirk:** `{}` ({})\n\
-             - **OS / Kernel:** {} / {}\n\n\
+             - **OS / Kernel:** {} / {} ({})\n\n\
              ```json\n{}\n```",
             VERSION,
             report["dmi"]["sys_vendor"].as_str().unwrap_or("?"),
@@ -1030,22 +1131,92 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
             report["matched_quirk"]["family"].as_str().unwrap_or("?"),
             report["os"].as_str().unwrap_or("?"),
             report["kernel"].as_str().unwrap_or("?"),
+            report["machine"].as_str().unwrap_or("?"),
             serde_json::to_string_pretty(&report).unwrap_or_default(),
         );
         return (0, md);
     }
 
-    let summary = format!(
-        "Asusius {VERSION} ({})\nOS: {} | Kernel: {}\nHardware: {} {} (BIOS {})\nMatched quirk: {}",
-        report["mode"].as_str().unwrap_or("?"),
-        report["os"].as_str().unwrap_or("?"),
-        report["kernel"].as_str().unwrap_or("?"),
+    let mut lines = vec![
+        format!(
+            "Asusius {VERSION} ({})",
+            report["mode"].as_str().unwrap_or("?")
+        ),
+        format!(
+            "OS: {} | Kernel: {} ({})",
+            report["os"].as_str().unwrap_or("?"),
+            report["kernel"].as_str().unwrap_or("?"),
+            report["machine"].as_str().unwrap_or("?")
+        ),
+    ];
+    if report["desktop"].is_string() || report["session_type"].is_string() {
+        lines.push(format!(
+            "Session: {} ({})",
+            report["desktop"].as_str().unwrap_or("-"),
+            report["session_type"].as_str().unwrap_or("-")
+        ));
+    }
+    lines.push(format!(
+        "Hardware: {} {} (BIOS {})",
         report["dmi"]["sys_vendor"].as_str().unwrap_or("?"),
         report["dmi"]["product_name"].as_str().unwrap_or("?"),
-        report["dmi"]["bios_version"].as_str().unwrap_or("?"),
+        report["dmi"]["bios_version"].as_str().unwrap_or("?")
+    ));
+    lines.push(format!(
+        "Matched quirk: {} ({})",
         report["matched_quirk"]["id"].as_str().unwrap_or("?"),
-    );
-    (0, summary)
+        report["matched_quirk"]["family"].as_str().unwrap_or("?")
+    ));
+    if let Some(tools) = report["tools"].as_object() {
+        let opt_s = |k: &str| -> &str { tools.get(k).and_then(|v| v.as_str()).unwrap_or("missing") };
+        lines.push(format!(
+            "Tools: asusctl={} | supergfxctl={} | gnome-shell={}",
+            opt_s("asusctl"),
+            opt_s("supergfxctl"),
+            opt_s("gnome_shell")
+        ));
+        if let Some(svcs) = tools.get("services").and_then(|v| v.as_object()) {
+            let s_opt = |k: &str| -> &str { svcs.get(k).and_then(|v| v.as_str()).unwrap_or("?") };
+            lines.push(format!(
+                "Services: asusd={} | supergfxd={} | ppd={} | asusiusd={}",
+                s_opt("asusd"),
+                s_opt("supergfxd"),
+                s_opt("power_profiles"),
+                s_opt("asusiusd")
+            ));
+        }
+        lines.push(format!(
+            "Integration: helper={} | extension={}",
+            tools
+                .get("polkit_helper")
+                .and_then(|v| v.as_str())
+                .unwrap_or("not installed"),
+            if tools
+                .get("extension_installed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "installed"
+            } else {
+                "not installed"
+            }
+        ));
+    }
+    lines.push("Capabilities:".into());
+    if let Some(caps) = report["capabilities"].as_object() {
+        for (k, info) in caps {
+            if info["available"].as_bool().unwrap_or(false) {
+                lines.push(format!(
+                    "  [ok] {k}: {}",
+                    info["backend"].as_str().unwrap_or("sysfs")
+                ));
+            } else {
+                let why = info["reason"].as_str().unwrap_or("unavailable");
+                lines.push(format!("  [--] {k}: {why}"));
+            }
+        }
+    }
+    (0, lines.join("\n"))
 }
 
 fn read_os_pretty(root: &Path) -> String {
