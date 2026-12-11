@@ -976,48 +976,61 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
         let rad = (cell.h * 0.28).min(cell.w * 0.25).min(4.2);
 
         if glow > 0.03 {
+            // Soft outer halo diffusing onto the anodized well
             rounded_rect(
                 cr,
-                cell.x - 1.5,
-                cell.y - 0.8,
-                cell.w + 3.0,
-                cell.h + 2.8,
-                rad + 1.2,
+                cell.x - 2.2,
+                cell.y - 1.4,
+                cell.w + 4.4,
+                cell.h + 3.8,
+                rad + 1.8,
             );
-            cr.set_source_rgba(col.0, col.1, col.2, 0.22 * glow.min(1.0));
+            cr.set_source_rgba(col.0, col.1, col.2, 0.16 * glow.min(1.0));
+            let _ = cr.fill();
+
+            rounded_rect(
+                cr,
+                cell.x - 1.0,
+                cell.y - 0.6,
+                cell.w + 2.0,
+                cell.h + 2.0,
+                rad + 0.9,
+            );
+            cr.set_source_rgba(col.0, col.1, col.2, 0.34 * glow.min(1.0));
             let _ = cr.fill();
         }
 
         rounded_rect(cr, cell.x, cell.y, cell.w, cell.h, rad);
-        match cell.tag {
-            KeyTag::Esc => cr.set_source_rgb(
-                0.24 + col.0 * 0.55,
-                0.09 + col.1 * 0.35,
-                0.13 + col.2 * 0.42,
+        let (kr, kg, kb) = match cell.tag {
+            KeyTag::Esc => (
+                0.28 + col.0 * 0.64,
+                0.09 + col.1 * 0.42,
+                0.14 + col.2 * 0.48,
             ),
-            t if t.is_wasd() => cr.set_source_rgb(
-                0.14 + col.0 * 0.62,
-                0.13 + col.1 * 0.62,
-                0.14 + col.2 * 0.62,
+            t if t.is_wasd() => (
+                0.16 + col.0 * 0.78,
+                0.15 + col.1 * 0.78,
+                0.16 + col.2 * 0.78,
             ),
-            _ => cr.set_source_rgb(
-                0.10 + col.0 * 0.50,
-                0.088 + col.1 * 0.50,
-                0.095 + col.2 * 0.50,
+            _ => (
+                0.12 + col.0 * 0.72,
+                0.11 + col.1 * 0.72,
+                0.125 + col.2 * 0.72,
             ),
-        }
+        };
+        cr.set_source_rgb(kr, kg, kb);
         let _ = cr.fill_preserve();
 
-        cr.set_line_width(if cell.tag.is_wasd() { 1.1 } else { 0.9 });
+        cr.set_line_width(if cell.tag.is_wasd() { 1.2 } else { 0.9 });
         if glow > 0.03 {
             cr.set_source_rgba(
-                0.2 + col.0 * 0.8,
-                0.2 + col.1 * 0.8,
-                0.2 + col.2 * 0.8,
-                if cell.tag.is_wasd() { 0.72 } else { 0.48 },
+                (0.28 + col.0 * 0.72).min(1.0),
+                (0.26 + col.1 * 0.74).min(1.0),
+                (0.28 + col.2 * 0.72).min(1.0),
+                if cell.tag.is_wasd() { 0.88 } else { 0.64 },
             );
         } else {
-            cr.set_source_rgba(1.0, 1.0, 1.0, if cell.tag.is_wasd() { 0.18 } else { 0.09 });
+            cr.set_source_rgba(1.0, 1.0, 1.0, if cell.tag.is_wasd() { 0.22 } else { 0.11 });
         }
         let _ = cr.stroke();
 
@@ -1025,46 +1038,56 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
         if cell.w > 8.0 && cell.h > 8.0 {
             cr.move_to(cell.x + rad, cell.y + 1.2);
             cr.line_to(cell.x + cell.w - rad, cell.y + 1.2);
-            cr.set_source_rgba(1.0, 1.0, 1.0, if cell.tag.is_wasd() { 0.12 } else { 0.07 });
+            cr.set_source_rgba(
+                1.0,
+                1.0,
+                1.0,
+                if glow > 0.3 { 0.28 } else if cell.tag.is_wasd() { 0.14 } else { 0.08 },
+            );
             cr.set_line_width(1.0);
             let _ = cr.stroke();
         }
 
         if matches!(cell.tag, KeyTag::Spc) && glow > 0.02 {
-            let bar_w = cell.w * 0.36;
+            let bar_w = cell.w * 0.42;
             rounded_rect(
                 cr,
                 cell.x + (cell.w - bar_w) * 0.5,
-                cell.y + cell.h * 0.42,
+                cell.y + cell.h * 0.40,
                 bar_w,
-                2.2,
-                1.1,
+                2.6,
+                1.3,
             );
             cr.set_source_rgba(
-                (col.0 + 0.15).min(1.0),
-                (col.1 + 0.15).min(1.0),
-                (col.2 + 0.15).min(1.0),
-                0.95,
+                (col.0 + 0.25).min(1.0),
+                (col.1 + 0.25).min(1.0),
+                (col.2 + 0.25).min(1.0),
+                0.96,
             );
             let _ = cr.fill();
         } else if let Some(lbl) = cell.tag.label() {
-            if cell.w >= 16.0 && cell.h >= 14.0 {
+            if cell.w >= 12.0 && cell.h >= 10.5 {
                 let lay = wasd_layout.get_or_insert_with(|| {
                     let l = new_layout(cr);
-                    l.set_font_description(Some(&mono_font_desc(8.0, true)));
+                    l.set_font_description(Some(&mono_font_desc(7.5, true)));
                     l
                 });
                 lay.set_text(lbl);
                 let (tw, th) = lay.pixel_size();
-                cr.set_source_rgba(
-                    0.7 + col.0 * 0.3,
-                    0.68 + col.1 * 0.3,
-                    0.68 + col.2 * 0.3,
-                    if glow > 0.05 { 0.90 } else { 0.55 },
-                );
+                let luma = 0.299 * kr + 0.587 * kg + 0.114 * kb;
+                if luma > 0.56 {
+                    cr.set_source_rgba(0.08, 0.06, 0.08, 0.90);
+                } else {
+                    cr.set_source_rgba(
+                        (0.76 + col.0 * 0.24).min(1.0),
+                        (0.74 + col.1 * 0.24).min(1.0),
+                        (0.75 + col.2 * 0.24).min(1.0),
+                        if glow > 0.05 { 0.95 } else { 0.62 },
+                    );
+                }
                 cr.move_to(
                     (cell.x + (cell.w - f64::from(tw)) * 0.5).round(),
-                    (cell.y + (cell.h - f64::from(th)) * 0.5 - 0.5).round(),
+                    (cell.y + (cell.h - f64::from(th)) * 0.5 - 0.3).round(),
                 );
                 pangocairo::functions::show_layout(cr, lay);
             }

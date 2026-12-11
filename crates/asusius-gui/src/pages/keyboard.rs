@@ -694,6 +694,7 @@ struct UiRefs {
     ctx: PageContext,
     color_dialog: gtk4::ColorDialog,
     preview: KeyboardPreview,
+    hud_pill: gtk4::Label,
     swatch: EffectSwatch,
     bri_row: adw::ActionRow,
     bri_btns: Vec<gtk4::ToggleButton>,
@@ -767,7 +768,10 @@ impl KeyboardPage {
 
         // 1. Live Keyboard Preview
         let g_prev = adw::PreferencesGroup::new();
-        let preview = KeyboardPreview::new(460, 120);
+        g_prev.set_title("Live deck preview");
+        let hud_pill = pill_label("High · #9E2A47", "accent");
+        g_prev.set_header_suffix(Some(&hud_pill));
+        let preview = KeyboardPreview::new(480, 146);
         preview.set_rgb([158, 42, 71], 3);
         g_prev.add(preview.widget());
 
@@ -992,6 +996,7 @@ impl KeyboardPage {
             ctx,
             color_dialog: shared_color_dialog,
             preview,
+            hud_pill,
             swatch,
             bri_row,
             bri_btns: bri_btns.clone(),
@@ -1563,6 +1568,23 @@ fn describe_hw(ui: &Rc<UiRefs>) {
     ui.fx_grp.set_description(Some(&esc(&note)));
 }
 
+fn sync_hud_pill(ui: &UiRefs, rgb: [u8; 3], bri: u32, effect_label: Option<&str>) {
+    let bri_lbl = BRIGHTNESS_NAMES
+        .get(bri.min(3) as usize)
+        .copied()
+        .unwrap_or("High");
+    if bri == 0 {
+        set_pill_tone(&ui.hud_pill, "Off", "dim");
+        return;
+    }
+    let hex = format_hex_rgb(rgb).to_ascii_uppercase();
+    let txt = match effect_label {
+        Some(lbl) => format!("{bri_lbl} · {lbl}"),
+        None => format!("{bri_lbl} · {hex}"),
+    };
+    set_pill_tone(&ui.hud_pill, &txt, "accent");
+}
+
 fn show_hw_preview(ui: &Rc<UiRefs>, preview_hw: bool) {
     let (eff, breathe) = {
         let f = ui.form.borrow();
@@ -1574,6 +1596,15 @@ fn show_hw_preview(ui: &Rc<UiRefs>, preview_hw: bool) {
     let soft_active = ui.soft.borrow().selected.is_some();
     if preview_hw || !soft_active {
         ui.preview.set_effect(&eff, bri, breathe);
+        let mode_lbl = match eff.mode {
+            0 => None,
+            1 => Some("Breathe"),
+            2 => Some("Color Cycle"),
+            3 => Some("Rainbow"),
+            10 => Some("Pulse"),
+            _ => Some("Hardware Aura"),
+        };
+        sync_hud_pill(ui, eff.colour1, bri, mode_lbl);
     }
 }
 
@@ -2080,6 +2111,7 @@ fn render_soft_frame(ui: &Rc<UiRefs>) {
             bri,
             "alternate",
         );
+        sync_hud_pill(ui, rgb, bri, active_id.as_deref());
     } else if active_id.is_none() {
         show_hw_preview(ui, false);
     }
