@@ -117,7 +117,7 @@ pub struct PaletteEntry {
     pub kind: PaletteKind,
 }
 
-const PALETTE_ACTIONS: [(&str, &str, &str, &str); 13] = [
+const PALETTE_ACTIONS: [(&str, &str, &str, &str); 16] = [
     (
         "profile:quiet",
         "Set profile: Quiet",
@@ -177,6 +177,24 @@ const PALETTE_ACTIONS: [(&str, &str, &str, &str); 13] = [
         "Disable Smart Game Mode",
         "game mode disable off",
         "input-gaming-symbolic",
+    ),
+    (
+        "scenario:quiet-study",
+        "Apply workflow: Quiet Study",
+        "quiet study silent library workflow scenario battery",
+        "weather-clear-night-symbolic",
+    ),
+    (
+        "scenario:balanced",
+        "Apply workflow: Balanced",
+        "balanced daily workflow scenario",
+        "power-profile-balanced-symbolic",
+    ),
+    (
+        "scenario:docked-max",
+        "Apply workflow: Docked Max",
+        "docked max gaming compile performance workflow scenario",
+        "power-profile-performance-symbolic",
     ),
     (
         "scenario:restore",
@@ -1344,7 +1362,10 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                 p.on_event(&ev);
             }
         }
-        GuiEvent::ServicesLoaded { scope, units: Ok(list) } => {
+        GuiEvent::ServicesLoaded {
+            scope,
+            units: Ok(list),
+        } => {
             if *scope == asusius_sys::services::ServiceScope::System {
                 st.last_services_sys = Some(list.clone());
             }
@@ -1511,6 +1532,17 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
                 },
                 3,
             );
+        }
+        "scenario:quiet-study" | "scenario:balanced" | "scenario:docked-max" => {
+            if let Some(sid) = act_id.strip_prefix("scenario:") {
+                let name = match sid {
+                    "quiet-study" => "Quiet Study",
+                    "docked-max" => "Docked Max",
+                    _ => "Balanced",
+                };
+                hub.send(GuiCommand::ApplyScenario(sid.to_string()));
+                add_toast(&toast_overlay, &format!("Applying {name} workflow…"), 3);
+            }
         }
         "scenario:restore" => hub.send(GuiCommand::RestoreScenario),
         "prefs:temp" => {

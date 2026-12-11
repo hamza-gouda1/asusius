@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use asusius_core::config::AppConfig;
 use asusius_core::models::{CapStatus, Capability, FirmwareAttribute, PowerLimit, Profile};
+use asusius_core::scenarios::{builtin_scenarios, PowerScenario};
 use asusius_sys::sampler::TelemetrySnapshot;
 use gtk4::glib;
 use gtk4::pango;
@@ -180,7 +181,7 @@ struct UiRefs {
 
     // Scenarios
     scen_group: adw::PreferencesGroup,
-    scen_btns: Vec<(&'static str, gtk4::Button)>,
+    scen_btns: Vec<(String, gtk4::Button, gtk4::Label)>,
     active_scenario_id: RefCell<Option<String>>,
     custom_scen_rows: RefCell<Vec<gtk4::Widget>>,
 
@@ -317,44 +318,85 @@ impl PerformancePage {
         let live_gov_pill = make_live_pill(true);
         g_prof.add(&live_strip);
 
-        // 2. Power scenarios
+        // 2. Power & thermal workflows
         let scen_group = adw::PreferencesGroup::new();
-        scen_group.set_title("Power scenarios");
+        scen_group.set_title("Power & thermal workflows");
         scen_group.set_description(Some(
-            "One-click coordinated profiles with automatic snapshot and restore.",
+            "Coordinated presets adjusting profile, fan curves, CPU boost, keyboard backlight, and charge cap together — with automatic snapshot and restore.",
         ));
-        let scen_row = adw::ActionRow::new();
-        scen_row.set_title(&esc("Apply preset"));
-        scen_row.set_subtitle(&esc(
-            "Quiet Study, Balanced daily driver, or Docked Max performance.",
+        let restore_btn = action_button("Restore previous", "flat", Some("edit-undo-symbolic"));
+        restore_btn.set_valign(gtk4::Align::Center);
+        restore_btn.set_tooltip_text(Some(
+            "Revert settings captured before the last workflow was applied",
         ));
-        scen_row.set_subtitle_lines(0);
-        scen_group.add(&scen_row);
+        scen_group.set_header_suffix(Some(&restore_btn));
 
         let scen_flow = gtk4::FlowBox::new();
         scen_flow.set_selection_mode(gtk4::SelectionMode::None);
-        scen_flow.set_homogeneous(false);
+        scen_flow.set_homogeneous(true);
         scen_flow.set_min_children_per_line(1);
-        scen_flow.set_max_children_per_line(4);
-        scen_flow.set_column_spacing(6);
-        scen_flow.set_row_spacing(6);
+        scen_flow.set_max_children_per_line(3);
+        scen_flow.set_column_spacing(10);
+        scen_flow.set_row_spacing(10);
         scen_flow.set_margin_top(6);
-        scen_flow.set_margin_bottom(10);
-        scen_flow.set_margin_start(12);
-        scen_flow.set_margin_end(12);
+        scen_flow.set_margin_bottom(6);
 
         let mut scen_btns = Vec::new();
-        for (sid, lbl) in [
-            ("quiet-study", "Quiet Study"),
-            ("balanced", "Balanced"),
-            ("docked-max", "Docked Max"),
-        ] {
-            let btn = action_button(lbl, "pill-button", None);
-            scen_btns.push((sid, btn.clone()));
+        for sc in builtin_scenarios() {
+            let icon = match sc.id.as_str() {
+                "quiet-study" => "weather-clear-night-symbolic",
+                "docked-max" => "power-profile-performance-symbolic",
+                _ => "power-profile-balanced-symbolic",
+            };
+            let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+
+            let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            badge.add_css_class("card-icon-badge");
+            badge.append(&gtk4::Image::from_icon_name(icon));
+            top.append(&badge);
+
+            let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            spacer.set_hexpand(true);
+            top.append(&spacer);
+
+            let active_pill = pill_label("Active", "accent");
+            active_pill.add_css_class("card-active-pill");
+            active_pill.set_visible(false);
+            top.append(&active_pill);
+            bx.append(&top);
+
+            let t_lbl = gtk4::Label::new(Some(&sc.name));
+            t_lbl.add_css_class("card-title");
+            t_lbl.set_xalign(0.0);
+            t_lbl.set_wrap(true);
+            t_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            t_lbl.set_margin_top(6);
+            bx.append(&t_lbl);
+
+            let s_lbl = gtk4::Label::new(Some(&sc.description));
+            s_lbl.add_css_class("card-sub");
+            s_lbl.set_xalign(0.0);
+            s_lbl.set_wrap(true);
+            s_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            bx.append(&s_lbl);
+
+            let sum_lbl = gtk4::Label::new(Some(&workflow_card_summary(&sc)));
+            sum_lbl.add_css_class("caption");
+            sum_lbl.add_css_class("dim-label");
+            sum_lbl.set_xalign(0.0);
+            sum_lbl.set_wrap(true);
+            sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            sum_lbl.set_margin_top(4);
+            bx.append(&sum_lbl);
+
+            let btn = gtk4::Button::new();
+            btn.set_child(Some(&bx));
+            btn.add_css_class("profile-card");
+            btn.add_css_class("workflow-card");
+            scen_btns.push((sc.id, btn.clone(), active_pill));
             scen_flow.append(&btn);
         }
-        let restore_btn = action_button("Restore", "pill-button", None);
-        scen_flow.append(&restore_btn);
 
         let mut ch = scen_flow.first_child();
         while let Some(c) = ch {
@@ -495,10 +537,10 @@ impl PerformancePage {
             });
         }
 
-        // Wire scenario buttons with active pill feedback
-        for (sid, btn) in &ui.scen_btns {
+        // Wire scenario cards with active badge & border feedback
+        for (sid, btn, _) in &ui.scen_btns {
             let ui_s = Rc::downgrade(&ui);
-            let sid_str = (*sid).to_string();
+            let sid_str = sid.clone();
             btn.connect_clicked(move |_| {
                 let Some(u) = ui_s.upgrade() else { return };
                 *u.active_scenario_id.borrow_mut() = Some(sid_str.clone());
@@ -561,13 +603,68 @@ fn sync_profile_ticks(ui: &UiRefs) {
 
 fn sync_scenario_buttons(ui: &UiRefs) {
     let active_id = ui.active_scenario_id.borrow().clone();
-    for (sid, btn) in &ui.scen_btns {
-        if active_id.as_deref() == Some(*sid) {
+    for (sid, btn, pill) in &ui.scen_btns {
+        let active = active_id.as_deref() == Some(sid.as_str());
+        pill.set_visible(active);
+        if active {
+            btn.add_css_class("profile-card-active");
             btn.add_css_class("scenario-active");
         } else {
+            btn.remove_css_class("profile-card-active");
             btn.remove_css_class("scenario-active");
         }
     }
+}
+
+/// Format a coordinated power & thermal scenario's active adjustments in plain language.
+pub fn workflow_card_summary(sc: &PowerScenario) -> String {
+    let prof_lbl = match sc.profile {
+        Profile::Quiet => "Quiet",
+        Profile::Balanced => "Balanced",
+        Profile::Performance => "Performance",
+    };
+    let mut parts = vec![format!("{prof_lbl} profile")];
+    if let Some(ref preset) = sc.fan_curve_preset {
+        let p = match preset.as_str() {
+            "quiet" => "Quiet fans".into(),
+            "balanced" => "Balanced fans".into(),
+            "performance" => "Performance fans".into(),
+            other => format!("{other} fans"),
+        };
+        parts.push(p);
+    }
+    match sc.turbo_boost {
+        Some(false) => parts.push("Turbo boost off".into()),
+        Some(true) => {
+            let (epp_lbl, _) = human_gov_epp(None, sc.cpu_epp.as_deref());
+            if epp_lbl.is_empty() {
+                parts.push("Turbo boost on".into());
+            } else {
+                parts.push(epp_lbl);
+            }
+        }
+        None => {
+            if let Some(ref epp) = sc.cpu_epp {
+                let (epp_lbl, _) = human_gov_epp(None, Some(epp));
+                if !epp_lbl.is_empty() {
+                    parts.push(epp_lbl);
+                }
+            }
+        }
+    }
+    if let Some(bri) = sc.kbd_brightness {
+        let kb = match bri {
+            0 => "Keyboard off",
+            1 => "Keyboard low",
+            2 => "Keyboard med",
+            _ => "Keyboard high",
+        };
+        parts.push(kb.into());
+    }
+    if let Some(cap) = sc.charge_limit {
+        parts.push(format!("Charge cap {cap}%"));
+    }
+    parts.join(" · ")
 }
 
 fn human_gov_epp(gov: Option<&str>, epp: Option<&str>) -> (String, String) {

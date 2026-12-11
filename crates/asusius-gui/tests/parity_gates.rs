@@ -208,7 +208,7 @@ css_class_wired_matrix! {
 }
 
 #[test]
-fn command_palette_includes_all_21_pages_and_13_actions() {
+fn command_palette_includes_all_21_pages_and_16_actions() {
     let entries = all_palette_entries();
     let page_n = entries
         .iter()
@@ -219,7 +219,7 @@ fn command_palette_includes_all_21_pages_and_13_actions() {
         .filter(|e| matches!(e.kind, PaletteKind::Action(_)))
         .count();
     assert_eq!(page_n, NAV_ENTRIES.len());
-    assert_eq!(act_n, 13);
+    assert_eq!(act_n, 16);
     let unique: BTreeSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(unique.len(), entries.len());
 }
@@ -253,6 +253,9 @@ palette_query_matrix! {
     pal_copy => ("copy diagnostics", "action:about:copy"),
     pal_gm_on => ("enable smart game", "action:gamemode:on"),
     pal_gm_off => ("disable smart game", "action:gamemode:off"),
+    pal_wf_quiet => ("quiet study", "action:scenario:quiet-study"),
+    pal_wf_bal => ("daily workflow", "action:scenario:balanced"),
+    pal_wf_dock => ("docked max", "action:scenario:docked-max"),
     pal_scen => ("restore", "action:scenario:restore"),
     pal_temp => ("fahrenheit", "action:prefs:temp"),
     pal_theme => ("bordeaux", "action:prefs:theme"),
@@ -577,6 +580,29 @@ fn app_config_defaults_stay_valid() {
     let cfg = AppConfig::default();
     assert!(!cfg.updates.skip_unreachable);
     assert!(cfg.effects.active.is_none());
+}
+
+#[test]
+fn workflow_card_summary_formats_coordinated_adjustments() {
+    let scenarios = asusius_core::scenarios::builtin_scenarios();
+    let quiet = scenarios.iter().find(|s| s.id == "quiet-study").unwrap();
+    let q_sum = asusius_gui::pages::performance::workflow_card_summary(quiet);
+    assert!(q_sum.contains("Quiet profile"), "{q_sum}");
+    assert!(q_sum.contains("Quiet fans"), "{q_sum}");
+    assert!(q_sum.contains("Turbo boost off"), "{q_sum}");
+    assert!(q_sum.contains("Keyboard low"), "{q_sum}");
+    assert!(q_sum.contains("Charge cap 80%"), "{q_sum}");
+
+    let bal = scenarios.iter().find(|s| s.id == "balanced").unwrap();
+    let b_sum = asusius_gui::pages::performance::workflow_card_summary(bal);
+    assert!(b_sum.contains("Balanced profile"), "{b_sum}");
+    assert!(b_sum.contains("Balanced fans"), "{b_sum}");
+
+    let max = scenarios.iter().find(|s| s.id == "docked-max").unwrap();
+    let m_sum = asusius_gui::pages::performance::workflow_card_summary(max);
+    assert!(m_sum.contains("Performance profile"), "{m_sum}");
+    assert!(m_sum.contains("Performance fans"), "{m_sum}");
+    assert!(m_sum.contains("Keyboard high"), "{m_sum}");
 }
 
 proptest! {
