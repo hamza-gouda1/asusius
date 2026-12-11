@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_services;
 pub mod power_auto_kbd;
+pub mod updates;
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};

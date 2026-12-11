@@ -20,17 +20,14 @@ use asusius_core::ipc::{IpcOp, IpcRequest};
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::QuirkRegistry;
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
-use asusius_sys::apt_preflight::{discover_apt_origins, probe_origins, ProxyConfig};
 use asusius_sys::culprits::detect_dgpu_culprits;
 use asusius_sys::dbus::{DbusTransport, ZbusTransport};
 use asusius_sys::nvml::DgpuStateMachine;
 use asusius_sys::sysfs::SysfsBackend;
-use asusius_sys::updates_runner::{
-    write_updates_cache, ApplySelection, FakeUpdatesRunner, SystemUpdatesRunner, UpdatesRunner,
-};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 
+pub use commands::updates::{UpdatesArgs, UpdatesSub};
 use crate::mcp_server::McpServer;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -77,7 +74,11 @@ pub enum Command {
     Kbd(commands::power_auto_kbd::KbdArgs),
     /// Watch live daemon IPC events
     Watch,
-    /// Update preflight & changelog utilities
+    /// Manage AI assistant access, standing grants, and approvals
+    Agent(commands::agent_services::AgentArgs),
+    /// Inspect and control systemd services
+    Services(commands::agent_services::ServicesArgs),
+    /// Software, firmware, and driver updates
     Updates(UpdatesArgs),
     /// MCP JSON-RPC 2.0 server over stdio
     Mcp(McpArgs),
@@ -155,45 +156,6 @@ pub struct AnalyticsArgs {
     pub since: String,
     #[arg(long, default_value = "text")]
     pub format: String,
-}
-
-#[derive(Args, Debug)]
-pub struct UpdatesArgs {
-    #[command(subcommand)]
-    pub sub: UpdatesSub,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum UpdatesSub {
-    /// Probe APT HTTP/HTTPS repository reachability
-    Preflight {
-        #[arg(long, default_value_t = 3)]
-        timeout: u64,
-    },
-    /// Check all configured update sources and refresh the cache
-    Check {
-        /// Force metadata refresh (apt/flatpak/fwupd) before checking
-        #[arg(long)]
-        refresh: bool,
-        /// Skip unreachable APT origins reported by preflight
-        #[arg(long)]
-        skip_unreachable: bool,
-    },
-    /// Apply pending updates using the unified update runner
-    Apply {
-        /// Only select security updates
-        #[arg(long)]
-        security_only: bool,
-        /// Restrict to one source (apt, snap, flatpak, fwupd)
-        #[arg(long)]
-        source: Option<String>,
-        /// Preview selected updates without installing
-        #[arg(long)]
-        dry_run: bool,
-        /// Confirm installation without interactive prompt
-        #[arg(long)]
-        yes: bool,
-    },
 }
 
 #[derive(Args, Debug)]
@@ -704,174 +666,9 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             };
             (0, String::new())
         }
-        Command::Updates(uargs) => match uargs.sub {
-            UpdatesSub::Preflight { timeout } => {
-                let origins = discover_apt_origins(sysfs.root());
-                let proxy = ProxyConfig::from_root_and_env(sysfs.root());
-                let dur = Duration::from_secs(timeout.clamp(1, 30));
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                let results = match rt {
-                    Ok(rt) => rt.block_on(probe_origins(&origins, &proxy, dur)),
-                    Err(e) => return (1, format!("error: runtime failed: {e}")),
-                };
-                let out = if as_json {
-                    serde_json::to_string_pretty(&results).unwrap_or_default()
-                } else if results.is_empty() {
-                    "No HTTP/HTTPS APT repositories found.".into()
-                } else {
-                    results
-                        .iter()
-                        .map(|r| {
-                            let status = if r.reachable { "OK" } else { "UNREACHABLE" };
-                            format!(
-                                "[{status:<11}] {:>4}ms  {}  {}",
-                                r.latency_ms,
-                                r.origin_url,
-                                r.error.as_deref().unwrap_or("")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                (0, out)
-            }
-            UpdatesSub::Check {
-                refresh,
-                skip_unreachable,
-            } => {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => return (1, format!("error: runtime failed: {e}")),
-                };
-                let rep = if sysfs.is_fake() {
-                    let fake = FakeUpdatesRunner::default();
-                    match rt.block_on(fake.check(sysfs.root())) {
-                        Ok(r) => r,
-                        Err(e) => return (1, format!("error: {e}")),
-                    }
-                } else {
-                    let runner = SystemUpdatesRunner::default();
-                    match rt.block_on(runner.check_with_options(
-                        sysfs.root(),
-                        refresh,
-                        skip_unreachable,
-                    )) {
-                        Ok(r) => r,
-                        Err(e) => return (1, format!("error: {e}")),
-                    }
-                };
-                if !sysfs.is_fake() {
-                    let _ = write_updates_cache(&rep);
-                }
-                let out = if as_json {
-                    serde_json::to_string_pretty(&rep).unwrap_or_default()
-                } else {
-                    let mut lines = vec![format!(
-                        "{} updates available ({} security) · {} source(s)",
-                        rep.update_count(),
-                        rep.security_count(),
-                        rep.sources.len()
-                    )];
-                    for src in &rep.sources {
-                        for it in &src.items {
-                            let tag = if it.security { "[SEC]" } else { "[UPD]" };
-                            lines.push(format!(
-                                "{tag} {:<8} {:<28} {} -> {}",
-                                it.source,
-                                it.name,
-                                it.current.as_deref().unwrap_or("–"),
-                                it.available.as_deref().unwrap_or("?")
-                            ));
-                        }
-                    }
-                    lines.join("\n")
-                };
-                (0, out)
-            }
-            UpdatesSub::Apply {
-                security_only,
-                source,
-                dry_run,
-                yes,
-            } => {
-                if !dry_run && !yes {
-                    return (
-                        1,
-                        "error: pass --yes to apply updates or --dry-run to preview".into(),
-                    );
-                }
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => return (1, format!("error: runtime failed: {e}")),
-                };
-                let fake = sysfs.is_fake();
-                let rep = if fake {
-                    match rt.block_on(FakeUpdatesRunner::default().check(sysfs.root())) {
-                        Ok(r) => r,
-                        Err(e) => return (1, format!("error: {e}")),
-                    }
-                } else {
-                    match rt.block_on(SystemUpdatesRunner::default().check_with_options(
-                        sysfs.root(),
-                        false,
-                        false,
-                    )) {
-                        Ok(r) => r,
-                        Err(e) => return (1, format!("error: {e}")),
-                    }
-                };
-                let mut sel = ApplySelection {
-                    dry_run,
-                    ..Default::default()
-                };
-                for src in &rep.sources {
-                    for it in &src.items {
-                        let match_sec = !security_only || it.security;
-                        let match_src = source.as_deref().is_none_or(|s| it.source == s);
-                        if !match_sec || !match_src {
-                            sel.excluded_ids.insert(it.id.clone());
-                        }
-                    }
-                }
-                let rec = if fake {
-                    rt.block_on(FakeUpdatesRunner::default().apply(&rep, &sel))
-                } else {
-                    rt.block_on(SystemUpdatesRunner::default().apply_with_progress(
-                        &rep,
-                        &sel,
-                        None,
-                        |_| {},
-                    ))
-                };
-                match rec {
-                    Ok(rec) => {
-                        let out = if as_json {
-                            serde_json::to_string_pretty(&rec).unwrap_or_default()
-                        } else {
-                            let ok_n = rec.items.len();
-                            if dry_run {
-                                format!("Dry run: {ok_n} update(s) selected")
-                            } else {
-                                format!(
-                                    "Applied/checked {ok_n} update(s); reboot={}",
-                                    rec.reboot_required
-                                )
-                            }
-                        };
-                        (0, out)
-                    }
-                    Err(e) => (1, format!("error: {e}")),
-                }
-            }
-        },
+        Command::Agent(aargs) => commands::agent_services::run_agent(aargs, &sysfs, as_json),
+        Command::Services(sargs) => commands::agent_services::run_services(sargs, &sysfs, as_json),
+        Command::Updates(uargs) => commands::updates::run_updates(uargs, &sysfs, as_json),
         Command::Limit(largs) => commands::power_auto_kbd::run_limit(largs, &sysfs, as_json),
         Command::Daemon(dargs) => commands::power_auto_kbd::run_daemon(dargs, &sysfs, as_json),
         Command::Automation(aargs) => {
@@ -1288,7 +1085,7 @@ fn resolve_mcp_launcher() -> (String, Vec<String>) {
     ("asusius".into(), vec!["mcp".into()])
 }
 
-fn parse_since_window(text: &str) -> Option<f64> {
+pub(crate) fn parse_since_window(text: &str) -> Option<f64> {
     let t = text.trim().to_ascii_lowercase();
     if t.is_empty() || t == "all" {
         return None;
