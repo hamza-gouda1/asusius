@@ -418,15 +418,22 @@ impl AboutPage {
         refresh_caps_row.add_suffix(&refresh_caps_btn);
         g_snap.add(&refresh_caps_row);
 
+        let copy_row = adw::ActionRow::new();
+        copy_row.set_title(&esc("Copy plain-text diagnostics"));
+        copy_row.set_subtitle(&esc(
+            "Includes versions, hardware quirk, and sensor support for bug reports",
+        ));
+        copy_row.set_subtitle_lines(0);
+        let copy_btn = action_button("Copy Diagnostics", "flat", Some("edit-copy-symbolic"));
+        copy_row.add_suffix(&copy_btn);
+        g_snap.add(&copy_row);
+
         let export_row = adw::ActionRow::new();
-        export_row.set_title(&esc("Diagnostics & Snapshot"));
+        export_row.set_title(&esc("Export redacted snapshot"));
         export_row.set_subtitle(&esc(
-            "Automatically redacts hostname, username, home path, IPs, MACs, and serials",
+            "Automatically strips hostname, username, home path, IPs, MACs, and serials",
         ));
         export_row.set_subtitle_lines(0);
-        let exp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        exp_box.set_valign(gtk4::Align::Center);
-        let copy_btn = action_button("Copy Diagnostics", "flat", Some("edit-copy-symbolic"));
         let export_menu = gio::Menu::new();
         export_menu.append(Some("Export as JSON…"), Some("about.export-json"));
         export_menu.append(Some("Export as Markdown…"), Some("about.export-md"));
@@ -440,9 +447,7 @@ impl AboutPage {
         export_btn.set_tooltip_text(Some(
             "Save a redacted system snapshot (JSON by default, or Markdown from menu)",
         ));
-        exp_box.append(&copy_btn);
-        exp_box.append(&export_btn);
-        export_row.add_suffix(&exp_box);
+        export_row.add_suffix(&export_btn);
         g_snap.add(&export_row);
 
         let dmi_c = Rc::downgrade(&last_dmi);

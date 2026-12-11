@@ -379,7 +379,13 @@ impl MemoryPage {
 
         // Left: RAM History panel
         let (ram_panel, _) = monitor_panel("RAM history", None, None);
-        let ram_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let ram_controls = gtk4::FlowBox::new();
+        ram_controls.set_selection_mode(gtk4::SelectionMode::None);
+        ram_controls.set_homogeneous(false);
+        ram_controls.set_min_children_per_line(1);
+        ram_controls.set_max_children_per_line(2);
+        ram_controls.set_column_spacing(10);
+        ram_controls.set_row_spacing(6);
         ram_controls.set_valign(gtk4::Align::Center);
         ram_controls.set_halign(gtk4::Align::Start);
 
@@ -392,7 +398,10 @@ impl MemoryPage {
             view_group.append(&b);
             view_btns.insert(k, b);
         }
-        ram_controls.append(&view_group);
+        ram_controls.insert(&view_group, -1);
+        if let Some(child) = view_group.parent() {
+            child.set_focusable(false);
+        }
 
         let range_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         range_group.add_css_class("linked");
@@ -403,7 +412,10 @@ impl MemoryPage {
             range_group.append(&b);
             range_btns.insert(secs, b);
         }
-        ram_controls.append(&range_group);
+        ram_controls.insert(&range_group, -1);
+        if let Some(child) = range_group.parent() {
+            child.set_focusable(false);
+        }
         ram_panel.append(&ram_controls);
 
         let ram_chart = Chart::new(
@@ -1746,7 +1758,7 @@ impl PageWidget for MemoryPage {
                 st.legend_cols,
             )
         };
-        duo_box.set_orientation(if level >= 2 {
+        duo_box.set_orientation(if level >= 1 {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal
