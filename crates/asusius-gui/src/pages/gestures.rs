@@ -123,7 +123,10 @@ fn extension_data_dirs() -> Vec<PathBuf> {
 
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for raw in std::iter::once(home_data).chain(env::split_paths(&sys_raw)) {
+    for raw in std::iter::once(home_data)
+        .chain(std::iter::once(home.join(".local").join("share")))
+        .chain(env::split_paths(&sys_raw))
+    {
         if raw.as_os_str().is_empty() {
             continue;
         }
@@ -534,7 +537,7 @@ impl GesturesPage {
 
         let pad_err = info_row(
             "Touchpad settings unavailable",
-            "The desktop's touchpad schema could not be read, so the controls are off.",
+            "Could not open your desktop touchpad settings, so these controls are off.",
             "dialog-warning-symbolic",
         );
         pad_err.set_visible(false);
@@ -587,7 +590,7 @@ impl GesturesPage {
         let hide_pm_row = adw::SwitchRow::new();
         hide_pm_row.set_title("Hide GNOME's Power Mode tile");
         hide_pm_row.set_subtitle(
-            "Our Power Mode tile switches the same profile through asusd (with power-profiles-daemon as fallback), so the shell's own tile is redundant while this extension runs",
+            "Asusius already includes a Power Mode toggle that updates your hardware profile directly, avoiding duplicate buttons in Quick Settings",
         );
         hide_pm_row.set_subtitle_lines(0);
         qs_group.add(&hide_pm_row);
@@ -595,9 +598,10 @@ impl GesturesPage {
         let hide_nl_row = adw::SwitchRow::new();
         hide_nl_row.set_title("Hide GNOME's Night Light tile");
         hide_nl_row.set_subtitle(
-            "The shell's own Night Light toggle leaves the Quick Settings panel while this extension runs; Night Light itself keeps working from Settings and the panel icon",
+            "Keeps the Quick Settings menu tidy while this extension runs; Night Light keeps working from GNOME Settings",
         );
         hide_nl_row.set_subtitle_lines(0);
+        qs_group.set_margin_bottom(18);
         qs_group.add(&hide_nl_row);
 
         let ui = Rc::new(UiRefs {

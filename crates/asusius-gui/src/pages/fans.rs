@@ -18,7 +18,10 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::pages::{action_button, confirm_dialog, esc, info_row, prefs_scroll_page, PageContext};
+use crate::pages::{
+    action_button, confirm_dialog, esc, info_row, pill_label, prefs_scroll_page, set_pill_tone,
+    PageContext,
+};
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_rpm, fmt_temp, pwm_to_pct, FanPreset};
@@ -106,6 +109,7 @@ struct UiRefs {
     foot: gtk4::Box,
     live_strip: gtk4::FlowBox,
     live_pills: RefCell<BTreeMap<String, gtk4::Label>>,
+    mode_pill: gtk4::Label,
     readout: gtk4::Label,
     canvas: FanCurveCanvas,
     status: adw::ActionRow,
@@ -134,9 +138,7 @@ impl FansPage {
 
         let g_ctrl = adw::PreferencesGroup::new();
         g_ctrl.set_title("Fan curve");
-        g_ctrl.set_description(Some(&format!(
-            "Drag a point to adjust fan speed at each temperature. {FAN_CURVE_KEYBOARD_HELP}"
-        )));
+        g_ctrl.set_description(Some("Each profile keeps its own CPU and GPU fan curves"));
 
         let switcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         switcher.set_valign(gtk4::Align::Center);
@@ -196,6 +198,10 @@ impl FansPage {
         live_strip.set_row_spacing(4);
         live_strip.set_hexpand(true);
         top_bar.append(&live_strip);
+        let mode_pill = pill_label("Firmware automatic", "dim");
+        mode_pill.set_valign(gtk4::Align::Center);
+        mode_pill.set_halign(gtk4::Align::End);
+        top_bar.append(&mode_pill);
         frame.append(&top_bar);
 
         // Presets bar
@@ -260,6 +266,16 @@ impl FansPage {
         canvas.widget().set_margin_end(4);
         frame.append(canvas.widget());
 
+        let kb_hint = gtk4::Label::new(Some(FAN_CURVE_KEYBOARD_HELP));
+        kb_hint.add_css_class("dim-label");
+        kb_hint.add_css_class("caption");
+        kb_hint.set_xalign(0.0);
+        kb_hint.set_margin_start(14);
+        kb_hint.set_margin_end(14);
+        kb_hint.set_wrap(true);
+        kb_hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        frame.append(&kb_hint);
+
         let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         foot.set_margin_start(10);
         foot.set_margin_end(10);
@@ -285,6 +301,7 @@ impl FansPage {
             foot,
             live_strip,
             live_pills: RefCell::new(BTreeMap::new()),
+            mode_pill,
             readout,
             canvas: canvas.clone(),
             status,
@@ -674,9 +691,24 @@ fn show_active_fan(ui: &Rc<UiRefs>) {
 }
 
 fn update_dirty_and_readout(ui: &Rc<UiRefs>) {
-    let dirty = ui.state.borrow().drafts.values().any(FanDraft::is_dirty);
+    let (dirty, any_custom) = {
+        let st = ui.state.borrow();
+        let dirty = st.drafts.values().any(FanDraft::is_dirty);
+        let custom = st
+            .drafts
+            .get(&st.fan)
+            .is_some_and(|d| d.draft_enabled);
+        (dirty, custom)
+    };
     ui.apply_btn.set_sensitive(dirty);
     ui.revert_btn.set_sensitive(dirty);
+    if dirty {
+        set_pill_tone(&ui.mode_pill, "Unsaved changes", "warn");
+    } else if any_custom {
+        set_pill_tone(&ui.mode_pill, "Custom curve active", "ok");
+    } else {
+        set_pill_tone(&ui.mode_pill, "Firmware automatic", "dim");
+    }
     update_readout(ui);
 }
 

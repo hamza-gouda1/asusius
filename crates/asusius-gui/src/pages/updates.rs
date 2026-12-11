@@ -361,8 +361,7 @@ struct UiRefs {
     hero_sub: gtk4::Label,
     btns_box: gtk4::Box,
     spinner: gtk4::Spinner,
-    refresh_btn: gtk4::Button,
-    check_btn: gtk4::Button,
+    check_btn: adw::SplitButton,
     all_btn: gtk4::Button,
     auto_row: adw::ActionRow,
     auto_switch: gtk4::Switch,
@@ -458,17 +457,25 @@ impl UpdatesPage {
         let spinner = gtk4::Spinner::new();
         spinner.set_visible(false);
         btns_secondary.append(&spinner);
-        let check_btn = action_button("Check now", "", Some("system-search-symbolic"));
-        check_btn.set_tooltip_text(Some("Check every source using existing package lists"));
-        let refresh_btn = action_button("Refresh", "", Some("view-refresh-symbolic"));
-        refresh_btn.set_tooltip_text(Some(
-            "Refresh package lists and firmware metadata, then check every source again",
+        let check_menu = gio::Menu::new();
+        check_menu.append(
+            Some("Force refresh package lists"),
+            Some("updates.force-refresh"),
+        );
+        let check_btn = adw::SplitButton::new();
+        let check_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        check_inner.append(&gtk4::Image::from_icon_name("system-search-symbolic"));
+        check_inner.append(&gtk4::Label::new(Some("Check Updates")));
+        check_btn.set_child(Some(&check_inner));
+        check_btn.set_menu_model(Some(&check_menu));
+        check_btn.set_tooltip_text(Some(
+            "Check for available updates (open menu to force refresh package & firmware lists)",
         ));
+        check_btn.set_valign(gtk4::Align::Center);
         let all_btn = action_button("Update all", "suggested-action", None);
         all_btn.set_halign(gtk4::Align::Start);
         all_btn.set_visible(false);
         btns_secondary.append(&check_btn);
-        btns_secondary.append(&refresh_btn);
         btns_box.append(&btns_secondary);
         btns_box.append(&all_btn);
         hero_box.append(&btns_box);
@@ -630,7 +637,7 @@ impl UpdatesPage {
 
         let ui = Rc::new(RefCell::new(UiRefs {
             ctx,
-            prefs,
+            prefs: prefs.clone(),
             banner,
             hero_box,
             hero_icon,
@@ -638,7 +645,6 @@ impl UpdatesPage {
             hero_sub,
             btns_box,
             spinner,
-            refresh_btn: refresh_btn.clone(),
             check_btn: check_btn.clone(),
             all_btn: all_btn.clone(),
             auto_row,
@@ -676,12 +682,16 @@ impl UpdatesPage {
             }
         });
 
+        let updates_actions = gio::SimpleActionGroup::new();
+        let force_act = gio::SimpleAction::new("force-refresh", None);
         let ui_ref = Rc::downgrade(&ui);
-        refresh_btn.connect_clicked(move |_| {
+        force_act.connect_activate(move |_, _| {
             if let Some(u) = ui_ref.upgrade() {
                 trigger_check(&u, true);
             }
         });
+        updates_actions.add_action(&force_act);
+        prefs.insert_action_group("updates", Some(&updates_actions));
 
         let ui_all = Rc::downgrade(&ui);
         all_btn.connect_clicked(move |_| {
@@ -1043,7 +1053,6 @@ fn set_busy(ui: &Rc<RefCell<UiRefs>>, busy: bool, msg: Option<&str>) {
     u.state.borrow_mut().busy = busy;
     u.spinner.set_visible(busy);
     u.spinner.set_spinning(busy);
-    u.refresh_btn.set_sensitive(!busy);
     u.check_btn.set_sensitive(!busy);
     let can_all = {
         let st = u.state.borrow();
@@ -1626,7 +1635,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
                 "source checks need"
             };
             sub_parts.push(format!(
-                "{failed_checks} {noun} attention; try Refresh again"
+                "{failed_checks} {noun} attention; try Check Updates again"
             ));
         }
         let mut per_src_counts = Vec::new();
@@ -1763,7 +1772,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
                 let reason = if src.source == "repos" {
                     "Repository checks are turned off in the update settings."
                 } else {
-                    "This update service is unavailable or turned off. Check its installation and try Refresh again."
+                    "This update service is unavailable or turned off. Check its installation and try Check Updates again."
                 };
                 let r = adw::ActionRow::new();
                 r.set_title(&esc(source_title(&src.source)));
@@ -1905,7 +1914,7 @@ fn build_source_group(
         let r = adw::ActionRow::new();
         r.set_title("Could not check");
         r.set_subtitle(
-            "The update service did not return a complete list. Try Refresh again; point at the warning icon for technical details.",
+            "The update service did not return a complete list. Try Check Updates again; point at the warning icon for technical details.",
         );
         r.set_subtitle_lines(0);
         let ico = gtk4::Image::from_icon_name("dialog-warning-symbolic");

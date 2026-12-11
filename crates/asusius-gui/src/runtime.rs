@@ -2357,11 +2357,54 @@ async fn run_extension_status(fake: bool) -> (bool, bool, String, String) {
             (true, enabled, state, txt.trim().to_string())
         }
         Ok(o) => {
+            if let Some(dir) = find_installed_extension_dir() {
+                return (
+                    true,
+                    false,
+                    "INACTIVE".into(),
+                    format!("Installed at {}", dir.display()),
+                );
+            }
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             (false, false, "NOT_INSTALLED".into(), err)
         }
-        Err(e) => (false, false, "UNAVAILABLE".into(), e.to_string()),
+        Err(e) => {
+            if let Some(dir) = find_installed_extension_dir() {
+                return (
+                    true,
+                    false,
+                    "INACTIVE".into(),
+                    format!("Installed at {}", dir.display()),
+                );
+            }
+            (false, false, "UNAVAILABLE".into(), e.to_string())
+        }
     }
+}
+
+fn find_installed_extension_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let xdg_dirs =
+        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    let mut candidates = Vec::new();
+    if let Some(d) = xdg_data_home {
+        candidates.push(d);
+    }
+    if let Some(h) = home {
+        candidates.push(h.join(".local").join("share"));
+    }
+    candidates.extend(std::env::split_paths(&xdg_dirs));
+    for base in candidates {
+        let dir = base
+            .join("gnome-shell")
+            .join("extensions")
+            .join("asusius-quick@hamza-gouda");
+        if dir.join("metadata.json").is_file() {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 async fn run_extension_enable(fake: bool) -> Result<String, String> {
