@@ -26,6 +26,7 @@ use asusius_core::config::{
 };
 use asusius_core::ipc::{IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::Profile;
+use asusius_core::scenarios::ScenarioOwner;
 use asusius_sys::culprits::detect_dgpu_culprits_with;
 use asusius_sys::dbus::{DbusTransport, MockDbusTransport, ZbusTransport};
 use asusius_sys::nvml::{DgpuStateMachine, DgpuStateOutput, NvmlProvider, NvmlSnapshot};
@@ -58,6 +59,8 @@ pub struct DaemonStatus {
     pub version: String,
     pub profile: Option<String>,
     pub active_scenario: Option<String>,
+    #[serde(default)]
+    pub active_scenario_owner: Option<ScenarioOwner>,
     pub game_mode_active: bool,
     pub battery_threshold: Option<i64>,
     pub dgpu_active: bool,
@@ -77,6 +80,11 @@ impl DaemonStatus {
         self
     }
 
+    pub fn with_scenario_owner(mut self, owner: Option<ScenarioOwner>) -> Self {
+        self.active_scenario_owner = owner;
+        self
+    }
+
     pub fn state_signature(&self) -> (bool, Option<&str>, Option<&str>, bool, Option<i64>, bool) {
         (
             self.running,
@@ -89,36 +97,39 @@ impl DaemonStatus {
     }
 }
 
-type StatusSig = (
-    bool,
-    Option<String>,
-    Option<String>,
-    bool,
-    Option<i64>,
-    bool,
-    bool,
-    Option<String>,
-    Option<String>,
-    bool,
-    Vec<String>,
-    BTreeMap<String, String>,
-);
+#[derive(PartialEq, Eq)]
+struct StatusSig {
+    running: bool,
+    profile: Option<String>,
+    active_scenario: Option<String>,
+    active_scenario_owner: Option<ScenarioOwner>,
+    game_mode_active: bool,
+    battery_threshold: Option<i64>,
+    dgpu_active: bool,
+    effects_running: bool,
+    effects_effect: Option<String>,
+    effects_error: Option<String>,
+    effects_backlight_off: bool,
+    active_rules: Vec<String>,
+    automation_holders: BTreeMap<String, String>,
+}
 
 fn status_sig(s: &DaemonStatus) -> StatusSig {
-    (
-        s.running,
-        s.profile.clone(),
-        s.active_scenario.clone(),
-        s.game_mode_active,
-        s.battery_threshold,
-        s.dgpu_active,
-        s.effects.running,
-        s.effects.effect.clone(),
-        s.effects.error.clone(),
-        s.effects.backlight_off,
-        s.active_rules.clone(),
-        s.automation_holders.clone(),
-    )
+    StatusSig {
+        running: s.running,
+        profile: s.profile.clone(),
+        active_scenario: s.active_scenario.clone(),
+        active_scenario_owner: s.active_scenario_owner,
+        game_mode_active: s.game_mode_active,
+        battery_threshold: s.battery_threshold,
+        dgpu_active: s.dgpu_active,
+        effects_running: s.effects.running,
+        effects_effect: s.effects.effect.clone(),
+        effects_error: s.effects.error.clone(),
+        effects_backlight_off: s.effects.backlight_off,
+        active_rules: s.active_rules.clone(),
+        automation_holders: s.automation_holders.clone(),
+    }
 }
 
 /// Transition-driven writer updating `status.json` immediately on change or after `heartbeat_s`.
@@ -225,6 +236,7 @@ pub fn collect_status(
         version: VERSION.to_string(),
         profile: sysfs.get_profile().ok().map(|p| p.as_str().to_string()),
         active_scenario: active_scenario.map(ToString::to_string),
+        active_scenario_owner: None,
         game_mode_active,
         battery_threshold: sysfs.get_battery_threshold().ok(),
         dgpu_active,
@@ -470,11 +482,12 @@ impl IpcCommandHandler for DaemonRouter {
                         );
                     };
                     let now = now_unix_s();
-                    {
+                    let owner = {
                         let mut gm = self.gm.lock().await;
                         gm.apply_manual_scenario(&sc, &self.sysfs, self.dbus.as_ref(), now)
                             .await;
-                    }
+                        gm.active_owner()
+                    };
                     self.wake_notify.notify_one();
                     self.hub
                         .broadcast(&IpcEvent::new(
@@ -486,12 +499,22 @@ impl IpcCommandHandler for DaemonRouter {
                     let ev = IpcEvent::new(
                         IpcEventKind::ScenarioChanged,
                         now,
-                        json!({"active": true, "scenario": sc.id, "profile": sc.profile.as_str()}),
+                        json!({
+                            "active": true,
+                            "scenario": sc.id,
+                            "owner": owner,
+                            "profile": sc.profile.as_str()
+                        }),
                     );
                     self.hub.broadcast(&ev).await;
                     IpcResponse::ok(
                         req.id,
-                        json!({"ok": true, "scenario": sc.id, "profile": sc.profile.as_str()}),
+                        json!({
+                            "ok": true,
+                            "scenario": sc.id,
+                            "owner": owner,
+                            "profile": sc.profile.as_str()
+                        }),
                     )
                 }
                 IpcOp::RestoreScenario => {
@@ -679,6 +702,9 @@ pub async fn run_daemon(
 
     let mut init_gm = GameModeController::new(st_dir);
     let _ = init_gm.recover_on_startup(&sysfs, dbus.as_ref()).await;
+    let init_gm_active = init_gm.is_game_mode_active();
+    let init_gm_sc = init_gm.active_scenario_id().map(ToString::to_string);
+    let init_gm_owner = init_gm.active_owner();
     let no_new_privs = init_gm.no_new_privs;
     let gm = Arc::new(Mutex::new(init_gm));
 
@@ -704,8 +730,16 @@ pub async fn run_daemon(
     let mut last_volt_ts = -1000.0_f64;
     let mono_start = std::time::Instant::now();
 
-    let init_status = collect_status(&sysfs, None, false, no_new_privs, true, now_unix_s())
-        .with_effects(rgb.status().clone());
+    let init_status = collect_status(
+        &sysfs,
+        init_gm_sc.as_deref(),
+        init_gm_active,
+        no_new_privs,
+        true,
+        now_unix_s(),
+    )
+    .with_scenario_owner(init_gm_owner)
+    .with_effects(rgb.status().clone());
     tracker.maybe_write(&init_status, true);
     let shared_status = Arc::new(Mutex::new(init_status));
 
@@ -831,9 +865,13 @@ pub async fn run_daemon(
                     prev_cfg_snapshot = cur_cfg.clone();
                     rgb.invalidate_cache();
                 }
-                let (gm_active, gm_sc) = {
+                let (gm_active, gm_sc, gm_owner) = {
                     let g = gm.lock().await;
-                    (g.is_active(), g.active_scenario_id().map(ToString::to_string))
+                    (
+                        g.is_game_mode_active(),
+                        g.active_scenario_id().map(ToString::to_string),
+                        g.active_owner(),
+                    )
                 };
                 let (active_rules, automation_holders) = {
                     let eng = auto_eng.lock().await;
@@ -846,7 +884,8 @@ pub async fn run_daemon(
                     no_new_privs,
                     true,
                     now,
-                );
+                )
+                .with_scenario_owner(gm_owner);
                 cur_st.active_rules = active_rules;
                 cur_st.automation_holders = automation_holders;
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
@@ -935,16 +974,21 @@ pub async fn run_daemon(
                 } else {
                     Vec::new()
                 };
-                let (tr, gm_active, gm_sc) = {
+                let (tr, gm_active, gm_sc, gm_owner) = {
                     let mut g = gm.lock().await;
                     let tr = g.step(&cur_cfg.game_mode, &scens, &procs, &sysfs, dbus.as_ref(), now).await;
-                    (tr, g.is_active(), g.active_scenario_id().map(ToString::to_string))
+                    (
+                        tr,
+                        g.is_game_mode_active(),
+                        g.active_scenario_id().map(ToString::to_string),
+                        g.active_owner(),
+                    )
                 };
                 if matches!(tr, GameModeTransition::Activated(_) | GameModeTransition::Restored(_)) {
                     let ev = IpcEvent::new(
                         IpcEventKind::ScenarioChanged,
                         now,
-                        json!({"active": gm_active, "scenario": gm_sc}),
+                        json!({"active": gm_sc.is_some(), "scenario": gm_sc, "owner": gm_owner}),
                     );
                     hub.broadcast(&ev).await;
                 }
@@ -956,7 +1000,8 @@ pub async fn run_daemon(
                     no_new_privs,
                     true,
                     now,
-                );
+                )
+                .with_scenario_owner(gm_owner);
 
                 if cur_cfg.automation.enabled && (now_mono - last_auto_poll_mono) >= cur_cfg.automation.poll_s.clamp(0.5, 60.0) {
                     last_auto_poll_mono = now_mono;
@@ -1130,12 +1175,23 @@ pub async fn run_daemon(
             .await;
         let _ = append_automation_log(st_dir, &shut_log);
     }
-    let _ = gm
-        .lock()
-        .await
-        .restore_on_shutdown(&sysfs, dbus.as_ref())
-        .await;
-    let final_st = collect_status(&sysfs, None, false, no_new_privs, false, now_unix_s());
+    let (shut_sc, shut_owner) = {
+        let mut g = gm.lock().await;
+        let _ = g.restore_on_shutdown(&sysfs, dbus.as_ref()).await;
+        (
+            g.active_scenario_id().map(ToString::to_string),
+            g.active_owner(),
+        )
+    };
+    let final_st = collect_status(
+        &sysfs,
+        shut_sc.as_deref(),
+        false,
+        no_new_privs,
+        false,
+        now_unix_s(),
+    )
+    .with_scenario_owner(shut_owner);
     tracker.maybe_write(&final_st, true);
     let _ = std::fs::remove_file(&sock_path);
     Ok(())

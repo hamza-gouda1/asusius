@@ -336,6 +336,7 @@ fn scenarios_and_game_mode_validation() {
         version: ScenarioSnapshot::VERSION,
         scenario_id: "docked-max".into(),
         source: "game_mode".into(),
+        owner: Some(asusius_core::ScenarioOwner::GameMode),
         activated_ts: 1700000000,
         pid: Some(1234),
         prev_profile: Some(Profile::Balanced),
@@ -348,6 +349,20 @@ fn scenarios_and_game_mode_validation() {
     let json = serde_json::to_string(&snap).unwrap();
     let back: ScenarioSnapshot = serde_json::from_str(&json).unwrap();
     assert_eq!(back, snap);
+    assert_eq!(
+        back.effective_owner(),
+        asusius_core::ScenarioOwner::GameMode
+    );
+
+    // Legacy snapshot JSON without explicit `owner` falls back cleanly from `source`.
+    let legacy_manual: ScenarioSnapshot = serde_json::from_str(
+        r#"{"version":1,"scenario_id":"quiet-study","source":"manual","activated_ts":1,"pid":null,"prev_profile":"balanced","prev_cpu_epp":null,"prev_turbo_boost":null,"prev_ppt_limits":{},"prev_kbd_brightness":null,"prev_charge_limit":null}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_manual.effective_owner(),
+        asusius_core::ScenarioOwner::Manual
+    );
 }
 
 // -- Analytics JSONL persistence, rotation, torn-line recovery, summary --------------------

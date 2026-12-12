@@ -23,4 +23,6 @@ pub use models::{
     SecurityAdvisory, SourceResult, Telemetry, UpdateItem, UpdateReport,
 };
 pub use quirks::{CpuPlatform, DmiInfo, FirmwareDriver, QuirkProfile, QuirkRegistry, RgbTopology};
-pub use scenarios::{builtin_scenarios, GameModeConfig, PowerScenario, ScenarioSnapshot};
+pub use scenarios::{
+    builtin_scenarios, GameModeConfig, PowerScenario, ScenarioOwner, ScenarioSnapshot,
+};

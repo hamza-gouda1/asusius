@@ -195,12 +195,32 @@ impl GameModeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioOwner {
+    Manual,
+    GameMode,
+    Cli,
+}
+
+impl ScenarioOwner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::GameMode => "game_mode",
+            Self::Cli => "cli",
+        }
+    }
+}
+
 /// Persistent snapshot written atomically BEFORE applying Game Mode or Scenario overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioSnapshot {
     pub version: u32,
     pub scenario_id: String,
     pub source: String,
+    #[serde(default)]
+    pub owner: Option<ScenarioOwner>,
     pub activated_ts: u64,
     #[serde(default)]
     pub pid: Option<u32>,
@@ -214,4 +234,16 @@ pub struct ScenarioSnapshot {
 
 impl ScenarioSnapshot {
     pub const VERSION: u32 = 1;
+
+    /// Resolve effective ownership, falling back to `source` for legacy snapshots.
+    pub fn effective_owner(&self) -> ScenarioOwner {
+        if let Some(owner) = self.owner {
+            return owner;
+        }
+        match self.source.as_str() {
+            "game_mode" => ScenarioOwner::GameMode,
+            "cli" => ScenarioOwner::Cli,
+            _ => ScenarioOwner::Manual,
+        }
+    }
 }

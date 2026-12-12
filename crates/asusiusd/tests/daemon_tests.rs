@@ -327,6 +327,7 @@ async fn game_mode_debounce_snapshot_restore_sleep_and_crash_recovery() {
         version: ScenarioSnapshot::VERSION,
         scenario_id: "docked-max".into(),
         source: "game_mode".into(),
+        owner: Some(asusius_core::ScenarioOwner::GameMode),
         activated_ts: 99,
         pid: Some(4242),
         prev_profile: Some(Profile::Quiet),
@@ -601,4 +602,127 @@ fn idle_house_interval_backs_off_when_game_mode_and_rules_are_idle() {
         asusiusd::idle_house_interval(&cfg, &eng),
         Duration::from_secs(1)
     );
+}
+
+#[tokio::test]
+async fn a1_manual_preset_survives_idle_ticks_ac_change_game_exit_sleep_and_restart() {
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    setup_fake_sys(&sys_dir);
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let dbus = MockDbusTransport::default();
+    let scens = builtin_scenarios();
+    let quiet_study = scens
+        .iter()
+        .find(|s| s.id == "quiet-study")
+        .unwrap()
+        .clone();
+    let docked_max = scens.iter().find(|s| s.id == "docked-max").unwrap().clone();
+
+    let mut gm = GameModeController::new(&st_dir);
+    let tr = gm
+        .apply_manual_scenario(&quiet_study, &sysfs, &dbus, 100.0)
+        .await;
+    assert_eq!(tr, GameModeTransition::Activated("quiet-study".into()));
+    assert_eq!(gm.active_owner(), Some(asusius_core::ScenarioOwner::Manual));
+    assert!(!gm.is_game_mode_active());
+    assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Quiet);
+    assert_eq!(dbus.get_battery_threshold().await.unwrap(), 80);
+
+    // 1) Survives idle ticks even when game_mode.enabled == false
+    let mut gm_cfg = GameModeConfig::default();
+    for t in [105.0, 115.0, 125.0] {
+        let step_tr = gm.step(&gm_cfg, &scens, &[], &sysfs, &dbus, t).await;
+        assert_eq!(step_tr, GameModeTransition::Unchanged);
+        assert_eq!(gm.active_scenario_id(), Some("quiet-study"));
+        assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Quiet);
+    }
+
+    // 2) Survives AC -> battery transition even with require_ac = true
+    gm_cfg.enabled = true;
+    gm_cfg.require_ac = true;
+    mk(&sys_dir, "sys/class/power_supply/AC0/online", "0\n");
+    let step_bat = gm.step(&gm_cfg, &scens, &[], &sysfs, &dbus, 130.0).await;
+    assert_eq!(step_bat, GameModeTransition::Unchanged);
+    assert_eq!(gm.active_scenario_id(), Some("quiet-study"));
+
+    // 3) Survives a game starting and then exiting (GameMode must not overwrite or revert Manual)
+    mk(&sys_dir, "sys/class/power_supply/AC0/online", "1\n");
+    gm_cfg.enter_debounce_s = 1;
+    gm_cfg.exit_debounce_s = 1;
+    let game_proc = asusius_sys::procs::ProcEntry {
+        pid: 9999,
+        name: "gamescope".into(),
+        cmdline: "gamescope -f".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        gm.step(
+            &gm_cfg,
+            &scens,
+            std::slice::from_ref(&game_proc),
+            &sysfs,
+            &dbus,
+            135.0
+        )
+        .await,
+        GameModeTransition::Unchanged
+    );
+    assert_eq!(
+        gm.step(
+            &gm_cfg,
+            &scens,
+            std::slice::from_ref(&game_proc),
+            &sysfs,
+            &dbus,
+            138.0
+        )
+        .await,
+        GameModeTransition::Unchanged
+    );
+    assert_eq!(
+        gm.step(&gm_cfg, &scens, &[], &sysfs, &dbus, 145.0).await,
+        GameModeTransition::Unchanged
+    );
+    assert_eq!(gm.active_scenario_id(), Some("quiet-study"));
+    assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Quiet);
+
+    // 4) Survives suspend and daemon shutdown/restart
+    assert_eq!(
+        gm.handle_prepare_for_sleep(true, &sysfs, &dbus).await,
+        GameModeTransition::Unchanged
+    );
+    assert_eq!(
+        gm.restore_on_shutdown(&sysfs, &dbus).await,
+        GameModeTransition::Unchanged
+    );
+    assert!(gm.snapshot_path().exists());
+
+    let mut gm_restarted = GameModeController::new(&st_dir);
+    assert_eq!(
+        gm_restarted.recover_on_startup(&sysfs, &dbus).await,
+        GameModeTransition::Unchanged
+    );
+    assert_eq!(gm_restarted.active_scenario_id(), Some("quiet-study"));
+    assert_eq!(
+        gm_restarted.active_owner(),
+        Some(asusius_core::ScenarioOwner::Manual)
+    );
+
+    // 5) Consecutive manual switch transitions cleanly, then explicit restore reverts to original
+    assert_eq!(
+        gm_restarted
+            .apply_manual_scenario(&docked_max, &sysfs, &dbus, 150.0)
+            .await,
+        GameModeTransition::Activated("docked-max".into())
+    );
+    assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Performance);
+    assert_eq!(
+        gm_restarted.restore_manual_scenario(&sysfs, &dbus).await,
+        GameModeTransition::Restored("docked-max".into())
+    );
+    assert!(!gm_restarted.is_active());
+    assert!(!gm_restarted.snapshot_path().exists());
+    assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Balanced);
 }

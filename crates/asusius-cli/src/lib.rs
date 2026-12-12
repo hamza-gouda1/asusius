@@ -508,6 +508,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                             version: asusius_core::ScenarioSnapshot::VERSION,
                             scenario_id: s.id.clone(),
                             source: "cli".into(),
+                            owner: Some(asusius_core::ScenarioOwner::Cli),
                             activated_ts: now_u,
                             pid: None,
                             prev_profile: sysfs.get_profile().ok(),

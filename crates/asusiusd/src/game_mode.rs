@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use asusius_core::config::write_json_atomic;
 use asusius_core::models::Profile;
-use asusius_core::scenarios::{GameModeConfig, PowerScenario, ScenarioSnapshot};
+use asusius_core::scenarios::{GameModeConfig, PowerScenario, ScenarioOwner, ScenarioSnapshot};
 use asusius_sys::dbus::DbusTransport;
 use asusius_sys::procs::ProcEntry;
 use asusius_sys::sysfs::SysfsBackend;
@@ -126,6 +126,16 @@ impl GameModeController {
         self.active.is_some()
     }
 
+    pub fn is_game_mode_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| s.effective_owner() == ScenarioOwner::GameMode)
+    }
+
+    pub fn active_owner(&self) -> Option<ScenarioOwner> {
+        self.active.as_ref().map(ScenarioSnapshot::effective_owner)
+    }
+
     pub fn active_scenario_id(&self) -> Option<&str> {
         self.active.as_ref().map(|s| s.scenario_id.as_str())
     }
@@ -135,6 +145,7 @@ impl GameModeController {
     }
 
     /// Recover any un-restored scenario snapshot left behind after SIGKILL / power loss.
+    /// Manual presets remain active across daemon restarts; GameMode/CLI crash leftovers restore.
     pub async fn recover_on_startup(
         &mut self,
         sysfs: &SysfsBackend,
@@ -147,6 +158,10 @@ impl GameModeController {
             let _ = fs::remove_file(&self.snapshot_path);
             return GameModeTransition::Unchanged;
         };
+        if snap.effective_owner() == ScenarioOwner::Manual {
+            self.active = Some(snap);
+            return GameModeTransition::Unchanged;
+        }
         self.apply_restore(&snap, sysfs, dbus).await;
         let _ = fs::remove_file(&self.snapshot_path);
         GameModeTransition::RecoveredCrash(snap.scenario_id)
@@ -174,7 +189,13 @@ impl GameModeController {
             let first = *self.first_seen_game_ts.get_or_insert(now_s);
             if self.active.is_none() && (now_s - first) >= cfg.enter_debounce_s as f64 {
                 if let Some(sc) = scenarios.iter().find(|s| s.id == cfg.scenario_id) {
-                    let snap = self.capture_snapshot(sc, "game_mode", Some(m.pid), now_s, sysfs);
+                    let snap = self.capture_snapshot(
+                        sc,
+                        ScenarioOwner::GameMode,
+                        Some(m.pid),
+                        now_s,
+                        sysfs,
+                    );
                     if write_json_atomic(&self.snapshot_path, &snap, true).is_ok() {
                         self.apply_scenario(sc, sysfs, dbus).await;
                         self.active = Some(snap);
@@ -187,6 +208,11 @@ impl GameModeController {
 
         self.first_seen_game_ts = None;
         if let Some(snap) = self.active.clone() {
+            // Only GameMode-owned transitions exit automatically; Manual presets stay active
+            // until the user explicitly restores, switches presets, or hands control back.
+            if snap.effective_owner() != ScenarioOwner::GameMode {
+                return GameModeTransition::Unchanged;
+            }
             let last = self.last_seen_game_ts.unwrap_or(now_s);
             let immediate = !cfg.enabled || disallowed_battery;
             if immediate || (now_s - last) >= cfg.exit_debounce_s as f64 {
@@ -199,24 +225,30 @@ impl GameModeController {
         GameModeTransition::Unchanged
     }
 
+    /// Game Mode restores before sleep so suspend does not stay locked in high-power presets;
+    /// explicit Manual presets persist across suspend/resume.
     pub async fn handle_prepare_for_sleep(
         &mut self,
         going_to_sleep: bool,
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) -> GameModeTransition {
-        if going_to_sleep {
+        if going_to_sleep && self.is_game_mode_active() {
             self.restore_on_shutdown(sysfs, dbus).await
         } else {
             GameModeTransition::Unchanged
         }
     }
 
+    /// On daemon shutdown, Game Mode restores hardware state while Manual presets remain persisted.
     pub async fn restore_on_shutdown(
         &mut self,
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) -> GameModeTransition {
+        if !self.is_game_mode_active() {
+            return GameModeTransition::Unchanged;
+        }
         if let Some(snap) = self.active.take() {
             self.apply_restore(&snap, sysfs, dbus).await;
             let _ = fs::remove_file(&self.snapshot_path);
@@ -237,25 +269,33 @@ impl GameModeController {
             self.apply_restore(&prev, sysfs, dbus).await;
             let _ = fs::remove_file(&self.snapshot_path);
         }
-        let snap = self.capture_snapshot(sc, "manual", None, now_s, sysfs);
+        self.first_seen_game_ts = None;
+        let snap = self.capture_snapshot(sc, ScenarioOwner::Manual, None, now_s, sysfs);
         let _ = write_json_atomic(&self.snapshot_path, &snap, true);
         self.apply_scenario(sc, sysfs, dbus).await;
         self.active = Some(snap);
         GameModeTransition::Activated(sc.id.clone())
     }
 
+    /// Explicit user restore / handback: restores either a Manual preset or an active Game Mode session.
     pub async fn restore_manual_scenario(
         &mut self,
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) -> GameModeTransition {
-        self.restore_on_shutdown(sysfs, dbus).await
+        if let Some(snap) = self.active.take() {
+            self.apply_restore(&snap, sysfs, dbus).await;
+            let _ = fs::remove_file(&self.snapshot_path);
+            self.first_seen_game_ts = None;
+            return GameModeTransition::Restored(snap.scenario_id);
+        }
+        GameModeTransition::Unchanged
     }
 
     fn capture_snapshot(
         &self,
         sc: &PowerScenario,
-        source: &str,
+        owner: ScenarioOwner,
         pid: Option<u32>,
         now_s: f64,
         sysfs: &SysfsBackend,
@@ -276,7 +316,8 @@ impl GameModeController {
         ScenarioSnapshot {
             version: ScenarioSnapshot::VERSION,
             scenario_id: sc.id.clone(),
-            source: source.to_string(),
+            source: owner.as_str().to_string(),
+            owner: Some(owner),
             activated_ts: now_s.max(0.0) as u64,
             pid,
             prev_profile,

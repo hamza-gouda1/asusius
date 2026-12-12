@@ -91,6 +91,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub active_scenario: Option<String>,
     #[serde(default)]
+    pub active_scenario_owner: Option<asusius_core::ScenarioOwner>,
+    #[serde(default)]
     pub game_mode_active: bool,
     #[serde(default)]
     pub battery_threshold: Option<i64>,
