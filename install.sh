@@ -132,6 +132,10 @@ restore() {
     local f=$1 name
     name=$(printf '%s' "$f" | tr '/' '_')
     if [ -e "$BACKUP_DIR/$name" ]; then
+        if [ -e "$f" ] || [ -L "$f" ]; then
+            say "skipping restore of $f (path occupied by unmanaged file); backup kept at $BACKUP_DIR/$name"
+            return 0
+        fi
         say "restoring $f"
         act cp -p "$BACKUP_DIR/$name" "$f"
         act rm -f "$BACKUP_DIR/$name"
@@ -1036,7 +1040,7 @@ do_install() {
 
 do_uninstall() {
     say "removing asusius for $USER"
-    local f helper found_helpers=()
+    local f helper found_helpers=() bname
     # the unit file goes no matter what; the manager is only told when we may talk to it
     if [ -e "$BACKUP_DIR/assets/daemon/managed" ]; then
         if [ "$DRY" = 0 ] && systemd_user_available; then
@@ -1050,8 +1054,18 @@ do_uninstall() {
     for f in "$BIN_DIR/asusius" "$BIN_DIR/asusius-gui" "$BIN_DIR/asusius-mcp" \
              "$BIN_DIR/asusiusd" \
              "$DATA_HOME/applications/$APP_ID.desktop"; do
-        if is_ours "$f"; then act rm -f "$f"; elif [ -e "$f" ]; then say "keeping $f (not ours)"; fi
-        restore "$f"
+        if is_ours "$f"; then
+            act rm -f "$f"
+            restore "$f"
+        elif [ -e "$f" ] || [ -L "$f" ]; then
+            say "keeping $f (not ours)"
+            bname=$(printf '%s' "$f" | tr '/' '_')
+            if [ -e "$BACKUP_DIR/$bname" ]; then
+                say "original backup kept at $BACKUP_DIR/$bname"
+            fi
+        else
+            restore "$f"
+        fi
     done
     restore_asset icon "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID.svg"
     restore_asset icon_symbolic "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID-symbolic.svg"

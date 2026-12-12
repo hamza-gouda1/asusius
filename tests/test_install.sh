@@ -424,3 +424,31 @@ for leftover in "$XDG_DATA_HOME"/asusius.staging.* "$XDG_DATA_HOME"/asusius.prev
     [ ! -e "$leftover" ] || fail "leftover staging/prev dir: $leftover"
 done
 echo "B6 atomic staged upgrade tests passed"
+
+# B7: uninstall must never overwrite a user-replaced launcher or desktop file with an old backup.
+export HOME=$T/b7-home XDG_DATA_HOME=$T/b7-home/.local/share XDG_STATE_HOME=$T/b7-home/.local/state XDG_CONFIG_HOME=$T/b7-home/.config
+mkdir -p "$HOME/.local/bin" "$XDG_DATA_HOME/applications"
+b7_launcher=$HOME/.local/bin/asusius
+b7_desktop=$XDG_DATA_HOME/applications/io.github.hamzagouda.Asusius.desktop
+printf '#!/bin/sh\necho original-launcher\n' >"$b7_launcher"
+chmod +x "$b7_launcher"
+printf '[Desktop Entry]\nName=OriginalDesktop\nExec=true\n' >"$b7_desktop"
+ASUSIUS_BIN_SRC="$T/b6-good" "$ROOT/install.sh" --no-hotkey --no-extension --no-daemon >/dev/null
+printf '#!/bin/sh\necho user-replacement-launcher\n' >"$b7_launcher"
+chmod +x "$b7_launcher"
+printf '[Desktop Entry]\nName=UserReplacementDesktop\nExec=true\n' >"$b7_desktop"
+b7_out=$("$ROOT/uninstall.sh")
+grep -Fq "keeping $b7_launcher (not ours)" <<<"$b7_out" || fail "B7 did not report keeping user launcher"
+grep -Fq "keeping $b7_desktop (not ours)" <<<"$b7_out" || fail "B7 did not report keeping user desktop"
+grep -Fq "original backup kept at" <<<"$b7_out" || fail "B7 did not report kept backup location"
+grep -Fq "user-replacement-launcher" "$b7_launcher" || fail "B7 overwrote replacement launcher"
+grep -Fq "UserReplacementDesktop" "$b7_desktop" || fail "B7 overwrote replacement desktop"
+[ -f "$XDG_STATE_HOME/asusius/backup/${HOME//\//_}_.local_bin_asusius" ] || fail "B7 deleted launcher backup"
+[ -f "$XDG_STATE_HOME/asusius/backup/${XDG_DATA_HOME//\//_}_applications_io.github.hamzagouda.Asusius.desktop" ] || fail "B7 deleted desktop backup"
+
+# Absent destination after install -> uninstall restores original backup cleanly.
+rm -f "$b7_launcher" "$b7_desktop"
+"$ROOT/uninstall.sh" >/dev/null
+grep -Fq "original-launcher" "$b7_launcher" || fail "B7 did not restore launcher when absent"
+grep -Fq "OriginalDesktop" "$b7_desktop" || fail "B7 did not restore desktop when absent"
+echo "B7 safe uninstall ownership tests passed"
