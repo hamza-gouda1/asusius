@@ -347,6 +347,285 @@ impl ZbusTransport {
     }
 }
 
+/// D-Bus transport used when no system bus is available and simulation is disabled.
+/// Never fakes success in memory.
+#[derive(Debug, Clone)]
+pub struct UnavailableDbusTransport {
+    reason: String,
+}
+
+impl UnavailableDbusTransport {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    fn err<T>(&self) -> BoxFuture<'_, Result<T>> {
+        let msg = self.reason.clone();
+        Box::pin(async move { Err(AsusiusError::BackendUnavailable(msg)) })
+    }
+}
+
+impl DbusTransport for UnavailableDbusTransport {
+    fn name_has_owner<'a>(&'a self, _name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        self.err()
+    }
+    fn get_profile<'a>(&'a self) -> BoxFuture<'a, Result<(Profile, String)>> {
+        self.err()
+    }
+    fn set_profile<'a>(&'a self, _profile: Profile) -> BoxFuture<'a, Result<String>> {
+        self.err()
+    }
+    fn get_battery_threshold<'a>(&'a self) -> BoxFuture<'a, Result<i64>> {
+        self.err()
+    }
+    fn set_battery_threshold<'a>(&'a self, _percent: i64) -> BoxFuture<'a, Result<()>> {
+        self.err()
+    }
+    fn get_gpu_status<'a>(&'a self) -> BoxFuture<'a, Result<GpuStatus>> {
+        self.err()
+    }
+    fn set_gpu_mode<'a>(&'a self, _mode: GpuMode) -> BoxFuture<'a, Result<GpuAction>> {
+        self.err()
+    }
+    fn get_kbd_rgb<'a>(&'a self) -> BoxFuture<'a, Result<KbdRgbState>> {
+        self.err()
+    }
+    fn set_kbd_effect<'a>(&'a self, _effect: &'a KbdEffect) -> BoxFuture<'a, Result<()>> {
+        self.err()
+    }
+    fn get_kbd_brightness<'a>(&'a self) -> BoxFuture<'a, Result<(u32, u32)>> {
+        self.err()
+    }
+    fn set_kbd_brightness<'a>(&'a self, _level: u32) -> BoxFuture<'a, Result<()>> {
+        self.err()
+    }
+    fn is_metered<'a>(&'a self) -> BoxFuture<'a, Result<bool>> {
+        self.err()
+    }
+}
+
+/// Production system-bus transport that lazily connects and reconnects instead of falling back
+/// to a mock transport.
+pub struct ReconnectingZbusTransport {
+    inner: tokio::sync::RwLock<Option<Arc<ZbusTransport>>>,
+    last_err: Mutex<Option<String>>,
+}
+
+impl ReconnectingZbusTransport {
+    pub async fn connect_or_lazy() -> Self {
+        match ZbusTransport::system().await {
+            Ok(z) => Self {
+                inner: tokio::sync::RwLock::new(Some(Arc::new(z))),
+                last_err: Mutex::new(None),
+            },
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!(
+                    "asusiusd: system D-Bus unavailable ({msg}); retrying on demand (using verified sysfs fallbacks where supported)"
+                );
+                Self {
+                    inner: tokio::sync::RwLock::new(None),
+                    last_err: Mutex::new(Some(msg)),
+                }
+            }
+        }
+    }
+
+    pub fn disconnected(reason: impl Into<String>) -> Self {
+        Self {
+            inner: tokio::sync::RwLock::new(None),
+            last_err: Mutex::new(Some(reason.into())),
+        }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_err.lock().ok().and_then(|g| g.clone())
+    }
+
+    async fn get_or_connect(&self) -> Result<Arc<ZbusTransport>> {
+        if let Some(t) = self.inner.read().await.as_ref().cloned() {
+            return Ok(t);
+        }
+        let mut w = self.inner.write().await;
+        if let Some(t) = w.as_ref().cloned() {
+            return Ok(t);
+        }
+        match ZbusTransport::system().await {
+            Ok(z) => {
+                let arc = Arc::new(z);
+                *w = Some(Arc::clone(&arc));
+                if let Ok(mut g) = self.last_err.lock() {
+                    *g = None;
+                }
+                Ok(arc)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if let Ok(mut g) = self.last_err.lock() {
+                    *g = Some(msg);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn drop_if_bus_error<T>(&self, res: Result<T>) -> Result<T> {
+        if let Err(AsusiusError::BackendUnavailable(_)) = &res {
+            *self.inner.write().await = None;
+        }
+        res
+    }
+}
+
+impl DbusTransport for ReconnectingZbusTransport {
+    fn name_has_owner<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.name_has_owner(name).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_profile<'a>(&'a self) -> BoxFuture<'a, Result<(Profile, String)>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_profile().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_profile<'a>(&'a self, profile: Profile) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_profile(profile).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_battery_threshold<'a>(&'a self) -> BoxFuture<'a, Result<i64>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_battery_threshold().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_battery_threshold<'a>(&'a self, percent: i64) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_battery_threshold(percent).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_gpu_status<'a>(&'a self) -> BoxFuture<'a, Result<GpuStatus>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_gpu_status().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_gpu_mode<'a>(&'a self, mode: GpuMode) -> BoxFuture<'a, Result<GpuAction>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_gpu_mode(mode).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_kbd_rgb<'a>(&'a self) -> BoxFuture<'a, Result<KbdRgbState>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_kbd_rgb().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_kbd_effect<'a>(&'a self, effect: &'a KbdEffect) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_kbd_effect(effect).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_kbd_brightness<'a>(&'a self) -> BoxFuture<'a, Result<(u32, u32)>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_kbd_brightness().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_kbd_brightness<'a>(&'a self, level: u32) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_kbd_brightness(level).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn is_metered<'a>(&'a self) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.is_metered().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<Vec<FanCurve>>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_fan_curves(profile).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_fan_curve<'a>(
+        &'a self,
+        profile: Profile,
+        curve: &'a FanCurve,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_fan_curve(profile, curve).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn reset_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.reset_fan_curves(profile).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_platform_attr<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<i64>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_platform_attr(name).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_platform_attr<'a>(&'a self, name: &'a str, value: i64) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_platform_attr(name, value).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn one_shot_full_charge(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.one_shot_full_charge().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_ppd_profile(&self) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_ppd_profile().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_ppd_profile<'a>(&'a self, profile: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_ppd_profile(profile).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+}
+
 type RawModeTuple = (u32, u32, (u8, u8, u8), (u8, u8, u8), String, String);
 
 fn tuple_to_kbd_effect(raw: RawModeTuple) -> KbdEffect {

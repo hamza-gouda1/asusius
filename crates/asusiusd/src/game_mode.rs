@@ -114,6 +114,7 @@ pub struct GameModeController {
     first_seen_game_ts: Option<f64>,
     last_seen_game_ts: Option<f64>,
     active: Option<ScenarioSnapshot>,
+    pending_recovery: bool,
     pub no_new_privs: bool,
     pub last_degraded_reason: Option<String>,
     pub last_restore_report: Option<ScenarioRestoreReport>,
@@ -126,6 +127,7 @@ impl GameModeController {
             first_seen_game_ts: None,
             last_seen_game_ts: None,
             active: None,
+            pending_recovery: false,
             no_new_privs: current_no_new_privs(),
             last_degraded_reason: None,
             last_restore_report: None,
@@ -227,12 +229,18 @@ impl GameModeController {
         }
         let rep = self.apply_restore(&snap, sysfs, dbus).await;
         if let Err(detail) = self.persist_unresolved_or_remove(&snap, &rep, false) {
+            self.pending_recovery = true;
             return GameModeTransition::Failed(format!(
                 "Crash recovery incomplete for {}: {detail}",
                 snap.scenario_id
             ));
         }
+        self.pending_recovery = false;
         GameModeTransition::RecoveredCrash(snap.scenario_id)
+    }
+
+    pub fn has_pending_recovery(&self) -> bool {
+        self.pending_recovery
     }
 
     pub async fn step(
@@ -244,6 +252,12 @@ impl GameModeController {
         dbus: &dyn DbusTransport,
         now_s: f64,
     ) -> GameModeTransition {
+        if self.pending_recovery && self.active.is_none() {
+            let rec = self.recover_on_startup(sysfs, dbus).await;
+            if matches!(rec, GameModeTransition::RecoveredCrash(_)) {
+                return rec;
+            }
+        }
         let on_ac = sysfs.on_ac();
         let disallowed_battery = cfg.require_ac && on_ac == Some(false);
         let gm = if cfg.enabled && !disallowed_battery {

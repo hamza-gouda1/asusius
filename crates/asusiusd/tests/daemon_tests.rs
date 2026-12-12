@@ -953,3 +953,69 @@ async fn a3_mandatory_snapshot_prereq_and_retryable_partial_restore() {
     assert!(!gm.snapshot_path().exists());
     assert_eq!(sysfs.get_battery_threshold().unwrap(), 75);
 }
+
+#[tokio::test]
+async fn a4_unavailable_bus_keeps_pending_restore_until_backend_reconnects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    setup_fake_sys(&sys_dir);
+    mk(
+        &sys_dir,
+        "sys/firmware/acpi/platform_profile",
+        "performance\n",
+    );
+    // Make sysfs read-only so real sysfs fallback fails while D-Bus is unavailable.
+    let prof_path = sys_dir.join("sys/firmware/acpi/platform_profile");
+    fs::set_permissions(&prof_path, fs::Permissions::from_mode(0o444)).unwrap();
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+
+    let snap = ScenarioSnapshot {
+        version: ScenarioSnapshot::VERSION,
+        scenario_id: "docked-max".into(),
+        source: "game_mode".into(),
+        owner: Some(asusius_core::ScenarioOwner::GameMode),
+        activated_ts: 500,
+        pid: Some(1234),
+        prev_profile: Some(Profile::Quiet),
+        applied_profile: Some(Profile::Performance),
+        ..Default::default()
+    };
+    fs::create_dir_all(&st_dir).unwrap();
+    let mut gm = GameModeController::new(&st_dir);
+    asusius_core::config::save_recovery_snapshot(gm.snapshot_path(), &snap).unwrap();
+
+    // 1) UnavailableDbusTransport must never fake success or clear active-scenario.json.
+    let unavail = asusius_sys::dbus::UnavailableDbusTransport::new("bus offline");
+    assert!(unavail.set_profile(Profile::Quiet).await.is_err());
+    let first = gm.recover_on_startup(&sysfs, &unavail).await;
+    assert!(matches!(first, GameModeTransition::Failed(_)));
+    assert!(gm.has_pending_recovery());
+    assert!(gm.snapshot_path().exists());
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Performance);
+
+    // 2) Once bus reconnects (and/or sysfs is restored via bus), pending recovery succeeds and clears file.
+    fs::set_permissions(&prof_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let reconnected = MockDbusTransport::default();
+    reconnected.set_profile(Profile::Performance).await.unwrap();
+    let second = gm
+        .step(
+            &GameModeConfig::default(),
+            &[],
+            &[],
+            &sysfs,
+            &reconnected,
+            510.0,
+        )
+        .await;
+    assert_eq!(
+        second,
+        GameModeTransition::RecoveredCrash("docked-max".into())
+    );
+    assert!(!gm.has_pending_recovery());
+    assert!(!gm.snapshot_path().exists());
+    assert_eq!(reconnected.get_profile().await.unwrap().0, Profile::Quiet);
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Quiet);
+}

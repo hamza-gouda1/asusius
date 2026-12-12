@@ -28,7 +28,9 @@ use asusius_core::ipc::{IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::Profile;
 use asusius_core::scenarios::ScenarioOwner;
 use asusius_sys::culprits::detect_dgpu_culprits_with;
-use asusius_sys::dbus::{DbusTransport, MockDbusTransport, ZbusTransport};
+use asusius_sys::dbus::{
+    DbusTransport, MockDbusTransport, ReconnectingZbusTransport, UnavailableDbusTransport,
+};
 use asusius_sys::nvml::{DgpuStateMachine, DgpuStateOutput, NvmlProvider, NvmlSnapshot};
 use asusius_sys::procs::{ProcEntry, ProcessWalker};
 use asusius_sys::subproc::{local_minutes_of_day, local_weekday_and_minutes};
@@ -325,6 +327,13 @@ impl DaemonRouter {
     ) -> Self {
         let gm = GameModeController::new(&st_dir);
         let dgpu_sm = DgpuStateMachine::new_fd_free(!sysfs.is_fake());
+        let dbus: Arc<dyn DbusTransport> = if sysfs.is_fake() {
+            Arc::new(MockDbusTransport::default())
+        } else {
+            Arc::new(UnavailableDbusTransport::new(
+                "system D-Bus unavailable in standalone router",
+            ))
+        };
         Self {
             sysfs,
             cfg_path,
@@ -333,7 +342,7 @@ impl DaemonRouter {
             status,
             cfg,
             wake_notify,
-            dbus: Arc::new(MockDbusTransport::default()),
+            dbus,
             dgpu_sm: Arc::new(Mutex::new(dgpu_sm)),
             gm: Arc::new(Mutex::new(gm)),
             auto_eng: Arc::new(Mutex::new(AutomationEngine::default())),
@@ -738,17 +747,9 @@ pub async fn run_daemon(
     let wake_notify = Arc::new(Notify::new());
 
     let dbus: Arc<dyn DbusTransport> = if sysfs.is_fake() {
-        Arc::new(asusius_sys::dbus::MockDbusTransport::default())
+        Arc::new(MockDbusTransport::default())
     } else {
-        match ZbusTransport::system().await {
-            Ok(z) => Arc::new(z),
-            Err(e) => {
-                eprintln!(
-                    "asusiusd: system D-Bus unavailable ({e}); falling back to mock transport"
-                );
-                Arc::new(asusius_sys::dbus::MockDbusTransport::default())
-            }
-        }
+        Arc::new(ReconnectingZbusTransport::connect_or_lazy().await)
     };
 
     let mut init_gm = GameModeController::new(st_dir);
