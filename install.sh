@@ -891,7 +891,7 @@ sh_quote() {
 }
 
 install_rust_binaries() {
-    local b
+    local b stage_dir prev_dir
     if ! have_prebuilt_binaries; then
         if [ -n "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
             echo "Missing prebuilt Rust binaries in $BIN_SRC and ASUSIUS_SKIP_RUST_BUILD is set" >&2
@@ -911,15 +911,61 @@ install_rust_binaries() {
         fi
     fi
     if [ "$DRY" = 0 ]; then
-        mkdir -p "$APP_DIR/bin" "$APP_DIR/quirks"
+        stage_dir="${APP_DIR}.staging.$$"
+        prev_dir="${APP_DIR}.prev.$$"
+        rm -rf -- "$stage_dir" "$prev_dir"
+        mkdir -p "$(dirname "$APP_DIR")" "$stage_dir/bin" "$stage_dir/quirks"
         for b in asusius asusius-gui asusiusd asusius-helper; do
-            install -Dm0755 "$BIN_SRC/$b" "$APP_DIR/bin/$b"
+            if [ ! -x "$BIN_SRC/$b" ]; then
+                echo "Missing executable binary: $BIN_SRC/$b" >&2
+                rm -rf -- "$stage_dir"
+                exit 1
+            fi
+            if ! install -Dm0755 "$BIN_SRC/$b" "$stage_dir/bin/$b"; then
+                rm -rf -- "$stage_dir"
+                exit 1
+            fi
         done
         if [ -f "$ROOT/data/quirks/models.json" ]; then
-            install -Dm0644 "$ROOT/data/quirks/models.json" "$APP_DIR/quirks/models.json"
+            if ! install -Dm0644 "$ROOT/data/quirks/models.json" "$stage_dir/quirks/models.json"; then
+                rm -rf -- "$stage_dir"
+                exit 1
+            fi
         fi
+        for b in asusius asusius-gui asusiusd asusius-helper; do
+            if [ ! -x "$stage_dir/bin/$b" ]; then
+                echo "Staged binary validation failed: $stage_dir/bin/$b" >&2
+                rm -rf -- "$stage_dir"
+                exit 1
+            fi
+        done
+        if [ -f "$ROOT/data/quirks/models.json" ] && [ ! -f "$stage_dir/quirks/models.json" ]; then
+            echo "Staged quirks validation failed: $stage_dir/quirks/models.json" >&2
+            rm -rf -- "$stage_dir"
+            exit 1
+        fi
+        if [ -e "$APP_DIR" ] || [ -L "$APP_DIR" ]; then
+            mv -- "$APP_DIR" "$prev_dir"
+        fi
+        if ! mv -- "$stage_dir" "$APP_DIR"; then
+            if [ -e "$prev_dir" ] && [ ! -e "$APP_DIR" ]; then
+                mv -- "$prev_dir" "$APP_DIR" || true
+            fi
+            rm -rf -- "$stage_dir"
+            echo "Failed to switch staged install into $APP_DIR" >&2
+            exit 1
+        fi
+        if [ ! -x "$APP_DIR/bin/asusius" ]; then
+            rm -rf -- "$APP_DIR"
+            if [ -e "$prev_dir" ]; then
+                mv -- "$prev_dir" "$APP_DIR" || true
+            fi
+            echo "Installed binary validation failed after switch" >&2
+            exit 1
+        fi
+        rm -rf -- "$prev_dir"
     else
-        say "+ install Rust binaries -> $APP_DIR/bin/"
+        say "+ stage and validate Rust binaries -> $APP_DIR/bin/"
     fi
 }
 
@@ -928,7 +974,6 @@ do_install() {
     check_deps
     say "installing asusius for $USER ($([ "$DRY" = 1 ] && echo dry run || echo for real))"
     snapshot_asset package "$APP_DIR"
-    act rm -rf "$APP_DIR/asusius" "$APP_DIR/bin" "$APP_DIR/quirks"
     install_rust_binaries
     bin_literal=$(sh_quote "$APP_DIR/bin")
     write_launcher "$BIN_DIR/asusius" \

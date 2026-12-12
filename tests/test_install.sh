@@ -395,3 +395,32 @@ PATH="$T/ext-bin:$PATH" "$ROOT/uninstall.sh" >/dev/null
 grep -qx -- 'disable asusius-quick@hamza-gouda' "$ASUSIUS_TEST_EXT_LOG" \
     || fail "uninstall did not disable managed GNOME extension"
 echo "desktop token and extension disable tests passed"
+
+# B6: failed upgrade (missing binaries or missing helper) must leave previous binaries runnable.
+export HOME=$T/b6-home XDG_DATA_HOME=$T/b6-home/.local/share XDG_STATE_HOME=$T/b6-home/.local/state XDG_CONFIG_HOME=$T/b6-home/.config
+mkdir -p "$HOME/.local/bin" "$T/b6-good" "$T/b6-partial"
+for b in asusius asusius-gui asusiusd asusius-helper; do
+    printf '#!/bin/sh\necho "%s 1.0.0"\nexit 0\n' "$b" >"$T/b6-good/$b"
+    chmod +x "$T/b6-good/$b"
+done
+for b in asusius asusius-gui asusiusd; do
+    printf '#!/bin/sh\necho "%s 2.0.0"\nexit 0\n' "$b" >"$T/b6-partial/$b"
+    chmod +x "$T/b6-partial/$b"
+done
+ASUSIUS_BIN_SRC="$T/b6-good" "$ROOT/install.sh" --no-hotkey --no-extension --no-daemon >/dev/null
+if ASUSIUS_BIN_SRC="$T/nonexistent-bin" ASUSIUS_SKIP_RUST_BUILD=1 \
+    "$ROOT/install.sh" --no-hotkey --no-extension --no-daemon >/dev/null 2>&1; then
+    fail "upgrade with missing prebuilt directory unexpectedly succeeded"
+fi
+if ASUSIUS_BIN_SRC="$T/b6-partial" ASUSIUS_SKIP_RUST_BUILD=1 \
+    "$ROOT/install.sh" --no-hotkey --no-extension --no-daemon >/dev/null 2>&1; then
+    fail "upgrade with missing helper unexpectedly succeeded"
+fi
+for b in asusius asusius-gui asusiusd; do
+    "$HOME/.local/bin/$b" >/dev/null || fail "previous $b launcher broke after failed upgrade"
+done
+[ -x "$XDG_DATA_HOME/asusius/bin/asusius-helper" ] || fail "previous helper missing after failed upgrade"
+for leftover in "$XDG_DATA_HOME"/asusius.staging.* "$XDG_DATA_HOME"/asusius.prev.*; do
+    [ ! -e "$leftover" ] || fail "leftover staging/prev dir: $leftover"
+done
+echo "B6 atomic staged upgrade tests passed"
