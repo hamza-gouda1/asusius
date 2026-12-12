@@ -44,6 +44,17 @@ impl SysfsBackend {
         Self { root: root.into() }
     }
 
+    /// Construct a simulated backend root, refusing host `/` so simulation can never mutate host sysfs.
+    pub fn with_simulated_root(root: impl Into<PathBuf>) -> Result<Self> {
+        let p = root.into();
+        if p == Path::new("/") || p.as_os_str().is_empty() {
+            return Err(AsusiusError::Validation(
+                "simulation mode refuses host '/' root".into(),
+            ));
+        }
+        Ok(Self { root: p })
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -906,4 +917,80 @@ pub fn read_trimmed(path: &Path) -> Option<String> {
 
 pub fn read_i64(path: &Path) -> Option<i64> {
     read_trimmed(path)?.parse::<i64>().ok()
+}
+
+/// Populate an isolated FX608JHR-like sysfs fixture tree for `ASUSIUS_FAKE_WORLD` / interactive QA.
+pub fn populate_fake_world_root(root: &Path) -> Result<()> {
+    let write_rel = |rel: &str, body: &str| -> Result<()> {
+        let path = root.join(rel.trim_start_matches('/'));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, body)?;
+        Ok(())
+    };
+    write_rel("sys/firmware/acpi/platform_profile", "balanced\n")?;
+    write_rel(
+        "sys/firmware/acpi/platform_profile_choices",
+        "quiet balanced performance\n",
+    )?;
+    write_rel("sys/class/power_supply/BAT0/type", "Battery\n")?;
+    write_rel("sys/class/power_supply/BAT0/capacity", "82\n")?;
+    write_rel("sys/class/power_supply/BAT0/status", "Charging\n")?;
+    write_rel("sys/class/power_supply/BAT0/energy_full", "75600000\n")?;
+    write_rel(
+        "sys/class/power_supply/BAT0/energy_full_design",
+        "90000000\n",
+    )?;
+    write_rel(
+        "sys/class/power_supply/BAT0/charge_control_end_threshold",
+        "80\n",
+    )?;
+    write_rel("sys/class/power_supply/BAT0/voltage_now", "15600000\n")?;
+    write_rel("sys/class/power_supply/BAT0/power_now", "11500000\n")?;
+    write_rel("sys/class/power_supply/BAT0/cycle_count", "42\n")?;
+    write_rel("sys/class/power_supply/AC0/type", "Mains\n")?;
+    write_rel("sys/class/power_supply/AC0/online", "1\n")?;
+    write_rel("sys/class/leds/asus::kbd_backlight/brightness", "3\n")?;
+    write_rel("sys/class/leds/asus::kbd_backlight/max_brightness", "3\n")?;
+    write_rel("sys/class/dmi/id/sys_vendor", "ASUSTeK COMPUTER INC.\n")?;
+    write_rel("sys/class/dmi/id/product_name", "ASUS TUF Gaming F16\n")?;
+    write_rel("sys/class/dmi/id/board_name", "FX608JHR\n")?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/current_value",
+        "1\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/possible_values",
+        "0;1\n",
+    )?;
+    write_rel("sys/class/hwmon/hwmon0/name", "asus_custom_fan_curve\n")?;
+    let temps = [35, 45, 55, 65, 75, 85, 92, 98];
+    let pwms = [20, 40, 75, 115, 155, 195, 230, 255];
+    for ch in [1u8, 2] {
+        write_rel(&format!("sys/class/hwmon/hwmon0/pwm{ch}_enable"), "2\n")?;
+        for (i, (&t, &p)) in temps.iter().zip(pwms.iter()).enumerate() {
+            let pt = i + 1;
+            write_rel(
+                &format!("sys/class/hwmon/hwmon0/pwm{ch}_auto_point{pt}_temp"),
+                &format!("{t}\n"),
+            )?;
+            write_rel(
+                &format!("sys/class/hwmon/hwmon0/pwm{ch}_auto_point{pt}_pwm"),
+                &format!("{p}\n"),
+            )?;
+        }
+    }
+    write_rel("sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")?;
+    write_rel("sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")?;
+    write_rel("sys/bus/pci/devices/0000:01:00.0/device", "0x2d18\n")?;
+    write_rel(
+        "sys/bus/pci/devices/0000:01:00.0/uevent",
+        "PCI_SLOT_NAME=0000:01:00.0\n",
+    )?;
+    write_rel(
+        "sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+        "suspended\n",
+    )?;
+    Ok(())
 }

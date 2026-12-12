@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +26,9 @@ use asusius_sys::apt_preflight::{
     discover_apt_origins, probe_origins, ProxyConfig, DEFAULT_PREFLIGHT_TIMEOUT,
 };
 use asusius_sys::culprits::{detect_dgpu_culprits_with, DgpuCulpritReport};
-use asusius_sys::dbus::{new_shared_bus, DbusTransport, SharedBusCell, ZbusTransport};
+use asusius_sys::dbus::{
+    new_shared_bus, DbusTransport, MockDbusTransport, SharedBusCell, ZbusTransport,
+};
 use asusius_sys::disk::{scan_disk, DiskScanResult};
 use asusius_sys::display::{
     select_refresh_mode, DisplayConfigBackend, DisplayState, FakeDisplayConfig, MutterDisplayConfig,
@@ -44,7 +46,9 @@ use asusius_sys::services::{
     FakeServicesBackend, ServiceAction, ServiceDetails, ServiceScope, ServiceUnit, ServicesBackend,
     SystemdDbusServices,
 };
-use asusius_sys::sysfs::{write_via_helper_async, BatteryHealthSummary, SysfsBackend};
+use asusius_sys::sysfs::{
+    populate_fake_world_root, write_via_helper_async, BatteryHealthSummary, SysfsBackend,
+};
 use asusius_sys::updates_runner::{
     default_updates_history_path, diff_package_versions, extract_failed_apt_hosts,
     write_updates_cache, ApplySelection, FakeUpdatesRunner, SystemUpdatesRunner, UpdateProgress,
@@ -729,11 +733,42 @@ pub fn validate_signal_target(pid: u32, self_pid: u32) -> std::result::Result<()
     Ok(())
 }
 
+static SIM_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct OwnedSimDir(PathBuf);
+
+impl OwnedSimDir {
+    fn create(prefix: &str) -> std::io::Result<Self> {
+        let seq = SIM_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for OwnedSimDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct BackendCtx {
     sysfs: SysfsBackend,
     sys_bus: SharedBusCell,
     dbus: tokio::sync::OnceCell<Option<ZbusTransport>>,
+    fake_dbus: Option<Arc<MockDbusTransport>>,
     sock_path: PathBuf,
+    sim_config_path: Option<PathBuf>,
+    sim_state_dir: Option<PathBuf>,
     use_fake_world: bool,
     services_real: SystemdDbusServices,
     services_fake: FakeServicesBackend,
@@ -761,14 +796,41 @@ struct BackendCtx {
 }
 
 impl BackendCtx {
+    fn is_simulated(&self) -> bool {
+        self.use_fake_world || self.sysfs.is_fake()
+    }
+
+    fn effective_config_path(&self) -> PathBuf {
+        self.sim_config_path.clone().unwrap_or_else(config_path)
+    }
+
+    fn effective_state_dir(&self) -> PathBuf {
+        self.sim_state_dir.clone().unwrap_or_else(state_dir)
+    }
+
+    fn effective_updates_history_path(&self) -> PathBuf {
+        if let Some(ref st) = self.sim_state_dir {
+            st.join("updates-history.jsonl")
+        } else {
+            default_updates_history_path()
+        }
+    }
+
     async fn dbus(&self) -> Option<&ZbusTransport> {
-        if self.use_fake_world {
+        if self.is_simulated() {
             return None;
         }
         self.dbus
             .get_or_init(|| async { ZbusTransport::from_shared_bus(&self.sys_bus).await.ok() })
             .await
             .as_ref()
+    }
+
+    async fn dbus_transport(&self) -> Option<&dyn DbusTransport> {
+        if let Some(ref fake) = self.fake_dbus {
+            return Some(fake.as_ref());
+        }
+        self.dbus().await.map(|z| z as &dyn DbusTransport)
     }
 }
 
@@ -859,10 +921,72 @@ async fn run_bg_loop(
     mem_history: Arc<std::sync::Mutex<MemHistory>>,
     telemetry_store: Arc<std::sync::Mutex<SharedTelemetryStore>>,
 ) {
-    let sysfs = SysfsBackend::from_env();
+    let env_sysfs = SysfsBackend::from_env();
     let use_fake_world = std::env::var_os("ASUSIUS_FAKE_WORLD").is_some();
+    let _sim_dir = if use_fake_world || env_sysfs.is_fake() {
+        OwnedSimDir::create("asusius-sim").ok()
+    } else {
+        None
+    };
+    let sysfs = if use_fake_world && !env_sysfs.is_fake() {
+        if let Some(ref sd) = _sim_dir {
+            let sim_sys = sd.path().join("sys");
+            let _ = populate_fake_world_root(&sim_sys);
+            SysfsBackend::with_simulated_root(sim_sys).unwrap_or(env_sysfs)
+        } else {
+            env_sysfs
+        }
+    } else {
+        env_sysfs
+    };
+    let (sock_path, status_path, sim_config_path, sim_state_dir) = match _sim_dir.as_ref() {
+        Some(sd) if use_fake_world || sysfs.is_fake() => {
+            let cfg_override = if use_fake_world || std::env::var_os("ASUSIUS_CONFIG_DIR").is_none()
+            {
+                Some(sd.path().join("config/config.json"))
+            } else {
+                None
+            };
+            let state_override =
+                if use_fake_world || std::env::var_os("ASUSIUS_STATE_DIR").is_none() {
+                    Some(sd.path().join("state"))
+                } else {
+                    None
+                };
+            (
+                sd.path().join("run/ipc.sock"),
+                sd.path().join("run/status.json"),
+                cfg_override,
+                state_override,
+            )
+        }
+        _ => (
+            runtime_dir().join("ipc.sock"),
+            runtime_dir().join("status.json"),
+            None,
+            None,
+        ),
+    };
+    let fake_dbus = (use_fake_world || sysfs.is_fake()).then(|| {
+        let mock = Arc::new(MockDbusTransport::default());
+        if let Ok(p) = sysfs.get_profile() {
+            if let Ok(mut guard) = mock.profile.lock() {
+                *guard = p;
+            }
+        }
+        if let Ok(limit) = sysfs.get_battery_threshold() {
+            if let Ok(mut guard) = mock.threshold.lock() {
+                *guard = limit;
+            }
+        }
+        if let Ok((lvl, max_lvl)) = sysfs.get_kbd_brightness() {
+            if let Ok(mut guard) = mock.kbd_brightness.lock() {
+                *guard = (lvl, max_lvl);
+            }
+        }
+        mock
+    });
     let mut fake_world = use_fake_world.then(|| FakeWorld::new(FakeWorldMode::Normal));
-    let sock_path = runtime_dir().join("ipc.sock");
     let allow_smi_fallback = !use_fake_world && !sysfs.is_fake();
     let mut sampler = TelemetrySampler::with_nvml(
         sysfs.clone(),
@@ -880,12 +1004,13 @@ async fn run_bg_loop(
     };
     let _ = ev_tx.send(GuiEvent::StaticInfo(Box::new(info))).await;
 
-    let status_path = runtime_dir().join("status.json");
     let mut last_sent_status: Option<DaemonStatus> = None;
-    if let Ok(raw) = std::fs::read_to_string(&status_path) {
-        if let Ok(st) = serde_json::from_str::<DaemonStatus>(&raw) {
-            last_sent_status = Some(st.clone());
-            let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
+    if !use_fake_world && !sysfs.is_fake() {
+        if let Ok(raw) = std::fs::read_to_string(&status_path) {
+            if let Ok(st) = serde_json::from_str::<DaemonStatus>(&raw) {
+                last_sent_status = Some(st.clone());
+                let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
+            }
         }
     }
     if last_sent_status.is_none() {
@@ -912,7 +1037,10 @@ async fn run_bg_loop(
         sysfs: sysfs.clone(),
         sys_bus,
         dbus: tokio::sync::OnceCell::new(),
+        fake_dbus,
         sock_path: sock_path.clone(),
+        sim_config_path,
+        sim_state_dir,
         use_fake_world,
         disk_scan_cancel,
         updates_cancel,
@@ -998,7 +1126,13 @@ async fn run_bg_loop(
                 let mono_t = mono_start.elapsed().as_secs_f64();
                 let vmstat = want_vmstat.load(Ordering::Relaxed);
                 let snap = match &mut fake_world {
-                    Some(fw) => fw.advance(now),
+                    Some(fw) => {
+                        let mut s = fw.advance(now);
+                        if let Ok(lim) = sysfs.get_battery_threshold() {
+                            s.battery.charge_limit = Some(lim);
+                        }
+                        s
+                    }
                     None => sampler.sample(now, vmstat, tick_count % 4 == 2),
                 };
                 if let Ok(mut store) = telemetry_store.lock() {
@@ -1171,7 +1305,7 @@ fn collect_and_send_processes(
     latest_igpu_clients: &[DrmClientEntry],
     ev_tx: &async_channel::Sender<GuiEvent>,
 ) {
-    let mut procs = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+    let mut procs = if ctx.use_fake_world {
         vec![
             ProcEntry {
                 pid: 1001,
@@ -1303,8 +1437,12 @@ async fn handle_command(
 ) {
     match cmd {
         GuiCommand::SetProfile(p) => {
-            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
-                ctx.sysfs.set_profile(p)
+            let res = if ctx.is_simulated() {
+                let r = ctx.sysfs.set_profile(p);
+                if let Some(d) = ctx.dbus_transport().await {
+                    let _ = d.set_profile(p).await;
+                }
+                r
             } else if let Some(d) = ctx.dbus().await {
                 d.set_profile(p).await.map(|_| ())
             } else {
@@ -1318,8 +1456,12 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetChargeLimit(pct) => {
-            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
-                ctx.sysfs.set_battery_threshold(pct)
+            let res = if ctx.is_simulated() {
+                let r = ctx.sysfs.set_battery_threshold(pct);
+                if let Some(d) = ctx.dbus_transport().await {
+                    let _ = d.set_battery_threshold(pct).await;
+                }
+                r
             } else if let Some(d) = ctx.dbus().await {
                 d.set_battery_threshold(pct).await
             } else {
@@ -1333,7 +1475,7 @@ async fn handle_command(
             .await;
         }
         GuiCommand::OneShotFullCharge => {
-            let res = if let Some(d) = ctx.dbus().await {
+            let res = if let Some(d) = ctx.dbus_transport().await {
                 d.one_shot_full_charge().await.map_err(|e| e.to_string())
             } else {
                 Err("asusd D-Bus interface unavailable".to_string())
@@ -1345,8 +1487,12 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetKbdBrightness(lvl) => {
-            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
-                ctx.sysfs.set_kbd_brightness(lvl)
+            let res = if ctx.is_simulated() {
+                let r = ctx.sysfs.set_kbd_brightness(lvl);
+                if let Some(d) = ctx.dbus_transport().await {
+                    let _ = d.set_kbd_brightness(lvl).await;
+                }
+                r
             } else if let Some(d) = ctx.dbus().await {
                 d.set_kbd_brightness(lvl).await
             } else {
@@ -1360,9 +1506,7 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetKbdEffect(fx) => {
-            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
-                Ok(())
-            } else if let Some(d) = ctx.dbus().await {
+            let res = if let Some(d) = ctx.dbus_transport().await {
                 d.set_kbd_effect(&fx).await.map_err(|e| e.to_string())
             } else {
                 Err("asusd Aura interface unavailable".to_string())
@@ -1378,7 +1522,7 @@ async fn handle_command(
                 return;
             };
             let bri = ctx.sysfs.get_kbd_brightness().unwrap_or((3, 3));
-            let rgb = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+            let rgb = if ctx.is_simulated() {
                 let fx = KbdEffect::default();
                 let supported_modes = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12];
                 let mut builtins = BTreeMap::new();
@@ -1406,7 +1550,7 @@ async fn handle_command(
                     None => None,
                 }
             };
-            let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+            let cfg = AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default();
             let _ = ev_tx
                 .send(GuiEvent::KbdStateLoaded {
                     brightness: bri,
@@ -1462,7 +1606,7 @@ async fn handle_command(
             }
         }
         GuiCommand::FetchDaemonActivity => {
-            let log_path = state_dir().join("daemon.log");
+            let log_path = ctx.effective_state_dir().join("daemon.log");
             let mut lines = if let Ok(txt) = std::fs::read_to_string(&log_path) {
                 txt.lines()
                     .rev()
@@ -1472,7 +1616,7 @@ async fn handle_command(
             } else {
                 Vec::new()
             };
-            if lines.is_empty() && ctx.sock_path.exists() {
+            if lines.is_empty() && !ctx.is_simulated() && ctx.sock_path.exists() {
                 if let Ok(st) = query_daemon_status(&ctx.sock_path).await {
                     lines.push(format!(
                         "daemon v{} active={} profile={} scenario={} game_mode={}",
@@ -1494,13 +1638,13 @@ async fn handle_command(
                 let _ = ev_tx.send(GuiEvent::ActionErr(e.to_string())).await;
                 return;
             }
-            let path = config_path();
+            let path = ctx.effective_config_path();
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             match write_json_atomic(&path, &config, true) {
                 Ok(()) => {
-                    if reload_daemon && ctx.sock_path.exists() {
+                    if reload_daemon && !ctx.is_simulated() && ctx.sock_path.exists() {
                         let _ =
                             send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
                     }
@@ -1729,9 +1873,7 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::FetchPanelOverdrive => {
-            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
-                Ok(false)
-            } else if let Some(d) = ctx.dbus().await {
+            let res = if let Some(d) = ctx.dbus_transport().await {
                 match d.get_platform_attr("panel_overdrive").await {
                     Ok(v) => Ok(v != 0),
                     Err(_) => ctx
@@ -1764,8 +1906,12 @@ async fn handle_command(
         }
         GuiCommand::SetPanelOverdrive(on) => {
             let want = if on { 1 } else { 0 };
-            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
-                Ok(())
+            let res = if ctx.is_simulated() {
+                let sys_res = ctx.sysfs.set_attribute("panel_overdrive", want);
+                if let Some(d) = ctx.dbus_transport().await {
+                    let _ = d.set_platform_attr("panel_overdrive", want).await;
+                }
+                sys_res.map_err(|e| e.to_string()).or(Ok(()))
             } else {
                 write_armoury_attr(ctx, "panel_overdrive", want).await
             };
@@ -1792,7 +1938,7 @@ async fn handle_command(
         GuiCommand::FetchBatteryAnalytics => {
             let health = ctx.sysfs.read_battery_health_summary();
             let store = asusius_core::analytics::AnalyticsStore::new(
-                state_dir().join("power_analytics.jsonl"),
+                ctx.effective_state_dir().join("power_analytics.jsonl"),
             );
             let rows = store.read_since(None, 2000).unwrap_or_default();
             let summary =
@@ -1808,7 +1954,7 @@ async fn handle_command(
             let Some(_g) = try_enter(&ctx.in_flight_gpu_status) else {
                 return;
             };
-            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+            let res = if ctx.use_fake_world {
                 ctx.fake_gpu_status
                     .lock()
                     .map(|g| g.clone())
@@ -1821,7 +1967,7 @@ async fn handle_command(
             let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(res)).await;
         }
         GuiCommand::SetGpuMode(mode) => {
-            let res = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+            let res = if ctx.use_fake_world {
                 if let Ok(mut g) = ctx.fake_gpu_status.lock() {
                     let prev = g.mode;
                     g.mode = mode;
@@ -1843,7 +1989,7 @@ async fn handle_command(
                 Err("supergfxd unavailable".into())
             };
             notify_res(ev_tx, res).await;
-            if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+            if ctx.use_fake_world {
                 let st_opt = ctx.fake_gpu_status.lock().ok().map(|g| g.clone());
                 if let Some(st) = st_opt {
                     let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(Ok(st))).await;
@@ -1869,9 +2015,7 @@ async fn handle_command(
                 let Some((prof, req_id)) = next else {
                     break;
                 };
-                let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
-                    ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
-                } else if let Some(d) = ctx.dbus().await {
+                let res = if let Some(d) = ctx.dbus_transport().await {
                     d.get_fan_curves(prof).await.map_err(|e| e.to_string())
                 } else {
                     ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
@@ -1891,7 +2035,7 @@ async fn handle_command(
             revision,
             curve,
         } => {
-            let apply_res: Result<FanCurve, String> = if let Some(d) = ctx.dbus().await {
+            let apply_res: Result<FanCurve, String> = if let Some(d) = ctx.dbus_transport().await {
                 match d.set_fan_curve(profile, &curve).await {
                     Ok(()) => match d.get_fan_curves(profile).await {
                         Ok(curves) => curves
@@ -1934,7 +2078,7 @@ async fn handle_command(
             notify_res(ev_tx, toast_res).await;
         }
         GuiCommand::ResetFanCurves(profile) => {
-            let res = if let Some(d) = ctx.dbus().await {
+            let res = if let Some(d) = ctx.dbus_transport().await {
                 d.reset_fan_curves(profile)
                     .await
                     .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
@@ -1943,7 +2087,7 @@ async fn handle_command(
                 Err("asusd FanCurves interface unavailable".into())
             };
             notify_res(ev_tx, res).await;
-            if let Some(d) = ctx.dbus().await {
+            if let Some(d) = ctx.dbus_transport().await {
                 let refreshed = d.get_fan_curves(profile).await.map_err(|e| e.to_string());
                 let _ = ev_tx
                     .send(GuiEvent::FanCurvesLoaded {
@@ -1958,15 +2102,11 @@ async fn handle_command(
             let Some(_g) = try_enter(&ctx.in_flight_power_fw) else {
                 return;
             };
-            let (limits, attrs, cfg) = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
-                (Vec::new(), Vec::new(), AppConfig::default())
-            } else {
-                (
-                    ctx.sysfs.get_limits().unwrap_or_default(),
-                    ctx.sysfs.get_attributes().unwrap_or_default(),
-                    AppConfig::load(Some(&config_path())).unwrap_or_default(),
-                )
-            };
+            let (limits, attrs, cfg) = (
+                ctx.sysfs.get_limits().unwrap_or_default(),
+                ctx.sysfs.get_attributes().unwrap_or_default(),
+                AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
+            );
             let _ = ev_tx
                 .send(GuiEvent::PowerAndFirmwareLoaded {
                     limits,
@@ -1976,7 +2116,7 @@ async fn handle_command(
                 .await;
         }
         GuiCommand::SetPowerLimit { name, value } => {
-            let res = if ctx.sysfs.is_fake() {
+            let res = if ctx.is_simulated() {
                 ctx.sysfs
                     .set_limit(&name, value)
                     .map(|()| format!("{name} set to {value}"))
@@ -1989,13 +2129,23 @@ async fn handle_command(
             notify_res(ev_tx, res).await;
         }
         GuiCommand::SetPlatformAttr { name, value } => {
-            let res = write_armoury_attr(ctx, &name, value)
-                .await
-                .map(|()| format!("{name} set to {value}"));
+            let res = if ctx.is_simulated() {
+                let r = ctx.sysfs.set_attribute(&name, value);
+                if let Some(d) = ctx.dbus_transport().await {
+                    let _ = d.set_platform_attr(&name, value).await;
+                }
+                r.map_err(|e| e.to_string())
+                    .or(Ok(()))
+                    .map(|()| format!("{name} set to {value}"))
+            } else {
+                write_armoury_attr(ctx, &name, value)
+                    .await
+                    .map(|()| format!("{name} set to {value}"))
+            };
             notify_res(ev_tx, res).await;
         }
         GuiCommand::ApplyScenario(id) => {
-            if ctx.sock_path.exists() {
+            if !ctx.is_simulated() && ctx.sock_path.exists() {
                 let res = send_ipc_op(
                     &ctx.sock_path,
                     IpcOp::ApplyScenario,
@@ -2004,7 +2154,7 @@ async fn handle_command(
                 .await;
                 notify_res(ev_tx, res.map(|_| format!("Applied scenario {id}"))).await;
             } else {
-                let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+                let cfg = AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default();
                 if let Some(sc) = cfg.all_scenarios().into_iter().find(|s| s.id == id) {
                     let res = ctx
                         .sysfs
@@ -2020,7 +2170,7 @@ async fn handle_command(
             }
         }
         GuiCommand::RestoreScenario => {
-            let res = if ctx.sock_path.exists() {
+            let res = if !ctx.is_simulated() && ctx.sock_path.exists() {
                 send_ipc_op(
                     &ctx.sock_path,
                     IpcOp::RestoreScenario,
@@ -2037,14 +2187,14 @@ async fn handle_command(
             notify_res(ev_tx, res).await;
         }
         GuiCommand::AutomationDryRun { rule } => {
-            let res = if ctx.sock_path.exists() {
+            let res = if !ctx.is_simulated() && ctx.sock_path.exists() {
                 let params = match rule {
                     Some(r) => serde_json::json!({ "rule": r }),
                     None => serde_json::json!({}),
                 };
                 send_ipc_op(&ctx.sock_path, IpcOp::AutomationDryRun, params).await
             } else {
-                let cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
+                let cfg = AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default();
                 let parsed =
                     parse_rules_from_values(&cfg.automation.rules).map_err(|e| e.to_string());
                 match parsed {
@@ -2118,7 +2268,7 @@ async fn handle_command(
                 .ok()
                 .and_then(|guard| *guard)
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-            if recent_check {
+            if !ctx.is_simulated() && recent_check {
                 if let Some(rep) = asusius_sys::updates_runner::read_updates_cache() {
                     let _ = ev_tx.send(GuiEvent::UpdatesChecked(Ok(rep))).await;
                 }
@@ -2131,8 +2281,10 @@ async fn handle_command(
                 ctx.updates_fake.check(ctx.sysfs.root()).await
             } else {
                 let r = ctx.updates_real.check(ctx.sysfs.root()).await;
-                if let Ok(ref rep) = r {
-                    let _ = write_updates_cache(rep);
+                if !ctx.is_simulated() {
+                    if let Ok(ref rep) = r {
+                        let _ = write_updates_cache(rep);
+                    }
                 }
                 r
             };
@@ -2158,8 +2310,10 @@ async fn handle_command(
                     .updates_real
                     .check_with_options(ctx.sysfs.root(), refresh_metadata, skip_unreachable)
                     .await;
-                if let Ok(ref rep) = r {
-                    let _ = write_updates_cache(rep);
+                if !ctx.is_simulated() {
+                    if let Ok(ref rep) = r {
+                        let _ = write_updates_cache(rep);
+                    }
                 }
                 r
             };
@@ -2175,12 +2329,16 @@ async fn handle_command(
             ctx.updates_cancel.store(true, Ordering::SeqCst);
         }
         GuiCommand::ProbeAptRepos => {
-            let origins = discover_apt_origins(ctx.sysfs.root());
-            let proxy = ProxyConfig::from_root_and_env(ctx.sysfs.root());
-            let res = if origins.is_empty() {
+            let res = if ctx.is_simulated() {
                 Vec::new()
             } else {
-                probe_origins(&origins, &proxy, DEFAULT_PREFLIGHT_TIMEOUT).await
+                let origins = discover_apt_origins(ctx.sysfs.root());
+                let proxy = ProxyConfig::from_root_and_env(ctx.sysfs.root());
+                if origins.is_empty() {
+                    Vec::new()
+                } else {
+                    probe_origins(&origins, &proxy, DEFAULT_PREFLIGHT_TIMEOUT).await
+                }
             };
             let _ = ev_tx.send(GuiEvent::PreflightDone(res)).await;
         }
@@ -2216,26 +2374,29 @@ async fn handle_command(
                     let _ = ev_fwd.send(GuiEvent::UpdateProgress(prog)).await;
                 }
             });
-            let res = if ctx.use_fake_world {
-                let r = ctx.updates_fake.apply(&report, &selection).await;
-                let _ = ptx.send(UpdateProgress {
-                    source: "all".into(),
-                    stage: "done".into(),
-                    fraction: 1.0,
-                    line: "Simulated updates complete".into(),
-                });
-                r
-            } else {
-                ctx.updates_real
-                    .apply_with_progress(
-                        &report,
-                        &selection,
-                        Some(ctx.updates_cancel.as_ref()),
-                        move |prog| {
-                            let _ = ptx.send(prog);
-                        },
-                    )
-                    .await
+            let res = {
+                let ptx = ptx;
+                if ctx.is_simulated() {
+                    let r = ctx.updates_fake.apply(&report, &selection).await;
+                    let _ = ptx.send(UpdateProgress {
+                        source: "all".into(),
+                        stage: "done".into(),
+                        fraction: 1.0,
+                        line: "Simulated updates complete".into(),
+                    });
+                    r
+                } else {
+                    ctx.updates_real
+                        .apply_with_progress(
+                            &report,
+                            &selection,
+                            Some(ctx.updates_cancel.as_ref()),
+                            move |prog| {
+                                let _ = ptx.send(prog);
+                            },
+                        )
+                        .await
+                }
             };
             let _ = fwd_task.await;
             match res {
@@ -2255,10 +2416,10 @@ async fn handle_command(
                     } else {
                         rec.diffs.clone()
                     };
-                    let store = UpdatesHistoryStore::new(default_updates_history_path());
+                    let store = UpdatesHistoryStore::new(ctx.effective_updates_history_path());
                     // `SystemUpdatesRunner::apply_with_progress` already appends non-dry-run records;
                     // only append here for FakeUpdatesRunner so real runs are never double-logged.
-                    if ctx.use_fake_world {
+                    if ctx.is_simulated() {
                         let _ = store.append(&rec);
                     }
                     let all_ok = rec
@@ -2326,7 +2487,7 @@ async fn handle_command(
             }
         }
         GuiCommand::FetchUpdateHistory => {
-            let store = UpdatesHistoryStore::new(default_updates_history_path());
+            let store = UpdatesHistoryStore::new(ctx.effective_updates_history_path());
             let hist = store.read(None, None);
             let _ = ev_tx.send(GuiEvent::UpdateHistoryLoaded(hist)).await;
         }
@@ -2334,7 +2495,7 @@ async fn handle_command(
             let Some(_g) = try_enter(&ctx.in_flight_caps) else {
                 return;
             };
-            let (dmi, caps) = if ctx.use_fake_world && !ctx.sysfs.is_fake() {
+            let (dmi, caps) = if ctx.use_fake_world {
                 let mut fc = BTreeMap::new();
                 fc.insert(Capability::Profile, CapStatus::ok());
                 fc.insert(Capability::BatteryThreshold, CapStatus::ok());
@@ -2356,7 +2517,7 @@ async fn handle_command(
             } else {
                 let dmi = ctx.sysfs.read_dmi_safe();
                 let mut caps = ctx.sysfs.probe();
-                if let Some(d) = ctx.dbus().await {
+                if let Some(d) = ctx.dbus_transport().await {
                     if d.get_gpu_status().await.is_ok() {
                         caps.insert(Capability::GpuMode, CapStatus::ok());
                     }
@@ -2394,7 +2555,7 @@ async fn handle_upower_history(
     };
     match dev_res {
         Ok(devices) => {
-            if !ctx.use_fake_world {
+            if !ctx.is_simulated() {
                 let summary = ctx.sysfs.read_battery_health_summary();
                 if let Some(v) = summary.voltage_v.filter(|&vv| vv > 0.0) {
                     let st_code = match summary.status.as_deref() {
@@ -2428,7 +2589,7 @@ async fn handle_upower_history(
                 Ok(s) => (s, None),
                 Err(e) => (PowerHistorySeries::default(), Some(e.to_string())),
             };
-            if series.voltage.is_empty() && !ctx.use_fake_world {
+            if series.voltage.is_empty() && !ctx.is_simulated() {
                 let vstore = LocalVoltageStore::default();
                 let now = now_s();
                 let min_ts = now - f64::from(range.timespan_secs());
@@ -2572,4 +2733,164 @@ async fn reboot_system_interactive(fake: bool) -> Result<String, String> {
         .await
         .map(|()| "System restart initiated".to_string())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asusius_core::models::FanPoint;
+
+    fn simulated_test_ctx() -> (OwnedSimDir, BackendCtx, Arc<MockDbusTransport>) {
+        let sim_dir = OwnedSimDir::create("asusius-rt-test").unwrap();
+        let sys_dir = sim_dir.path().join("sys");
+        populate_fake_world_root(&sys_dir).unwrap();
+        let sysfs = SysfsBackend::with_simulated_root(&sys_dir).unwrap();
+        let sys_bus = new_shared_bus();
+        let session_bus = new_shared_bus();
+        let mock = Arc::new(MockDbusTransport::default());
+        let ctx = BackendCtx {
+            services_real: SystemdDbusServices::with_shared_buses(
+                sysfs.root().to_path_buf(),
+                Arc::clone(&sys_bus),
+                Arc::clone(&session_bus),
+            ),
+            services_fake: FakeServicesBackend::default(),
+            display_real: MutterDisplayConfig::with_shared_bus(Arc::clone(&session_bus)),
+            display_fake: FakeDisplayConfig::default(),
+            upower_real: UPowerDbus::with_shared_bus(Arc::clone(&sys_bus)),
+            upower_fake: FakeUPower::default(),
+            updates_real: SystemUpdatesRunner::default(),
+            updates_fake: FakeUpdatesRunner::default(),
+            sysfs,
+            sys_bus,
+            dbus: tokio::sync::OnceCell::new(),
+            fake_dbus: Some(Arc::clone(&mock)),
+            sock_path: sim_dir.path().join("run/ipc.sock"),
+            sim_config_path: Some(sim_dir.path().join("config/config.json")),
+            sim_state_dir: Some(sim_dir.path().join("state")),
+            use_fake_world: true,
+            disk_scan_cancel: Arc::new(AtomicBool::new(false)),
+            updates_cancel: Arc::new(AtomicBool::new(false)),
+            fake_gpu_status: std::sync::Mutex::new(GpuStatus {
+                mode: GpuMode::Hybrid,
+                supported: vec![GpuMode::Integrated, GpuMode::Hybrid],
+                pending_mode: None,
+                pending_action: None,
+                dgpu_power: Some("suspended".into()),
+            }),
+            in_flight_updates: AtomicBool::new(false),
+            in_flight_services: AtomicBool::new(false),
+            in_flight_upower: AtomicBool::new(false),
+            in_flight_display: AtomicBool::new(false),
+            in_flight_caps: AtomicBool::new(false),
+            in_flight_culprits: AtomicBool::new(false),
+            in_flight_gpu_status: AtomicBool::new(false),
+            in_flight_power_fw: AtomicBool::new(false),
+            in_flight_kbd: AtomicBool::new(false),
+            in_flight_fans: AtomicBool::new(false),
+            latest_fans_fetch: std::sync::Mutex::new(None),
+            last_updates_auto: std::sync::Mutex::new(None),
+        };
+        (sim_dir, ctx, mock)
+    }
+
+    #[tokio::test]
+    async fn qa2_simulated_ctx_isolates_all_writes_and_syncs_battery_summary() {
+        let (_sim_dir, ctx, mock) = simulated_test_ctx();
+        let (ev_tx, ev_rx) = async_channel::unbounded();
+
+        handle_command(GuiCommand::SetProfile(Profile::Quiet), &ctx, &ev_tx).await;
+        handle_command(GuiCommand::SetChargeLimit(75), &ctx, &ev_tx).await;
+        handle_command(GuiCommand::FetchBatteryAnalytics, &ctx, &ev_tx).await;
+        handle_command(GuiCommand::SetKbdBrightness(1), &ctx, &ev_tx).await;
+        let curve = FanCurve {
+            fan: "cpu".into(),
+            points: (0..8)
+                .map(|i| FanPoint {
+                    temp: 30 + i * 10,
+                    pwm: 40 + i * 25,
+                })
+                .collect(),
+            enabled: true,
+        };
+        handle_command(
+            GuiCommand::SetFanCurve {
+                profile: Profile::Quiet,
+                fan_key: "cpu".into(),
+                revision: 1,
+                curve: curve.clone(),
+            },
+            &ctx,
+            &ev_tx,
+        )
+        .await;
+
+        assert_eq!(ctx.sysfs.get_profile().unwrap(), Profile::Quiet);
+        assert_eq!(ctx.sysfs.get_battery_threshold().unwrap(), 75);
+        assert_eq!(ctx.sysfs.get_kbd_brightness().unwrap().0, 1);
+        assert_eq!(mock.get_profile().await.unwrap().0, Profile::Quiet);
+        assert_eq!(mock.get_battery_threshold().await.unwrap(), 75);
+        assert_eq!(mock.get_kbd_brightness().await.unwrap().0, 1);
+
+        let mut saw_charge_75 = false;
+        let mut saw_fan_applied = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                GuiEvent::BatteryAnalyticsLoaded { health, .. } => {
+                    assert_eq!(health.charge_limit, Some(75));
+                    saw_charge_75 = true;
+                }
+                GuiEvent::FanCurveApplied {
+                    profile,
+                    fan_key,
+                    revision,
+                    result,
+                } => {
+                    assert_eq!(profile, Profile::Quiet);
+                    assert_eq!(fan_key, "cpu");
+                    assert_eq!(revision, 1);
+                    assert_eq!(result.unwrap().points, curve.points);
+                    saw_fan_applied = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_charge_75,
+            "expected BatteryAnalyticsLoaded with 75% cap"
+        );
+        assert!(saw_fan_applied, "expected FanCurveApplied from mock dbus");
+    }
+
+    #[tokio::test]
+    async fn qa2_simulated_apply_updates_closes_progress_channel_and_allows_second_run() {
+        let (_sim_dir, ctx, _) = simulated_test_ctx();
+        let report = ctx.updates_fake.check(Path::new("/")).await.unwrap();
+        let selection = ApplySelection::default();
+        let (ev_tx, ev_rx) = async_channel::unbounded();
+
+        for run in 1..=2 {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                handle_command(
+                    GuiCommand::ApplyUpdates {
+                        report: report.clone(),
+                        selection: selection.clone(),
+                    },
+                    &ctx,
+                    &ev_tx,
+                ),
+            )
+            .await
+            .expect("simulated ApplyUpdates must not deadlock on progress channel");
+
+            let mut applied_ok = false;
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let GuiEvent::UpdatesApplied { ok, .. } = ev {
+                    applied_ok = ok;
+                }
+            }
+            assert!(applied_ok, "run {run} should emit UpdatesApplied(ok=true)");
+        }
+    }
 }

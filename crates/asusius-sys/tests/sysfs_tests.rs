@@ -9,7 +9,7 @@ use asusius_sys::dbus::{
     aura_mode_from_dbus, direction_to_name, parse_introspect_nodes, speed_to_name, DbusTransport,
     MockDbusTransport, ASUSD_BUS,
 };
-use asusius_sys::sysfs::SysfsBackend;
+use asusius_sys::sysfs::{populate_fake_world_root, SysfsBackend};
 use tempfile::tempdir;
 
 fn mk(root: &Path, rel: &str, text: &str) {
@@ -246,4 +246,22 @@ async fn mock_dbus_transport_handles_profile_gpu_battery_and_aura() {
     mock.set_kbd_effect(&fx).await.unwrap();
     assert_eq!(mock.kbd_effects.lock().unwrap().len(), 1);
     assert!(!mock.is_metered().await.unwrap());
+}
+
+#[test]
+fn qa2_simulated_root_refuses_host_slash_and_populates_fx608jhr_fixture() {
+    assert!(
+        SysfsBackend::with_simulated_root("/").is_err(),
+        "simulated backend must refuse host /"
+    );
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    populate_fake_world_root(&sys_dir).unwrap();
+    let backend = SysfsBackend::with_simulated_root(&sys_dir).unwrap();
+    assert!(backend.is_fake());
+    assert_eq!(backend.get_profile().unwrap(), Profile::Balanced);
+    assert_eq!(backend.get_battery_threshold().unwrap(), 80);
+    assert_eq!(backend.get_kbd_brightness().unwrap(), (3, 3));
+    backend.set_battery_threshold(75).unwrap();
+    assert_eq!(backend.get_battery_threshold().unwrap(), 75);
 }
