@@ -403,14 +403,46 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T, sync: bool) -> Re
         f.write_all(body.as_bytes())?;
         f.flush()?;
         if sync {
-            let _ = f.sync_all();
+            f.sync_all()?;
         }
     }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e.into());
     }
+    if sync {
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+    }
     Ok(())
+}
+
+/// Atomically persist a scenario recovery snapshot with file and directory fsync.
+pub fn save_recovery_snapshot(
+    path: &Path,
+    snap: &crate::scenarios::ScenarioSnapshot,
+) -> Result<()> {
+    write_json_atomic(path, snap, true)
+}
+
+/// Move a malformed or unreadable scenario snapshot aside for inspection instead of deleting it.
+pub fn preserve_malformed_snapshot(path: &Path, now_ts: u64) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("active-scenario");
+    for n in 0..16u64 {
+        let candidate = if n == 0 {
+            parent.join(format!("{stem}.corrupt.{now_ts}.json"))
+        } else {
+            parent.join(format!("{stem}.corrupt.{now_ts}.{n}.json"))
+        };
+        if !candidate.exists() && fs::rename(path, &candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn acquire_private_lock(path: &Path) -> Result<Option<File>> {

@@ -7,7 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use asusius_core::config::write_json_atomic;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use asusius_core::config::{
+    preserve_malformed_snapshot, save_recovery_snapshot, write_json_atomic,
+};
 use asusius_core::models::Profile;
 use asusius_core::scenarios::{
     GameModeConfig, PowerScenario, ScenarioFieldConflict, ScenarioOwner, ScenarioRestoreReport,
@@ -102,6 +106,7 @@ pub enum GameModeTransition {
     Activated(String),
     Restored(String),
     RecoveredCrash(String),
+    Failed(String),
 }
 
 pub struct GameModeController {
@@ -153,6 +158,35 @@ impl GameModeController {
         &self.snapshot_path
     }
 
+    fn persist_unresolved_or_remove(
+        &mut self,
+        snap: &ScenarioSnapshot,
+        rep: &ScenarioRestoreReport,
+        keep_active: bool,
+    ) -> std::result::Result<(), String> {
+        if rep.failed_fields.is_empty() {
+            let _ = fs::remove_file(&self.snapshot_path);
+            return Ok(());
+        }
+        let failed_keys: BTreeSet<String> =
+            rep.failed_fields.iter().map(|(k, _)| k.clone()).collect();
+        let remaining = snap
+            .unresolved_only(&failed_keys)
+            .unwrap_or_else(|| snap.clone());
+        let _ = save_recovery_snapshot(&self.snapshot_path, &remaining);
+        if keep_active {
+            self.active = Some(remaining);
+        }
+        let detail = rep
+            .failed_fields
+            .iter()
+            .map(|(k, e)| format!("{k}: {e}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        self.last_degraded_reason = Some(format!("Restore incomplete ({detail})"));
+        Err(detail)
+    }
+
     /// Recover any un-restored scenario snapshot left behind after SIGKILL / power loss.
     /// Manual presets remain active across daemon restarts; GameMode/CLI crash leftovers restore.
     pub async fn recover_on_startup(
@@ -160,19 +194,44 @@ impl GameModeController {
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) -> GameModeTransition {
-        let Ok(raw) = fs::read_to_string(&self.snapshot_path) else {
-            return GameModeTransition::Unchanged;
+        let raw = match fs::read_to_string(&self.snapshot_path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return GameModeTransition::Unchanged;
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Couldn't read recovery snapshot {}: {e}",
+                    self.snapshot_path.display()
+                );
+                self.last_degraded_reason = Some(msg.clone());
+                return GameModeTransition::Failed(msg);
+            }
         };
         let Ok(snap) = serde_json::from_str::<ScenarioSnapshot>(&raw) else {
-            let _ = fs::remove_file(&self.snapshot_path);
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(saved) = preserve_malformed_snapshot(&self.snapshot_path, now_ts) {
+                self.last_degraded_reason = Some(format!(
+                    "Malformed recovery snapshot preserved at {}",
+                    saved.display()
+                ));
+            }
             return GameModeTransition::Unchanged;
         };
         if snap.effective_owner() == ScenarioOwner::Manual {
             self.active = Some(snap);
             return GameModeTransition::Unchanged;
         }
-        self.apply_restore(&snap, sysfs, dbus).await;
-        let _ = fs::remove_file(&self.snapshot_path);
+        let rep = self.apply_restore(&snap, sysfs, dbus).await;
+        if let Err(detail) = self.persist_unresolved_or_remove(&snap, &rep, false) {
+            return GameModeTransition::Failed(format!(
+                "Crash recovery incomplete for {}: {detail}",
+                snap.scenario_id
+            ));
+        }
         GameModeTransition::RecoveredCrash(snap.scenario_id)
     }
 
@@ -226,9 +285,14 @@ impl GameModeController {
             let last = self.last_seen_game_ts.unwrap_or(now_s);
             let immediate = !cfg.enabled || disallowed_battery;
             if immediate || (now_s - last) >= cfg.exit_debounce_s as f64 {
-                self.apply_restore(&snap, sysfs, dbus).await;
-                let _ = fs::remove_file(&self.snapshot_path);
+                let rep = self.apply_restore(&snap, sysfs, dbus).await;
                 self.active = None;
+                if let Err(detail) = self.persist_unresolved_or_remove(&snap, &rep, true) {
+                    return GameModeTransition::Failed(format!(
+                        "Failed to restore {}: {detail}",
+                        snap.scenario_id
+                    ));
+                }
                 return GameModeTransition::Restored(snap.scenario_id);
             }
         }
@@ -260,9 +324,14 @@ impl GameModeController {
             return GameModeTransition::Unchanged;
         }
         if let Some(snap) = self.active.take() {
-            self.apply_restore(&snap, sysfs, dbus).await;
-            let _ = fs::remove_file(&self.snapshot_path);
+            let rep = self.apply_restore(&snap, sysfs, dbus).await;
             self.first_seen_game_ts = None;
+            if let Err(detail) = self.persist_unresolved_or_remove(&snap, &rep, false) {
+                return GameModeTransition::Failed(format!(
+                    "Failed to restore {} on shutdown: {detail}",
+                    snap.scenario_id
+                ));
+            }
             return GameModeTransition::Restored(snap.scenario_id);
         }
         GameModeTransition::Unchanged
@@ -275,15 +344,31 @@ impl GameModeController {
         dbus: &dyn DbusTransport,
         now_s: f64,
     ) -> GameModeTransition {
+        let mut had_prev = false;
         if let Some(prev) = self.active.take() {
-            self.apply_restore(&prev, sysfs, dbus).await;
-            let _ = fs::remove_file(&self.snapshot_path);
+            let prev_rep = self.apply_restore(&prev, sysfs, dbus).await;
+            if let Err(detail) = self.persist_unresolved_or_remove(&prev, &prev_rep, true) {
+                return GameModeTransition::Failed(format!(
+                    "Couldn't restore previous preset before switching ({detail})."
+                ));
+            }
+            had_prev = !prev_rep.restored_fields.is_empty();
         }
         self.first_seen_game_ts = None;
         let mut snap = self.capture_snapshot(sc, ScenarioOwner::Manual, None, now_s, sysfs);
-        let _ = write_json_atomic(&self.snapshot_path, &snap, true);
+        if let Err(e) = save_recovery_snapshot(&self.snapshot_path, &snap) {
+            let msg = if had_prev {
+                format!(
+                    "Previous preset restored, but couldn't save recovery snapshot for the new preset ({e})."
+                )
+            } else {
+                format!("Couldn’t save previous settings. Nothing changed. ({e})")
+            };
+            self.last_degraded_reason = Some(msg.clone());
+            return GameModeTransition::Failed(msg);
+        }
         self.apply_scenario(sc, &mut snap, sysfs, dbus).await;
-        let _ = write_json_atomic(&self.snapshot_path, &snap, true);
+        let _ = save_recovery_snapshot(&self.snapshot_path, &snap);
         self.active = Some(snap);
         GameModeTransition::Activated(sc.id.clone())
     }
@@ -295,9 +380,13 @@ impl GameModeController {
         dbus: &dyn DbusTransport,
     ) -> GameModeTransition {
         if let Some(snap) = self.active.take() {
-            self.apply_restore(&snap, sysfs, dbus).await;
-            let _ = fs::remove_file(&self.snapshot_path);
+            let rep = self.apply_restore(&snap, sysfs, dbus).await;
             self.first_seen_game_ts = None;
+            if let Err(detail) = self.persist_unresolved_or_remove(&snap, &rep, true) {
+                return GameModeTransition::Failed(format!(
+                    "Couldn't restore all settings ({detail}). Retryable snapshot kept."
+                ));
+            }
             return GameModeTransition::Restored(snap.scenario_id);
         }
         GameModeTransition::Unchanged

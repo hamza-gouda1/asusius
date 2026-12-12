@@ -482,12 +482,16 @@ impl IpcCommandHandler for DaemonRouter {
                         );
                     };
                     let now = now_unix_s();
-                    let owner = {
+                    let (tr, owner) = {
                         let mut gm = self.gm.lock().await;
-                        gm.apply_manual_scenario(&sc, &self.sysfs, self.dbus.as_ref(), now)
+                        let tr = gm
+                            .apply_manual_scenario(&sc, &self.sysfs, self.dbus.as_ref(), now)
                             .await;
-                        gm.active_owner()
+                        (tr, gm.active_owner())
                     };
+                    if let GameModeTransition::Failed(msg) = tr {
+                        return IpcResponse::err(req.id, "snapshot_failed", msg);
+                    }
                     self.wake_notify.notify_one();
                     self.hub
                         .broadcast(&IpcEvent::new(
@@ -526,9 +530,10 @@ impl IpcCommandHandler for DaemonRouter {
                             .await;
                         (tr, gm.last_restore_report().cloned())
                     };
-                    let restored = match tr {
-                        GameModeTransition::Restored(id) => Some(id),
-                        _ => None,
+                    let (restored, err_msg) = match tr {
+                        GameModeTransition::Restored(id) => (Some(id), None),
+                        GameModeTransition::Failed(msg) => (None, Some(msg)),
+                        _ => (None, None),
                     };
                     let restored_fields = report
                         .as_ref()
@@ -543,6 +548,23 @@ impl IpcCommandHandler for DaemonRouter {
                         .map(|r| r.failed_fields.clone())
                         .unwrap_or_default();
                     self.wake_notify.notify_one();
+                    if let Some(msg) = err_msg {
+                        self.hub
+                            .broadcast(&IpcEvent::new(
+                                IpcEventKind::ScenarioChanged,
+                                now,
+                                json!({
+                                    "active": true,
+                                    "restored": restored,
+                                    "restored_fields": restored_fields,
+                                    "conflicts": conflicts,
+                                    "failed_fields": failed_fields,
+                                    "error": msg,
+                                }),
+                            ))
+                            .await;
+                        return IpcResponse::err(req.id, "restore_failed", msg);
+                    }
                     self.hub
                         .broadcast(&IpcEvent::new(
                             IpcEventKind::ScenarioChanged,

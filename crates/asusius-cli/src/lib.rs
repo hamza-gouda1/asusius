@@ -6,7 +6,7 @@
 pub mod commands;
 pub mod mcp_server;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -536,8 +536,16 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                         };
                         if !dry_run {
                             let snap_path = state_dir().join("active-scenario.json");
-                            let _ =
-                                asusius_core::config::write_json_atomic(&snap_path, &snap, false);
+                            if let Err(e) =
+                                asusius_core::config::save_recovery_snapshot(&snap_path, &snap)
+                            {
+                                return (
+                                    1,
+                                    format!(
+                                        "error: Couldn’t save previous settings. Nothing changed. ({e})"
+                                    ),
+                                );
+                            }
                             if let Err(e) = sysfs.set_profile(s.profile) {
                                 return (1, format!("error: {e}"));
                             }
@@ -567,8 +575,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                     snap.applied_ppt_limits.insert(k.clone(), v);
                                 }
                             }
-                            let _ =
-                                asusius_core::config::write_json_atomic(&snap_path, &snap, false);
+                            let _ = asusius_core::config::save_recovery_snapshot(&snap_path, &snap);
                         }
                         let payload = json!({
                             "ok": true,
@@ -598,12 +605,21 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                         return (0, out);
                     }
                     let mut restored = false;
+                    let mut exit_code = 0;
                     let mut report = asusius_core::ScenarioRestoreReport::default();
+                    let mut parse_err: Option<String> = None;
                     if !dry_run {
-                        if let Ok(text) = fs::read_to_string(&snap_path) {
-                            if let Ok(snap) =
-                                serde_json::from_str::<asusius_core::ScenarioSnapshot>(&text)
-                            {
+                        let text = match fs::read_to_string(&snap_path) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                return (
+                                    1,
+                                    format!("error: failed to read {}: {e}", snap_path.display()),
+                                );
+                            }
+                        };
+                        match serde_json::from_str::<asusius_core::ScenarioSnapshot>(&text) {
+                            Ok(snap) => {
                                 report.scenario_id = snap.scenario_id.clone();
                                 if let Some(p) = snap.prev_profile {
                                     let cur = sysfs.get_profile().ok();
@@ -752,10 +768,10 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                         .into_iter()
                                         .filter_map(|l| l.current.map(|c| (l.name, c)))
                                         .collect();
-                                    for (k, v) in snap.prev_ppt_limits {
+                                    for (k, &v) in &snap.prev_ppt_limits {
                                         let fkey = format!("ppt:{k}");
                                         if let (Some(&exp), Some(&obs)) =
-                                            (snap.applied_ppt_limits.get(&k), cur_lims.get(&k))
+                                            (snap.applied_ppt_limits.get(k), cur_lims.get(k))
                                         {
                                             if obs != exp {
                                                 report.conflicts.push(
@@ -769,30 +785,63 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                                 continue;
                                             }
                                         }
-                                        if let Err(e) = sysfs.set_limit(&k, v) {
+                                        if let Err(e) = sysfs.set_limit(k, v) {
                                             report.failed_fields.push((fkey, e.to_string()));
                                         } else {
                                             report.restored_fields.push(fkey);
                                         }
                                     }
                                 }
-                                restored = true;
+                                if report.failed_fields.is_empty() {
+                                    restored = true;
+                                    let _ = fs::remove_file(&snap_path);
+                                } else {
+                                    exit_code = 1;
+                                    let failed_keys: BTreeSet<String> = report
+                                        .failed_fields
+                                        .iter()
+                                        .map(|(k, _)| k.clone())
+                                        .collect();
+                                    let remaining = snap
+                                        .unresolved_only(&failed_keys)
+                                        .unwrap_or_else(|| snap.clone());
+                                    let _ = asusius_core::config::save_recovery_snapshot(
+                                        &snap_path, &remaining,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                exit_code = 1;
+                                let now_u = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let saved = asusius_core::config::preserve_malformed_snapshot(
+                                    &snap_path, now_u,
+                                );
+                                parse_err = Some(match saved {
+                                    Some(p) => format!(
+                                        "malformed recovery snapshot preserved at {} ({e})",
+                                        p.display()
+                                    ),
+                                    None => format!("malformed recovery snapshot ({e})"),
+                                });
                             }
                         }
-                        let _ = fs::remove_file(&snap_path);
                     } else {
                         restored = true;
                     }
                     let payload = json!({
-                        "ok": report.failed_fields.is_empty(),
+                        "ok": exit_code == 0,
                         "dry_run": dry_run,
                         "restored": restored,
                         "restored_fields": report.restored_fields,
                         "conflicts": report.conflicts,
                         "failed_fields": report.failed_fields,
+                        "error": parse_err,
                     });
                     (
-                        0,
+                        exit_code,
                         serde_json::to_string_pretty(&payload).unwrap_or_default(),
                     )
                 }

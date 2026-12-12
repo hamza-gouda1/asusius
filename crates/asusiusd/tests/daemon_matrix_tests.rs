@@ -573,6 +573,16 @@ async fn game_mode_corrupt_snapshot_cleaned_safely_on_startup() {
         GameModeTransition::Unchanged
     );
     assert!(!gm.snapshot_path().exists());
+    let preserved: Vec<_> = fs::read_dir(&st_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("active-scenario.corrupt.")
+        })
+        .collect();
+    assert_eq!(preserved.len(), 1);
 }
 
 // ---------- Deep Matrix across Daemon Modules ----------

@@ -797,3 +797,159 @@ async fn a2_scoped_snapshot_and_conflict_safe_restore_preserve_manual_edits() {
     assert_eq!(rep.conflicts[0].expected_applied, "80");
     assert_eq!(rep.conflicts[0].observed_current, "90");
 }
+
+struct PartialFailDbus {
+    inner: MockDbusTransport,
+    fail_charge: std::sync::atomic::AtomicBool,
+}
+
+impl asusius_sys::dbus::DbusTransport for PartialFailDbus {
+    fn name_has_owner<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<bool>> {
+        self.inner.name_has_owner(name)
+    }
+    fn get_profile<'a>(
+        &'a self,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<(Profile, String)>> {
+        self.inner.get_profile()
+    }
+    fn set_profile<'a>(
+        &'a self,
+        profile: Profile,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<String>> {
+        self.inner.set_profile(profile)
+    }
+    fn get_battery_threshold<'a>(
+        &'a self,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<i64>> {
+        self.inner.get_battery_threshold()
+    }
+    fn set_battery_threshold<'a>(
+        &'a self,
+        percent: i64,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+        if self.fail_charge.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(asusius_core::AsusiusError::Backend(
+                    "simulated battery write failure".into(),
+                ))
+            });
+        }
+        self.inner.set_battery_threshold(percent)
+    }
+    fn get_gpu_status<'a>(
+        &'a self,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<asusius_core::GpuStatus>> {
+        self.inner.get_gpu_status()
+    }
+    fn set_gpu_mode<'a>(
+        &'a self,
+        mode: asusius_core::GpuMode,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<asusius_core::GpuAction>> {
+        self.inner.set_gpu_mode(mode)
+    }
+    fn get_kbd_rgb<'a>(
+        &'a self,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<asusius_core::models::KbdRgbState>>
+    {
+        self.inner.get_kbd_rgb()
+    }
+    fn set_kbd_effect<'a>(
+        &'a self,
+        effect: &'a asusius_core::KbdEffect,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+        self.inner.set_kbd_effect(effect)
+    }
+    fn get_kbd_brightness<'a>(
+        &'a self,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<(u32, u32)>> {
+        self.inner.get_kbd_brightness()
+    }
+    fn set_kbd_brightness<'a>(
+        &'a self,
+        level: u32,
+    ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+        self.inner.set_kbd_brightness(level)
+    }
+    fn is_metered<'a>(&'a self) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<bool>> {
+        self.inner.is_metered()
+    }
+}
+
+#[tokio::test]
+async fn a3_mandatory_snapshot_prereq_and_retryable_partial_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    setup_fake_sys(&sys_dir);
+    mk(
+        &sys_dir,
+        "sys/class/power_supply/BAT0/charge_control_end_threshold",
+        "75\n",
+    );
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let dbus = PartialFailDbus {
+        inner: MockDbusTransport::default(),
+        fail_charge: std::sync::atomic::AtomicBool::new(false),
+    };
+    dbus.set_battery_threshold(75).await.unwrap();
+    let scens = builtin_scenarios();
+    let quiet_study = scens
+        .iter()
+        .find(|s| s.id == "quiet-study")
+        .unwrap()
+        .clone();
+
+    // 1) Unusable state directory -> manual apply fails before ANY hardware mutation.
+    let blocked_state = td.path().join("not-a-dir");
+    fs::write(&blocked_state, "block").unwrap();
+    let mut gm_blocked = GameModeController::new(&blocked_state);
+    let tr = gm_blocked
+        .apply_manual_scenario(&quiet_study, &sysfs, &dbus, 100.0)
+        .await;
+    match tr {
+        GameModeTransition::Failed(msg) => {
+            assert!(msg.contains("Nothing changed"), "unexpected msg: {msg}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Balanced);
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 75);
+    assert!(!gm_blocked.is_active());
+
+    // 2) Partial restore failure keeps unresolved fields retryable on disk.
+    let st_dir = td.path().join("st");
+    let mut gm = GameModeController::new(&st_dir);
+    assert_eq!(
+        gm.apply_manual_scenario(&quiet_study, &sysfs, &dbus, 200.0)
+            .await,
+        GameModeTransition::Activated("quiet-study".into())
+    );
+    let thr_path = sys_dir.join("sys/class/power_supply/BAT0/charge_control_end_threshold");
+    fs::set_permissions(&thr_path, fs::Permissions::from_mode(0o444)).unwrap();
+    dbus.fail_charge
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let fail_tr = gm.restore_manual_scenario(&sysfs, &dbus).await;
+    assert!(matches!(fail_tr, GameModeTransition::Failed(_)));
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Balanced);
+    assert!(gm.snapshot_path().exists());
+    let rem: ScenarioSnapshot =
+        serde_json::from_str(&fs::read_to_string(gm.snapshot_path()).unwrap()).unwrap();
+    assert_eq!(rem.prev_profile, None);
+    assert_eq!(rem.prev_charge_limit, Some(75));
+
+    // Retry succeeds once writable.
+    fs::set_permissions(&thr_path, fs::Permissions::from_mode(0o644)).unwrap();
+    dbus.fail_charge
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        gm.restore_manual_scenario(&sysfs, &dbus).await,
+        GameModeTransition::Restored("quiet-study".into())
+    );
+    assert!(!gm.snapshot_path().exists());
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 75);
+}

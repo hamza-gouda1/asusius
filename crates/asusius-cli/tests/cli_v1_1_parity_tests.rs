@@ -366,3 +366,51 @@ fn a2_cli_scenarios_scope_snapshot_and_preserve_manual_edits() {
     assert_eq!(rep["conflicts"][0]["expected_applied"], "80");
     assert_eq!(rep["conflicts"][0]["observed_current"], "90");
 }
+
+#[test]
+fn a3_cli_apply_blocked_state_dir_and_corrupt_snapshot_preserved() {
+    let (dir, _g) = setup_fake_env();
+    let sysfs = SysfsBackend::with_root(dir.path());
+    sysfs.set_battery_threshold(75).unwrap();
+
+    let state_file = dir.path().join("state_blocker");
+    fs::write(&state_file, "blocker").unwrap();
+    let prev_state = std::env::var_os("ASUSIUS_STATE_DIR");
+    std::env::set_var("ASUSIUS_STATE_DIR", &state_file);
+
+    let cli =
+        Cli::try_parse_from(["asusius", "--json", "scenarios", "apply", "quiet-study"]).unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs.clone());
+    assert_eq!(code, 1);
+    assert!(out.contains("Nothing changed"), "unexpected output: {out}");
+    assert_eq!(
+        sysfs.get_profile().unwrap(),
+        asusius_core::Profile::Balanced
+    );
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 75);
+
+    let good_state = dir.path().join("state");
+    fs::create_dir_all(&good_state).unwrap();
+    fs::write(good_state.join("active-scenario.json"), "{corrupt").unwrap();
+    std::env::set_var("ASUSIUS_STATE_DIR", &good_state);
+
+    let cli = Cli::try_parse_from(["asusius", "--json", "scenarios", "restore"]).unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs);
+    assert_eq!(code, 1, "{out}");
+    assert!(!good_state.join("active-scenario.json").exists());
+    let preserved = fs::read_dir(&good_state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("active-scenario.corrupt.")
+        });
+    assert!(preserved, "corrupt snapshot should be preserved on disk");
+
+    if let Some(prev) = prev_state {
+        std::env::set_var("ASUSIUS_STATE_DIR", prev);
+    } else {
+        std::env::remove_var("ASUSIUS_STATE_DIR");
+    }
+}
