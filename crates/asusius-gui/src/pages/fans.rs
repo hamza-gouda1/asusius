@@ -30,16 +30,16 @@ use crate::widgets::{FanCurveCanvas, FAN_CURVE_KEYBOARD_HELP};
 const PROFILE_ORDER: [Profile; 3] = [Profile::Quiet, Profile::Balanced, Profile::Performance];
 
 #[derive(Clone)]
-struct FanDraft {
-    raw_name: String,
-    saved_points: [FanPoint; 8],
-    saved_enabled: bool,
-    draft_points: [FanPoint; 8],
-    draft_enabled: bool,
+pub struct FanDraft {
+    pub raw_name: String,
+    pub saved_points: [FanPoint; 8],
+    pub saved_enabled: bool,
+    pub draft_points: [FanPoint; 8],
+    pub draft_enabled: bool,
 }
 
 impl FanDraft {
-    fn from_curve(c: &FanCurve) -> Self {
+    pub fn from_curve(c: &FanCurve) -> Self {
         let mut pts = FanPreset::Balanced.points();
         if c.points.len() >= 8 {
             pts.copy_from_slice(&c.points[..8]);
@@ -53,21 +53,21 @@ impl FanDraft {
         }
     }
 
-    fn is_dirty(&self) -> bool {
+    pub fn is_dirty(&self) -> bool {
         self.draft_points != self.saved_points || self.draft_enabled != self.saved_enabled
     }
 
-    fn revert(&mut self) {
+    pub fn revert(&mut self) {
         self.draft_points = self.saved_points;
         self.draft_enabled = self.saved_enabled;
     }
 
-    fn commit(&mut self) {
+    pub fn commit(&mut self) {
         self.saved_points = self.draft_points;
         self.saved_enabled = self.draft_enabled;
     }
 
-    fn to_curve(&self) -> FanCurve {
+    pub fn to_curve(&self) -> FanCurve {
         FanCurve {
             fan: self.raw_name.clone(),
             points: self.draft_points.to_vec(),
@@ -75,7 +75,7 @@ impl FanDraft {
         }
     }
 
-    fn limits_for(&self, idx: usize) -> (i64, i64) {
+    pub fn limits_for(&self, idx: usize) -> (i64, i64) {
         let lo = if idx == 0 {
             20
         } else {
@@ -90,14 +90,205 @@ impl FanDraft {
     }
 }
 
-struct FansState {
-    profile: Profile,
-    active_profile: Option<Profile>,
-    follow: bool,
-    fan: String,
-    drafts: BTreeMap<String, FanDraft>,
-    temp_unit: String,
-    loaded_once: bool,
+pub struct FansEditorState {
+    pub requested_profile: Profile,
+    pub displayed_profile: Option<Profile>,
+    pub active_profile: Option<Profile>,
+    pub follow: bool,
+    pub fan: String,
+    pub drafts: BTreeMap<(Profile, String), FanDraft>,
+    pub temp_unit: String,
+    pub loaded_once: bool,
+    pub next_request_id: u64,
+    pub pending_request_id: Option<u64>,
+    pub loading: bool,
+}
+
+impl FansEditorState {
+    pub fn new(initial_profile: Profile) -> Self {
+        Self {
+            requested_profile: initial_profile,
+            displayed_profile: None,
+            active_profile: Some(initial_profile),
+            follow: true,
+            fan: "CPU".into(),
+            drafts: BTreeMap::new(),
+            temp_unit: "C".into(),
+            loaded_once: false,
+            next_request_id: 0,
+            pending_request_id: None,
+            loading: false,
+        }
+    }
+
+    pub fn begin_fetch(&mut self, target: Profile) -> u64 {
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let req_id = self.next_request_id;
+        self.requested_profile = target;
+        self.follow = self.active_profile == Some(target);
+        self.pending_request_id = Some(req_id);
+        self.loading = true;
+        req_id
+    }
+
+    pub fn is_target_locked(&self) -> bool {
+        self.loading || self.displayed_profile != Some(self.requested_profile)
+    }
+
+    pub fn draft_for(&self, profile: Profile, fan: &str) -> Option<&FanDraft> {
+        self.drafts.get(&(profile, fan.to_string()))
+    }
+
+    pub fn current_draft(&self) -> Option<&FanDraft> {
+        if self.is_target_locked() {
+            return None;
+        }
+        self.draft_for(self.requested_profile, &self.fan)
+    }
+
+    pub fn current_draft_mut(&mut self) -> Option<&mut FanDraft> {
+        if self.is_target_locked() {
+            return None;
+        }
+        let key = (self.requested_profile, self.fan.clone());
+        self.drafts.get_mut(&key)
+    }
+
+    pub fn available_fans(&self) -> Vec<String> {
+        if self.is_target_locked() {
+            return Vec::new();
+        }
+        self.drafts
+            .keys()
+            .filter(|(p, _)| *p == self.requested_profile)
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    pub fn has_dirty_for(&self, profile: Profile) -> bool {
+        self.drafts
+            .iter()
+            .any(|((p, _), d)| *p == profile && d.is_dirty())
+    }
+
+    pub fn any_dirty(&self) -> bool {
+        self.drafts.values().any(FanDraft::is_dirty)
+    }
+
+    pub fn can_apply(&self) -> bool {
+        !self.is_target_locked() && self.has_dirty_for(self.requested_profile)
+    }
+
+    pub fn dirty_curves_for_apply(&self) -> Vec<FanCurve> {
+        if self.is_target_locked() {
+            return Vec::new();
+        }
+        self.drafts
+            .iter()
+            .filter(|((p, _), d)| *p == self.requested_profile && d.is_dirty())
+            .map(|(_, d)| d.to_curve())
+            .collect()
+    }
+
+    pub fn set_draft_points(&mut self, pts: [FanPoint; 8]) -> bool {
+        let Some(d) = self.current_draft_mut() else {
+            return false;
+        };
+        d.draft_points = pts;
+        true
+    }
+
+    pub fn set_draft_enabled(&mut self, on: bool) -> bool {
+        let Some(d) = self.current_draft_mut() else {
+            return false;
+        };
+        d.draft_enabled = on;
+        true
+    }
+
+    pub fn load_preset(&mut self, preset: FanPreset) -> Option<String> {
+        if self.is_target_locked() {
+            return None;
+        }
+        let pts = preset.points();
+        let fan_key = self.fan.clone();
+        let d = self
+            .drafts
+            .get_mut(&(self.requested_profile, fan_key.clone()))?;
+        d.draft_points = pts;
+        d.draft_enabled = true;
+        Some(fan_key)
+    }
+
+    pub fn revert_profile(&mut self, profile: Profile) {
+        for ((p, _), d) in &mut self.drafts {
+            if *p == profile {
+                d.revert();
+            }
+        }
+    }
+
+    pub fn revert_all(&mut self) {
+        for d in self.drafts.values_mut() {
+            d.revert();
+        }
+    }
+
+    /// Apply loaded curves only if they match the currently requested `(profile, request_id)`.
+    /// Preserves any existing unsaved drafts for this or other profiles.
+    pub fn on_curves_loaded(
+        &mut self,
+        profile: Profile,
+        request_id: u64,
+        curves: Result<&[FanCurve], &str>,
+    ) -> bool {
+        if profile != self.requested_profile {
+            return false;
+        }
+        if request_id != 0
+            && self
+                .pending_request_id
+                .is_some_and(|pending| pending != request_id)
+        {
+            return false;
+        }
+        self.loading = false;
+        self.pending_request_id = None;
+        self.loaded_once = true;
+        match curves {
+            Ok(list) => {
+                self.displayed_profile = Some(profile);
+                for c in list {
+                    let key = c.fan.trim().to_ascii_uppercase();
+                    let map_key = (profile, key);
+                    if let Some(existing) = self.drafts.get_mut(&map_key) {
+                        if existing.is_dirty() {
+                            let fresh = FanDraft::from_curve(c);
+                            existing.raw_name = fresh.raw_name;
+                            existing.saved_points = fresh.saved_points;
+                            existing.saved_enabled = fresh.saved_enabled;
+                            continue;
+                        }
+                    }
+                    self.drafts.insert(map_key, FanDraft::from_curve(c));
+                }
+                if !self.drafts.contains_key(&(profile, self.fan.clone())) {
+                    if let Some(first_key) = self
+                        .drafts
+                        .keys()
+                        .find(|(p, _)| *p == profile)
+                        .map(|(_, f)| f.clone())
+                    {
+                        self.fan = first_key;
+                    }
+                }
+            }
+            Err(_) => {
+                self.displayed_profile = None;
+            }
+        }
+        true
+    }
 }
 
 struct UiRefs {
@@ -117,7 +308,7 @@ struct UiRefs {
     revert_btn: gtk4::Button,
     apply_btn: gtk4::Button,
     quiet: Cell<bool>,
-    state: RefCell<FansState>,
+    state: RefCell<FansEditorState>,
 }
 
 pub struct FansPage {
@@ -272,9 +463,8 @@ impl FansPage {
             }
             {
                 let mut st = u.state.borrow_mut();
-                let fan_key = st.fan.clone();
-                if let Some(d) = st.drafts.get_mut(&fan_key) {
-                    d.draft_points = *pts;
+                if !st.set_draft_points(*pts) {
+                    return;
                 }
             }
             update_dirty_and_readout(&u);
@@ -325,15 +515,7 @@ impl FansPage {
             revert_btn: revert_btn.clone(),
             apply_btn: apply_btn.clone(),
             quiet: Cell::new(true),
-            state: RefCell::new(FansState {
-                profile: init_prof,
-                active_profile: Some(init_prof),
-                follow: true,
-                fan: "CPU".into(),
-                drafts: BTreeMap::new(),
-                temp_unit: "C".into(),
-                loaded_once: false,
-            }),
+            state: RefCell::new(FansEditorState::new(init_prof)),
         });
 
         *ui_slot.borrow_mut() = Rc::downgrade(&ui);
@@ -375,17 +557,55 @@ impl FansPage {
             if u.quiet.get() {
                 return;
             }
-            let p = PROFILE_ORDER
+            let target = PROFILE_ORDER
                 .get(dd.selected() as usize)
                 .copied()
                 .unwrap_or(Profile::Balanced);
-            {
-                let mut st = u.state.borrow_mut();
-                st.profile = p;
-                st.follow = st.active_profile == Some(p);
+            let (cur_req, dirty_on_cur) = {
+                let st = u.state.borrow();
+                (st.requested_profile, st.has_dirty_for(st.requested_profile))
+            };
+            if target == cur_req {
+                return;
             }
-            u.profile_row.set_tooltip_text(Some(p.cli_name()));
-            u.ctx.hub.send(GuiCommand::FetchFanCurves(p));
+            if dirty_on_cur {
+                let dlg = adw::AlertDialog::new(
+                    Some("Unsaved fan curve edits"),
+                    Some(&format!(
+                        "You have unapplied changes for {}. Keep them as a draft or discard before switching to {}?",
+                        cur_req.cli_name(),
+                        target.cli_name()
+                    )),
+                );
+                dlg.add_response("cancel", "Cancel");
+                dlg.add_response("discard", "Discard");
+                dlg.add_response("keep", "Keep draft");
+                dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+                dlg.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+                dlg.set_default_response(Some("keep"));
+                dlg.set_close_response("cancel");
+                let ui_d = Rc::downgrade(&u);
+                dlg.connect_response(None, move |_, resp| {
+                    let Some(u2) = ui_d.upgrade() else { return };
+                    match resp {
+                        "keep" => start_profile_fetch(&u2, target),
+                        "discard" => {
+                            u2.state.borrow_mut().revert_profile(cur_req);
+                            start_profile_fetch(&u2, target);
+                        }
+                        _ => {
+                            u2.quiet.set(true);
+                            if let Some(idx) = PROFILE_ORDER.iter().position(|&x| x == cur_req) {
+                                u2.profile_row.set_selected(idx as u32);
+                            }
+                            u2.quiet.set(false);
+                        }
+                    }
+                });
+                dlg.present(Some(&u.ctx.window));
+                return;
+            }
+            start_profile_fetch(&u, target);
         });
 
         // Wire Use custom curve SwitchRow
@@ -396,12 +616,8 @@ impl FansPage {
                 return;
             }
             let on = sw.is_active();
-            {
-                let mut st = u.state.borrow_mut();
-                let fan_key = st.fan.clone();
-                if let Some(d) = st.drafts.get_mut(&fan_key) {
-                    d.draft_enabled = on;
-                }
+            if !u.state.borrow_mut().set_draft_enabled(on) {
+                return;
             }
             u.canvas.set_enabled(on);
             update_dirty_and_readout(&u);
@@ -413,17 +629,7 @@ impl FansPage {
             pb.connect_clicked(move |_| {
                 let Some(u) = ui_ps.upgrade() else { return };
                 let pts = preset.points();
-                let fan_label = {
-                    let mut st = u.state.borrow_mut();
-                    let fan_key = st.fan.clone();
-                    if let Some(d) = st.drafts.get_mut(&fan_key) {
-                        d.draft_points = pts;
-                        d.draft_enabled = true;
-                        Some(fan_key)
-                    } else {
-                        None
-                    }
-                };
+                let fan_label = u.state.borrow_mut().load_preset(preset);
                 if let Some(fan_lbl) = fan_label {
                     u.quiet.set(true);
                     u.enable_row.set_active(true);
@@ -443,8 +649,8 @@ impl FansPage {
         let ui_rt = Rc::downgrade(&ui);
         retry_btn.connect_clicked(move |_| {
             let Some(u) = ui_rt.upgrade() else { return };
-            let p = u.state.borrow().profile;
-            u.ctx.hub.send(GuiCommand::FetchFanCurves(p));
+            let p = u.state.borrow().requested_profile;
+            start_profile_fetch(&u, p);
         });
 
         // Wire Revert button
@@ -453,9 +659,8 @@ impl FansPage {
             let Some(u) = ui_rv.upgrade() else { return };
             {
                 let mut st = u.state.borrow_mut();
-                for d in st.drafts.values_mut() {
-                    d.revert();
-                }
+                let p = st.requested_profile;
+                st.revert_profile(p);
             }
             show_active_fan(&u);
         });
@@ -466,13 +671,7 @@ impl FansPage {
             let Some(u) = ui_ap.upgrade() else { return };
             let (prof, dirty_curves) = {
                 let st = u.state.borrow();
-                let curves: Vec<FanCurve> = st
-                    .drafts
-                    .values()
-                    .filter(|d| d.is_dirty())
-                    .map(FanDraft::to_curve)
-                    .collect();
-                (st.profile, curves)
+                (st.requested_profile, st.dirty_curves_for_apply())
             };
             if dirty_curves.is_empty() {
                 return;
@@ -524,8 +723,8 @@ impl FansPage {
                     }
                     {
                         let mut st = u2.state.borrow_mut();
-                        for d in st.drafts.values_mut() {
-                            if d.is_dirty() {
+                        for ((p, _), d) in &mut st.drafts {
+                            if *p == prof && d.is_dirty() {
                                 d.commit();
                             }
                         }
@@ -539,7 +738,7 @@ impl FansPage {
         let ui_rs = Rc::downgrade(&ui);
         reset_btn.connect_clicked(move |_| {
             let Some(u) = ui_rs.upgrade() else { return };
-            let prof = u.state.borrow().profile;
+            let prof = u.state.borrow().requested_profile;
             let body = format!(
                 "Both fans in the {} profile go back to the firmware default curve.",
                 prof.cli_name()
@@ -571,27 +770,17 @@ impl PageWidget for FansPage {
     }
 
     fn has_unsaved_changes(&self) -> bool {
-        self.ui
-            .state
-            .borrow()
-            .drafts
-            .values()
-            .any(FanDraft::is_dirty)
+        self.ui.state.borrow().any_dirty()
     }
 
     fn discard_unsaved_changes(&mut self) {
-        {
-            let mut st = self.ui.state.borrow_mut();
-            for d in st.drafts.values_mut() {
-                d.revert();
-            }
-        }
+        self.ui.state.borrow_mut().revert_all();
         show_active_fan(&self.ui);
     }
 
     fn on_shown(&mut self) {
-        let p = self.ui.state.borrow().profile;
-        self.ui.ctx.hub.send(GuiCommand::FetchFanCurves(p));
+        let p = self.ui.state.borrow().requested_profile;
+        start_profile_fetch(&self.ui, p);
         if let Some(tele) = self.ui.ctx.hub.latest_telemetry() {
             let unit = self.ui.state.borrow().temp_unit.clone();
             self.on_telemetry(&tele, &unit);
@@ -631,32 +820,32 @@ impl PageWidget for FansPage {
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
-        if let GuiEvent::FanCurvesLoaded { profile, curves } = ev {
-            if *profile != self.ui.state.borrow().profile {
+        if let GuiEvent::FanCurvesLoaded {
+            profile,
+            request_id,
+            curves,
+        } = ev
+        {
+            let accepted = {
+                let mut st = self.ui.state.borrow_mut();
+                st.on_curves_loaded(
+                    *profile,
+                    *request_id,
+                    curves.as_deref().map_err(String::as_str),
+                )
+            };
+            if !accepted {
                 return;
             }
             match curves {
-                Ok(list) => {
+                Ok(_) => {
                     self.ui.status.set_visible(false);
                     self.ui.frame.set_sensitive(true);
                     self.ui.enable_row.set_sensitive(true);
-                    {
-                        let mut st = self.ui.state.borrow_mut();
-                        st.loaded_once = true;
-                        st.drafts.clear();
-                        for c in list {
-                            let key = c.fan.trim().to_ascii_uppercase();
-                            st.drafts.insert(key, FanDraft::from_curve(c));
-                        }
-                        if !st.drafts.contains_key(&st.fan) {
-                            if let Some(first_key) = st.drafts.keys().next().cloned() {
-                                st.fan = first_key;
-                            }
-                        }
-                    }
                     let st = self.ui.state.borrow();
+                    let cur_prof = st.requested_profile;
                     for (fan, btn) in &self.ui.fan_buttons {
-                        btn.set_sensitive(st.drafts.contains_key(fan));
+                        btn.set_sensitive(st.draft_for(cur_prof, fan).is_some());
                         if &st.fan == fan && !btn.is_active() {
                             self.ui.quiet.set(true);
                             btn.set_active(true);
@@ -667,11 +856,6 @@ impl PageWidget for FansPage {
                     show_active_fan(&self.ui);
                 }
                 Err(e) => {
-                    {
-                        let mut st = self.ui.state.borrow_mut();
-                        st.drafts.clear();
-                        st.loaded_once = true;
-                    }
                     self.ui.canvas.set_enabled(false);
                     self.ui.frame.set_sensitive(false);
                     self.ui.enable_row.set_sensitive(false);
@@ -700,41 +884,51 @@ impl PageWidget for FansPage {
     }
 }
 
+fn start_profile_fetch(ui: &Rc<UiRefs>, target: Profile) {
+    let req_id = ui.state.borrow_mut().begin_fetch(target);
+    ui.profile_row.set_tooltip_text(Some(target.cli_name()));
+    ui.canvas.set_enabled(false);
+    ui.frame.set_sensitive(false);
+    ui.enable_row.set_sensitive(false);
+    ui.apply_btn.set_sensitive(false);
+    ui.revert_btn.set_sensitive(false);
+    set_pill_tone(&ui.mode_pill, "Loading…", "dim");
+    ui.ctx.hub.send(GuiCommand::FetchFanCurves {
+        profile: target,
+        request_id: req_id,
+    });
+}
+
 fn maybe_follow_profile(ui: &Rc<UiRefs>, prof: Profile) {
-    let fetch_prof = {
+    let should_fetch = {
         let mut st = ui.state.borrow_mut();
         st.active_profile = Some(prof);
-        if !st.follow && prof != st.profile {
+        if (!st.follow && prof != st.requested_profile) || st.loading || st.any_dirty() {
             return;
         }
         st.follow = true;
-        if st.drafts.values().any(FanDraft::is_dirty) {
+        if prof == st.requested_profile && st.displayed_profile == Some(prof) {
             return;
         }
-        if prof == st.profile && !st.drafts.is_empty() {
-            return;
-        }
-        st.profile = prof;
-        Some(prof)
+        true
     };
-    if let Some(p) = fetch_prof {
+    if should_fetch {
         ui.quiet.set(true);
-        if let Some(idx) = PROFILE_ORDER.iter().position(|&x| x == p) {
+        if let Some(idx) = PROFILE_ORDER.iter().position(|&x| x == prof) {
             ui.profile_row.set_selected(idx as u32);
         }
-        ui.profile_row.set_tooltip_text(Some(p.cli_name()));
         ui.quiet.set(false);
         if ui.state.borrow().loaded_once {
-            ui.ctx.hub.send(GuiCommand::FetchFanCurves(p));
+            start_profile_fetch(ui, prof);
+        } else {
+            ui.state.borrow_mut().requested_profile = prof;
+            ui.profile_row.set_tooltip_text(Some(prof.cli_name()));
         }
     }
 }
 
 fn show_active_fan(ui: &Rc<UiRefs>) {
-    let draft_opt = {
-        let st = ui.state.borrow();
-        st.drafts.get(&st.fan).cloned()
-    };
+    let draft_opt = ui.state.borrow().current_draft().cloned();
     if let Some(d) = draft_opt {
         ui.quiet.set(true);
         ui.enable_row.set_active(d.draft_enabled);
@@ -746,15 +940,19 @@ fn show_active_fan(ui: &Rc<UiRefs>) {
 }
 
 fn update_dirty_and_readout(ui: &Rc<UiRefs>) {
-    let (dirty, any_custom) = {
+    let (locked, can_apply, dirty, any_custom) = {
         let st = ui.state.borrow();
-        let dirty = st.drafts.values().any(FanDraft::is_dirty);
-        let custom = st.drafts.get(&st.fan).is_some_and(|d| d.draft_enabled);
-        (dirty, custom)
+        let locked = st.is_target_locked();
+        let can_apply = st.can_apply();
+        let dirty = !locked && st.has_dirty_for(st.requested_profile);
+        let custom = st.current_draft().is_some_and(|d| d.draft_enabled);
+        (locked, can_apply, dirty, custom)
     };
-    ui.apply_btn.set_sensitive(dirty);
+    ui.apply_btn.set_sensitive(can_apply);
     ui.revert_btn.set_sensitive(dirty);
-    if dirty {
+    if locked {
+        set_pill_tone(&ui.mode_pill, "Loading…", "dim");
+    } else if dirty {
         set_pill_tone(&ui.mode_pill, "Unsaved changes", "warn");
     } else if any_custom {
         set_pill_tone(&ui.mode_pill, "Custom curve active", "ok");
@@ -786,7 +984,7 @@ pub fn check_curve_safety(pts: &[FanPoint; 8], enabled: bool) -> (Option<&'stati
 
 fn update_readout(ui: &Rc<UiRefs>) {
     let st = ui.state.borrow();
-    if let Some(d) = st.drafts.get(&st.fan) {
+    if let Some(d) = st.current_draft() {
         let idx = ui.canvas.selected().min(7);
         let (t_lo, t_hi) = d.limits_for(idx);
         let pt = d.draft_points[idx];
@@ -863,5 +1061,71 @@ fn update_live_pills(ui: &Rc<UiRefs>, snap: &TelemetrySnapshot, temp_unit: &str)
         if lbl.text() != txt {
             lbl.set_text(&txt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FansEditorState;
+    use crate::viewmodels::FanPreset;
+    use asusius_core::models::{FanCurve, Profile};
+
+    fn sample_curves() -> Vec<FanCurve> {
+        vec![
+            FanCurve {
+                fan: "cpu".into(),
+                points: FanPreset::Balanced.points().to_vec(),
+                enabled: false,
+            },
+            FanCurve {
+                fan: "gpu".into(),
+                points: FanPreset::Balanced.points().to_vec(),
+                enabled: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn c1_drafts_are_keyed_by_profile_and_delayed_replies_never_cross_apply() {
+        let mut st = FansEditorState::new(Profile::Quiet);
+        let req1 = st.begin_fetch(Profile::Quiet);
+        let curves = sample_curves();
+        assert!(st.on_curves_loaded(Profile::Quiet, req1, Ok(&curves)));
+        assert!(!st.is_target_locked());
+
+        // Edit Quiet CPU curve
+        assert!(st.load_preset(FanPreset::Turbo).is_some());
+        assert!(st.has_dirty_for(Profile::Quiet));
+        assert!(st.can_apply());
+
+        // Rapidly switch Balanced (req2) -> Performance (req3)
+        let req2 = st.begin_fetch(Profile::Balanced);
+        assert!(st.is_target_locked());
+        assert!(!st.can_apply());
+
+        let req3 = st.begin_fetch(Profile::Performance);
+        assert!(st.is_target_locked());
+        assert!(!st.can_apply());
+
+        // Delayed Balanced reply must be ignored and keep editor locked
+        assert!(!st.on_curves_loaded(Profile::Balanced, req2, Ok(&curves)));
+        assert!(st.is_target_locked());
+        assert!(!st.can_apply());
+        assert!(st.dirty_curves_for_apply().is_empty());
+
+        // Performance reply unlocks Performance cleanly with zero dirty curves
+        assert!(st.on_curves_loaded(Profile::Performance, req3, Ok(&curves)));
+        assert!(!st.is_target_locked());
+        assert!(!st.can_apply());
+        assert!(st.dirty_curves_for_apply().is_empty());
+
+        // Returning to Quiet preserves the kept draft for Quiet
+        let req4 = st.begin_fetch(Profile::Quiet);
+        assert!(st.on_curves_loaded(Profile::Quiet, req4, Ok(&curves)));
+        assert!(st.has_dirty_for(Profile::Quiet));
+        assert!(st.can_apply());
+        let to_apply = st.dirty_curves_for_apply();
+        assert_eq!(to_apply.len(), 1);
+        assert_eq!(to_apply[0].fan, "cpu");
     }
 }

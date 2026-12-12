@@ -166,7 +166,10 @@ pub enum GuiCommand {
     FetchBatteryAnalytics,
     FetchGpuStatus,
     SetGpuMode(GpuMode),
-    FetchFanCurves(Profile),
+    FetchFanCurves {
+        profile: Profile,
+        request_id: u64,
+    },
     SetFanCurve {
         profile: Profile,
         curve: FanCurve,
@@ -242,6 +245,7 @@ pub enum GuiEvent {
     GpuStatusLoaded(Result<GpuStatus, String>),
     FanCurvesLoaded {
         profile: Profile,
+        request_id: u64,
         curves: Result<Vec<FanCurve>, String>,
     },
     PowerAndFirmwareLoaded {
@@ -744,6 +748,7 @@ struct BackendCtx {
     in_flight_power_fw: AtomicBool,
     in_flight_kbd: AtomicBool,
     in_flight_fans: AtomicBool,
+    latest_fans_fetch: std::sync::Mutex<Option<(Profile, u64)>>,
     last_updates_auto: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -920,6 +925,7 @@ async fn run_bg_loop(
         in_flight_power_fw: AtomicBool::new(false),
         in_flight_kbd: AtomicBool::new(false),
         in_flight_fans: AtomicBool::new(false),
+        latest_fans_fetch: std::sync::Mutex::new(None),
         last_updates_auto: std::sync::Mutex::new(None),
     });
 
@@ -1840,23 +1846,36 @@ async fn handle_command(
                 }
             }
         }
-        GuiCommand::FetchFanCurves(profile) => {
+        GuiCommand::FetchFanCurves {
+            profile,
+            request_id,
+        } => {
+            if let Ok(mut pending) = ctx.latest_fans_fetch.lock() {
+                *pending = Some((profile, request_id));
+            }
             let Some(_g) = try_enter(&ctx.in_flight_fans) else {
                 return;
             };
-            let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
-                ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
-            } else if let Some(d) = ctx.dbus().await {
-                d.get_fan_curves(profile).await.map_err(|e| e.to_string())
-            } else {
-                ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
-            };
-            let _ = ev_tx
-                .send(GuiEvent::FanCurvesLoaded {
-                    profile,
-                    curves: res,
-                })
-                .await;
+            loop {
+                let next = ctx.latest_fans_fetch.lock().ok().and_then(|mut g| g.take());
+                let Some((prof, req_id)) = next else {
+                    break;
+                };
+                let res = if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                    ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+                } else if let Some(d) = ctx.dbus().await {
+                    d.get_fan_curves(prof).await.map_err(|e| e.to_string())
+                } else {
+                    ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+                };
+                let _ = ev_tx
+                    .send(GuiEvent::FanCurvesLoaded {
+                        profile: prof,
+                        request_id: req_id,
+                        curves: res,
+                    })
+                    .await;
+            }
         }
         GuiCommand::SetFanCurve { profile, curve } => {
             let res = if let Some(d) = ctx.dbus().await {
@@ -1884,6 +1903,7 @@ async fn handle_command(
                 let _ = ev_tx
                     .send(GuiEvent::FanCurvesLoaded {
                         profile,
+                        request_id: 0,
                         curves: refreshed,
                     })
                     .await;
