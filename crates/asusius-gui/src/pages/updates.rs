@@ -2709,6 +2709,8 @@ fn build_history_item_row(it: &UpdateRunItem, omit_shared_err: bool) -> adw::Act
     }
     let (lbl, tone) = if it.error.is_some() || it.status == "failed" || it.status == "error" {
         ("Failed", "err")
+    } else if it.status == "skipped" {
+        ("Skipped", "dim")
     } else if it.status == "pending" {
         ("Pending", "warn")
     } else if it.status == "restart" {

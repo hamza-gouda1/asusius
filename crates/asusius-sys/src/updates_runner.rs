@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1907,6 +1907,7 @@ impl SystemUpdatesRunner {
         let before_versions = capture_installed_versions(&selected).await;
         let mut run_items: Vec<UpdateRunItem> = Vec::with_capacity(selected.len());
         let mut errors_by_id: HashMap<String, String> = HashMap::new();
+        let mut skipped_ids: HashSet<String> = HashSet::new();
 
         // 1. APT / PackageKit
         let apt_items: Vec<&UpdateItem> = selected
@@ -1915,23 +1916,32 @@ impl SystemUpdatesRunner {
             .filter(|i| i.source == "apt" || i.apply_method.starts_with("packagekit"))
             .collect();
         if !apt_items.is_empty() {
-            on_progress(UpdateProgress {
-                source: "apt".into(),
-                stage: "Preparing PackageKit transaction".into(),
-                fraction: 0.05,
-                line: format!("Resolving {} package(s)…", apt_items.len()),
-            });
-            if let Err(e) = apply_packagekit_items(
-                &apt_items,
-                &selection.install_with_deps_ids,
-                cancel,
-                &mut on_progress,
-            )
-            .await
-            {
-                let msg = e.to_string();
+            if is_cancelled(cancel) {
                 for it in &apt_items {
-                    errors_by_id.insert(it.id.clone(), msg.clone());
+                    skipped_ids.insert(it.id.clone());
+                }
+            } else {
+                on_progress(UpdateProgress {
+                    source: "apt".into(),
+                    stage: "Preparing PackageKit transaction".into(),
+                    fraction: 0.05,
+                    line: format!("Resolving {} package(s)…", apt_items.len()),
+                });
+                if let Err(e) = apply_packagekit_items(
+                    &apt_items,
+                    &selection.install_with_deps_ids,
+                    cancel,
+                    &mut skipped_ids,
+                    &mut on_progress,
+                )
+                .await
+                {
+                    let msg = e.to_string();
+                    for it in &apt_items {
+                        if !skipped_ids.contains(&it.id) {
+                            errors_by_id.insert(it.id.clone(), msg.clone());
+                        }
+                    }
                 }
             }
         }
@@ -1943,37 +1953,43 @@ impl SystemUpdatesRunner {
             .filter(|i| i.source == "snap")
             .collect();
         if !snap_items.is_empty() {
-            let snap_names: Vec<String> = snap_items.iter().map(|i| i.name.clone()).collect();
-            on_progress(UpdateProgress {
-                source: "snap".into(),
-                stage: "Refreshing snaps".into(),
-                fraction: 0.3,
-                line: format!("snapd refresh: {}", snap_names.join(", ")),
-            });
-            match self.snapd.start_refresh(&snap_names).await {
-                Ok(change_id) => {
-                    if let Err(e) = self
-                        .snapd
-                        .wait_change(&change_id, cancel, |frac, msg| {
-                            on_progress(UpdateProgress {
-                                source: "snap".into(),
-                                stage: "Refreshing snaps".into(),
-                                fraction: 0.3 + frac * 0.25,
-                                line: msg.to_string(),
-                            });
-                        })
-                        .await
-                    {
+            if is_cancelled(cancel) {
+                for it in &snap_items {
+                    skipped_ids.insert(it.id.clone());
+                }
+            } else {
+                let snap_names: Vec<String> = snap_items.iter().map(|i| i.name.clone()).collect();
+                on_progress(UpdateProgress {
+                    source: "snap".into(),
+                    stage: "Refreshing snaps".into(),
+                    fraction: 0.3,
+                    line: format!("snapd refresh: {}", snap_names.join(", ")),
+                });
+                match self.snapd.start_refresh(&snap_names).await {
+                    Ok(change_id) => {
+                        if let Err(e) = self
+                            .snapd
+                            .wait_change(&change_id, cancel, |frac, msg| {
+                                on_progress(UpdateProgress {
+                                    source: "snap".into(),
+                                    stage: "Refreshing snaps".into(),
+                                    fraction: 0.3 + frac * 0.25,
+                                    line: msg.to_string(),
+                                });
+                            })
+                            .await
+                        {
+                            let msg = e.to_string();
+                            for it in &snap_items {
+                                errors_by_id.insert(it.id.clone(), msg.clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
                         let msg = e.to_string();
                         for it in &snap_items {
                             errors_by_id.insert(it.id.clone(), msg.clone());
                         }
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    for it in &snap_items {
-                        errors_by_id.insert(it.id.clone(), msg.clone());
                     }
                 }
             }
@@ -1987,6 +2003,12 @@ impl SystemUpdatesRunner {
                 .filter(|i| i.source == "flatpak" && i.apply_method == format!("flatpak-{inst}"))
                 .collect();
             if fp_items.is_empty() {
+                continue;
+            }
+            if is_cancelled(cancel) {
+                for it in &fp_items {
+                    skipped_ids.insert(it.id.clone());
+                }
                 continue;
             }
             let refs: Vec<String> = fp_items
@@ -2007,7 +2029,14 @@ impl SystemUpdatesRunner {
             let mut cmd = Command::new("flatpak");
             cmd.args(["update", "-y", "--noninteractive", &format!("--{inst}")]);
             cmd.args(&refs);
-            if let Err(e) = stream_command_progress(cmd, "flatpak", cancel, &mut on_progress).await
+            if let Err(e) = stream_command_progress(
+                cmd,
+                "flatpak",
+                cancel,
+                CancelPolicy::TerminateChild,
+                &mut on_progress,
+            )
+            .await
             {
                 let msg = e.to_string();
                 for it in &fp_items {
@@ -2023,6 +2052,10 @@ impl SystemUpdatesRunner {
             .filter(|i| i.source == "fwupd")
             .collect();
         for it in &fw_items {
+            if is_cancelled(cancel) {
+                skipped_ids.insert(it.id.clone());
+                continue;
+            }
             let dev_id = match validate_fwupd_launch_target(it, report) {
                 Ok(id) => id,
                 Err(e) => {
@@ -2034,6 +2067,10 @@ impl SystemUpdatesRunner {
                 errors_by_id.insert(it.id.clone(), e.to_string());
                 continue;
             }
+            if is_cancelled(cancel) {
+                skipped_ids.insert(it.id.clone());
+                continue;
+            }
             on_progress(UpdateProgress {
                 source: "fwupd".into(),
                 stage: format!("Installing firmware {}", it.name),
@@ -2042,22 +2079,51 @@ impl SystemUpdatesRunner {
             });
             let mut cmd = Command::new("fwupdmgr");
             cmd.args(["update", "-y", "--no-reboot-check", &dev_id]);
-            if let Err(e) = stream_command_progress(cmd, "fwupd", cancel, &mut on_progress).await {
+            if let Err(e) = stream_command_progress(
+                cmd,
+                "fwupd",
+                cancel,
+                CancelPolicy::LetCommitFinish,
+                &mut on_progress,
+            )
+            .await
+            {
                 errors_by_id.insert(it.id.clone(), e.to_string());
             }
         }
 
         // Post-apply verifier readback (verify.py parity)
-        on_progress(UpdateProgress {
-            source: "verify".into(),
-            stage: "Verifying installed versions".into(),
-            fraction: 0.95,
-            line: "Re-querying package databases…".into(),
-        });
-        let after_versions = capture_installed_versions(&selected).await;
+        let active_selected: Vec<&UpdateItem> = selected
+            .iter()
+            .copied()
+            .filter(|i| !skipped_ids.contains(&i.id))
+            .collect();
+        let after_versions = if active_selected.is_empty() {
+            BTreeMap::new()
+        } else {
+            on_progress(UpdateProgress {
+                source: "verify".into(),
+                stage: "Verifying installed versions".into(),
+                fraction: 0.95,
+                line: "Re-querying package databases…".into(),
+            });
+            capture_installed_versions(&active_selected).await
+        };
         let diffs = diff_package_versions(&before_versions, &after_versions);
 
         for it in &selected {
+            if skipped_ids.contains(&it.id) {
+                run_items.push(UpdateRunItem {
+                    id: it.id.clone(),
+                    source: it.source.clone(),
+                    name: it.name.clone(),
+                    old_version: it.current.clone(),
+                    new_version: it.current.clone(),
+                    status: "skipped".into(),
+                    error: None,
+                });
+                continue;
+            }
             let err = errors_by_id.get(&it.id).cloned();
             let after = after_versions.get(&it.id).cloned();
             let status = if err.is_some() {
@@ -2296,10 +2362,21 @@ async fn capture_installed_versions(items: &[&UpdateItem]) -> BTreeMap<String, S
     map
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelPolicy {
+    TerminateChild,
+    LetCommitFinish,
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+}
+
 async fn stream_command_progress<F>(
     mut cmd: Command,
     source: &str,
     cancel: Option<&AtomicBool>,
+    cancel_policy: CancelPolicy,
     on_progress: &mut F,
 ) -> Result<()>
 where
@@ -2313,10 +2390,37 @@ where
         .map_err(|e| AsusiusError::Backend(format!("{source} spawn failed: {e}")))?;
     let stdout = child.stdout.take();
     let mut lines = stdout.map(|s| BufReader::new(s).lines());
+    let mut cancel_noted = false;
     loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            let _ = child.kill().await;
-            return Err(AsusiusError::Backend(format!("{source} cancelled")));
+        if is_cancelled(cancel) {
+            match cancel_policy {
+                CancelPolicy::TerminateChild => {
+                    if let Some(raw_pid) = child.id() {
+                        if let Some(pid) = rustix::process::Pid::from_raw(raw_pid as i32) {
+                            let _ =
+                                rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+                        }
+                    }
+                    let waited =
+                        tokio::time::timeout(Duration::from_millis(400), child.wait()).await;
+                    if waited.is_err() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    return Err(AsusiusError::Backend(format!("{source} cancelled")));
+                }
+                CancelPolicy::LetCommitFinish => {
+                    if !cancel_noted {
+                        cancel_noted = true;
+                        on_progress(UpdateProgress {
+                            source: source.into(),
+                            stage: format!("Finishing active {source} step safely"),
+                            fraction: 0.85,
+                            line: "Cancellation requested — letting committed operation finish safely…".into(),
+                        });
+                    }
+                }
+            }
         }
         if let Some(ref mut rd) = lines {
             tokio::select! {
@@ -2335,7 +2439,7 @@ where
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         } else {
             break;
@@ -2358,11 +2462,18 @@ async fn apply_packagekit_items<F>(
     items: &[&UpdateItem],
     install_with_deps_ids: &BTreeSet<String>,
     cancel: Option<&AtomicBool>,
+    skipped_ids: &mut HashSet<String>,
     on_progress: &mut F,
 ) -> Result<()>
 where
     F: FnMut(UpdateProgress) + Send,
 {
+    if is_cancelled(cancel) {
+        for it in items {
+            skipped_ids.insert(it.id.clone());
+        }
+        return Ok(());
+    }
     let conn = zbus::Connection::system()
         .await
         .map_err(|e| AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}")))?;
@@ -2370,6 +2481,12 @@ where
         .await
         .map_err(|e| AsusiusError::Backend(format!("PackageKit unavailable: {e}")))?;
 
+    if is_cancelled(cancel) {
+        for it in items {
+            skipped_ids.insert(it.id.clone());
+        }
+        return Ok(());
+    }
     // 1. Resolve target package_ids via GetUpdates
     let get_tx_path: zbus::OwnedObjectPath = pk
         .call("CreateTransaction", &())
@@ -2401,6 +2518,13 @@ where
     let mut update_ids = Vec::new();
     let mut install_ids = Vec::new();
     loop {
+        if is_cancelled(cancel) {
+            let _ = get_tx.call::<_, _, ()>("Cancel", &()).await;
+            for it in items {
+                skipped_ids.insert(it.id.clone());
+            }
+            return Ok(());
+        }
         tokio::select! {
             Some(msg) = pkg_stream.next() => {
                 if let Ok((_info, pkg_id, _summary)) = msg.body().deserialize::<(u32, String, String)>() {
@@ -2418,9 +2542,7 @@ where
                 let _ = msg;
                 break;
             }
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                return Err(AsusiusError::Backend("PackageKit GetUpdates timed out".into()));
-            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
     if update_ids.is_empty() && install_ids.is_empty() {
@@ -2434,6 +2556,18 @@ where
         ("InstallPackages", install_ids),
     ] {
         if pkg_ids.is_empty() {
+            continue;
+        }
+        if is_cancelled(cancel) {
+            let unstarted_names: HashSet<&str> = pkg_ids
+                .iter()
+                .filter_map(|pid| pid.split(';').next())
+                .collect();
+            for it in items {
+                if unstarted_names.contains(it.name.as_str()) {
+                    skipped_ids.insert(it.id.clone());
+                }
+            }
             continue;
         }
         let tx_path: zbus::OwnedObjectPath = pk

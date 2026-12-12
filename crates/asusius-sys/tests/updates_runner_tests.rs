@@ -578,3 +578,204 @@ async fn b1_fwupd_launch_blocks_invalid_stale_ids_and_unknown_power_with_zero_sp
     assert!(logged.contains("update -y --no-reboot-check bios-1"));
     assert_ne!(rec_ok.items[0].status, "failed");
 }
+
+#[tokio::test]
+async fn b2_cancel_stops_at_dispatch_boundaries_and_lets_committed_fwupd_finish() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+    let td = tempdir().unwrap();
+    let bin_dir = td.path().join("bin");
+    let st_dir = td.path().join("state");
+    let sys_dir = td.path().join("sys");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    fs::create_dir_all(sys_dir.join("sys/class/power_supply/AC0")).unwrap();
+    fs::create_dir_all(sys_dir.join("sys/class/power_supply/BAT0")).unwrap();
+    fs::write(sys_dir.join("sys/class/power_supply/AC0/online"), "1\n").unwrap();
+    fs::write(sys_dir.join("sys/class/power_supply/BAT0/capacity"), "85\n").unwrap();
+    fs::write(
+        sys_dir.join("sys/class/power_supply/BAT0/status"),
+        "Charging\n",
+    )
+    .unwrap();
+
+    let call_log = td.path().join("calls.log");
+    write_stub_exe(
+        &bin_dir,
+        "flatpak",
+        &format!(
+            "if [ \"$1\" = \"list\" ]; then exit 0; fi\n\
+             printf 'flatpak:%s\\n' \"$*\" >> \"{}\"\n\
+             echo 'Updating app...'\n\
+             sleep 0.25",
+            call_log.display()
+        ),
+    );
+    write_stub_exe(
+        &bin_dir,
+        "fwupdmgr",
+        &format!(
+            "printf 'fwupdmgr:%s\\n' \"$*\" >> \"{}\"\n\
+             trap 'printf \"SIGTERM\\n\" >> \"{}\"; exit 143' TERM\n\
+             echo 'Writing firmware...'\n\
+             sleep 0.25\n\
+             printf 'fwupdmgr-done:%s\\n' \"$4\" >> \"{}\"\n\
+             exit 0",
+            call_log.display(),
+            call_log.display(),
+            call_log.display()
+        ),
+    );
+    let _env = EnvPathStateGuard::set(&bin_dir, &st_dir);
+
+    let mut fp = mk_item(
+        "flatpak:user:org.example.App/x86_64/stable",
+        "flatpak",
+        None,
+        false,
+        false,
+    );
+    fp.apply_method = "flatpak-user".into();
+    fp.extra.insert(
+        "ref".into(),
+        serde_json::json!("org.example.App/x86_64/stable"),
+    );
+
+    let mut fw1 = mk_item("fwupd:dev-1", "fwupd", None, false, false);
+    fw1.name = "Firmware One".into();
+    fw1.apply_method = "fwupd".into();
+    fw1.extra
+        .insert("device_id".into(), serde_json::json!("dev-1"));
+
+    let mut fw2 = mk_item("fwupd:dev-2", "fwupd", None, false, false);
+    fw2.name = "Firmware Two".into();
+    fw2.apply_method = "fwupd".into();
+    fw2.extra
+        .insert("device_id".into(), serde_json::json!("dev-2"));
+
+    let runner = SystemUpdatesRunner::default().with_sysfs(SysfsBackend::with_root(&sys_dir));
+    let report = UpdatesReport {
+        checked_ts: 10.0,
+        sources: vec![
+            SourceResult {
+                source: "flatpak".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![fp.clone()],
+                info: BTreeMap::new(),
+                duration_s: 0.0,
+            },
+            SourceResult {
+                source: "fwupd".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![fw1.clone(), fw2.clone()],
+                info: BTreeMap::new(),
+                duration_s: 0.0,
+            },
+        ],
+        reboot_required: false,
+        reboot_reasons: Vec::new(),
+        preflight: Vec::new(),
+        fake: true,
+    };
+
+    // 1) Pre-set cancel -> zero stubs launched, all items marked skipped.
+    let pre_cancel = AtomicBool::new(true);
+    let r1 = runner
+        .apply_with_progress(
+            &report,
+            &ApplySelection::default(),
+            Some(&pre_cancel),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(!call_log.exists());
+    assert!(r1
+        .items
+        .iter()
+        .all(|i| i.status == "skipped" && i.error.is_none()));
+
+    // 2) Cancel during Flatpak first progress line -> fwupdmgr is never launched or staged.
+    let mid_cancel = Arc::new(AtomicBool::new(false));
+    let mid_cancel_cb = Arc::clone(&mid_cancel);
+    let mut saw_fw_stage = false;
+    let r2 = runner
+        .apply_with_progress(
+            &report,
+            &ApplySelection::default(),
+            Some(&mid_cancel),
+            |p| {
+                if p.source == "flatpak" && p.line.contains("Updating app") {
+                    mid_cancel_cb.store(true, Ordering::SeqCst);
+                }
+                if p.stage.contains("Installing firmware") {
+                    saw_fw_stage = true;
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!saw_fw_stage);
+    let log2 = fs::read_to_string(&call_log).unwrap();
+    assert!(
+        !log2.contains("fwupdmgr:"),
+        "fwupdmgr ran after cancel: {log2}"
+    );
+    assert_eq!(r2.items[0].status, "failed");
+    assert_eq!(r2.items[1].status, "skipped");
+    assert_eq!(r2.items[2].status, "skipped");
+    fs::remove_file(&call_log).unwrap();
+
+    // 3) Two firmware devices: cancel during device 1 -> device 1 finishes cleanly (not SIGTERM),
+    //    device 2 is never started and marked skipped.
+    let fw_only_report = UpdatesReport {
+        checked_ts: 10.0,
+        sources: vec![SourceResult {
+            source: "fwupd".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![fw1, fw2],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        reboot_required: false,
+        reboot_reasons: Vec::new(),
+        preflight: Vec::new(),
+        fake: true,
+    };
+    let fw_cancel = Arc::new(AtomicBool::new(false));
+    let fw_cancel_cb = Arc::clone(&fw_cancel);
+    let r3 = runner
+        .apply_with_progress(
+            &fw_only_report,
+            &ApplySelection::default(),
+            Some(&fw_cancel),
+            |p| {
+                if p.source == "fwupd" && p.line.contains("Writing firmware") {
+                    fw_cancel_cb.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .await
+        .unwrap();
+    let log3 = fs::read_to_string(&call_log).unwrap();
+    assert!(
+        !log3.contains("SIGTERM"),
+        "committed fwupd should not be killed: {log3}"
+    );
+    assert!(
+        log3.contains("fwupdmgr-done:dev-1"),
+        "dev-1 should finish: {log3}"
+    );
+    assert!(!log3.contains("dev-2"), "dev-2 should never start: {log3}");
+    assert_ne!(r3.items[0].status, "failed");
+    assert_ne!(r3.items[0].status, "skipped");
+    assert_eq!(r3.items[1].status, "skipped");
+}
