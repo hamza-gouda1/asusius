@@ -172,6 +172,8 @@ pub enum GuiCommand {
     },
     SetFanCurve {
         profile: Profile,
+        fan_key: String,
+        revision: u64,
         curve: FanCurve,
     },
     ResetFanCurves(Profile),
@@ -247,6 +249,12 @@ pub enum GuiEvent {
         profile: Profile,
         request_id: u64,
         curves: Result<Vec<FanCurve>, String>,
+    },
+    FanCurveApplied {
+        profile: Profile,
+        fan_key: String,
+        revision: u64,
+        result: Result<FanCurve, String>,
     },
     PowerAndFirmwareLoaded {
         limits: Vec<PowerLimit>,
@@ -1877,16 +1885,53 @@ async fn handle_command(
                     .await;
             }
         }
-        GuiCommand::SetFanCurve { profile, curve } => {
-            let res = if let Some(d) = ctx.dbus().await {
-                d.set_fan_curve(profile, &curve)
-                    .await
-                    .map(|()| format!("Applied {} fan curve for {}", curve.fan, profile.cli_name()))
-                    .map_err(|e| e.to_string())
+        GuiCommand::SetFanCurve {
+            profile,
+            fan_key,
+            revision,
+            curve,
+        } => {
+            let apply_res: Result<FanCurve, String> = if let Some(d) = ctx.dbus().await {
+                match d.set_fan_curve(profile, &curve).await {
+                    Ok(()) => match d.get_fan_curves(profile).await {
+                        Ok(curves) => curves
+                            .into_iter()
+                            .find(|c| {
+                                c.fan.trim().eq_ignore_ascii_case(&fan_key)
+                                    || c.fan.trim().eq_ignore_ascii_case(curve.fan.trim())
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "{} fan curve missing from backend readback after write",
+                                    curve.fan
+                                )
+                            }),
+                        Err(e) => Err(format!(
+                            "Applied {} fan curve but readback failed: {e}",
+                            curve.fan
+                        )),
+                    },
+                    Err(e) => Err(e.to_string()),
+                }
             } else {
                 Err("asusd FanCurves interface unavailable".into())
             };
-            notify_res(ev_tx, res).await;
+            let _ = ev_tx
+                .send(GuiEvent::FanCurveApplied {
+                    profile,
+                    fan_key,
+                    revision,
+                    result: apply_res.clone(),
+                })
+                .await;
+            let toast_res = apply_res.map(|verified| {
+                format!(
+                    "Verified {} fan curve for {}",
+                    verified.fan,
+                    profile.cli_name()
+                )
+            });
+            notify_res(ev_tx, toast_res).await;
         }
         GuiCommand::ResetFanCurves(profile) => {
             let res = if let Some(d) = ctx.dbus().await {
