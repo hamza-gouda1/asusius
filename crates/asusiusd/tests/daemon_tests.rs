@@ -336,6 +336,7 @@ async fn game_mode_debounce_snapshot_restore_sleep_and_crash_recovery() {
         prev_ppt_limits: BTreeMap::new(),
         prev_kbd_brightness: Some(1),
         prev_charge_limit: Some(80),
+        ..Default::default()
     };
     dbus.set_profile(Profile::Performance).await.unwrap();
     fs::create_dir_all(&st_dir).unwrap();
@@ -725,4 +726,74 @@ async fn a1_manual_preset_survives_idle_ticks_ac_change_game_exit_sleep_and_rest
     assert!(!gm_restarted.is_active());
     assert!(!gm_restarted.snapshot_path().exists());
     assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Balanced);
+}
+
+#[tokio::test]
+async fn a2_scoped_snapshot_and_conflict_safe_restore_preserve_manual_edits() {
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    setup_fake_sys(&sys_dir);
+    mk(
+        &sys_dir,
+        "sys/class/power_supply/BAT0/charge_control_end_threshold",
+        "75\n",
+    );
+    mk(
+        &sys_dir,
+        "sys/class/leds/asus::kbd_backlight/brightness",
+        "3\n",
+    );
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let dbus = MockDbusTransport::default();
+    dbus.set_battery_threshold(75).await.unwrap();
+    let scens = builtin_scenarios();
+    let balanced = scens.iter().find(|s| s.id == "balanced").unwrap().clone();
+    let quiet_study = scens
+        .iter()
+        .find(|s| s.id == "quiet-study")
+        .unwrap()
+        .clone();
+
+    let mut gm = GameModeController::new(&st_dir);
+
+    // 1) Balanced leaves charge_limit and kbd_brightness unspecified -> must not snapshot them.
+    gm.apply_manual_scenario(&balanced, &sysfs, &dbus, 200.0)
+        .await;
+    let snap_raw = fs::read_to_string(gm.snapshot_path()).unwrap();
+    let snap: ScenarioSnapshot = serde_json::from_str(&snap_raw).unwrap();
+    assert_eq!(snap.prev_charge_limit, None);
+    assert_eq!(snap.prev_kbd_brightness, None);
+    assert_eq!(snap.applied_charge_limit, None);
+
+    // User sets charge threshold to 90% while Balanced is active, then restores Balanced.
+    sysfs.set_battery_threshold(90).unwrap();
+    dbus.set_battery_threshold(90).await.unwrap();
+    gm.restore_manual_scenario(&sysfs, &dbus).await;
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 90);
+    assert_eq!(dbus.get_battery_threshold().await.unwrap(), 90);
+
+    // 2) Quiet Study sets charge_limit=80 and kbd_brightness=1. User edits charge_limit to 90.
+    // Restore must restore profile & kbd_brightness, keep 90%, and report a conflict.
+    sysfs.set_battery_threshold(75).unwrap();
+    dbus.set_battery_threshold(75).await.unwrap();
+    gm.apply_manual_scenario(&quiet_study, &sysfs, &dbus, 210.0)
+        .await;
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Quiet);
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 80);
+    assert_eq!(sysfs.get_kbd_brightness().unwrap().0, 1);
+
+    sysfs.set_battery_threshold(90).unwrap();
+    gm.restore_manual_scenario(&sysfs, &dbus).await;
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Balanced);
+    assert_eq!(sysfs.get_kbd_brightness().unwrap().0, 3);
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 90);
+    let rep = gm.last_restore_report().unwrap();
+    assert!(rep.restored_fields.contains(&"profile".to_string()));
+    assert!(rep.restored_fields.contains(&"kbd_brightness".to_string()));
+    assert_eq!(rep.conflicts.len(), 1);
+    assert_eq!(rep.conflicts[0].field, "charge_limit");
+    assert_eq!(rep.conflicts[0].previous, "75");
+    assert_eq!(rep.conflicts[0].expected_applied, "80");
+    assert_eq!(rep.conflicts[0].observed_current, "90");
 }

@@ -345,6 +345,7 @@ fn scenarios_and_game_mode_validation() {
         prev_ppt_limits: BTreeMap::new(),
         prev_kbd_brightness: Some(1),
         prev_charge_limit: Some(80),
+        ..Default::default()
     };
     let json = serde_json::to_string(&snap).unwrap();
     let back: ScenarioSnapshot = serde_json::from_str(&json).unwrap();

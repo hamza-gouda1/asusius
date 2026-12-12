@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +213,25 @@ impl ScenarioOwner {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioFieldConflict {
+    pub field: String,
+    pub previous: String,
+    pub expected_applied: String,
+    pub observed_current: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScenarioRestoreReport {
+    pub scenario_id: String,
+    #[serde(default)]
+    pub restored_fields: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<ScenarioFieldConflict>,
+    #[serde(default)]
+    pub failed_fields: Vec<(String, String)>,
+}
+
 /// Persistent snapshot written atomically BEFORE applying Game Mode or Scenario overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioSnapshot {
@@ -230,6 +249,43 @@ pub struct ScenarioSnapshot {
     pub prev_ppt_limits: BTreeMap<String, i64>,
     pub prev_kbd_brightness: Option<u32>,
     pub prev_charge_limit: Option<i64>,
+    #[serde(default)]
+    pub applied_profile: Option<Profile>,
+    #[serde(default)]
+    pub applied_cpu_epp: Option<String>,
+    #[serde(default)]
+    pub applied_turbo_boost: Option<bool>,
+    #[serde(default)]
+    pub applied_ppt_limits: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub applied_kbd_brightness: Option<u32>,
+    #[serde(default)]
+    pub applied_charge_limit: Option<i64>,
+}
+
+impl Default for ScenarioSnapshot {
+    fn default() -> Self {
+        Self {
+            version: Self::VERSION,
+            scenario_id: String::new(),
+            source: "manual".into(),
+            owner: Some(ScenarioOwner::Manual),
+            activated_ts: 0,
+            pid: None,
+            prev_profile: None,
+            prev_cpu_epp: None,
+            prev_turbo_boost: None,
+            prev_ppt_limits: BTreeMap::new(),
+            prev_kbd_brightness: None,
+            prev_charge_limit: None,
+            applied_profile: None,
+            applied_cpu_epp: None,
+            applied_turbo_boost: None,
+            applied_ppt_limits: BTreeMap::new(),
+            applied_kbd_brightness: None,
+            applied_charge_limit: None,
+        }
+    }
 }
 
 impl ScenarioSnapshot {
@@ -245,5 +301,57 @@ impl ScenarioSnapshot {
             "cli" => ScenarioOwner::Cli,
             _ => ScenarioOwner::Manual,
         }
+    }
+
+    /// Build a narrowed snapshot retaining only the fields listed in `failed_fields`.
+    pub fn unresolved_only(&self, failed_fields: &BTreeSet<String>) -> Option<Self> {
+        if failed_fields.is_empty() {
+            return None;
+        }
+        let mut next = Self {
+            version: self.version,
+            scenario_id: self.scenario_id.clone(),
+            source: self.source.clone(),
+            owner: self.owner,
+            activated_ts: self.activated_ts,
+            pid: self.pid,
+            ..Default::default()
+        };
+        let mut any = false;
+        if failed_fields.contains("profile") && self.prev_profile.is_some() {
+            next.prev_profile = self.prev_profile;
+            next.applied_profile = self.applied_profile;
+            any = true;
+        }
+        if failed_fields.contains("cpu_epp") && self.prev_cpu_epp.is_some() {
+            next.prev_cpu_epp = self.prev_cpu_epp.clone();
+            next.applied_cpu_epp = self.applied_cpu_epp.clone();
+            any = true;
+        }
+        if failed_fields.contains("turbo_boost") && self.prev_turbo_boost.is_some() {
+            next.prev_turbo_boost = self.prev_turbo_boost;
+            next.applied_turbo_boost = self.applied_turbo_boost;
+            any = true;
+        }
+        if failed_fields.contains("kbd_brightness") && self.prev_kbd_brightness.is_some() {
+            next.prev_kbd_brightness = self.prev_kbd_brightness;
+            next.applied_kbd_brightness = self.applied_kbd_brightness;
+            any = true;
+        }
+        if failed_fields.contains("charge_limit") && self.prev_charge_limit.is_some() {
+            next.prev_charge_limit = self.prev_charge_limit;
+            next.applied_charge_limit = self.applied_charge_limit;
+            any = true;
+        }
+        for (k, &v) in &self.prev_ppt_limits {
+            if failed_fields.contains(&format!("ppt:{k}")) || failed_fields.contains(k) {
+                next.prev_ppt_limits.insert(k.clone(), v);
+                if let Some(&av) = self.applied_ppt_limits.get(k) {
+                    next.applied_ppt_limits.insert(k.clone(), av);
+                }
+                any = true;
+            }
+        }
+        any.then_some(next)
     }
 }

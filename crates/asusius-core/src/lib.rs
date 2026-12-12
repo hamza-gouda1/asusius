@@ -24,5 +24,6 @@ pub use models::{
 };
 pub use quirks::{CpuPlatform, DmiInfo, FirmwareDriver, QuirkProfile, QuirkRegistry, RgbTopology};
 pub use scenarios::{
-    builtin_scenarios, GameModeConfig, PowerScenario, ScenarioOwner, ScenarioSnapshot,
+    builtin_scenarios, GameModeConfig, PowerScenario, ScenarioFieldConflict, ScenarioOwner,
+    ScenarioRestoreReport, ScenarioSnapshot,
 };

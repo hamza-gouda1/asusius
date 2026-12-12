@@ -330,3 +330,39 @@ fn agent_services_and_updates_subcommands_roundtrip() {
         assert_eq!(code, 0, "parity cmd {:?} failed: {out}", argv);
     }
 }
+
+#[test]
+fn a2_cli_scenarios_scope_snapshot_and_preserve_manual_edits() {
+    let (dir, _g) = setup_fake_env();
+    let sysfs = SysfsBackend::with_root(dir.path());
+    sysfs.set_battery_threshold(75).unwrap();
+
+    // 1) Balanced leaves charge_limit untouched -> later edit to 90 survives restore.
+    let cli = Cli::try_parse_from(["asusius", "--json", "scenarios", "apply", "balanced"]).unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs.clone());
+    assert_eq!(code, 0, "{out}");
+    sysfs.set_battery_threshold(90).unwrap();
+    let cli = Cli::try_parse_from(["asusius", "--json", "scenarios", "restore"]).unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs.clone());
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 90);
+
+    // 2) Quiet Study sets charge_limit=80 -> user sets 90 -> restore preserves 90 and reports conflict.
+    sysfs.set_battery_threshold(75).unwrap();
+    let cli =
+        Cli::try_parse_from(["asusius", "--json", "scenarios", "apply", "quiet-study"]).unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs.clone());
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 80);
+
+    sysfs.set_battery_threshold(90).unwrap();
+    let cli = Cli::try_parse_from(["asusius", "--json", "scenarios", "restore"]).unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs.clone());
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 90);
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["conflicts"][0]["field"], "charge_limit");
+    assert_eq!(rep["conflicts"][0]["previous"], "75");
+    assert_eq!(rep["conflicts"][0]["expected_applied"], "80");
+    assert_eq!(rep["conflicts"][0]["observed_current"], "90");
+}

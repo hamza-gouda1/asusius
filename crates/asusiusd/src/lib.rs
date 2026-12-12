@@ -519,24 +519,53 @@ impl IpcCommandHandler for DaemonRouter {
                 }
                 IpcOp::RestoreScenario => {
                     let now = now_unix_s();
-                    let tr = {
+                    let (tr, report) = {
                         let mut gm = self.gm.lock().await;
-                        gm.restore_manual_scenario(&self.sysfs, self.dbus.as_ref())
-                            .await
+                        let tr = gm
+                            .restore_manual_scenario(&self.sysfs, self.dbus.as_ref())
+                            .await;
+                        (tr, gm.last_restore_report().cloned())
                     };
                     let restored = match tr {
                         GameModeTransition::Restored(id) => Some(id),
                         _ => None,
                     };
+                    let restored_fields = report
+                        .as_ref()
+                        .map(|r| r.restored_fields.clone())
+                        .unwrap_or_default();
+                    let conflicts = report
+                        .as_ref()
+                        .map(|r| r.conflicts.clone())
+                        .unwrap_or_default();
+                    let failed_fields = report
+                        .as_ref()
+                        .map(|r| r.failed_fields.clone())
+                        .unwrap_or_default();
                     self.wake_notify.notify_one();
                     self.hub
                         .broadcast(&IpcEvent::new(
                             IpcEventKind::ScenarioChanged,
                             now,
-                            json!({"active": false, "restored": restored}),
+                            json!({
+                                "active": false,
+                                "restored": restored,
+                                "restored_fields": restored_fields,
+                                "conflicts": conflicts,
+                                "failed_fields": failed_fields,
+                            }),
                         ))
                         .await;
-                    IpcResponse::ok(req.id, json!({"ok": true, "restored": restored}))
+                    IpcResponse::ok(
+                        req.id,
+                        json!({
+                            "ok": true,
+                            "restored": restored,
+                            "restored_fields": restored_fields,
+                            "conflicts": conflicts,
+                            "failed_fields": failed_fields,
+                        }),
+                    )
                 }
                 IpcOp::DgpuSample => {
                     let now = now_unix_s();

@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use asusius_core::config::write_json_atomic;
 use asusius_core::models::Profile;
-use asusius_core::scenarios::{GameModeConfig, PowerScenario, ScenarioOwner, ScenarioSnapshot};
+use asusius_core::scenarios::{
+    GameModeConfig, PowerScenario, ScenarioFieldConflict, ScenarioOwner, ScenarioRestoreReport,
+    ScenarioSnapshot,
+};
 use asusius_sys::dbus::DbusTransport;
 use asusius_sys::procs::ProcEntry;
 use asusius_sys::sysfs::SysfsBackend;
@@ -108,6 +111,7 @@ pub struct GameModeController {
     active: Option<ScenarioSnapshot>,
     pub no_new_privs: bool,
     pub last_degraded_reason: Option<String>,
+    pub last_restore_report: Option<ScenarioRestoreReport>,
 }
 
 impl GameModeController {
@@ -119,7 +123,12 @@ impl GameModeController {
             active: None,
             no_new_privs: current_no_new_privs(),
             last_degraded_reason: None,
+            last_restore_report: None,
         }
+    }
+
+    pub fn last_restore_report(&self) -> Option<&ScenarioRestoreReport> {
+        self.last_restore_report.as_ref()
     }
 
     pub fn is_active(&self) -> bool {
@@ -189,7 +198,7 @@ impl GameModeController {
             let first = *self.first_seen_game_ts.get_or_insert(now_s);
             if self.active.is_none() && (now_s - first) >= cfg.enter_debounce_s as f64 {
                 if let Some(sc) = scenarios.iter().find(|s| s.id == cfg.scenario_id) {
-                    let snap = self.capture_snapshot(
+                    let mut snap = self.capture_snapshot(
                         sc,
                         ScenarioOwner::GameMode,
                         Some(m.pid),
@@ -197,7 +206,8 @@ impl GameModeController {
                         sysfs,
                     );
                     if write_json_atomic(&self.snapshot_path, &snap, true).is_ok() {
-                        self.apply_scenario(sc, sysfs, dbus).await;
+                        self.apply_scenario(sc, &mut snap, sysfs, dbus).await;
+                        let _ = write_json_atomic(&self.snapshot_path, &snap, true);
                         self.active = Some(snap);
                         return GameModeTransition::Activated(sc.id.clone());
                     }
@@ -270,9 +280,10 @@ impl GameModeController {
             let _ = fs::remove_file(&self.snapshot_path);
         }
         self.first_seen_game_ts = None;
-        let snap = self.capture_snapshot(sc, ScenarioOwner::Manual, None, now_s, sysfs);
+        let mut snap = self.capture_snapshot(sc, ScenarioOwner::Manual, None, now_s, sysfs);
         let _ = write_json_atomic(&self.snapshot_path, &snap, true);
-        self.apply_scenario(sc, sysfs, dbus).await;
+        self.apply_scenario(sc, &mut snap, sysfs, dbus).await;
+        let _ = write_json_atomic(&self.snapshot_path, &snap, true);
         self.active = Some(snap);
         GameModeTransition::Activated(sc.id.clone())
     }
@@ -301,14 +312,22 @@ impl GameModeController {
         sysfs: &SysfsBackend,
     ) -> ScenarioSnapshot {
         let prev_profile = sysfs.get_profile().ok();
-        let prev_kbd_brightness = sysfs.get_kbd_brightness().ok().map(|(l, _)| l);
-        let prev_charge_limit = sysfs.get_battery_threshold().ok();
+        let prev_cpu_epp = sc.cpu_epp.as_ref().and_then(|_| sysfs.get_cpu_epp());
+        let prev_turbo_boost = sc.turbo_boost.and_then(|_| sysfs.get_turbo_boost());
+        let prev_kbd_brightness = sc
+            .kbd_brightness
+            .and_then(|_| sysfs.get_kbd_brightness().ok().map(|(l, _)| l));
+        let prev_charge_limit = sc
+            .charge_limit
+            .and_then(|_| sysfs.get_battery_threshold().ok());
         let mut prev_ppt_limits = BTreeMap::new();
-        if let Ok(lims) = sysfs.get_limits() {
-            for k in sc.ppt_limits.keys() {
-                if let Some(found) = lims.iter().find(|l| &l.name == k) {
-                    if let Some(cur) = found.current {
-                        prev_ppt_limits.insert(k.clone(), cur);
+        if !sc.ppt_limits.is_empty() {
+            if let Ok(lims) = sysfs.get_limits() {
+                for k in sc.ppt_limits.keys() {
+                    if let Some(found) = lims.iter().find(|l| &l.name == k) {
+                        if let Some(cur) = found.current {
+                            prev_ppt_limits.insert(k.clone(), cur);
+                        }
                     }
                 }
             }
@@ -321,11 +340,12 @@ impl GameModeController {
             activated_ts: now_s.max(0.0) as u64,
             pid,
             prev_profile,
-            prev_cpu_epp: None,
-            prev_turbo_boost: None,
+            prev_cpu_epp,
+            prev_turbo_boost,
             prev_ppt_limits,
             prev_kbd_brightness,
             prev_charge_limit,
+            ..Default::default()
         }
     }
 
@@ -334,40 +354,112 @@ impl GameModeController {
         profile: Profile,
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
-    ) {
+    ) -> bool {
         if dbus.set_profile(profile).await.is_ok() {
             if sysfs.is_fake() {
                 let _ = sysfs.set_profile(profile);
             }
-            return;
+            return true;
         }
-        if let Err(e) = sysfs.set_profile(profile) {
-            if self.no_new_privs {
-                self.last_degraded_reason = Some(format!(
-                    "NoNewPrivileges=yes prevents pkexec fallback ({e})"
-                ));
+        match sysfs.set_profile(profile) {
+            Ok(()) => true,
+            Err(e) => {
+                if self.no_new_privs {
+                    self.last_degraded_reason = Some(format!(
+                        "NoNewPrivileges=yes prevents pkexec fallback ({e})"
+                    ));
+                }
+                false
             }
         }
+    }
+
+    async fn write_charge_limit_safe(
+        &self,
+        limit: i64,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) -> std::result::Result<(), String> {
+        let dbus_res = dbus.set_battery_threshold(limit).await;
+        if dbus_res.is_ok() {
+            if sysfs.is_fake() {
+                let _ = sysfs.set_battery_threshold(limit);
+            }
+            return Ok(());
+        }
+        sysfs
+            .set_battery_threshold(limit)
+            .map_err(|e| e.to_string())
     }
 
     async fn apply_scenario(
         &mut self,
         sc: &PowerScenario,
+        snap: &mut ScenarioSnapshot,
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) {
-        self.write_profile_safe(sc.profile, sysfs, dbus).await;
+        if self.write_profile_safe(sc.profile, sysfs, dbus).await {
+            snap.applied_profile = Some(sc.profile);
+        }
+        if let Some(ref epp) = sc.cpu_epp {
+            if sysfs.set_cpu_epp(epp).is_ok() {
+                snap.applied_cpu_epp = Some(epp.clone());
+            }
+        }
+        if let Some(boost) = sc.turbo_boost {
+            if sysfs.set_turbo_boost(boost).is_ok() {
+                snap.applied_turbo_boost = Some(boost);
+            }
+        }
         if let Some(bri) = sc.kbd_brightness {
-            let _ = sysfs.set_kbd_brightness(bri);
+            if sysfs.set_kbd_brightness(bri).is_ok() {
+                snap.applied_kbd_brightness = Some(bri);
+            }
         }
         if let Some(lim) = sc.charge_limit {
-            let ok_dbus = dbus.set_battery_threshold(lim).await.is_ok();
-            if sysfs.is_fake() || !ok_dbus {
-                let _ = sysfs.set_battery_threshold(lim);
+            if self.write_charge_limit_safe(lim, sysfs, dbus).await.is_ok() {
+                snap.applied_charge_limit = Some(lim);
             }
         }
         for (name, &val) in &sc.ppt_limits {
-            let _ = sysfs.set_limit(name, val);
+            if sysfs.set_limit(name, val).is_ok() {
+                snap.applied_ppt_limits.insert(name.clone(), val);
+            }
+        }
+    }
+
+    async fn read_current_profile(
+        &self,
+        expected: Option<Profile>,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) -> Option<Profile> {
+        let sys_p = sysfs.get_profile().ok();
+        let dbus_p = dbus.get_profile().await.map(|(p, _)| p).ok();
+        match (sys_p, dbus_p, expected) {
+            (Some(sp), Some(dp), Some(exp)) if sysfs.is_fake() && sp == exp && dp != exp => {
+                Some(dp)
+            }
+            (Some(sp), _, _) => Some(sp),
+            (None, dp, _) => dp,
+        }
+    }
+
+    async fn read_current_charge_limit(
+        &self,
+        expected: Option<i64>,
+        sysfs: &SysfsBackend,
+        dbus: &dyn DbusTransport,
+    ) -> Option<i64> {
+        let sys_l = sysfs.get_battery_threshold().ok();
+        let dbus_l = dbus.get_battery_threshold().await.ok();
+        match (sys_l, dbus_l, expected) {
+            (Some(sl), Some(dl), Some(exp)) if sysfs.is_fake() && sl == exp && dl != exp => {
+                Some(dl)
+            }
+            (Some(sl), _, _) => Some(sl),
+            (None, dl, _) => dl,
         }
     }
 
@@ -376,21 +468,163 @@ impl GameModeController {
         snap: &ScenarioSnapshot,
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
-    ) {
-        if let Some(p) = snap.prev_profile {
-            self.write_profile_safe(p, sysfs, dbus).await;
-        }
-        if let Some(bri) = snap.prev_kbd_brightness {
-            let _ = sysfs.set_kbd_brightness(bri);
-        }
-        if let Some(lim) = snap.prev_charge_limit {
-            let ok_dbus = dbus.set_battery_threshold(lim).await.is_ok();
-            if sysfs.is_fake() || !ok_dbus {
-                let _ = sysfs.set_battery_threshold(lim);
+    ) -> ScenarioRestoreReport {
+        let mut rep = ScenarioRestoreReport {
+            scenario_id: snap.scenario_id.clone(),
+            ..Default::default()
+        };
+
+        if let Some(prev) = snap.prev_profile {
+            let cur = self
+                .read_current_profile(snap.applied_profile, sysfs, dbus)
+                .await;
+            if let (Some(exp), Some(obs)) = (snap.applied_profile, cur) {
+                if obs != exp {
+                    rep.conflicts.push(ScenarioFieldConflict {
+                        field: "profile".into(),
+                        previous: prev.as_str().into(),
+                        expected_applied: exp.as_str().into(),
+                        observed_current: obs.as_str().into(),
+                    });
+                } else if self.write_profile_safe(prev, sysfs, dbus).await {
+                    rep.restored_fields.push("profile".into());
+                } else {
+                    rep.failed_fields
+                        .push(("profile".into(), "failed to restore profile".into()));
+                }
+            } else if self.write_profile_safe(prev, sysfs, dbus).await {
+                rep.restored_fields.push("profile".into());
+            } else {
+                rep.failed_fields
+                    .push(("profile".into(), "failed to restore profile".into()));
             }
         }
-        for (name, &val) in &snap.prev_ppt_limits {
-            let _ = sysfs.set_limit(name, val);
+
+        if let Some(ref prev_epp) = snap.prev_cpu_epp {
+            let cur = sysfs.get_cpu_epp();
+            if let (Some(ref exp), Some(obs)) = (&snap.applied_cpu_epp, cur) {
+                if &obs != exp {
+                    rep.conflicts.push(ScenarioFieldConflict {
+                        field: "cpu_epp".into(),
+                        previous: prev_epp.clone(),
+                        expected_applied: exp.clone(),
+                        observed_current: obs,
+                    });
+                } else if let Err(e) = sysfs.set_cpu_epp(prev_epp) {
+                    rep.failed_fields.push(("cpu_epp".into(), e.to_string()));
+                } else {
+                    rep.restored_fields.push("cpu_epp".into());
+                }
+            } else if let Err(e) = sysfs.set_cpu_epp(prev_epp) {
+                rep.failed_fields.push(("cpu_epp".into(), e.to_string()));
+            } else {
+                rep.restored_fields.push("cpu_epp".into());
+            }
         }
+
+        if let Some(prev_boost) = snap.prev_turbo_boost {
+            let cur = sysfs.get_turbo_boost();
+            if let (Some(exp), Some(obs)) = (snap.applied_turbo_boost, cur) {
+                if obs != exp {
+                    rep.conflicts.push(ScenarioFieldConflict {
+                        field: "turbo_boost".into(),
+                        previous: prev_boost.to_string(),
+                        expected_applied: exp.to_string(),
+                        observed_current: obs.to_string(),
+                    });
+                } else if let Err(e) = sysfs.set_turbo_boost(prev_boost) {
+                    rep.failed_fields
+                        .push(("turbo_boost".into(), e.to_string()));
+                } else {
+                    rep.restored_fields.push("turbo_boost".into());
+                }
+            } else if let Err(e) = sysfs.set_turbo_boost(prev_boost) {
+                rep.failed_fields
+                    .push(("turbo_boost".into(), e.to_string()));
+            } else {
+                rep.restored_fields.push("turbo_boost".into());
+            }
+        }
+
+        if let Some(bri) = snap.prev_kbd_brightness {
+            let cur = sysfs.get_kbd_brightness().ok().map(|(l, _)| l);
+            if let (Some(exp), Some(obs)) = (snap.applied_kbd_brightness, cur) {
+                if obs != exp {
+                    rep.conflicts.push(ScenarioFieldConflict {
+                        field: "kbd_brightness".into(),
+                        previous: bri.to_string(),
+                        expected_applied: exp.to_string(),
+                        observed_current: obs.to_string(),
+                    });
+                } else if let Err(e) = sysfs.set_kbd_brightness(bri) {
+                    rep.failed_fields
+                        .push(("kbd_brightness".into(), e.to_string()));
+                } else {
+                    rep.restored_fields.push("kbd_brightness".into());
+                }
+            } else if let Err(e) = sysfs.set_kbd_brightness(bri) {
+                rep.failed_fields
+                    .push(("kbd_brightness".into(), e.to_string()));
+            } else {
+                rep.restored_fields.push("kbd_brightness".into());
+            }
+        }
+
+        if let Some(lim) = snap.prev_charge_limit {
+            let cur = self
+                .read_current_charge_limit(snap.applied_charge_limit, sysfs, dbus)
+                .await;
+            if let (Some(exp), Some(obs)) = (snap.applied_charge_limit, cur) {
+                if obs != exp {
+                    rep.conflicts.push(ScenarioFieldConflict {
+                        field: "charge_limit".into(),
+                        previous: lim.to_string(),
+                        expected_applied: exp.to_string(),
+                        observed_current: obs.to_string(),
+                    });
+                } else if let Err(e) = self.write_charge_limit_safe(lim, sysfs, dbus).await {
+                    rep.failed_fields.push(("charge_limit".into(), e));
+                } else {
+                    rep.restored_fields.push("charge_limit".into());
+                }
+            } else if let Err(e) = self.write_charge_limit_safe(lim, sysfs, dbus).await {
+                rep.failed_fields.push(("charge_limit".into(), e));
+            } else {
+                rep.restored_fields.push("charge_limit".into());
+            }
+        }
+
+        if !snap.prev_ppt_limits.is_empty() {
+            let cur_lims: BTreeMap<String, i64> = sysfs
+                .get_limits()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|l| l.current.map(|c| (l.name, c)))
+                .collect();
+            for (name, &val) in &snap.prev_ppt_limits {
+                let fkey = format!("ppt:{name}");
+                if let (Some(&exp), Some(&obs)) =
+                    (snap.applied_ppt_limits.get(name), cur_lims.get(name))
+                {
+                    if obs != exp {
+                        rep.conflicts.push(ScenarioFieldConflict {
+                            field: fkey,
+                            previous: val.to_string(),
+                            expected_applied: exp.to_string(),
+                            observed_current: obs.to_string(),
+                        });
+                        continue;
+                    }
+                }
+                if let Err(e) = sysfs.set_limit(name, val) {
+                    rep.failed_fields.push((fkey, e.to_string()));
+                } else {
+                    rep.restored_fields.push(fkey);
+                }
+            }
+        }
+
+        self.last_restore_report = Some(rep.clone());
+        rep
     }
 }

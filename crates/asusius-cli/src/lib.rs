@@ -504,7 +504,18 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        let snap = asusius_core::ScenarioSnapshot {
+                        let prev_ppt_limits = if s.ppt_limits.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            sysfs
+                                .get_limits()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|l| s.ppt_limits.contains_key(&l.name))
+                                .filter_map(|l| l.current.map(|c| (l.name, c)))
+                                .collect()
+                        };
+                        let mut snap = asusius_core::ScenarioSnapshot {
                             version: asusius_core::ScenarioSnapshot::VERSION,
                             scenario_id: s.id.clone(),
                             source: "cli".into(),
@@ -512,41 +523,52 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                             activated_ts: now_u,
                             pid: None,
                             prev_profile: sysfs.get_profile().ok(),
-                            prev_cpu_epp: sysfs.get_cpu_epp(),
-                            prev_turbo_boost: sysfs.get_turbo_boost(),
-                            prev_ppt_limits: sysfs
-                                .get_limits()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .filter_map(|l| l.current.map(|c| (l.name, c)))
-                                .collect(),
-                            prev_kbd_brightness: sysfs.get_kbd_brightness().ok().map(|b| b.0),
-                            prev_charge_limit: sysfs.get_battery_threshold().ok(),
+                            prev_cpu_epp: s.cpu_epp.as_ref().and_then(|_| sysfs.get_cpu_epp()),
+                            prev_turbo_boost: s.turbo_boost.and_then(|_| sysfs.get_turbo_boost()),
+                            prev_ppt_limits,
+                            prev_kbd_brightness: s
+                                .kbd_brightness
+                                .and_then(|_| sysfs.get_kbd_brightness().ok().map(|b| b.0)),
+                            prev_charge_limit: s
+                                .charge_limit
+                                .and_then(|_| sysfs.get_battery_threshold().ok()),
+                            ..Default::default()
                         };
                         if !dry_run {
-                            let _ = asusius_core::config::write_json_atomic(
-                                &state_dir().join("active-scenario.json"),
-                                &snap,
-                                false,
-                            );
+                            let snap_path = state_dir().join("active-scenario.json");
+                            let _ =
+                                asusius_core::config::write_json_atomic(&snap_path, &snap, false);
                             if let Err(e) = sysfs.set_profile(s.profile) {
                                 return (1, format!("error: {e}"));
                             }
+                            snap.applied_profile = Some(s.profile);
                             if let Some(ref epp) = s.cpu_epp {
-                                let _ = sysfs.set_cpu_epp(epp);
+                                if sysfs.set_cpu_epp(epp).is_ok() {
+                                    snap.applied_cpu_epp = Some(epp.clone());
+                                }
                             }
                             if let Some(boost) = s.turbo_boost {
-                                let _ = sysfs.set_turbo_boost(boost);
+                                if sysfs.set_turbo_boost(boost).is_ok() {
+                                    snap.applied_turbo_boost = Some(boost);
+                                }
                             }
                             if let Some(lim) = s.charge_limit {
-                                let _ = sysfs.set_battery_threshold(lim);
+                                if sysfs.set_battery_threshold(lim).is_ok() {
+                                    snap.applied_charge_limit = Some(lim);
+                                }
                             }
                             if let Some(kb) = s.kbd_brightness {
-                                let _ = sysfs.set_kbd_brightness(kb);
+                                if sysfs.set_kbd_brightness(kb).is_ok() {
+                                    snap.applied_kbd_brightness = Some(kb);
+                                }
                             }
-                            for (k, v) in &s.ppt_limits {
-                                let _ = sysfs.set_limit(k, *v);
+                            for (k, &v) in &s.ppt_limits {
+                                if sysfs.set_limit(k, v).is_ok() {
+                                    snap.applied_ppt_limits.insert(k.clone(), v);
+                                }
                             }
+                            let _ =
+                                asusius_core::config::write_json_atomic(&snap_path, &snap, false);
                         }
                         let payload = json!({
                             "ok": true,
@@ -576,28 +598,183 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                         return (0, out);
                     }
                     let mut restored = false;
+                    let mut report = asusius_core::ScenarioRestoreReport::default();
                     if !dry_run {
                         if let Ok(text) = fs::read_to_string(&snap_path) {
                             if let Ok(snap) =
                                 serde_json::from_str::<asusius_core::ScenarioSnapshot>(&text)
                             {
+                                report.scenario_id = snap.scenario_id.clone();
                                 if let Some(p) = snap.prev_profile {
-                                    let _ = sysfs.set_profile(p);
+                                    let cur = sysfs.get_profile().ok();
+                                    if let (Some(exp), Some(obs)) = (snap.applied_profile, cur) {
+                                        if obs != exp {
+                                            report.conflicts.push(
+                                                asusius_core::ScenarioFieldConflict {
+                                                    field: "profile".into(),
+                                                    previous: p.as_str().into(),
+                                                    expected_applied: exp.as_str().into(),
+                                                    observed_current: obs.as_str().into(),
+                                                },
+                                            );
+                                        } else if let Err(e) = sysfs.set_profile(p) {
+                                            report
+                                                .failed_fields
+                                                .push(("profile".into(), e.to_string()));
+                                        } else {
+                                            report.restored_fields.push("profile".into());
+                                        }
+                                    } else if let Err(e) = sysfs.set_profile(p) {
+                                        report
+                                            .failed_fields
+                                            .push(("profile".into(), e.to_string()));
+                                    } else {
+                                        report.restored_fields.push("profile".into());
+                                    }
                                 }
                                 if let Some(ref epp) = snap.prev_cpu_epp {
-                                    let _ = sysfs.set_cpu_epp(epp);
+                                    let cur = sysfs.get_cpu_epp();
+                                    if let (Some(ref exp), Some(obs)) = (&snap.applied_cpu_epp, cur)
+                                    {
+                                        if &obs != exp {
+                                            report.conflicts.push(
+                                                asusius_core::ScenarioFieldConflict {
+                                                    field: "cpu_epp".into(),
+                                                    previous: epp.clone(),
+                                                    expected_applied: exp.clone(),
+                                                    observed_current: obs,
+                                                },
+                                            );
+                                        } else if let Err(e) = sysfs.set_cpu_epp(epp) {
+                                            report
+                                                .failed_fields
+                                                .push(("cpu_epp".into(), e.to_string()));
+                                        } else {
+                                            report.restored_fields.push("cpu_epp".into());
+                                        }
+                                    } else if let Err(e) = sysfs.set_cpu_epp(epp) {
+                                        report
+                                            .failed_fields
+                                            .push(("cpu_epp".into(), e.to_string()));
+                                    } else {
+                                        report.restored_fields.push("cpu_epp".into());
+                                    }
                                 }
                                 if let Some(boost) = snap.prev_turbo_boost {
-                                    let _ = sysfs.set_turbo_boost(boost);
+                                    let cur = sysfs.get_turbo_boost();
+                                    if let (Some(exp), Some(obs)) = (snap.applied_turbo_boost, cur)
+                                    {
+                                        if obs != exp {
+                                            report.conflicts.push(
+                                                asusius_core::ScenarioFieldConflict {
+                                                    field: "turbo_boost".into(),
+                                                    previous: boost.to_string(),
+                                                    expected_applied: exp.to_string(),
+                                                    observed_current: obs.to_string(),
+                                                },
+                                            );
+                                        } else if let Err(e) = sysfs.set_turbo_boost(boost) {
+                                            report
+                                                .failed_fields
+                                                .push(("turbo_boost".into(), e.to_string()));
+                                        } else {
+                                            report.restored_fields.push("turbo_boost".into());
+                                        }
+                                    } else if let Err(e) = sysfs.set_turbo_boost(boost) {
+                                        report
+                                            .failed_fields
+                                            .push(("turbo_boost".into(), e.to_string()));
+                                    } else {
+                                        report.restored_fields.push("turbo_boost".into());
+                                    }
                                 }
                                 if let Some(lim) = snap.prev_charge_limit {
-                                    let _ = sysfs.set_battery_threshold(lim);
+                                    let cur = sysfs.get_battery_threshold().ok();
+                                    if let (Some(exp), Some(obs)) = (snap.applied_charge_limit, cur)
+                                    {
+                                        if obs != exp {
+                                            report.conflicts.push(
+                                                asusius_core::ScenarioFieldConflict {
+                                                    field: "charge_limit".into(),
+                                                    previous: lim.to_string(),
+                                                    expected_applied: exp.to_string(),
+                                                    observed_current: obs.to_string(),
+                                                },
+                                            );
+                                        } else if let Err(e) = sysfs.set_battery_threshold(lim) {
+                                            report
+                                                .failed_fields
+                                                .push(("charge_limit".into(), e.to_string()));
+                                        } else {
+                                            report.restored_fields.push("charge_limit".into());
+                                        }
+                                    } else if let Err(e) = sysfs.set_battery_threshold(lim) {
+                                        report
+                                            .failed_fields
+                                            .push(("charge_limit".into(), e.to_string()));
+                                    } else {
+                                        report.restored_fields.push("charge_limit".into());
+                                    }
                                 }
                                 if let Some(kb) = snap.prev_kbd_brightness {
-                                    let _ = sysfs.set_kbd_brightness(kb);
+                                    let cur = sysfs.get_kbd_brightness().ok().map(|b| b.0);
+                                    if let (Some(exp), Some(obs)) =
+                                        (snap.applied_kbd_brightness, cur)
+                                    {
+                                        if obs != exp {
+                                            report.conflicts.push(
+                                                asusius_core::ScenarioFieldConflict {
+                                                    field: "kbd_brightness".into(),
+                                                    previous: kb.to_string(),
+                                                    expected_applied: exp.to_string(),
+                                                    observed_current: obs.to_string(),
+                                                },
+                                            );
+                                        } else if let Err(e) = sysfs.set_kbd_brightness(kb) {
+                                            report
+                                                .failed_fields
+                                                .push(("kbd_brightness".into(), e.to_string()));
+                                        } else {
+                                            report.restored_fields.push("kbd_brightness".into());
+                                        }
+                                    } else if let Err(e) = sysfs.set_kbd_brightness(kb) {
+                                        report
+                                            .failed_fields
+                                            .push(("kbd_brightness".into(), e.to_string()));
+                                    } else {
+                                        report.restored_fields.push("kbd_brightness".into());
+                                    }
                                 }
-                                for (k, v) in snap.prev_ppt_limits {
-                                    let _ = sysfs.set_limit(&k, v);
+                                if !snap.prev_ppt_limits.is_empty() {
+                                    let cur_lims: BTreeMap<String, i64> = sysfs
+                                        .get_limits()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter_map(|l| l.current.map(|c| (l.name, c)))
+                                        .collect();
+                                    for (k, v) in snap.prev_ppt_limits {
+                                        let fkey = format!("ppt:{k}");
+                                        if let (Some(&exp), Some(&obs)) =
+                                            (snap.applied_ppt_limits.get(&k), cur_lims.get(&k))
+                                        {
+                                            if obs != exp {
+                                                report.conflicts.push(
+                                                    asusius_core::ScenarioFieldConflict {
+                                                        field: fkey,
+                                                        previous: v.to_string(),
+                                                        expected_applied: exp.to_string(),
+                                                        observed_current: obs.to_string(),
+                                                    },
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                        if let Err(e) = sysfs.set_limit(&k, v) {
+                                            report.failed_fields.push((fkey, e.to_string()));
+                                        } else {
+                                            report.restored_fields.push(fkey);
+                                        }
+                                    }
                                 }
                                 restored = true;
                             }
@@ -606,7 +783,14 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                     } else {
                         restored = true;
                     }
-                    let payload = json!({"ok": true, "dry_run": dry_run, "restored": restored});
+                    let payload = json!({
+                        "ok": report.failed_fields.is_empty(),
+                        "dry_run": dry_run,
+                        "restored": restored,
+                        "restored_fields": report.restored_fields,
+                        "conflicts": report.conflicts,
+                        "failed_fields": report.failed_fields,
+                    });
                     (
                         0,
                         serde_json::to_string_pretty(&payload).unwrap_or_default(),
