@@ -957,6 +957,118 @@ pub fn parse_flatpak_remote_ls(
     out
 }
 
+/// Validate that a fwupd `DeviceId` is non-empty, single-token, and safe as a CLI argument.
+pub fn validate_fwupd_device_id(id: &str) -> Result<&str> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(AsusiusError::Validation(
+            "Refresh to identify this device.".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validate a firmware `UpdateItem` against its owning `UpdatesReport` right before launch.
+pub fn validate_fwupd_launch_target(item: &UpdateItem, report: &UpdatesReport) -> Result<String> {
+    if item.apply_method != "fwupd"
+        || item
+            .extra
+            .get("invalid_device_id")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    {
+        return Err(AsusiusError::Validation(
+            "Refresh to identify this device.".into(),
+        ));
+    }
+    let raw_id = item
+        .extra
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let dev_id = validate_fwupd_device_id(raw_id)?;
+    if item.id != format!("fwupd:{dev_id}") {
+        return Err(AsusiusError::Validation(
+            "Refresh to identify this device.".into(),
+        ));
+    }
+    let matching_count = report
+        .items()
+        .into_iter()
+        .filter(|other| {
+            other.source == "fwupd"
+                && other.apply_method == "fwupd"
+                && other
+                    .extra
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    == Some(dev_id)
+        })
+        .count();
+    if matching_count != 1 {
+        return Err(AsusiusError::Validation(
+            "Refresh to identify this device.".into(),
+        ));
+    }
+    Ok(dev_id.to_string())
+}
+
+/// Verify fresh AC and battery prerequisites immediately before launching `fwupdmgr`.
+pub fn check_firmware_power_prereq(
+    sysfs: &crate::sysfs::SysfsBackend,
+    item: &UpdateItem,
+) -> Result<()> {
+    let require_ac = item
+        .extra
+        .get("require_ac")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+        || item.extra.get("bios").and_then(|v| v.as_bool()) == Some(true)
+        || item.extra.get("ec").and_then(|v| v.as_bool()) == Some(true);
+    if require_ac {
+        match sysfs.on_ac() {
+            Some(true) => {}
+            Some(false) => {
+                return Err(AsusiusError::Validation(
+                    "Connect the charger first: firmware is only installed on AC power.".into(),
+                ));
+            }
+            None => {
+                return Err(AsusiusError::Validation(
+                    "Waiting for power information".into(),
+                ));
+            }
+        }
+    }
+    let min_pct_opt = item
+        .extra
+        .get("min_battery_pct")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u8);
+    if sysfs.battery_dir().is_some() || min_pct_opt.is_some() {
+        let min_pct = min_pct_opt.unwrap_or(30);
+        let (bat_pct, _, _) = sysfs.read_battery_snapshot();
+        match bat_pct {
+            Some(pct) if pct < min_pct => {
+                return Err(AsusiusError::Validation(format!(
+                    "The battery is at {pct}%. Let it charge above {min_pct}% before updating firmware."
+                )));
+            }
+            Some(_) => {}
+            None => {
+                return Err(AsusiusError::Validation(
+                    "Waiting for power information".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_fwupd_json(json_text: &str) -> Result<Vec<UpdateItem>> {
     let doc: serde_json::Value = serde_json::from_str(json_text)
         .map_err(|e| AsusiusError::Backend(format!("fwupdmgr JSON: {e}")))?;
@@ -964,12 +1076,31 @@ pub fn parse_fwupd_json(json_text: &str) -> Result<Vec<UpdateItem>> {
     let Some(devs) = doc.get("Devices").and_then(|v| v.as_array()) else {
         return Ok(out);
     };
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
     for dev in devs {
+        if dev
+            .get("Releases")
+            .and_then(|v| v.as_array())
+            .is_none_or(|r| r.is_empty())
+        {
+            continue;
+        }
+        let raw_id = dev.get("DeviceId").and_then(|v| v.as_str()).unwrap_or("");
+        if let Ok(valid) = validate_fwupd_device_id(raw_id) {
+            *id_counts.entry(valid.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    for (idx, dev) in devs.iter().enumerate() {
         let dev_id = dev
             .get("DeviceId")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
+        let valid_unique_id = validate_fwupd_device_id(dev_id)
+            .ok()
+            .filter(|id| id_counts.get(*id).copied().unwrap_or(0) == 1)
+            .map(ToString::to_string);
         let dev_name = dev
             .get("Name")
             .and_then(|v| v.as_str())
@@ -1042,8 +1173,19 @@ pub fn parse_fwupd_json(json_text: &str) -> Result<Vec<UpdateItem>> {
         if let Some(uri) = rel.get("Uri").and_then(|v| v.as_str()) {
             extra.insert("origin".into(), serde_json::json!(uri));
         }
+        let (id, apply_method) = match valid_unique_id {
+            Some(uid) => (format!("fwupd:{uid}"), "fwupd".to_string()),
+            None => {
+                extra.insert("invalid_device_id".into(), serde_json::json!(true));
+                extra.insert(
+                    "blocked_reason".into(),
+                    serde_json::json!("Refresh to identify this device."),
+                );
+                (format!("fwupd-invalid:{idx}"), "fwupd-invalid".to_string())
+            }
+        };
         out.push(UpdateItem {
-            id: format!("fwupd:{dev_id}"),
+            id,
             source: "fwupd".into(),
             name: dev_name.to_string(),
             current: cur_ver,
@@ -1052,7 +1194,7 @@ pub fn parse_fwupd_json(json_text: &str) -> Result<Vec<UpdateItem>> {
             security: urgency == "critical" || urgency == "high",
             description: summary,
             needs_reboot,
-            apply_method: "fwupd".into(),
+            apply_method,
             kind: "firmware".into(),
             extra,
         });
@@ -1262,12 +1404,30 @@ pub trait UpdatesRunner: Send + Sync {
     ) -> UpdatesFuture<'a, Result<ChangelogEntry>>;
 }
 
-#[derive(Default)]
 pub struct SystemUpdatesRunner {
     snapd: SnapdClient,
+    sysfs: crate::sysfs::SysfsBackend,
+}
+
+impl Default for SystemUpdatesRunner {
+    fn default() -> Self {
+        Self {
+            snapd: SnapdClient::default(),
+            sysfs: crate::sysfs::SysfsBackend::from_env(),
+        }
+    }
 }
 
 impl SystemUpdatesRunner {
+    pub fn with_sysfs(mut self, sysfs: crate::sysfs::SysfsBackend) -> Self {
+        self.sysfs = sysfs;
+        self
+    }
+
+    pub fn with_snapd(mut self, snapd: SnapdClient) -> Self {
+        self.snapd = snapd;
+        self
+    }
     pub async fn check_with_options(
         &self,
         sys_root: &Path,
@@ -1863,11 +2023,17 @@ impl SystemUpdatesRunner {
             .filter(|i| i.source == "fwupd")
             .collect();
         for it in &fw_items {
-            let dev_id = it
-                .extra
-                .get("device_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let dev_id = match validate_fwupd_launch_target(it, report) {
+                Ok(id) => id,
+                Err(e) => {
+                    errors_by_id.insert(it.id.clone(), e.to_string());
+                    continue;
+                }
+            };
+            if let Err(e) = check_firmware_power_prereq(&self.sysfs, it) {
+                errors_by_id.insert(it.id.clone(), e.to_string());
+                continue;
+            }
             on_progress(UpdateProgress {
                 source: "fwupd".into(),
                 stage: format!("Installing firmware {}", it.name),
@@ -1875,10 +2041,7 @@ impl SystemUpdatesRunner {
                 line: format!("fwupdmgr update {dev_id}"),
             });
             let mut cmd = Command::new("fwupdmgr");
-            cmd.args(["update", "-y", "--no-reboot-check"]);
-            if !dev_id.is_empty() {
-                cmd.arg(dev_id);
-            }
+            cmd.args(["update", "-y", "--no-reboot-check", &dev_id]);
             if let Err(e) = stream_command_progress(cmd, "fwupd", cancel, &mut on_progress).await {
                 errors_by_id.insert(it.id.clone(), e.to_string());
             }

@@ -1363,7 +1363,9 @@ fn end_progress_panel(ui: &Rc<RefCell<UiRefs>>) {
 }
 
 fn battery_block(tele: Option<&TelemetrySnapshot>) -> Option<String> {
-    let t = tele?;
+    let Some(t) = tele else {
+        return Some("Waiting for power information".into());
+    };
     let on_ac = match t.battery.on_ac {
         Some(ac) => ac,
         None => {
@@ -1372,18 +1374,27 @@ fn battery_block(tele: Option<&TelemetrySnapshot>) -> Option<String> {
                 .status
                 .as_deref()
                 .unwrap_or("")
+                .trim()
                 .to_ascii_lowercase();
-            st == "charging" || st == "full" || st == "not charging" || st.is_empty()
+            match st.as_str() {
+                "charging" | "full" => true,
+                "discharging" => false,
+                _ => return Some("Waiting for power information".into()),
+            }
         }
     };
     if !on_ac {
         return Some("Connect the charger first: firmware is only installed on AC power.".into());
     }
-    if let Some(pct) = t.battery.percent {
-        if pct < FIRMWARE_MIN_BATTERY {
-            return Some(format!(
-                "The battery is at {pct}%. Let it charge above {FIRMWARE_MIN_BATTERY}% before updating firmware."
-            ));
+    if t.battery.present {
+        match t.battery.percent {
+            Some(pct) if pct < FIRMWARE_MIN_BATTERY => {
+                return Some(format!(
+                    "The battery is at {pct}%. Let it charge above {FIRMWARE_MIN_BATTERY}% before updating firmware."
+                ));
+            }
+            None => return Some("Waiting for power information".into()),
+            Some(_) => {}
         }
     }
     None
@@ -1475,11 +1486,33 @@ fn confirm_and_apply(
         )
     };
 
+    let mut skipped_note = String::new();
+    let invalid_fw_ids: std::collections::BTreeSet<String> = items
+        .iter()
+        .filter(|i| {
+            i.source == "fwupd"
+                && asusius_sys::updates_runner::validate_fwupd_launch_target(i, rep).is_err()
+        })
+        .map(|i| i.id.clone())
+        .collect();
+    if !invalid_fw_ids.is_empty() {
+        items.retain(|i| !invalid_fw_ids.contains(&i.id));
+        if items.is_empty() {
+            let dlg = adw::AlertDialog::new(
+                Some("Firmware update not started"),
+                Some("Refresh to identify this device."),
+            );
+            dlg.add_response("ok", "OK");
+            dlg.present(Some(&parent));
+            return;
+        }
+        skipped_note = "\n\nUnidentified firmware skipped. Refresh to identify this device.".into();
+    }
+
     let has_fw = items.iter().any(|i| {
         i.apply_method == "fwupd"
             || i.extra.get("require_ac").and_then(|v| v.as_bool()) == Some(true)
     });
-    let mut skipped_note = String::new();
     if has_fw {
         if let Some(block) = battery_block(tele.as_ref()) {
             items.retain(|i| i.apply_method != "fwupd");
@@ -1489,7 +1522,7 @@ fn confirm_and_apply(
                 dlg.present(Some(&parent));
                 return;
             }
-            skipped_note = format!("\n\nFirmware is skipped. {block}");
+            skipped_note.push_str(&format!("\n\nFirmware is skipped. {block}"));
         }
     }
 
@@ -2733,5 +2766,44 @@ fn populate_history_run_rows(row: &adw::ExpanderRow, items: &[UpdateRunItem]) {
         });
         more_row.add_suffix(&btn);
         row.add_row(&more_row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::battery_block;
+    use asusius_sys::sampler::TelemetrySnapshot;
+
+    #[test]
+    fn b1_battery_block_rejects_missing_and_unknown_power_telemetry() {
+        assert_eq!(
+            battery_block(None).as_deref(),
+            Some("Waiting for power information")
+        );
+
+        let mut snap = TelemetrySnapshot::default();
+        snap.battery.present = true;
+        snap.battery.on_ac = None;
+        snap.battery.status = Some("Not charging".into());
+        snap.battery.percent = Some(80);
+        assert_eq!(
+            battery_block(Some(&snap)).as_deref(),
+            Some("Waiting for power information")
+        );
+
+        snap.battery.on_ac = Some(true);
+        snap.battery.percent = None;
+        assert_eq!(
+            battery_block(Some(&snap)).as_deref(),
+            Some("Waiting for power information")
+        );
+
+        snap.battery.percent = Some(20);
+        assert!(battery_block(Some(&snap))
+            .unwrap()
+            .contains("charge above 30%"));
+
+        snap.battery.percent = Some(80);
+        assert_eq!(battery_block(Some(&snap)), None);
     }
 }

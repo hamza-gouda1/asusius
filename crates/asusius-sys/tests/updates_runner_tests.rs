@@ -11,8 +11,9 @@ use asusius_sys::nvml::NvmlSession;
 use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
 use asusius_sys::updates_runner::{
     diff_package_versions, extract_failed_apt_hosts, filter_selected_items, item_is_waiting,
-    ApplySelection, FakeUpdatesRunner, UpdateRunItem, UpdateRunRecord, UpdateSource,
-    UpdatesHistoryStore, UpdatesReport, UpdatesRunner,
+    parse_fwupd_json, validate_fwupd_launch_target, ApplySelection, FakeUpdatesRunner,
+    SystemUpdatesRunner, UpdateRunItem, UpdateRunRecord, UpdateSource, UpdatesHistoryStore,
+    UpdatesReport, UpdatesRunner,
 };
 use proptest::prelude::*;
 use tempfile::tempdir;
@@ -379,4 +380,201 @@ E: http://PPA.Example.ORG:8080/ubuntu/pool/main/f/foo_1.0.deb (404 Not Found)";
         ]
     );
     assert!(extract_failed_apt_hosts("PackageKit transaction cancelled by user").is_empty());
+}
+
+static RUNNER_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvPathStateGuard {
+    old_path: Option<std::ffi::OsString>,
+    old_state: Option<std::ffi::OsString>,
+}
+
+impl EnvPathStateGuard {
+    fn set(bin_dir: &std::path::Path, state_dir: &std::path::Path) -> Self {
+        let old_path = std::env::var_os("PATH");
+        let old_state = std::env::var_os("ASUSIUS_STATE_DIR");
+        let joined = match &old_path {
+            Some(p) => format!("{}:{}", bin_dir.display(), p.to_string_lossy()),
+            None => bin_dir.display().to_string(),
+        };
+        std::env::set_var("PATH", joined);
+        std::env::set_var("ASUSIUS_STATE_DIR", state_dir);
+        Self {
+            old_path,
+            old_state,
+        }
+    }
+}
+
+impl Drop for EnvPathStateGuard {
+    fn drop(&mut self) {
+        match &self.old_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+        match &self.old_state {
+            Some(v) => std::env::set_var("ASUSIUS_STATE_DIR", v),
+            None => std::env::remove_var("ASUSIUS_STATE_DIR"),
+        }
+    }
+}
+
+fn write_stub_exe(dir: &std::path::Path, name: &str, body: &str) {
+    let p = dir.join(name);
+    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perm = fs::metadata(&p).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(&p, perm).unwrap();
+}
+
+#[test]
+fn b1_parse_fwupd_json_rejects_missing_blank_and_duplicate_device_ids() {
+    let json = r#"{
+      "Devices": [
+        { "Name": "Missing Id", "Version": "1.0", "Releases": [{ "Version": "1.1" }] },
+        { "DeviceId": "   ", "Name": "Blank Id", "Version": "1.0", "Releases": [{ "Version": "1.1" }] },
+        { "DeviceId": "dup-1", "Name": "Dup A", "Version": "1.0", "Releases": [{ "Version": "1.1" }] },
+        { "DeviceId": "dup-1", "Name": "Dup B", "Version": "1.0", "Releases": [{ "Version": "1.1" }] },
+        { "DeviceId": "ok-1", "Name": "System Firmware", "Version": "306", "Releases": [{ "Version": "308" }] }
+      ]
+    }"#;
+    let items = parse_fwupd_json(json).unwrap();
+    assert_eq!(items.len(), 5);
+    for bad in &items[..4] {
+        assert_eq!(bad.apply_method, "fwupd-invalid");
+        assert_eq!(
+            bad.extra.get("blocked_reason").and_then(|v| v.as_str()),
+            Some("Refresh to identify this device.")
+        );
+    }
+    assert_eq!(items[4].id, "fwupd:ok-1");
+    assert_eq!(items[4].apply_method, "fwupd");
+}
+
+#[tokio::test]
+async fn b1_fwupd_launch_blocks_invalid_stale_ids_and_unknown_power_with_zero_spawns() {
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+    let td = tempdir().unwrap();
+    let bin_dir = td.path().join("bin");
+    let st_dir = td.path().join("state");
+    let sys_dir = td.path().join("sys");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    fs::create_dir_all(sys_dir.join("sys/class/power_supply/AC0")).unwrap();
+    fs::create_dir_all(sys_dir.join("sys/class/power_supply/BAT0")).unwrap();
+    fs::write(sys_dir.join("sys/class/power_supply/AC0/online"), "1\n").unwrap();
+    fs::write(sys_dir.join("sys/class/power_supply/BAT0/capacity"), "80\n").unwrap();
+    fs::write(
+        sys_dir.join("sys/class/power_supply/BAT0/status"),
+        "Charging\n",
+    )
+    .unwrap();
+
+    let inv_log = td.path().join("fwupd.log");
+    write_stub_exe(
+        &bin_dir,
+        "fwupdmgr",
+        &format!("printf '%s\\n' \"$*\" >> \"{}\"\nexit 0", inv_log.display()),
+    );
+    let _env = EnvPathStateGuard::set(&bin_dir, &st_dir);
+
+    let mut invalid_missing = mk_item("fwupd:", "fwupd", None, false, false);
+    invalid_missing.apply_method = "fwupd".into();
+    let mut stale_id = mk_item("fwupd:stale-1", "fwupd", None, false, false);
+    stale_id.apply_method = "fwupd".into();
+    stale_id
+        .extra
+        .insert("device_id".into(), serde_json::json!("other-1"));
+    let mut dup_a = mk_item("fwupd:dup", "fwupd", None, false, false);
+    dup_a.apply_method = "fwupd".into();
+    dup_a
+        .extra
+        .insert("device_id".into(), serde_json::json!("dup"));
+    let dup_b = dup_a.clone();
+    let mut valid = mk_item("fwupd:bios-1", "fwupd", None, false, false);
+    valid.apply_method = "fwupd".into();
+    valid
+        .extra
+        .insert("device_id".into(), serde_json::json!("bios-1"));
+
+    let bad_report = UpdatesReport {
+        checked_ts: 10.0,
+        sources: vec![SourceResult {
+            source: "fwupd".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![
+                invalid_missing.clone(),
+                stale_id.clone(),
+                dup_a.clone(),
+                dup_b,
+            ],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        reboot_required: false,
+        reboot_reasons: Vec::new(),
+        preflight: Vec::new(),
+        fake: true,
+    };
+    assert!(validate_fwupd_launch_target(&dup_a, &bad_report).is_err());
+
+    let runner = SystemUpdatesRunner::default().with_sysfs(SysfsBackend::with_root(&sys_dir));
+    let rec_bad = runner
+        .apply(&bad_report, &ApplySelection::default())
+        .await
+        .unwrap();
+    assert!(!inv_log.exists(), "fwupdmgr must not spawn on invalid IDs");
+    assert!(rec_bad.items.iter().all(|it| {
+        it.status == "failed"
+            && it
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Refresh to identify this device."))
+    }));
+
+    // Unknown power telemetry -> 0 spawns + "Waiting for power information"
+    let empty_sys = td.path().join("empty_sys");
+    fs::create_dir_all(&empty_sys).unwrap();
+    let runner_unknown_pwr =
+        SystemUpdatesRunner::default().with_sysfs(SysfsBackend::with_root(&empty_sys));
+    let valid_report = UpdatesReport {
+        checked_ts: 10.0,
+        sources: vec![SourceResult {
+            source: "fwupd".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![valid],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        reboot_required: false,
+        reboot_reasons: Vec::new(),
+        preflight: Vec::new(),
+        fake: true,
+    };
+    let rec_pwr = runner_unknown_pwr
+        .apply(&valid_report, &ApplySelection::default())
+        .await
+        .unwrap();
+    assert!(
+        !inv_log.exists(),
+        "fwupdmgr must not spawn when AC is unknown"
+    );
+    assert_eq!(rec_pwr.items[0].status, "failed");
+    assert!(rec_pwr.items[0]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("Waiting for power information")));
+
+    // Valid ID + AC=1 + Battery=80% -> launches with exact device ID argument.
+    let rec_ok = runner
+        .apply(&valid_report, &ApplySelection::default())
+        .await
+        .unwrap();
+    let logged = fs::read_to_string(&inv_log).unwrap();
+    assert!(logged.contains("update -y --no-reboot-check bios-1"));
+    assert_ne!(rec_ok.items[0].status, "failed");
 }
