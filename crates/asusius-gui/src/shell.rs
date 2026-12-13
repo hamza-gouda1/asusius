@@ -573,7 +573,7 @@ fn build_main_window_internal(
     let win = adw::ApplicationWindow::builder()
         .application(app)
         .title("Asusius")
-        .default_width(1000)
+        .default_width(1020)
         .default_height(660)
         .width_request(360)
         .height_request(480)
