@@ -29,8 +29,8 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    a11y_name, action_button, clear_pref_group_rows, confirm_dialog, esc, pill_label,
-    prefs_scroll_page, PageContext,
+    a11y_name, action_button, append_csv_token, clear_pref_group_rows, confirm_dialog, esc,
+    open_app_picker_dialog, pill_label, prefs_scroll_page, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -211,6 +211,9 @@ struct UiRefs {
     gm_exit_spin: adw::SpinRow,
     gm_ac: adw::SwitchRow,
     gm_procs: adw::EntryRow,
+    gm_overrides_exp: adw::ExpanderRow,
+    gm_overrides: RefCell<BTreeMap<String, String>>,
+    gm_override_rows: RefCell<Vec<gtk4::Widget>>,
     gm_hint: adw::ActionRow,
     cur_cfg: RefCell<AppConfig>,
 
@@ -412,6 +415,23 @@ impl PerformancePage {
 
         let gm_procs = adw::EntryRow::new();
         gm_procs.set_title(&esc("Custom game processes (comma-separated)"));
+        let pick_gm_btn = action_button("Pick…", "flat", Some("list-add-symbolic"));
+        pick_gm_btn.set_valign(gtk4::Align::Center);
+        a11y_name(&pick_gm_btn, "Pick running or installed app");
+        gm_procs.add_suffix(&pick_gm_btn);
+
+        let gm_overrides_exp = adw::ExpanderRow::new();
+        gm_overrides_exp.set_title(&esc("Per-game preset overrides"));
+        gm_overrides_exp.set_subtitle(&esc(
+            "Choose a specific preset when a particular game launches",
+        ));
+        gm_overrides_exp.set_expanded(false);
+        let add_ov_row = adw::ActionRow::new();
+        add_ov_row.set_title(&esc("Override preset for a specific game"));
+        let add_ov_btn = action_button("Add override", "flat", Some("list-add-symbolic"));
+        add_ov_btn.set_valign(gtk4::Align::Center);
+        add_ov_row.add_suffix(&add_ov_btn);
+        gm_overrides_exp.add_row(&add_ov_row);
 
         let gm_hint = adw::ActionRow::new();
         gm_hint.set_title(&esc("Automatic detection & rules"));
@@ -430,6 +450,7 @@ impl PerformancePage {
         gm_group.add(&gm_exit_spin);
         gm_group.add(&gm_ac);
         gm_group.add(&gm_procs);
+        gm_group.add(&gm_overrides_exp);
         gm_group.add(&gm_hint);
 
         // 4. Power limits (hidden into Advanced disclosure when firmware leaves bounds absent)
@@ -482,6 +503,9 @@ impl PerformancePage {
             gm_exit_spin: gm_exit_spin.clone(),
             gm_ac: gm_ac.clone(),
             gm_procs: gm_procs.clone(),
+            gm_overrides_exp: gm_overrides_exp.clone(),
+            gm_overrides: RefCell::new(BTreeMap::new()),
+            gm_override_rows: RefCell::new(Vec::new()),
             gm_hint,
             cur_cfg: RefCell::new(AppConfig::default()),
             limits_group,
@@ -598,6 +622,25 @@ impl PerformancePage {
             gm_procs.connect_changed(move |_| {
                 if let Some(u) = ui_g.upgrade() {
                     sync_gm_dirty(&u);
+                }
+            });
+        }
+        {
+            let ui_p = Rc::downgrade(&ui);
+            let gp = gm_procs.clone();
+            pick_gm_btn.connect_clicked(move |_| {
+                let Some(u) = ui_p.upgrade() else { return };
+                let gp2 = gp.clone();
+                open_app_picker_dialog(&u.ctx, "Add game process or app", move |tok| {
+                    gp2.set_text(&append_csv_token(&gp2.text(), &tok));
+                });
+            });
+        }
+        {
+            let ui_ov = Rc::downgrade(&ui);
+            add_ov_btn.connect_clicked(move |_| {
+                if let Some(u) = ui_ov.upgrade() {
+                    open_game_override_dialog(&u);
                 }
             });
         }
@@ -1298,7 +1341,118 @@ fn sync_game_mode_visibility(ui: &UiRefs) {
     ui.gm_exit_spin.set_visible(on);
     ui.gm_ac.set_visible(on);
     ui.gm_procs.set_visible(on);
+    ui.gm_overrides_exp.set_visible(on);
     ui.gm_hint.set_visible(on);
+}
+
+fn rebuild_gm_override_rows(ui: &Rc<UiRefs>) {
+    for w in ui.gm_override_rows.borrow_mut().drain(..) {
+        ui.gm_overrides_exp.remove(&w);
+    }
+    let scenarios = ui.cur_cfg.borrow().all_scenarios();
+    let entries: Vec<(String, String)> = ui
+        .gm_overrides
+        .borrow()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut built: Vec<gtk4::Widget> = Vec::new();
+    for (pat, sid) in entries {
+        let sc_name = scenarios
+            .iter()
+            .find(|s| s.id == sid)
+            .map_or_else(|| sid.clone(), |s| s.name.clone());
+        let row = adw::ActionRow::new();
+        row.set_title(&esc(&pat));
+        row.set_subtitle(&esc(&format!("Preset · {sc_name}")));
+        let rm_btn = gtk4::Button::from_icon_name("user-trash-symbolic");
+        rm_btn.add_css_class("flat");
+        rm_btn.add_css_class("destructive-action");
+        rm_btn.set_valign(gtk4::Align::Center);
+        a11y_name(&rm_btn, &format!("Remove override for {pat}"));
+        let ui_rm = Rc::downgrade(ui);
+        let pat_k = pat.clone();
+        rm_btn.connect_clicked(move |_| {
+            let Some(u) = ui_rm.upgrade() else { return };
+            u.gm_overrides.borrow_mut().remove(&pat_k);
+            rebuild_gm_override_rows(&u);
+            sync_gm_dirty(&u);
+        });
+        row.add_suffix(&rm_btn);
+        ui.gm_overrides_exp.add_row(&row);
+        built.push(row.upcast());
+    }
+    *ui.gm_override_rows.borrow_mut() = built;
+}
+
+fn open_game_override_dialog(ui: &Rc<UiRefs>) {
+    let scenarios = ui.cur_cfg.borrow().all_scenarios();
+    if scenarios.is_empty() {
+        return;
+    }
+    let win = adw::Window::new();
+    win.set_title(Some("Add per-game preset"));
+    win.set_transient_for(Some(&ui.ctx.window));
+    win.set_modal(true);
+    win.set_default_size(420, 260);
+
+    let bar = adw::HeaderBar::new();
+    let cancel_btn = action_button("Cancel", "", None);
+    let add_btn = action_button("Add override", "suggested-action", None);
+    let win_c = win.clone();
+    cancel_btn.connect_clicked(move |_| win_c.close());
+    bar.pack_start(&cancel_btn);
+    bar.pack_end(&add_btn);
+
+    let g = adw::PreferencesGroup::new();
+    let pat_row = adw::EntryRow::new();
+    pat_row.set_title("Game executable or desktop id");
+    let pick_btn = action_button("Pick…", "flat", Some("list-add-symbolic"));
+    pick_btn.set_valign(gtk4::Align::Center);
+    a11y_name(&pick_btn, "Pick running or installed game");
+    let ctx_p = ui.ctx.clone();
+    let pat_p = pat_row.clone();
+    pick_btn.connect_clicked(move |_| {
+        let pat_target = pat_p.clone();
+        open_app_picker_dialog(&ctx_p, "Pick game or application", move |tok| {
+            pat_target.set_text(&tok);
+        });
+    });
+    pat_row.add_suffix(&pick_btn);
+
+    let sc_names: Vec<&str> = scenarios.iter().map(|s| s.name.as_str()).collect();
+    let sc_ids: Vec<String> = scenarios.iter().map(|s| s.id.clone()).collect();
+    let sc_combo = adw::ComboRow::new();
+    sc_combo.set_title("Preset when running");
+    sc_combo.set_model(Some(&gtk4::StringList::new(&sc_names)));
+    g.add(&pat_row);
+    g.add(&sc_combo);
+
+    let page = prefs_scroll_page(&[&g]);
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&bar);
+    tv.set_content(Some(&page));
+    win.set_content(Some(&tv));
+
+    let ui_ok = Rc::downgrade(ui);
+    let win_ok = win.clone();
+    add_btn.connect_clicked(move |_| {
+        let pat = pat_row.text().trim().to_string();
+        if pat.is_empty() {
+            return;
+        }
+        let idx = sc_combo.selected() as usize;
+        let Some(sid) = sc_ids.get(idx).cloned() else {
+            return;
+        };
+        if let Some(u) = ui_ok.upgrade() {
+            u.gm_overrides.borrow_mut().insert(pat, sid);
+            rebuild_gm_override_rows(&u);
+            sync_gm_dirty(&u);
+        }
+        win_ok.close();
+    });
+    win.present();
 }
 
 fn read_gm_form(ui: &UiRefs) -> GameModeConfig {
@@ -1318,6 +1472,7 @@ fn read_gm_form(ui: &UiRefs) -> GameModeConfig {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    gm.per_game_scenarios = ui.gm_overrides.borrow().clone();
     gm
 }
 
@@ -2015,6 +2170,8 @@ impl PageWidget for PerformancePage {
                 self.ui
                     .gm_procs
                     .set_text(&config.game_mode.custom_process_names.join(", "));
+                *self.ui.gm_overrides.borrow_mut() = config.game_mode.per_game_scenarios.clone();
+                rebuild_gm_override_rows(&self.ui);
 
                 let scenarios = config.all_scenarios();
                 let ids: Vec<String> = scenarios.iter().map(|s| s.id.clone()).collect();

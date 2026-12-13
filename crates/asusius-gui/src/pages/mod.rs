@@ -7,14 +7,16 @@
 //! Native GTK4 + libadwaita implementations of all 21 Asusius pages
 //! (`10` Monitor pages + `11` Control pages).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use asusius_sys::procs::{ProcEntry, ProcessWalker};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::app_info::AppResolver;
+use crate::app_info::{AppResolver, ResolvedApp};
 use crate::runtime::GuiBackendHub;
 use crate::shell::PageWidget;
 
@@ -436,5 +438,297 @@ pub fn clear_listbox(list: &gtk4::ListBox) {
 pub fn clear_pref_group_rows(group: &adw::PreferencesGroup, rows: &mut Vec<gtk4::Widget>) {
     for w in rows.drain(..) {
         group.remove(&w);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPickerItem {
+    pub is_running: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub token: String,
+}
+
+fn current_uid_from_proc() -> Option<u32> {
+    let raw = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+pub fn collect_app_picker_items(
+    procs: &[ProcEntry],
+    own_uid: Option<u32>,
+    installed: &[ResolvedApp],
+) -> Vec<AppPickerItem> {
+    let mut items = Vec::new();
+    let mut seen_run = BTreeSet::new();
+    let mut run_entries: Vec<AppPickerItem> = Vec::new();
+
+    for p in procs {
+        if p.kthread {
+            continue;
+        }
+        if let (Some(u), Some(pu)) = (own_uid, p.uid) {
+            if u != pu {
+                continue;
+            }
+        }
+        let name = p.name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("asusius-gui") {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if !seen_run.insert(key) {
+            continue;
+        }
+        let cmd = p.cmdline.trim();
+        let sub = if cmd.is_empty() {
+            format!("Running process · PID {}", p.pid)
+        } else if cmd.chars().count() > 64 {
+            let cut: String = cmd.chars().take(63).collect();
+            format!("Running · {cut}…")
+        } else {
+            format!("Running · {cmd}")
+        };
+        run_entries.push(AppPickerItem {
+            is_running: true,
+            title: name.to_string(),
+            subtitle: sub,
+            token: name.to_string(),
+        });
+    }
+    run_entries.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+    });
+    items.extend(run_entries);
+
+    let mut seen_inst = BTreeSet::new();
+    let mut inst_entries: Vec<AppPickerItem> = Vec::new();
+    for ra in installed {
+        let Some(did) = ra.desktop_id.as_deref().map(str::trim) else {
+            continue;
+        };
+        if did.is_empty() || !seen_inst.insert(did.to_ascii_lowercase()) {
+            continue;
+        }
+        let title = if ra.display_name.trim().is_empty() {
+            did.to_string()
+        } else {
+            ra.display_name.clone()
+        };
+        inst_entries.push(AppPickerItem {
+            is_running: false,
+            title,
+            subtitle: format!("Installed · {did}"),
+            token: did.to_string(),
+        });
+    }
+    inst_entries.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+    });
+    items.extend(inst_entries);
+    items
+}
+
+pub fn append_csv_token(existing: &str, token: &str) -> String {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return existing.to_string();
+    }
+    let mut parts: Vec<String> = existing
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if !parts.iter().any(|p| p.eq_ignore_ascii_case(tok)) {
+        parts.push(tok.to_string());
+    }
+    parts.join(", ")
+}
+
+/// Modal picker combining running user processes and installed desktop applications.
+pub fn open_app_picker_dialog(ctx: &PageContext, title: &str, on_pick: impl Fn(String) + 'static) {
+    let win = adw::Window::new();
+    win.set_title(Some(title));
+    win.set_transient_for(Some(&ctx.window));
+    win.set_modal(true);
+    win.set_default_size(460, 540);
+
+    let bar = adw::HeaderBar::new();
+    let cancel_btn = action_button("Cancel", "", None);
+    let win_c = win.clone();
+    cancel_btn.connect_clicked(move |_| win_c.close());
+    bar.pack_start(&cancel_btn);
+
+    let search = gtk4::SearchEntry::new();
+    search.set_placeholder_text(Some("Filter running or installed apps…"));
+    search.set_margin_top(10);
+    search.set_margin_start(14);
+    search.set_margin_end(14);
+
+    let list = gtk4::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk4::SelectionMode::None);
+    list.set_margin_top(10);
+    list.set_margin_bottom(14);
+    list.set_margin_start(14);
+    list.set_margin_end(14);
+
+    let sc = gtk4::ScrolledWindow::new();
+    sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    sc.set_vexpand(true);
+    sc.set_child(Some(&list));
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    body.append(&search);
+    body.append(&sc);
+
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&bar);
+    tv.set_content(Some(&body));
+    win.set_content(Some(&tv));
+
+    let procs = if std::env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
+        Vec::new()
+    } else {
+        ProcessWalker::new().walk(std::path::Path::new("/"), 0.0)
+    };
+    let installed = ctx.app_resolver.all_launchable_apps();
+    let items = Rc::new(collect_app_picker_items(
+        &procs,
+        current_uid_from_proc(),
+        &installed,
+    ));
+    let on_pick: Rc<dyn Fn(String)> = Rc::new(on_pick);
+
+    let populate = {
+        let list = list.clone();
+        let items = Rc::clone(&items);
+        let on_pick = Rc::clone(&on_pick);
+        let win = win.clone();
+        move |query: &str| {
+            clear_listbox(&list);
+            let q = query.trim().to_ascii_lowercase();
+            let mut count = 0usize;
+            for item in items.iter() {
+                if !q.is_empty()
+                    && !item.title.to_ascii_lowercase().contains(&q)
+                    && !item.subtitle.to_ascii_lowercase().contains(&q)
+                    && !item.token.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let row = adw::ActionRow::new();
+                row.set_title(&esc(&item.title));
+                row.set_subtitle(&esc(&item.subtitle));
+                row.set_activatable(true);
+                let icon_name = if item.is_running {
+                    "system-run-symbolic"
+                } else {
+                    "application-x-executable-symbolic"
+                };
+                row.add_prefix(&gtk4::Image::from_icon_name(icon_name));
+                let pick_btn = action_button("Select", "flat", None);
+                pick_btn.set_valign(gtk4::Align::Center);
+                let tok = item.token.clone();
+                let cb = Rc::clone(&on_pick);
+                let w_close = win.clone();
+                pick_btn.connect_clicked(move |_| {
+                    cb(tok.clone());
+                    w_close.close();
+                });
+                let tok2 = item.token.clone();
+                let cb2 = Rc::clone(&on_pick);
+                let w_close2 = win.clone();
+                row.connect_activated(move |_| {
+                    cb2(tok2.clone());
+                    w_close2.close();
+                });
+                row.add_suffix(&pick_btn);
+                list.append(&row);
+                count += 1;
+                if count >= 80 {
+                    break;
+                }
+            }
+            if count == 0 {
+                let empty = adw::ActionRow::new();
+                empty.set_title(&esc("No matching apps found"));
+                empty.set_subtitle(&esc("Type any executable name or desktop id manually."));
+                list.append(&empty);
+            }
+        }
+    };
+
+    populate("");
+    let populate_rc = Rc::new(populate);
+    let p_s = Rc::clone(&populate_rc);
+    search.connect_search_changed(move |e| p_s(&e.text()));
+
+    // Keep Rc alive on window; drop happens naturally on close.
+    let _ = BTreeMap::<String, ()>::new();
+    win.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_picker_collects_user_processes_and_dedupes_csv_tokens() {
+        let procs = vec![
+            ProcEntry {
+                pid: 10,
+                name: "reaper".into(),
+                cmdline: "/usr/bin/reaper SteamLaunch".into(),
+                uid: Some(1000),
+                kthread: false,
+                ..Default::default()
+            },
+            ProcEntry {
+                pid: 11,
+                name: "kworker/0:0".into(),
+                uid: Some(0),
+                kthread: true,
+                ..Default::default()
+            },
+            ProcEntry {
+                pid: 12,
+                name: "Hades.exe".into(),
+                cmdline: "Z:\\games\\Hades.exe".into(),
+                uid: Some(1000),
+                kthread: false,
+                ..Default::default()
+            },
+        ];
+        let installed = vec![ResolvedApp {
+            display_name: "Steam".into(),
+            icon: None,
+            desktop_id: Some("com.valvesoftware.Steam".into()),
+        }];
+        let items = collect_app_picker_items(&procs, Some(1000), &installed);
+        assert_eq!(items.len(), 3);
+        assert!(items[0].is_running);
+        assert_eq!(items[0].token, "Hades.exe");
+        assert!(!items[2].is_running);
+        assert_eq!(items[2].token, "com.valvesoftware.Steam");
+
+        assert_eq!(
+            append_csv_token("gamescope, hades.exe", "Hades.exe"),
+            "gamescope, hades.exe"
+        );
+        assert_eq!(
+            append_csv_token("gamescope", "com.valvesoftware.Steam"),
+            "gamescope, com.valvesoftware.Steam"
+        );
     }
 }

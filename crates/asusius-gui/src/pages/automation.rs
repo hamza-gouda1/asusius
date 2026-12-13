@@ -26,8 +26,9 @@ use libadwaita::prelude::*;
 use serde_json::{json, Value};
 
 use crate::pages::{
-    a11y_name, action_button, clear_pref_group_rows, confirm_dialog, esc, info_row, pill_label,
-    prefs_scroll_page, rgb_from_rgba, rgba_from_rgb, set_pill_tone, PageContext,
+    a11y_name, action_button, append_csv_token, clear_pref_group_rows, confirm_dialog, esc,
+    info_row, open_app_picker_dialog, pill_label, prefs_scroll_page, rgb_from_rgba, rgba_from_rgb,
+    set_pill_tone, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -1249,6 +1250,20 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
     let apps_entry = adw::EntryRow::new();
     apps_entry.set_title("Programs, comma-separated");
     apps_entry.set_text(&init_apps);
+    let pick_app_btn = action_button("Pick…", "flat", Some("list-add-symbolic"));
+    pick_app_btn.set_valign(gtk4::Align::Center);
+    a11y_name(&pick_app_btn, "Pick running or installed app");
+    {
+        let ctx_p = ui.ctx.clone();
+        let ae_p = apps_entry.clone();
+        pick_app_btn.connect_clicked(move |_| {
+            let ae2 = ae_p.clone();
+            open_app_picker_dialog(&ctx_p, "Pick running or installed app", move |tok| {
+                ae2.set_text(&append_csv_token(&ae2.text(), &tok));
+            });
+        });
+    }
+    apps_entry.add_suffix(&pick_app_btn);
     let apps_hint = info_row(
         "Matched against running processes",
         "Executable names (steam, gamescope, Hades.exe) or desktop ids (com.valvesoftware.Steam). Window focus is not visible to apps on GNOME Wayland.",
