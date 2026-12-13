@@ -25,6 +25,37 @@ const MUTTER_SCHEMA: &str = "org.gnome.mutter";
 const MUTTER_EXP_KEY: &str = "experimental-features";
 const MUTTER_VRR_FLAG: &str = "variable-refresh-rate";
 
+fn is_internal_connector(connector: &str) -> bool {
+    let low = connector.trim().to_ascii_lowercase();
+    low.starts_with("edp") || low.starts_with("lvds") || low.starts_with("dsi")
+}
+
+fn is_generic_vendor_name(name: &str, connector: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(connector.trim()) {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    matches!(low.as_str(), "unknown" | "generic" | "metavendor")
+        || low.starts_with("metavendor ")
+        || low.starts_with("generic ")
+        || low.starts_with("unknown ")
+}
+
+/// Clean heading for a display group, avoiding internal fallback names such as
+/// `MetaVendor` or `Unknown` on laptop panels.
+pub fn clean_monitor_title(m: &MonitorInfo) -> String {
+    let name = m.display_name.trim();
+    let generic = is_generic_vendor_name(name, &m.connector);
+    if m.is_builtin || (is_internal_connector(&m.connector) && generic) {
+        "Built-in display".into()
+    } else if generic {
+        m.connector.clone()
+    } else {
+        name.into()
+    }
+}
+
 pub fn monitor_dropdown_label(m: &MonitorInfo) -> String {
     let base = if m.is_builtin {
         format!("Built-in display ({})", m.connector)
@@ -190,12 +221,12 @@ impl DisplayPage {
         let vrr_grp = adw::PreferencesGroup::new();
         vrr_grp.set_title("Variable refresh rate");
         let vrr_switch = adw::SwitchRow::new();
-        vrr_switch.set_title(&esc("Variable Refresh Rate (GNOME)"));
+        vrr_switch.set_title(&esc("Variable refresh rate"));
         vrr_switch.set_subtitle_lines(0);
         vrr_switch.set_visible(false);
         let vrr_row = info_row(
             "Enable in desktop settings",
-            "On GNOME 46+ enable the “variable-refresh-rate” Mutter feature and choose it in Settings › Displays; on KDE Plasma, Sway, or Hyprland turn on Adaptive Sync in your compositor settings.",
+            "On GNOME 46+, enable variable refresh rate in Settings › Displays; on KDE Plasma, Sway, or Hyprland enable Adaptive Sync in your compositor settings.",
             "preferences-desktop-display-symbolic",
         );
         vrr_grp.add(&vrr_switch);
@@ -309,9 +340,9 @@ fn sync_vrr_controls(ui: &UiRefs, mon_vrr_supported: Option<bool>) {
         ui.vrr_switch.set_active(enabled);
         ui.quiet.set(false);
         let sub = match mon_vrr_supported {
-            Some(true) => "This display supports Variable Refresh Rate. Turning this on exposes VRR in GNOME Settings › Displays.",
-            Some(false) => "This panel did not report VRR support, but enabling this exposes Variable Refresh Rate in Settings › Displays for capable monitors.",
-            None => "Enables experimental Variable Refresh Rate in GNOME Settings › Displays.",
+            Some(true) => "Supported by this display. Turning this on exposes variable refresh rate in GNOME Settings › Displays.",
+            Some(false) => "This panel did not report support, but enabling this exposes variable refresh rate in GNOME Settings › Displays.",
+            None => "Exposes variable refresh rate in GNOME Settings › Displays.",
         };
         ui.vrr_switch.set_subtitle(&esc(sub));
         ui.vrr_switch.set_visible(true);
@@ -375,13 +406,7 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
         return;
     };
 
-    ui.panel_grp.set_title(&esc(if mon.is_builtin {
-        "Built-in display"
-    } else if mon.display_name.is_empty() {
-        &mon.connector
-    } else {
-        &mon.display_name
-    }));
+    ui.panel_grp.set_title(&esc(&clean_monitor_title(mon)));
     ui.res_val
         .set_text(&format!("{} × {}", cur.width, cur.height));
 
@@ -537,5 +562,61 @@ impl PageWidget for DisplayPage {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_monitor_title;
+    use asusius_sys::display::MonitorInfo;
+
+    fn sample_monitor(connector: &str, display_name: &str, is_builtin: bool) -> MonitorInfo {
+        MonitorInfo {
+            connector: connector.into(),
+            vendor: String::new(),
+            product: String::new(),
+            serial: String::new(),
+            display_name: display_name.into(),
+            is_builtin,
+            is_primary: is_builtin,
+            scale: 1.0,
+            transform: 0,
+            x: 0,
+            y: 0,
+            vrr_supported: false,
+            modes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn clean_monitor_title_maps_generic_vendors_on_internal_panels() {
+        assert_eq!(
+            clean_monitor_title(&sample_monitor("eDP-1", "MetaVendor", false)),
+            "Built-in display"
+        );
+        assert_eq!(
+            clean_monitor_title(&sample_monitor("eDP-1", "Unknown", false)),
+            "Built-in display"
+        );
+        assert_eq!(
+            clean_monitor_title(&sample_monitor("LVDS-1", "Generic", false)),
+            "Built-in display"
+        );
+        assert_eq!(
+            clean_monitor_title(&sample_monitor("eDP-1", "", false)),
+            "Built-in display"
+        );
+        assert_eq!(
+            clean_monitor_title(&sample_monitor("eDP-1", "BOE 16\" 165Hz", true)),
+            "Built-in display"
+        );
+        assert_eq!(
+            clean_monitor_title(&sample_monitor("DP-1", "Dell U2723QE", false)),
+            "Dell U2723QE"
+        );
+        assert_eq!(
+            clean_monitor_title(&sample_monitor("DP-1", "MetaVendor", false)),
+            "DP-1"
+        );
     }
 }
