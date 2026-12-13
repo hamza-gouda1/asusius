@@ -285,3 +285,111 @@ async fn daemon_router_handles_dgpu_sample_scenario_restore_and_automation_dry_r
     .unwrap();
     let _: fn() -> Pin<Box<dyn Future<Output = ()> + Send>> = || Box::pin(async {});
 }
+
+#[tokio::test]
+async fn a6_dry_run_never_populates_live_holds_and_disable_reconciles_retryably() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+
+    struct FailRestoreSink {
+        inner: MemorySink,
+        fail_restore: AtomicBool,
+    }
+    impl AutomationSink for FailRestoreSink {
+        fn read<'a>(&'a self, key: &'a str) -> SinkFuture<'a, asusius_core::Result<Value>> {
+            self.inner.read(key)
+        }
+        fn apply<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a Value,
+            dry_run: bool,
+        ) -> SinkFuture<'a, asusius_core::Result<String>> {
+            Box::pin(async move {
+                if !dry_run
+                    && self.fail_restore.load(AtomicOrd::SeqCst)
+                    && value == &json!("balanced")
+                {
+                    return Err(AsusiusError::Backend("transient restore failure".into()));
+                }
+                self.inner.apply(key, value, dry_run).await
+            })
+        }
+    }
+
+    let rules = parse_rules_from_values(&[json!({
+        "id": "bat-low",
+        "name": "Low battery quiet",
+        "enabled": true,
+        "priority": 10,
+        "debounce_s": 0,
+        "restore": true,
+        "trigger": { "type": "battery", "below": 25, "hysteresis": 5 },
+        "actions": [{ "type": "profile", "value": "quiet" }]
+    })])
+    .unwrap();
+
+    let world = WorldState {
+        now_unix_s: 1000,
+        local_minutes: 600,
+        weekday: 1,
+        on_ac: Some(false),
+        battery: Some(20),
+        apps: BTreeSet::new(),
+        profile: Some("balanced".into()),
+    };
+
+    let sink = FailRestoreSink {
+        inner: MemorySink::new(BTreeMap::from([("profile".into(), json!("balanced"))])),
+        fail_restore: AtomicBool::new(false),
+    };
+
+    // 1) Dry-run matches -> switches to live -> reloads rules -> first real step MUST apply!
+    let mut eng = AutomationEngine::new(true, false);
+    eng.set_rules(rules.clone());
+    let dry_res = eng.step(&world, 1.0, &sink).await;
+    assert!(dry_res.holders.is_empty());
+    assert_eq!(sink.read("profile").await.unwrap(), json!("balanced"));
+
+    eng.set_dry_run(false);
+    eng.set_rules(rules.clone());
+    let live_res = eng.step(&world, 5.0, &sink).await;
+    assert_eq!(
+        live_res.holders.get("profile").map(String::as_str),
+        Some("bat-low")
+    );
+    assert_eq!(sink.read("profile").await.unwrap(), json!("quiet"));
+
+    let live_calls = sink
+        .inner
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, v, dr)| k == "profile" && v == &json!("quiet") && !*dr)
+        .count();
+    assert_eq!(live_calls, 1, "first live apply must not be suppressed");
+
+    // 2) Switching live -> dry-run does not discard live holds.
+    eng.set_dry_run(true);
+    let _ = eng.step(&world, 8.0, &sink).await;
+    assert_eq!(
+        eng.holders().get("profile").map(String::as_str),
+        Some("bat-low")
+    );
+
+    // 3) Disabling automation reconciles held keys honoring restore, retaining failed restores for retry.
+    eng.set_dry_run(false);
+    sink.fail_restore.store(true, AtomicOrd::SeqCst);
+    let first_rec = eng.reconcile_disabled(1010, &sink).await;
+    assert_eq!(
+        first_rec.holders.get("profile").map(String::as_str),
+        Some("bat-low"),
+        "failed restore must keep hold retryable"
+    );
+    assert_eq!(sink.read("profile").await.unwrap(), json!("quiet"));
+
+    sink.fail_restore.store(false, AtomicOrd::SeqCst);
+    let second_rec = eng.reconcile_disabled(1015, &sink).await;
+    assert!(second_rec.holders.is_empty());
+    assert_eq!(sink.read("profile").await.unwrap(), json!("balanced"));
+}

@@ -436,6 +436,7 @@ pub struct AutomationEngine {
     rules: Vec<AutomationRule>,
     rt: BTreeMap<String, RuleRuntime>,
     holds: BTreeMap<String, Hold>,
+    dry_holds: BTreeMap<String, Hold>,
     baseline: BTreeMap<String, Value>,
     log: VecDeque<AutomationLogEntry>,
     max_log: usize,
@@ -455,9 +456,22 @@ impl AutomationEngine {
             rules: Vec::new(),
             rt: BTreeMap::new(),
             holds: BTreeMap::new(),
+            dry_holds: BTreeMap::new(),
             baseline: BTreeMap::new(),
             log: VecDeque::with_capacity(200),
             max_log: 200,
+        }
+    }
+
+    pub fn set_dry_run(&mut self, dry_run: bool) {
+        if self.dry_run != dry_run {
+            self.dry_holds.clear();
+            // Reset pending/active rule state when entering live mode so a simulated match
+            // never suppresses the first real live evaluation or application.
+            if !dry_run {
+                self.rt.clear();
+            }
+            self.dry_run = dry_run;
         }
     }
 
@@ -596,6 +610,70 @@ impl AutomationEngine {
 
     async fn resolve(&mut self, now_unix_s: i64, sink: &dyn AutomationSink, out: &mut StepResult) {
         let win = self.compute_winners();
+        if self.dry_run {
+            let all_keys: BTreeSet<String> = win
+                .keys()
+                .cloned()
+                .chain(self.dry_holds.keys().cloned())
+                .collect();
+            for key in all_keys {
+                if let Some((rule, value, losers)) = win.get(&key) {
+                    if let Some(hold) = self.dry_holds.get_mut(&key) {
+                        if hold.rule_id == rule.id && &hold.value == value {
+                            hold.restore = rule.restore;
+                            continue;
+                        }
+                    }
+                    if !losers.is_empty() {
+                        out.log.push(self.record_entry(
+                            now_unix_s,
+                            "conflict",
+                            &rule.id,
+                            format!(
+                                "{key}: wins over {} (priority {})",
+                                losers.join(", "),
+                                rule.priority
+                            ),
+                            &key,
+                        ));
+                    }
+                    if self
+                        .apply_one(now_unix_s, sink, out, "apply", &rule.id, &key, value)
+                        .await
+                    {
+                        self.dry_holds.insert(
+                            key.clone(),
+                            Hold {
+                                rule_id: rule.id.clone(),
+                                value: value.clone(),
+                                restore: rule.restore,
+                            },
+                        );
+                    }
+                } else if let Some(hold) = self.dry_holds.remove(&key) {
+                    if hold.restore {
+                        let base_opt = match self.baseline.get(&key).cloned() {
+                            Some(b) => Some(b),
+                            None => sink.read(&key).await.ok(),
+                        };
+                        if let Some(base_val) = base_opt {
+                            self.apply_one(
+                                now_unix_s,
+                                sink,
+                                out,
+                                "restore",
+                                &hold.rule_id,
+                                &key,
+                                &base_val,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         let all_keys: BTreeSet<String> = win
             .keys()
             .cloned()
@@ -645,20 +723,30 @@ impl AutomationEngine {
                     self.baseline.remove(&key);
                 }
             } else if let Some(hold) = self.holds.remove(&key) {
-                let base = self.baseline.remove(&key);
                 if hold.restore {
-                    if let Some(base_val) = base {
-                        self.apply_one(
-                            now_unix_s,
-                            sink,
-                            out,
-                            "restore",
-                            &hold.rule_id,
-                            &key,
-                            &base_val,
-                        )
-                        .await;
+                    if let Some(base_val) = self.baseline.get(&key).cloned() {
+                        let ok = self
+                            .apply_one(
+                                now_unix_s,
+                                sink,
+                                out,
+                                "restore",
+                                &hold.rule_id,
+                                &key,
+                                &base_val,
+                            )
+                            .await;
+                        if ok {
+                            self.baseline.remove(&key);
+                        } else {
+                            // Keep held + baseline intact so a later tick retries restoration.
+                            self.holds.insert(key, hold);
+                        }
+                    } else {
+                        self.baseline.remove(&key);
                     }
+                } else {
+                    self.baseline.remove(&key);
                 }
             }
         }
@@ -716,18 +804,34 @@ impl AutomationEngine {
         true
     }
 
+    /// Reconcile active holds when automation is disabled, honoring each hold's `restore` flag
+    /// and keeping any failed restorations retryable.
+    pub async fn reconcile_disabled(
+        &mut self,
+        unix_s: i64,
+        sink: &dyn AutomationSink,
+    ) -> StepResult {
+        let mut out = StepResult::default();
+        self.dry_holds.clear();
+        for rt in self.rt.values_mut() {
+            rt.active = false;
+            rt.pending = false;
+        }
+        let prev_dry = self.dry_run;
+        self.dry_run = false;
+        self.resolve(unix_s, sink, &mut out).await;
+        self.dry_run = prev_dry;
+        out.active = self.active_ids();
+        out.holders = self.holders();
+        out
+    }
+
     pub async fn shutdown(
         &mut self,
         unix_s: i64,
         sink: &dyn AutomationSink,
     ) -> Vec<AutomationLogEntry> {
-        let mut out = StepResult::default();
-        for rt in self.rt.values_mut() {
-            rt.active = false;
-            rt.pending = false;
-        }
-        self.resolve(unix_s, sink, &mut out).await;
-        out.log
+        self.reconcile_disabled(unix_s, sink).await.log
     }
 }
 

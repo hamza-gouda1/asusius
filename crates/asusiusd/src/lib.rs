@@ -420,7 +420,7 @@ fn collect_world_state(
 }
 
 fn sync_automation_from_cfg(eng: &mut AutomationEngine, cfg: &AppConfig) {
-    eng.dry_run = cfg.automation.dry_run;
+    eng.set_dry_run(cfg.automation.dry_run);
     eng.sync_ppd = cfg.automation.sync_ppd;
     match parse_rules_from_values(&cfg.automation.rules) {
         Ok(rules) => eng.set_rules(rules),
@@ -1080,9 +1080,33 @@ pub async fn run_daemon(
                     cur_st.active_rules = step_out.active;
                     cur_st.automation_holders = step_out.holders;
                 } else {
-                    let eng = auto_eng.lock().await;
-                    cur_st.active_rules = eng.active_ids();
-                    cur_st.automation_holders = eng.holders();
+                    let has_holders = !auto_eng.lock().await.holders().is_empty();
+                    if !cur_cfg.automation.enabled
+                        && has_holders
+                        && (now_mono - last_auto_poll_mono) >= cur_cfg.automation.poll_s.clamp(0.5, 60.0)
+                    {
+                        last_auto_poll_mono = now_mono;
+                        let updated_kbd = Arc::new(std::sync::Mutex::new(None));
+                        let sink = LiveAutomationSink {
+                            sysfs: &sysfs,
+                            dbus: dbus.as_ref(),
+                            effect_override: &effect_override,
+                            saved_kbd_under_fx: rgb.saved_effect().cloned(),
+                            updated_kbd: updated_kbd.clone(),
+                            wake_notify: Some(&wake_notify),
+                        };
+                        let rec = auto_eng.lock().await.reconcile_disabled(now as i64, &sink).await;
+                        if let Ok(Some(eff)) = updated_kbd.lock().map(|g| g.clone()) {
+                            rgb.set_saved_effect(eff);
+                        }
+                        let _ = append_automation_log(st_dir, &rec.log);
+                        cur_st.active_rules = rec.active;
+                        cur_st.automation_holders = rec.holders;
+                    } else {
+                        let eng = auto_eng.lock().await;
+                        cur_st.active_rules = eng.active_ids();
+                        cur_st.automation_holders = eng.holders();
+                    }
                 }
 
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
