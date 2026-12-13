@@ -32,7 +32,7 @@ use crate::theme::{connect_style_redraw, is_dark, mono_font_desc, new_layout, pa
 use crate::viewmodels::{
     bubble_rect, clamp_fan_point, fmt_bytes, is_animated, nudge_fan_point,
     pick_contrast_ink_with_ratio, preview_colour, pwm_to_pct, squarify_rects, sunburst_arcs,
-    FanPreset, FrameGate, SunburstArc, TreemapRect, PALETTES,
+    temp_value, FanPreset, FrameGate, SunburstArc, TreemapRect, PALETTES,
 };
 
 pub const FAN_CURVE_KEYBOARD_HELP: &str =
@@ -43,10 +43,12 @@ pub const FAN_CURVE_KEYBOARD_HELP: &str =
 #[allow(clippy::type_complexity)]
 struct FanCanvasState {
     points: [FanPoint; 8],
+    saved_points: Option<[FanPoint; 8]>,
     selected: usize,
     hovered: Option<usize>,
     drag_idx: Option<usize>,
     live_temp_c: Option<f64>,
+    temp_unit: String,
     enabled: bool,
     on_change: Option<Box<dyn Fn(&[FanPoint; 8])>>,
     on_select: Option<Box<dyn Fn(usize)>>,
@@ -70,10 +72,12 @@ impl FanCurveCanvas {
 
         let state = Rc::new(RefCell::new(FanCanvasState {
             points: FanPreset::Balanced.points(),
+            saved_points: None,
             selected: 0,
             hovered: None,
             drag_idx: None,
             live_temp_c: None,
+            temp_unit: "C".into(),
             enabled: true,
             on_change: Some(Box::new(on_change)),
             on_select: None,
@@ -262,6 +266,18 @@ impl FanCurveCanvas {
         self.area.queue_draw();
     }
 
+    pub fn set_saved_points(&self, pts: Option<[FanPoint; 8]>) {
+        self.state.borrow_mut().saved_points = pts;
+        self.area.queue_draw();
+    }
+
+    pub fn set_temp_unit(&self, unit: &str) {
+        self.state.borrow_mut().temp_unit = unit.to_string();
+        if self.area.is_mapped() {
+            self.area.queue_draw();
+        }
+    }
+
     pub fn points(&self) -> [FanPoint; 8] {
         self.state.borrow().points
     }
@@ -397,11 +413,50 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
     if let Some(lt) = st.live_temp_c {
         let lx = (pl + ((lt - 20.0) / 90.0).clamp(0.0, 1.0) * pw).round() + 0.5;
         cr.set_dash(&[3.0, 4.0], 0.0);
-        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.8);
+        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.85);
         cr.move_to(lx, pt_m);
         cr.line_to(lx, pt_m + ph);
         let _ = cr.stroke();
         cr.set_dash(&[], 0.0);
+
+        let unit_sym = if st.temp_unit == "F" { "°F" } else { "°C" };
+        let disp_t = temp_value(lt, &st.temp_unit).round();
+        layout.set_font_description(Some(&mono_font_desc(9.0, true)));
+        layout.set_text(&format!("{disp_t:.0} {unit_sym}"));
+        let (tw, th) = layout.pixel_size();
+        let (twf, thf) = (f64::from(tw), f64::from(th));
+        let pad_x = 5.0;
+        let bw = twf + pad_x * 2.0;
+        let bh = thf + 4.0;
+        let tx = (lx - bw * 0.5).clamp(pl + 2.0, (pl + pw - bw - 2.0).max(pl + 2.0));
+        let ty = pt_m + 4.0;
+        rounded_rect(cr, tx, ty, bw, bh, 4.0);
+        cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 0.90);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.55);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 1.0);
+        cr.move_to((tx + pad_x).round(), (ty + 2.0).round());
+        pangocairo::functions::show_layout(cr, &layout);
+    }
+
+    if let Some(saved) = st.saved_points {
+        if saved != st.points {
+            let spts: Vec<(f64, f64)> = saved.iter().map(|&p| fan_point_to_px(p, w, h)).collect();
+            if let (Some(&(_, sy0)), Some(&(_, syl))) = (spts.first(), spts.last()) {
+                cr.set_dash(&[5.0, 4.0], 0.0);
+                cr.set_line_width(1.5);
+                cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.55);
+                cr.move_to(pl, sy0);
+                for &(x, y) in &spts {
+                    cr.line_to(x, y);
+                }
+                cr.line_to(pl + pw, syl);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+        }
     }
 
     let pts: Vec<(f64, f64)> = st
@@ -442,13 +497,24 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
 
     let line = if st.enabled { pal.line } else { pal.dim };
     for (idx, &(x, y)) in pts.iter().enumerate() {
-        let sel = idx == st.selected || st.hovered == Some(idx);
-        let rad = if sel { 7.0 } else { 5.5 };
+        let is_sel = idx == st.selected;
+        let is_hov = st.hovered == Some(idx);
+        let rad = if is_sel {
+            7.5
+        } else if is_hov {
+            6.5
+        } else {
+            5.2
+        };
         cr.arc(x, y, rad, 0.0, TAU);
-        cr.set_source_rgb(pal.point.r, pal.point.g, pal.point.b);
+        if is_sel {
+            cr.set_source_rgb(pal.gold.r, pal.gold.g, pal.gold.b);
+        } else {
+            cr.set_source_rgb(pal.point.r, pal.point.g, pal.point.b);
+        }
         let _ = cr.fill_preserve();
-        cr.set_line_width(if idx == st.selected { 2.4 } else { 2.0 });
-        let rim = if idx == st.selected { pal.gold } else { line };
+        cr.set_line_width(if is_sel { 2.4 } else { 2.0 });
+        let rim = if is_sel { pal.fg } else { line };
         cr.set_source_rgb(rim.r, rim.g, rim.b);
         let _ = cr.stroke();
     }

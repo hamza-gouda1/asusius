@@ -14,13 +14,14 @@ use std::rc::Rc;
 
 use asusius_core::models::{FanCurve, FanPoint, Profile};
 use asusius_sys::sampler::TelemetrySnapshot;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::pages::{
-    action_button, confirm_dialog, esc, info_row, pill_label, prefs_scroll_page, set_pill_tone,
-    PageContext,
+    a11y_name, action_button, confirm_dialog, esc, info_row, pill_label, prefs_scroll_page,
+    set_pill_tone, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -387,16 +388,24 @@ impl FansEditorState {
 
 struct UiRefs {
     ctx: PageContext,
-    profile_row: adw::ComboRow,
-    enable_row: adw::SwitchRow,
+    toolbar_box: gtk4::Box,
+    enable_box: gtk4::Box,
+    profile_dd: gtk4::DropDown,
+    enable_sw: gtk4::Switch,
     fan_buttons: BTreeMap<String, gtk4::ToggleButton>,
     frame: gtk4::Box,
     foot: gtk4::Box,
+    foot_status: gtk4::Label,
+    auto_cta: gtk4::Box,
     live_strip: gtk4::FlowBox,
     live_pills: RefCell<BTreeMap<String, gtk4::Label>>,
     mode_pill: gtk4::Label,
     safety_pill: gtk4::Label,
-    readout: gtk4::Label,
+    point_controls: gtk4::Box,
+    point_lbl: gtk4::Label,
+    avg_lbl: gtk4::Label,
+    temp_spin: gtk4::SpinButton,
+    speed_spin: gtk4::SpinButton,
     canvas: FanCurveCanvas,
     status: adw::ActionRow,
     revert_btn: gtk4::Button,
@@ -406,7 +415,7 @@ struct UiRefs {
 }
 
 pub struct FansPage {
-    root: adw::PreferencesPage,
+    root: adw::ToolbarView,
     ui: Rc<UiRefs>,
 }
 
@@ -423,8 +432,28 @@ impl FansPage {
         g_status.add(&status);
 
         let g_ctrl = adw::PreferencesGroup::new();
-        g_ctrl.set_title("Fan curve");
-        g_ctrl.set_description(Some("Each profile keeps its own CPU and GPU fan curves"));
+        g_ctrl.set_title("Fan curves");
+        g_ctrl.set_description(Some("Each profile keeps its own CPU and GPU fan curves."));
+
+        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        frame.add_css_class("curve-frame");
+
+        // Compact single toolbar: [Profile ▾] [CPU | GPU] ... Custom [Switch]
+        let toolbar_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        toolbar_box.set_margin_start(14);
+        toolbar_box.set_margin_end(14);
+        toolbar_box.set_margin_top(12);
+
+        let profile_dd = gtk4::DropDown::from_strings(&["Quiet", "Balanced", "Performance"]);
+        let init_idx = PROFILE_ORDER
+            .iter()
+            .position(|&p| p == init_prof)
+            .unwrap_or(1);
+        profile_dd.set_selected(init_idx as u32);
+        profile_dd.set_valign(gtk4::Align::Center);
+        profile_dd.set_tooltip_text(Some(init_prof.cli_name()));
+        a11y_name(&profile_dd, "Profile");
+        toolbar_box.append(&profile_dd);
 
         let switcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         switcher.set_valign(gtk4::Align::Center);
@@ -442,33 +471,24 @@ impl FansPage {
             switcher.append(&b);
             fan_buttons.insert(fan.to_string(), b);
         }
-        g_ctrl.set_header_suffix(Some(&switcher));
+        toolbar_box.append(&switcher);
 
-        let profile_row = adw::ComboRow::new();
-        profile_row.set_title("Profile");
-        profile_row.set_subtitle("Each profile keeps its own curves");
-        profile_row.set_subtitle_lines(0);
-        profile_row.set_model(Some(&gtk4::StringList::new(&[
-            "Quiet",
-            "Balanced",
-            "Performance",
-        ])));
-        let init_idx = PROFILE_ORDER
-            .iter()
-            .position(|&p| p == init_prof)
-            .unwrap_or(1);
-        profile_row.set_selected(init_idx as u32);
-        profile_row.set_tooltip_text(Some(init_prof.cli_name()));
-        g_ctrl.add(&profile_row);
+        let tb_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        tb_spacer.set_hexpand(true);
+        toolbar_box.append(&tb_spacer);
 
-        let enable_row = adw::SwitchRow::new();
-        enable_row.set_title("Use custom curve");
-        enable_row.set_subtitle("Off: the firmware's automatic curve");
-        g_ctrl.add(&enable_row);
-
-        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        frame.set_margin_top(12);
-        frame.add_css_class("curve-frame");
+        let enable_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        enable_box.set_valign(gtk4::Align::Center);
+        let custom_lbl = gtk4::Label::new(Some("Custom"));
+        custom_lbl.add_css_class("stat-caption");
+        let enable_sw = gtk4::Switch::new();
+        enable_sw.set_valign(gtk4::Align::Center);
+        enable_sw.set_tooltip_text(Some("Use custom curve (Off uses firmware automatic)"));
+        a11y_name(&enable_sw, "Use custom fan curve");
+        enable_box.append(&custom_lbl);
+        enable_box.append(&enable_sw);
+        toolbar_box.append(&enable_box);
+        frame.append(&toolbar_box);
 
         // Live RPM / temp strip + mode pill inside one wrapping FlowBox so narrow layouts never overflow
         let live_strip = gtk4::FlowBox::new();
@@ -480,7 +500,7 @@ impl FansPage {
         live_strip.set_row_spacing(4);
         live_strip.set_margin_start(14);
         live_strip.set_margin_end(14);
-        live_strip.set_margin_top(12);
+        live_strip.set_margin_top(2);
         live_strip.set_hexpand(true);
         let mode_pill = pill_label("Firmware automatic", "dim");
         mode_pill.set_valign(gtk4::Align::Center);
@@ -490,6 +510,22 @@ impl FansPage {
             ch.set_focusable(false);
         }
         frame.append(&live_strip);
+
+        // Firmware automatic CTA
+        let auto_cta = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        auto_cta.set_margin_start(14);
+        auto_cta.set_margin_end(14);
+        let auto_lbl = gtk4::Label::new(Some("Firmware automatic curve is active"));
+        auto_lbl.add_css_class("section-caption");
+        auto_lbl.set_xalign(0.0);
+        auto_lbl.set_hexpand(true);
+        auto_lbl.set_wrap(true);
+        auto_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        let create_custom_btn = action_button("Create custom curve", "suggested-action", None);
+        auto_cta.append(&auto_lbl);
+        auto_cta.append(&create_custom_btn);
+        auto_cta.set_visible(false);
+        frame.append(&auto_cta);
 
         // Presets bar
         let presets_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -534,17 +570,6 @@ impl FansPage {
         safety_pill.set_visible(false);
         frame.append(&safety_pill);
 
-        let readout = gtk4::Label::new(Some("Click a point on the curve to edit it"));
-        readout.add_css_class("curve-readout");
-        readout.add_css_class("numeric");
-        readout.set_xalign(0.0);
-        readout.set_wrap(true);
-        readout.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        readout.set_margin_start(14);
-        readout.set_margin_end(14);
-        readout.set_margin_top(2);
-        frame.append(&readout);
-
         let ui_slot: Rc<RefCell<std::rc::Weak<UiRefs>>> =
             Rc::new(RefCell::new(std::rc::Weak::new()));
         let ui_chg = Rc::clone(&ui_slot);
@@ -566,44 +591,114 @@ impl FansPage {
         canvas.widget().set_margin_end(4);
         frame.append(canvas.widget());
 
+        // Direct numeric controls for selected point
+        let point_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        point_controls.set_margin_start(14);
+        point_controls.set_margin_end(14);
+
+        let pt_info = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        pt_info.set_hexpand(true);
+        pt_info.set_valign(gtk4::Align::Center);
+        let point_lbl = gtk4::Label::new(Some("Point 1 of 8"));
+        point_lbl.add_css_class("numeric");
+        point_lbl.set_xalign(0.0);
+        let avg_lbl = gtk4::Label::new(Some("Average duty: –"));
+        avg_lbl.add_css_class("dim-label");
+        avg_lbl.add_css_class("caption");
+        avg_lbl.add_css_class("numeric");
+        avg_lbl.set_xalign(0.0);
+        pt_info.append(&point_lbl);
+        pt_info.append(&avg_lbl);
+        point_controls.append(&pt_info);
+
+        let spin_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        spin_box.set_valign(gtk4::Align::Center);
+        let t_lbl = gtk4::Label::new(Some("Temperature"));
+        t_lbl.add_css_class("section-caption");
+        let temp_spin = gtk4::SpinButton::with_range(20.0, 110.0, 1.0);
+        temp_spin.set_numeric(true);
+        temp_spin.set_width_chars(3);
+        temp_spin.set_tooltip_text(Some("Selected point temperature (°C)"));
+        a11y_name(&temp_spin, "Selected point temperature");
+        let t_unit_lbl = gtk4::Label::new(Some("°C"));
+        t_unit_lbl.add_css_class("dim-label");
+        t_unit_lbl.add_css_class("numeric");
+
+        let s_lbl = gtk4::Label::new(Some("Speed"));
+        s_lbl.add_css_class("section-caption");
+        s_lbl.set_margin_start(6);
+        let speed_spin = gtk4::SpinButton::with_range(0.0, 100.0, 1.0);
+        speed_spin.set_increments(1.0, 5.0);
+        speed_spin.set_numeric(true);
+        speed_spin.set_width_chars(3);
+        speed_spin.set_tooltip_text(Some("Selected point fan speed (%)"));
+        a11y_name(&speed_spin, "Selected point fan speed");
+        let s_unit_lbl = gtk4::Label::new(Some("%"));
+        s_unit_lbl.add_css_class("dim-label");
+        s_unit_lbl.add_css_class("numeric");
+
+        spin_box.append(&t_lbl);
+        spin_box.append(&temp_spin);
+        spin_box.append(&t_unit_lbl);
+        spin_box.append(&s_lbl);
+        spin_box.append(&speed_spin);
+        spin_box.append(&s_unit_lbl);
+        point_controls.append(&spin_box);
+        frame.append(&point_controls);
+
         let kb_hint = gtk4::Label::new(Some(FAN_CURVE_KEYBOARD_HELP));
         kb_hint.add_css_class("dim-label");
         kb_hint.add_css_class("caption");
         kb_hint.set_xalign(0.0);
         kb_hint.set_margin_start(14);
         kb_hint.set_margin_end(14);
+        kb_hint.set_margin_bottom(12);
         kb_hint.set_wrap(true);
         kb_hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         frame.append(&kb_hint);
+        g_ctrl.add(&frame);
 
+        // Persistent bottom action bar
         let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        foot.set_margin_start(10);
-        foot.set_margin_end(10);
-        foot.set_margin_bottom(10);
-        foot.set_halign(gtk4::Align::End);
-        let reset_btn = action_button("Factory curve…", "flat", None);
+        foot.add_css_class("updates-action-bar");
+        let reset_btn = action_button("Restore both fans…", "flat", None);
+        reset_btn.set_tooltip_text(Some(
+            "Restore both CPU and GPU curves in this profile to firmware defaults",
+        ));
+        let foot_status = gtk4::Label::new(Some("Saved"));
+        foot_status.add_css_class("section-caption");
+        foot_status.set_xalign(0.0);
+        foot_status.set_hexpand(true);
+        foot_status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let revert_btn = action_button("Revert", "flat", None);
         revert_btn.set_sensitive(false);
         let apply_btn = action_button("Apply…", "suggested-action", None);
         apply_btn.set_sensitive(false);
         foot.append(&reset_btn);
+        foot.append(&foot_status);
         foot.append(&revert_btn);
         foot.append(&apply_btn);
-        frame.append(&foot);
-        g_ctrl.add(&frame);
 
         let ui = Rc::new(UiRefs {
             ctx,
-            profile_row: profile_row.clone(),
-            enable_row: enable_row.clone(),
+            toolbar_box,
+            enable_box,
+            profile_dd: profile_dd.clone(),
+            enable_sw: enable_sw.clone(),
             fan_buttons: fan_buttons.clone(),
             frame,
-            foot,
+            foot: foot.clone(),
+            foot_status,
+            auto_cta,
             live_strip,
             live_pills: RefCell::new(BTreeMap::new()),
             mode_pill,
             safety_pill,
-            readout,
+            point_controls,
+            point_lbl,
+            avg_lbl,
+            temp_spin: temp_spin.clone(),
+            speed_spin: speed_spin.clone(),
             canvas: canvas.clone(),
             status,
             revert_btn: revert_btn.clone(),
@@ -644,9 +739,9 @@ impl FansPage {
             });
         }
 
-        // Wire Profile ComboRow
+        // Wire Profile DropDown
         let ui_pr = Rc::downgrade(&ui);
-        profile_row.connect_selected_notify(move |dd| {
+        profile_dd.connect_selected_notify(move |dd| {
             let Some(u) = ui_pr.upgrade() else { return };
             if u.quiet.get() {
                 return;
@@ -690,7 +785,7 @@ impl FansPage {
                         _ => {
                             u2.quiet.set(true);
                             if let Some(idx) = PROFILE_ORDER.iter().position(|&x| x == cur_req) {
-                                u2.profile_row.set_selected(idx as u32);
+                                u2.profile_dd.set_selected(idx as u32);
                             }
                             u2.quiet.set(false);
                         }
@@ -702,18 +797,74 @@ impl FansPage {
             start_profile_fetch(&u, target);
         });
 
-        // Wire Use custom curve SwitchRow
+        // Wire Custom Switch & Create custom curve CTA
         let ui_en = Rc::downgrade(&ui);
-        enable_row.connect_active_notify(move |sw| {
-            let Some(u) = ui_en.upgrade() else { return };
+        enable_sw.connect_state_set(move |_, on| {
+            let Some(u) = ui_en.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if u.quiet.get() {
+                return glib::Propagation::Proceed;
+            }
+            if !u.state.borrow_mut().set_draft_enabled(on) {
+                return glib::Propagation::Proceed;
+            }
+            u.canvas.set_enabled(on);
+            update_dirty_and_readout(&u);
+            glib::Propagation::Proceed
+        });
+
+        let ui_cta = Rc::downgrade(&ui);
+        create_custom_btn.connect_clicked(move |_| {
+            let Some(u) = ui_cta.upgrade() else { return };
+            if !u.state.borrow_mut().set_draft_enabled(true) {
+                return;
+            }
+            u.quiet.set(true);
+            u.enable_sw.set_active(true);
+            u.canvas.set_enabled(true);
+            u.quiet.set(false);
+            update_dirty_and_readout(&u);
+        });
+
+        // Wire Temperature & Speed spinboxes for selected point
+        let ui_ts = Rc::downgrade(&ui);
+        temp_spin.connect_value_changed(move |sb| {
+            let Some(u) = ui_ts.upgrade() else { return };
             if u.quiet.get() {
                 return;
             }
-            let on = sw.is_active();
-            if !u.state.borrow_mut().set_draft_enabled(on) {
+            let idx = u.canvas.selected().min(7);
+            let mut pts = u.canvas.points();
+            let cur_pwm = pts[idx].pwm;
+            let target_t = sb.value().round() as i64;
+            crate::viewmodels::clamp_fan_point(&mut pts, idx, target_t, cur_pwm);
+            if !u.state.borrow_mut().set_draft_points(pts) {
                 return;
             }
-            u.canvas.set_enabled(on);
+            u.quiet.set(true);
+            u.canvas.set_points(pts);
+            u.quiet.set(false);
+            update_dirty_and_readout(&u);
+        });
+
+        let ui_ss = Rc::downgrade(&ui);
+        speed_spin.connect_value_changed(move |sb| {
+            let Some(u) = ui_ss.upgrade() else { return };
+            if u.quiet.get() {
+                return;
+            }
+            let idx = u.canvas.selected().min(7);
+            let mut pts = u.canvas.points();
+            let cur_temp = pts[idx].temp;
+            let target_pwm = ((sb.value() * 255.0) / 100.0).round() as i64;
+            crate::viewmodels::clamp_fan_point(&mut pts, idx, cur_temp, target_pwm);
+            if !u.state.borrow_mut().set_draft_points(pts) {
+                return;
+            }
+            u.quiet.set(true);
+            u.canvas.set_points(pts);
+            u.quiet.set(false);
             update_dirty_and_readout(&u);
         });
 
@@ -726,7 +877,7 @@ impl FansPage {
                 let fan_label = u.state.borrow_mut().load_preset(preset);
                 if let Some(fan_lbl) = fan_label {
                     u.quiet.set(true);
-                    u.enable_row.set_active(true);
+                    u.enable_sw.set_active(true);
                     u.canvas.set_points(pts);
                     u.canvas.set_enabled(true);
                     u.quiet.set(false);
@@ -846,10 +997,11 @@ impl FansPage {
         });
 
         ui.quiet.set(false);
-        Self {
-            root: prefs_scroll_page(&[&g_status, &g_ctrl]),
-            ui,
-        }
+        let scroll = prefs_scroll_page(&[&g_status, &g_ctrl]);
+        let root = adw::ToolbarView::new();
+        root.set_content(Some(&scroll));
+        root.add_bottom_bar(&foot);
+        Self { root, ui }
     }
 }
 
@@ -878,20 +1030,31 @@ impl PageWidget for FansPage {
 
     fn on_breakpoint(&mut self, level: u8) {
         let narrow = level >= 3;
+        self.ui.toolbar_box.set_orientation(if narrow {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.ui.enable_box.set_halign(if narrow {
+            gtk4::Align::Start
+        } else {
+            gtk4::Align::End
+        });
+        self.ui.point_controls.set_orientation(if narrow {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
         self.ui.foot.set_orientation(if narrow {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal
         });
-        self.ui.foot.set_halign(if narrow {
-            gtk4::Align::Fill
-        } else {
-            gtk4::Align::End
-        });
     }
 
     fn on_temp_unit_changed(&mut self, unit: &str) {
         self.ui.state.borrow_mut().temp_unit = unit.to_string();
+        self.ui.canvas.set_temp_unit(unit);
     }
 
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
@@ -950,7 +1113,7 @@ impl PageWidget for FansPage {
                     Ok(_) => {
                         self.ui.status.set_visible(false);
                         self.ui.frame.set_sensitive(true);
-                        self.ui.enable_row.set_sensitive(true);
+                        self.ui.enable_sw.set_sensitive(true);
                         let st = self.ui.state.borrow();
                         let cur_prof = st.requested_profile;
                         for (fan, btn) in &self.ui.fan_buttons {
@@ -967,7 +1130,10 @@ impl PageWidget for FansPage {
                     Err(e) => {
                         self.ui.canvas.set_enabled(false);
                         self.ui.frame.set_sensitive(false);
-                        self.ui.enable_row.set_sensitive(false);
+                        self.ui.enable_sw.set_sensitive(false);
+                        self.ui.auto_cta.set_visible(false);
+                        self.ui.temp_spin.set_sensitive(false);
+                        self.ui.speed_spin.set_sensitive(false);
                         let (title, msg) = if e.contains("active profile") {
                             (
                                 "Only the active profile's curve is readable",
@@ -984,7 +1150,9 @@ impl PageWidget for FansPage {
                         self.ui.status.set_tooltip_text(Some(e));
                         self.ui.status.set_visible(true);
                         self.ui.safety_pill.set_visible(false);
-                        self.ui.readout.set_label("");
+                        self.ui.point_lbl.set_label("");
+                        self.ui.avg_lbl.set_label("");
+                        self.ui.foot_status.set_text("Unavailable");
                         self.ui.apply_btn.set_sensitive(false);
                         self.ui.revert_btn.set_sensitive(false);
                     }
@@ -997,12 +1165,16 @@ impl PageWidget for FansPage {
 
 fn start_profile_fetch(ui: &Rc<UiRefs>, target: Profile) {
     let req_id = ui.state.borrow_mut().begin_fetch(target);
-    ui.profile_row.set_tooltip_text(Some(target.cli_name()));
+    ui.profile_dd.set_tooltip_text(Some(target.cli_name()));
     ui.canvas.set_enabled(false);
     ui.frame.set_sensitive(false);
-    ui.enable_row.set_sensitive(false);
+    ui.enable_sw.set_sensitive(false);
+    ui.auto_cta.set_visible(false);
+    ui.temp_spin.set_sensitive(false);
+    ui.speed_spin.set_sensitive(false);
     ui.apply_btn.set_sensitive(false);
     ui.revert_btn.set_sensitive(false);
+    ui.foot_status.set_text("Loading…");
     set_pill_tone(&ui.mode_pill, "Loading…", "dim");
     ui.ctx.hub.send(GuiCommand::FetchFanCurves {
         profile: target,
@@ -1026,23 +1198,28 @@ fn maybe_follow_profile(ui: &Rc<UiRefs>, prof: Profile) {
     if should_fetch {
         ui.quiet.set(true);
         if let Some(idx) = PROFILE_ORDER.iter().position(|&x| x == prof) {
-            ui.profile_row.set_selected(idx as u32);
+            ui.profile_dd.set_selected(idx as u32);
         }
         ui.quiet.set(false);
         if ui.state.borrow().loaded_once {
             start_profile_fetch(ui, prof);
         } else {
             ui.state.borrow_mut().requested_profile = prof;
-            ui.profile_row.set_tooltip_text(Some(prof.cli_name()));
+            ui.profile_dd.set_tooltip_text(Some(prof.cli_name()));
         }
     }
 }
 
 fn show_active_fan(ui: &Rc<UiRefs>) {
-    let draft_opt = ui.state.borrow().current_draft().cloned();
+    let (draft_opt, unit) = {
+        let st = ui.state.borrow();
+        (st.current_draft().cloned(), st.temp_unit.clone())
+    };
     if let Some(d) = draft_opt {
         ui.quiet.set(true);
-        ui.enable_row.set_active(d.draft_enabled);
+        ui.enable_sw.set_active(d.draft_enabled);
+        ui.canvas.set_temp_unit(&unit);
+        ui.canvas.set_saved_points(Some(d.verified_points));
         ui.canvas.set_points(d.draft_points);
         ui.canvas.set_enabled(d.draft_enabled);
         ui.quiet.set(false);
@@ -1064,22 +1241,31 @@ fn update_dirty_and_readout(ui: &Rc<UiRefs>) {
     };
     ui.apply_btn.set_sensitive(can_apply);
     ui.revert_btn.set_sensitive(dirty && !submitting);
+    ui.auto_cta.set_visible(!locked && !any_custom);
+    ui.temp_spin.set_sensitive(!locked && any_custom);
+    ui.speed_spin.set_sensitive(!locked && any_custom);
     if locked {
         set_pill_tone(&ui.mode_pill, "Loading…", "dim");
+        ui.foot_status.set_text("Loading…");
     } else if submitting {
         set_pill_tone(&ui.mode_pill, "Applying…", "dim");
+        ui.foot_status.set_text("Applying…");
     } else if err_opt.is_some() {
         set_pill_tone(&ui.mode_pill, "Apply failed — retry", "err");
         ui.mode_pill.set_tooltip_text(err_opt.as_deref());
+        ui.foot_status.set_text("Apply failed — retry");
     } else if dirty {
         set_pill_tone(&ui.mode_pill, "Unsaved changes", "warn");
         ui.mode_pill.set_tooltip_text(None);
+        ui.foot_status.set_text("Unsaved changes");
     } else if any_custom {
         set_pill_tone(&ui.mode_pill, "Custom curve active", "ok");
         ui.mode_pill.set_tooltip_text(None);
+        ui.foot_status.set_text("Saved");
     } else {
         set_pill_tone(&ui.mode_pill, "Firmware automatic", "dim");
         ui.mode_pill.set_tooltip_text(None);
+        ui.foot_status.set_text("Firmware automatic");
     }
     update_readout(ui);
 }
@@ -1110,13 +1296,19 @@ fn update_readout(ui: &Rc<UiRefs>) {
         let idx = ui.canvas.selected().min(7);
         let (t_lo, t_hi) = d.limits_for(idx);
         let pt = d.draft_points[idx];
-        let pct = pwm_to_pct(pt.pwm).round() as i64;
+        let pct = pwm_to_pct(pt.pwm).round();
         let (warn_opt, avg_pct) = check_curve_safety(&d.draft_points, d.draft_enabled);
-        ui.readout.set_label(&format!(
-            "Point {} of 8  ·  bounds {t_lo}–{t_hi} °C  ·  {} °C › {pct}%  ·  Avg {avg_pct}%",
-            idx + 1,
-            pt.temp
-        ));
+
+        ui.point_lbl
+            .set_label(&format!("Point {} of 8 · bounds {t_lo}–{t_hi} °C", idx + 1));
+        ui.avg_lbl.set_label(&format!("Average duty: {avg_pct}%"));
+
+        ui.quiet.set(true);
+        ui.temp_spin.set_range(t_lo as f64, t_hi as f64);
+        ui.temp_spin.set_value(pt.temp as f64);
+        ui.speed_spin.set_value(pct);
+        ui.quiet.set(false);
+
         if let Some(msg) = warn_opt {
             set_pill_tone(&ui.safety_pill, msg, "warn");
             ui.safety_pill.set_tooltip_text(Some(
@@ -1129,7 +1321,8 @@ fn update_readout(ui: &Rc<UiRefs>) {
         }
     } else {
         ui.safety_pill.set_visible(false);
-        ui.readout.set_label("");
+        ui.point_lbl.set_label("");
+        ui.avg_lbl.set_label("");
     }
 }
 
@@ -1152,7 +1345,6 @@ fn update_live_pills(ui: &Rc<UiRefs>, snap: &TelemetrySnapshot, temp_unit: &str)
             l.add_css_class("live-pill");
             l.add_css_class("numeric");
             l.set_halign(gtk4::Align::Start);
-            l.set_width_chars(12);
             l.set_xalign(0.0);
             ui.live_strip.append(&l);
             if let Some(ch) = l.parent() {
@@ -1167,19 +1359,28 @@ fn update_live_pills(ui: &Rc<UiRefs>, snap: &TelemetrySnapshot, temp_unit: &str)
             .to_ascii_uppercase();
         let cpu_t = snap.fans.cpu_temp_c.or(snap.cpu.temp_c);
         let gpu_t = snap.fans.dgpu_temp_c.or(snap.dgpu.temp_c);
-        let temp_txt = if short.contains("CPU") {
-            cpu_t
-                .map(|t| format!(" · {}", fmt_temp(Some(t), temp_unit)))
-                .unwrap_or_default()
+        let txt = if short.contains("CPU") {
+            match cpu_t {
+                Some(t) => format!(
+                    "{short} now {} · {}",
+                    fmt_temp(Some(t), temp_unit),
+                    fmt_rpm(Some(rpm))
+                ),
+                None => format!("{short} now {}", fmt_rpm(Some(rpm))),
+            }
         } else if short.contains("GPU") {
             match gpu_t {
-                Some(t) => format!(" · {}", fmt_temp(Some(t), temp_unit)),
-                None => " · sleeping".into(),
+                Some(t) => format!(
+                    "{short} now {} · {}",
+                    fmt_temp(Some(t), temp_unit),
+                    fmt_rpm(Some(rpm))
+                ),
+                None if rpm == 0 => format!("{short} now sleeping"),
+                None => format!("{short} now {} · sleeping", fmt_rpm(Some(rpm))),
             }
         } else {
-            String::new()
+            format!("{short} now {}", fmt_rpm(Some(rpm)))
         };
-        let txt = format!("{short}: {}{temp_txt}", fmt_rpm(Some(rpm)));
         if lbl.text() != txt {
             lbl.set_text(&txt);
         }
