@@ -286,6 +286,7 @@ pub fn hero_header(
 
 pub fn a11y_name(widget: &(impl IsA<gtk4::Widget> + IsA<gtk4::Accessible>), text: &str) {
     widget.update_property(&[gtk4::accessible::Property::Label(text)]);
+    widget.set_widget_name(&format!("a11y:{text}"));
 }
 
 pub fn kpi_card(title: &str, init_val: &str, sub: &str) -> (gtk4::Box, gtk4::Label, gtk4::Label) {

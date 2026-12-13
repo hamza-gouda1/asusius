@@ -27,8 +27,8 @@ use libadwaita::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::pages::{
-    action_button, confirm_dialog, esc, info_row, pill_label, prefs_scroll_page, rgb_from_rgba,
-    rgba_from_rgb, set_pill_tone, PageContext,
+    a11y_name, action_button, confirm_dialog, esc, info_row, pill_label, prefs_scroll_page,
+    rgb_from_rgba, rgba_from_rgb, set_pill_tone, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -961,6 +961,8 @@ impl KeyboardPage {
         let c1_btn = gtk4::ColorDialogButton::new(Some(shared_color_dialog.clone()));
         c1_btn.set_rgba(&rgba_from_rgb([158, 42, 71]));
         c1_btn.set_valign(gtk4::Align::Center);
+        c1_btn.set_tooltip_text(Some("Choose Colour 1"));
+        a11y_name(&c1_btn, "Choose Colour 1");
         let c1_row = adw::ActionRow::new();
         c1_row.set_title("Colour 1");
         c1_row.add_suffix(&c1_btn);
@@ -968,6 +970,8 @@ impl KeyboardPage {
         let c2_btn = gtk4::ColorDialogButton::new(Some(shared_color_dialog.clone()));
         c2_btn.set_rgba(&rgba_from_rgb(DEFAULT_COLOUR2));
         c2_btn.set_valign(gtk4::Align::Center);
+        c2_btn.set_tooltip_text(Some("Choose Colour 2"));
+        a11y_name(&c2_btn, "Choose Colour 2");
         let c2_row = adw::ActionRow::new();
         c2_row.set_title("Colour 2");
         c2_row.add_suffix(&c2_btn);
@@ -1046,6 +1050,8 @@ impl KeyboardPage {
         let soft_flash_col_btn = gtk4::ColorDialogButton::new(Some(shared_color_dialog.clone()));
         soft_flash_col_btn.set_rgba(&rgba_from_rgb(init_notif_col));
         soft_flash_col_btn.set_valign(gtk4::Align::Center);
+        soft_flash_col_btn.set_tooltip_text(Some("Choose notification flash colour"));
+        a11y_name(&soft_flash_col_btn, "Choose notification flash colour");
         let soft_flash_col_row = adw::ActionRow::new();
         soft_flash_col_row.set_title("Flash colour");
         soft_flash_col_row.add_suffix(&soft_flash_col_btn);
@@ -1096,7 +1102,7 @@ impl KeyboardPage {
 
         // Power & idle lighting group
         let g_power = adw::PreferencesGroup::new();
-        g_power.set_title("Power & idle lighting");
+        g_power.set_title(&esc("Power & idle lighting"));
         g_power.set_description(Some(
             "Automatically dim the backlight when idle and control built-in lighting during boot or sleep.",
         ));

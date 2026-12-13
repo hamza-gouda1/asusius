@@ -375,7 +375,7 @@ impl AgentPage {
 
         // 4. Collapsed Activity log & MCP setup group
         let details_g = adw::PreferencesGroup::new();
-        details_g.set_title("Activity & setup");
+        details_g.set_title(&esc("Activity & setup"));
 
         let activity_exp = adw::ExpanderRow::new();
         activity_exp.set_title("Activity log");

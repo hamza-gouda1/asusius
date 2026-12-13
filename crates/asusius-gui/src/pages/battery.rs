@@ -1057,7 +1057,7 @@ impl BatteryPage {
 
         // 3b. Profile / preset efficiency comparison & wear trend
         let eff_group = adw::PreferencesGroup::new();
-        eff_group.set_title("Efficiency & wear");
+        eff_group.set_title(&esc("Efficiency & wear"));
         eff_group.set_description(Some(
             "Observed 7-day discharging draw by profile or preset, screen-on estimates, and daily wear.",
         ));

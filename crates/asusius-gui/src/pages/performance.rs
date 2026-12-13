@@ -462,7 +462,7 @@ impl PerformancePage {
         let adv_group = adw::PreferencesGroup::new();
         adv_group.set_title("Advanced");
         let adv_exp = adw::ExpanderRow::new();
-        adv_exp.set_title("Power limits & firmware controls");
+        adv_exp.set_title(&esc("Power limits & firmware controls"));
         adv_exp.set_expanded(false);
         adv_group.add(&adv_exp);
 

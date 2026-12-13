@@ -349,7 +349,12 @@ fn collect_overlay_targets(
     }
 }
 
-fn inspect_widget_recursive(w: &gtk4::Widget, findings: &mut PageLayoutFindings, depth: usize) {
+fn inspect_widget_recursive(
+    w: &gtk4::Widget,
+    findings: &mut PageLayoutFindings,
+    depth: usize,
+    in_composite_a11y: bool,
+) {
     if depth > 64 || !w.is_visible() || !w.is_mapped() {
         return;
     }
@@ -435,7 +440,13 @@ fn inspect_widget_recursive(w: &gtk4::Widget, findings: &mut PageLayoutFindings,
         }
     }
 
-    if w.is::<gtk4::Button>() || w.is::<gtk4::ToggleButton>() || w.is::<gtk4::MenuButton>() {
+    let is_button_ctrl = w.is::<gtk4::Button>()
+        || w.is::<gtk4::ToggleButton>()
+        || w.is::<gtk4::MenuButton>()
+        || w.is::<gtk4::ColorDialogButton>()
+        || w.is::<adw::SplitButton>();
+
+    if !in_composite_a11y && is_button_ctrl {
         let visible_text = has_visible_text_descendant(w, 0);
         let tip = w.tooltip_text().map(|s| s.to_string());
         let wname = w.widget_name();
@@ -450,9 +461,16 @@ fn inspect_widget_recursive(w: &gtk4::Widget, findings: &mut PageLayoutFindings,
         }
     }
 
+    let suppress_child_a11y = in_composite_a11y
+        || is_button_ctrl
+        || w.is::<gtk4::DropDown>()
+        || w.is::<gtk4::SpinButton>()
+        || w.is::<adw::ComboRow>()
+        || w.is::<adw::SpinRow>();
+
     let mut cur = w.first_child();
     while let Some(child) = cur {
-        inspect_widget_recursive(&child, findings, depth + 1);
+        inspect_widget_recursive(&child, findings, depth + 1, suppress_child_a11y);
         cur = child.next_sibling();
     }
 }
@@ -461,7 +479,7 @@ fn inspect_widget_recursive(w: &gtk4::Widget, findings: &mut PageLayoutFindings,
 /// and unlabeled icon-only buttons.
 pub fn inspect_page_layout(root: &gtk4::Widget) -> PageLayoutFindings {
     let mut findings = PageLayoutFindings::default();
-    inspect_widget_recursive(root, &mut findings, 0);
+    inspect_widget_recursive(root, &mut findings, 0, false);
     findings
 }
 
