@@ -1023,3 +1023,162 @@ async fn b5_excluded_unreachable_hosts_and_metadata_refresh_tracking() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].id, "apt:ok-pkg:amd64");
 }
+
+#[test]
+fn apt_policy_origins_and_phased_inst_selectability_work_on_real_outputs() {
+    use asusius_sys::updates_runner::{
+        annotate_apt_items_from_policy, excluded_unreachable_hosts, item_unreachable_host,
+        parse_apt_policy_origins, parse_apt_sim_output,
+    };
+
+    let sim_text = "\
+The following packages have been kept back:
+  libnvidia-cfg1-580
+The following packages will be upgraded:
+  chatgpt dirmngr gaze
+3 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.
+Inst dirmngr [2.4.4-2ubuntu17.6] (2.4.4-2ubuntu17.7 Ubuntu:24.04/noble-updates [amd64])
+Inst chatgpt [26.1209.22210] (26.1209.41427 stable [amd64])
+Inst gaze [0.6.1-1~ubuntu24.04] (0.6.2-1~ubuntu24.04 Gundu Labs:noble [amd64])
+";
+    let policy_text = "\
+dirmngr:
+  Installed: 2.4.4-2ubuntu17.6
+  Candidate: 2.4.4-2ubuntu17.7
+  Version table:
+     2.4.4-2ubuntu17.7 500 (phased 90%)
+        500 https://nl.mirrors.clouvider.net/ubuntu noble-updates/main amd64 Packages
+ *** 2.4.4-2ubuntu17.6 500
+        500 https://nl.mirrors.clouvider.net/ubuntu noble-security/main amd64 Packages
+        100 /var/lib/dpkg/status
+chatgpt:
+  Installed: 26.1209.22210
+  Candidate: 26.1209.41427
+  Version table:
+     26.1209.41427 500
+        500 https://persistent.oaistatic.com/codex-app-prod/linux/deb stable/main amd64 Packages
+ *** 26.1209.22210 100
+        100 /var/lib/dpkg/status
+gaze:
+  Installed: 0.6.1-1~ubuntu24.04
+  Candidate: 0.6.2-1~ubuntu24.04
+  Version table:
+     0.6.2-1~ubuntu24.04 500
+        500 https://packages.gundulabs.com/deb noble/main amd64 Packages
+ *** 0.6.1-1~ubuntu24.04 100
+        100 /var/lib/dpkg/status
+";
+
+    let origins = parse_apt_policy_origins(policy_text);
+    assert_eq!(
+        origins.get("dirmngr").cloned(),
+        Some((
+            "https://nl.mirrors.clouvider.net/ubuntu".into(),
+            "nl.mirrors.clouvider.net".into()
+        ))
+    );
+    assert_eq!(
+        origins.get("chatgpt").cloned(),
+        Some((
+            "https://persistent.oaistatic.com/codex-app-prod/linux/deb".into(),
+            "persistent.oaistatic.com".into()
+        ))
+    );
+    assert_eq!(
+        origins.get("gaze").cloned(),
+        Some((
+            "https://packages.gundulabs.com/deb".into(),
+            "packages.gundulabs.com".into()
+        ))
+    );
+
+    let holds = BTreeSet::new();
+    let safe_names = BTreeSet::from(["chatgpt".into(), "dirmngr".into(), "gaze".into()]);
+    let mut items = parse_apt_sim_output(sim_text, &holds, Some(&safe_names));
+    annotate_apt_items_from_policy(&mut items, policy_text);
+
+    // Non-held Inst item emitted by apt-get must NOT be blocked by phased < 100%.
+    let dirmngr = items.iter().find(|i| i.name == "dirmngr").unwrap();
+    assert!(!item_is_waiting(dirmngr));
+    assert!(!dirmngr.extra.contains_key("blocker"));
+    assert_eq!(
+        dirmngr.extra.get("repo_host").and_then(|v| v.as_str()),
+        Some("nl.mirrors.clouvider.net")
+    );
+
+    // Ensure "stable" origin tag on chatgpt never falsely matches tailscale's "/stable/ubuntu" path.
+    let report = UpdatesReport {
+        checked_ts: 300.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items,
+            info: BTreeMap::new(),
+            duration_s: 0.1,
+        }],
+        preflight: vec![
+            RepoProbeResult {
+                origin_url: "https://persistent.oaistatic.com/codex-app-prod/linux/deb".into(),
+                host: "persistent.oaistatic.com".into(),
+                reachable: true,
+                status_code: Some(404),
+                latency_ms: 100,
+                error: None,
+                skipped: false,
+            },
+            RepoProbeResult {
+                origin_url: "https://packages.gundulabs.com/deb".into(),
+                host: "packages.gundulabs.com".into(),
+                reachable: false,
+                status_code: None,
+                latency_ms: 5000,
+                error: Some("Timed out after 5s".into()),
+                skipped: false,
+            },
+            RepoProbeResult {
+                origin_url: "https://pkgs.tailscale.com/stable/ubuntu".into(),
+                host: "pkgs.tailscale.com".into(),
+                reachable: false,
+                status_code: None,
+                latency_ms: 5000,
+                error: Some("Timed out after 5s".into()),
+                skipped: false,
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        excluded_unreachable_hosts(&report),
+        vec!["packages.gundulabs.com".to_string()]
+    );
+    let chatgpt = report
+        .items()
+        .into_iter()
+        .find(|i| i.name == "chatgpt")
+        .unwrap();
+    assert_eq!(item_unreachable_host(&report, chatgpt), None);
+    let gaze = report
+        .items()
+        .into_iter()
+        .find(|i| i.name == "gaze")
+        .unwrap();
+    assert_eq!(
+        item_unreachable_host(&report, gaze),
+        Some("packages.gundulabs.com")
+    );
+
+    let kept = filter_selected_items(
+        &report,
+        &ApplySelection {
+            skip_unreachable_repos: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        kept.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        vec!["chatgpt", "dirmngr"]
+    );
+}

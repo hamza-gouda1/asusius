@@ -96,9 +96,120 @@ pub fn item_is_waiting(item: &UpdateItem) -> bool {
 
 pub fn item_repo(item: &UpdateItem) -> Option<&str> {
     item.extra
-        .get("origin")
+        .get("repo_host")
+        .or_else(|| item.extra.get("origin"))
         .or_else(|| item.extra.get("repo"))
         .and_then(|v| v.as_str())
+}
+
+fn normalized_host(raw: &str) -> Option<String> {
+    url::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+/// True if `item`'s recorded repository metadata matches `host_or_url`.
+pub fn item_matches_repo_host(item: &UpdateItem, host_or_url: &str) -> bool {
+    let target = host_or_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    let target_host = normalized_host(&target);
+
+    let has_structured = item
+        .extra
+        .get("repo_host")
+        .or_else(|| item.extra.get("repo_url"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    for key in ["repo_host", "repo_url"] {
+        let Some(raw) = item.extra.get(key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let val = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+        if val.is_empty() {
+            continue;
+        }
+        if val == target {
+            return true;
+        }
+        if let Some(ref th) = target_host {
+            if val == *th {
+                return true;
+            }
+            if let Some(vh) = normalized_host(&val) {
+                if vh == *th {
+                    return true;
+                }
+            }
+        }
+        if let Some(vh) = normalized_host(&val) {
+            if vh == target {
+                return true;
+            }
+        }
+        if val.starts_with("http://") || val.starts_with("https://") {
+            if target.starts_with("http://") || target.starts_with("https://") {
+                if val.starts_with(&target) || target.starts_with(&val) {
+                    return true;
+                }
+            } else if val.contains(&target) {
+                return true;
+            }
+        }
+    }
+
+    if has_structured {
+        return false;
+    }
+
+    for key in ["origin", "repo"] {
+        let Some(raw) = item.extra.get(key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let val = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+        if val.is_empty() {
+            continue;
+        }
+        if val == target {
+            return true;
+        }
+        if let Some(ref th) = target_host {
+            if val == *th {
+                return true;
+            }
+        }
+        if let Some(vh) = normalized_host(&val) {
+            if vh == target || Some(&vh) == target_host.as_ref() {
+                return true;
+            }
+        }
+        if val.contains(&target) {
+            return true;
+        }
+        // Only match `target.contains(val)` when `val` itself looks like a host or URL,
+        // avoiding false positives from short suite tags such as "stable".
+        if (val.contains('.') || val.contains("://")) && target.contains(&val) {
+            return true;
+        }
+    }
+    false
+}
+
+/// First unreachable preflight host matching `item`, if any.
+pub fn item_unreachable_host<'a>(report: &'a UpdatesReport, item: &UpdateItem) -> Option<&'a str> {
+    report
+        .preflight
+        .iter()
+        .filter(|p| !p.reachable)
+        .find(|p| {
+            item_matches_repo_host(item, &p.host) || item_matches_repo_host(item, &p.origin_url)
+        })
+        .map(|p| p.host.as_str())
 }
 
 /// Extract unique lowercase APT repository hostnames referenced by HTTP/HTTPS URLs
@@ -141,18 +252,13 @@ pub struct UpdatesReport {
 
 /// Unique unreachable repository hosts referenced by pending items in `report`.
 pub fn excluded_unreachable_hosts(report: &UpdatesReport) -> Vec<String> {
-    let bad: Vec<&RepoProbeResult> = report.preflight.iter().filter(|r| !r.reachable).collect();
-    if bad.is_empty() {
+    if report.preflight.iter().all(|r| r.reachable) {
         return Vec::new();
     }
     let mut hosts = BTreeSet::new();
     for item in report.items() {
-        if let Some(repo) = item_repo(item) {
-            for p in &bad {
-                if p.host == repo || p.origin_url == repo || p.origin_url.contains(repo) {
-                    hosts.insert(p.host.clone());
-                }
-            }
+        if let Some(host) = item_unreachable_host(report, item) {
+            hosts.insert(host.to_string());
         }
     }
     hosts.into_iter().collect()
@@ -246,24 +352,19 @@ pub fn filter_selected_items<'a>(
     report: &'a UpdatesReport,
     selection: &ApplySelection,
 ) -> Vec<&'a UpdateItem> {
-    let unreachable_repos: Vec<&RepoProbeResult> = if selection.skip_unreachable_repos {
-        report.preflight.iter().filter(|r| !r.reachable).collect()
-    } else {
-        Vec::new()
-    };
-
     report
         .items()
         .into_iter()
         .filter(|item| item.apply_method != "reboot" && !item_is_waiting(item))
         .filter(|item| !selection.excluded_ids.contains(&item.id))
-        .filter(|item| item_repo(item).is_none_or(|r| !selection.excluded_repos.contains(r)))
         .filter(|item| {
-            item_repo(item).is_none_or(|r| {
-                !unreachable_repos
-                    .iter()
-                    .any(|p| p.host == r || p.origin_url == r || p.origin_url.contains(r))
-            })
+            !selection
+                .excluded_repos
+                .iter()
+                .any(|r| item_matches_repo_host(item, r))
+        })
+        .filter(|item| {
+            !selection.skip_unreachable_repos || item_unreachable_host(report, item).is_none()
         })
         .collect()
 }
@@ -715,7 +816,9 @@ pub fn parse_apt_sim_output(
 ) -> Vec<UpdateItem> {
     let mut items = Vec::new();
     let mut kept_back = BTreeSet::new();
+    let mut deferred_phasing = BTreeSet::new();
     let mut in_kept = false;
+    let mut in_deferred = false;
     let mut in_new = false;
     let mut new_pkgs = Vec::new();
 
@@ -723,12 +826,20 @@ pub fn parse_apt_sim_output(
         let trimmed = line.trim();
         if line.starts_with("The following packages have been kept back:") {
             in_kept = true;
+            in_deferred = false;
+            in_new = false;
+            continue;
+        }
+        if line.starts_with("The following upgrades have been deferred due to phasing:") {
+            in_deferred = true;
+            in_kept = false;
             in_new = false;
             continue;
         }
         if line.starts_with("The following NEW packages will be installed:") {
             in_new = true;
             in_kept = false;
+            in_deferred = false;
             continue;
         }
         if in_kept {
@@ -739,6 +850,15 @@ pub fn parse_apt_sim_output(
                 continue;
             }
             in_kept = false;
+        }
+        if in_deferred {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                for tok in trimmed.split_whitespace() {
+                    deferred_phasing.insert(tok.to_string());
+                }
+                continue;
+            }
+            in_deferred = false;
         }
         if in_new {
             if line.starts_with(' ') || line.starts_with('\t') {
@@ -756,7 +876,10 @@ pub fn parse_apt_sim_output(
         }
     }
     for item in &mut items {
-        if kept_back.contains(&item.name) || holds.contains(&item.name) {
+        if deferred_phasing.contains(&item.name) {
+            item.extra.insert("held".into(), serde_json::json!(true));
+            item.extra.insert("phased".into(), serde_json::json!(true));
+        } else if kept_back.contains(&item.name) || holds.contains(&item.name) {
             item.extra.insert("held".into(), serde_json::json!(true));
         }
     }
@@ -880,6 +1003,115 @@ pub fn parse_apt_policy_phased(policy_text: &str) -> HashMap<String, u32> {
         }
     }
     out
+}
+
+/// Extract candidate `(repo_url, repo_host)` pairs per package from `apt-cache policy`.
+pub fn parse_apt_policy_origins(policy_text: &str) -> HashMap<String, (String, String)> {
+    let mut out = HashMap::new();
+    let mut cur_pkg: Option<String> = None;
+    let mut candidate: Option<String> = None;
+    let mut in_version_table = false;
+    let mut in_candidate_ver = false;
+
+    for line in policy_text.lines() {
+        if !line.starts_with(' ') && line.ends_with(':') {
+            let pkg = line.trim_end_matches(':').trim().to_string();
+            cur_pkg = (!pkg.is_empty()).then_some(pkg);
+            candidate = None;
+            in_version_table = false;
+            in_candidate_ver = false;
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || cur_pkg.is_none() {
+            continue;
+        }
+        if let Some(cand) = trimmed.strip_prefix("Candidate:") {
+            let v = cand.trim();
+            candidate = (!v.is_empty() && v != "(none)").then(|| v.to_string());
+            in_candidate_ver = false;
+            continue;
+        }
+        if trimmed == "Version table:" {
+            in_version_table = true;
+            in_candidate_ver = false;
+            continue;
+        }
+        if !in_version_table {
+            continue;
+        }
+
+        let after_star = trimmed.strip_prefix("***").unwrap_or(trimmed).trim();
+        let mut parts = after_star.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Some(second) = parts.next() else {
+            continue;
+        };
+
+        // Origin rows look like `<priority:i32> <url_or_status_path> ...`
+        if first.parse::<i32>().is_ok()
+            && (second.starts_with("http://")
+                || second.starts_with("https://")
+                || second.starts_with('/'))
+        {
+            if in_candidate_ver && (second.starts_with("http://") || second.starts_with("https://"))
+            {
+                if let Some(ref pkg) = cur_pkg {
+                    if !out.contains_key(pkg) {
+                        if let Ok(url) = url::Url::parse(second) {
+                            if let Some(host) = url.host_str() {
+                                let clean_url = second.trim_end_matches('/').to_string();
+                                out.insert(pkg.clone(), (clean_url, host.to_ascii_lowercase()));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if second.parse::<i32>().is_ok() {
+            // Version header row: `<version> <priority> ...`
+            in_candidate_ver = candidate.as_deref() == Some(first);
+        }
+    }
+    out
+}
+
+/// Apply `apt-cache policy` metadata (repo URL/host and phasing blockers only when held/deferred).
+pub fn annotate_apt_items_from_policy(items: &mut [UpdateItem], policy_text: &str) {
+    let phased = parse_apt_policy_phased(policy_text);
+    let origins = parse_apt_policy_origins(policy_text);
+    for it in items {
+        if let Some((repo_url, repo_host)) = origins.get(&it.name) {
+            it.extra
+                .insert("repo_url".into(), serde_json::json!(repo_url));
+            it.extra
+                .insert("repo_host".into(), serde_json::json!(repo_host));
+        }
+        if let Some(&pct) = phased.get(&it.name) {
+            it.extra.insert("phased_pct".into(), serde_json::json!(pct));
+            let is_held = it
+                .extra
+                .get("held")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_held && pct < 100 {
+                it.extra.insert("phased".into(), serde_json::json!(true));
+                if !it.extra.contains_key("blocker") {
+                    if let Some(bl) = classify_apt_blocker(
+                        &it.name,
+                        &AptBlockerFacts {
+                            kept_back: true,
+                            phased_pct: Some(pct),
+                            ..Default::default()
+                        },
+                    ) {
+                        it.extra.insert("blocker".into(), bl);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn parse_flatpak_size(text: &str) -> Option<u64> {
@@ -1668,27 +1900,10 @@ impl SystemUpdatesRunner {
                             .stdin(std::process::Stdio::null());
                         if let Ok(pol) = policy_cmd.output().await {
                             if pol.status.success() {
-                                let phased =
-                                    parse_apt_policy_phased(&String::from_utf8_lossy(&pol.stdout));
-                                for it in &mut items {
-                                    if let Some(&pct) = phased.get(&it.name) {
-                                        if pct < 100 {
-                                            it.extra
-                                                .insert("phased".into(), serde_json::json!(true));
-                                            let bl = classify_apt_blocker(
-                                                &it.name,
-                                                &AptBlockerFacts {
-                                                    kept_back: true,
-                                                    phased_pct: Some(pct),
-                                                    ..Default::default()
-                                                },
-                                            );
-                                            if let Some(b) = bl {
-                                                it.extra.insert("blocker".into(), b);
-                                            }
-                                        }
-                                    }
-                                }
+                                annotate_apt_items_from_policy(
+                                    &mut items,
+                                    &String::from_utf8_lossy(&pol.stdout),
+                                );
                             }
                         }
                         // Fetch short descriptions & download sizes via apt-cache show
