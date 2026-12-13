@@ -859,7 +859,6 @@ struct BackendCtx {
     in_flight_fans: AtomicBool,
     latest_fans_fetch: std::sync::Mutex<Option<(Profile, u64)>>,
     latest_upower_fetch: std::sync::Mutex<Option<(HistoryRange, Option<String>, u64)>>,
-    last_updates_auto: std::sync::Mutex<Option<Instant>>,
 }
 
 impl BackendCtx {
@@ -1130,7 +1129,6 @@ async fn run_bg_loop(
         in_flight_fans: AtomicBool::new(false),
         latest_fans_fetch: std::sync::Mutex::new(None),
         latest_upower_fetch: std::sync::Mutex::new(None),
-        last_updates_auto: std::sync::Mutex::new(None),
     });
 
     let sub_task = if !use_fake_world && !sysfs.is_fake() {
@@ -2520,18 +2518,6 @@ async fn handle_command(
             notify_res(ev_tx, res).await;
         }
         GuiCommand::CheckUpdates => {
-            let recent_check = ctx
-                .last_updates_auto
-                .lock()
-                .ok()
-                .and_then(|guard| *guard)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-            if !ctx.is_simulated() && recent_check {
-                if let Some(rep) = asusius_sys::updates_runner::read_updates_cache() {
-                    let _ = ev_tx.send(GuiEvent::UpdatesChecked(Ok(rep))).await;
-                }
-                return;
-            }
             let Some(_g) = try_enter(&ctx.in_flight_updates) else {
                 return;
             };
@@ -2546,9 +2532,6 @@ async fn handle_command(
                 }
                 r
             };
-            if let Ok(mut guard) = ctx.last_updates_auto.lock() {
-                *guard = Some(Instant::now());
-            }
             let _ = ev_tx
                 .send(GuiEvent::UpdatesChecked(res.map_err(|e| e.to_string())))
                 .await;
@@ -2575,9 +2558,6 @@ async fn handle_command(
                 }
                 r
             };
-            if let Ok(mut guard) = ctx.last_updates_auto.lock() {
-                *guard = Some(Instant::now());
-            }
             let _ = ev_tx
                 .send(GuiEvent::UpdatesChecked(res.map_err(|e| e.to_string())))
                 .await;
@@ -3086,7 +3066,6 @@ mod tests {
             in_flight_fans: AtomicBool::new(false),
             latest_fans_fetch: std::sync::Mutex::new(None),
             latest_upower_fetch: std::sync::Mutex::new(None),
-            last_updates_auto: std::sync::Mutex::new(None),
         };
         (sim_dir, ctx, mock)
     }

@@ -1236,3 +1236,68 @@ fn updates_items_outside_repos_filters_failing_origin_and_respects_security() {
         vec!["apt:cups:amd64"]
     );
 }
+
+#[test]
+fn updates_items_outside_repos_matches_structured_repo_host_and_formats_plural_label() {
+    use asusius_core::models::{SourceResult, UpdateItem};
+    use asusius_gui::pages::updates::{format_unreachable_repos_label, items_outside_repos};
+    use asusius_sys::updates_runner::UpdatesReport;
+    use std::collections::BTreeMap;
+
+    assert_eq!(format_unreachable_repos_label(1), "1 repo unreachable");
+    assert_eq!(format_unreachable_repos_label(9), "9 repos unreachable");
+
+    let mk_apt = |id: &str, origin: &str, host: &str, url: &str| UpdateItem {
+        id: id.into(),
+        source: "apt".into(),
+        name: id.into(),
+        current: Some("1.0".into()),
+        available: Some("1.1".into()),
+        size: Some(100),
+        security: false,
+        description: String::new(),
+        needs_reboot: false,
+        apply_method: "packagekit".into(),
+        kind: "package".into(),
+        extra: BTreeMap::from([
+            ("origin".into(), serde_json::json!(origin)),
+            ("repo_host".into(), serde_json::json!(host)),
+            ("repo_url".into(), serde_json::json!(url)),
+        ]),
+    };
+
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![
+                mk_apt(
+                    "apt:gaze:amd64",
+                    "Gundu Labs:noble",
+                    "packages.gundulabs.com",
+                    "https://packages.gundulabs.com/deb",
+                ),
+                mk_apt(
+                    "apt:chatgpt:amd64",
+                    "stable",
+                    "persistent.oaistatic.com",
+                    "https://persistent.oaistatic.com/codex-app-prod/linux/deb",
+                ),
+            ],
+            info: BTreeMap::new(),
+            duration_s: 0.1,
+        }],
+        ..Default::default()
+    };
+
+    let (retry, excl) = items_outside_repos(&rep, &["packages.gundulabs.com".into()], false);
+    assert_eq!(excl.len(), 1);
+    assert!(excl.contains("apt:gaze:amd64"));
+    assert_eq!(
+        retry.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec!["apt:chatgpt:amd64"]
+    );
+}

@@ -23,8 +23,8 @@ use asusius_core::models::{
 };
 use asusius_sys::sampler::TelemetrySnapshot;
 use asusius_sys::updates_runner::{
-    item_is_waiting, item_repo, read_updates_cache, ApplySelection, UpdateProgress, UpdateRunItem,
-    UpdateRunRecord, UpdatesReport, VersionDiff,
+    item_is_waiting, item_matches_repo_host, item_repo, item_unreachable_host, read_updates_cache,
+    ApplySelection, UpdateProgress, UpdateRunItem, UpdateRunRecord, UpdatesReport, VersionDiff,
 };
 use gtk4::glib;
 use gtk4::pango;
@@ -95,6 +95,14 @@ const HIST_SOURCES: &[&str] = &["apt", "snap", "flatpak", "fwupd", "system"];
 const FIRMWARE_WARNING: &str =
     "Keep the charger connected and do not turn the laptop off while firmware updates install.";
 
+pub fn format_unreachable_repos_label(count: usize) -> String {
+    if count == 1 {
+        "1 repo unreachable".into()
+    } else {
+        format!("{count} repos unreachable")
+    }
+}
+
 pub fn items_outside_repos(
     report: &UpdatesReport,
     failed_repos: &[String],
@@ -106,13 +114,9 @@ pub fn items_outside_repos(
         if !item_selectable(item) {
             continue;
         }
-        let from_failed = item_repo(item).is_some_and(|origin| {
-            let origin_low = origin.to_ascii_lowercase();
-            failed_repos.iter().any(|host| {
-                let h = host.to_ascii_lowercase();
-                origin_low == h || origin_low.contains(&h)
-            })
-        });
+        let from_failed = failed_repos
+            .iter()
+            .any(|host| item_matches_repo_host(item, host));
         if from_failed {
             excluded_ids.insert(item.id.clone());
         } else if !security_only || item.security {
@@ -904,6 +908,7 @@ impl UpdatesPage {
                 (Rc::clone(&u_ref.ctx.hub), prev)
             };
             sync_selection_controls(&u);
+            render_page(&u);
             hub.send(GuiCommand::PatchAppConfig {
                 patch: ConfigPatch::SetUpdatesSkipUnreachable {
                     expected: Some(prev_skip),
@@ -1015,23 +1020,27 @@ impl PageWidget for UpdatesPage {
 
     fn on_hidden(&mut self) {
         stop_prog_timer(&self.ui);
-        let mut u = self.ui.borrow_mut();
-        let old_groups = std::mem::take(&mut u.dynamic_groups);
+        let (prefs, old_groups, old_hist) = {
+            let mut u = self.ui.borrow_mut();
+            let old_groups = std::mem::take(&mut u.dynamic_groups);
+            let old_hist = u.history_group.take();
+            u.apt_probe_pill = None;
+            let mut st = u.state.borrow_mut();
+            st.shown = false;
+            if !st.prog_running {
+                st.report = None;
+            }
+            st.history.clear();
+            st.history.shrink_to_fit();
+            st.history_loaded = false;
+            (u.prefs.clone(), old_groups, old_hist)
+        };
         for w in old_groups {
-            u.prefs.remove(&w);
+            prefs.remove(&w);
         }
-        if let Some(hg) = u.history_group.take() {
-            u.prefs.remove(&hg);
+        if let Some(hg) = old_hist {
+            prefs.remove(&hg);
         }
-        u.apt_probe_pill = None;
-        let mut st = u.state.borrow_mut();
-        st.shown = false;
-        if !st.prog_running {
-            st.report = None;
-        }
-        st.history.clear();
-        st.history.shrink_to_fit();
-        st.history_loaded = false;
     }
 
     fn on_breakpoint(&mut self, level: u8) {
@@ -1078,7 +1087,9 @@ impl PageWidget for UpdatesPage {
                             let u_ref = self.ui.borrow();
                             let mut st = u_ref.state.borrow_mut();
                             st.report = Some(rep.clone());
-                            st.checked_initial = true;
+                            if st.shown {
+                                st.checked_initial = true;
+                            }
                             (u_ref.ctx.set_updates_badge)(count);
                             st.shown
                         };
@@ -1106,7 +1117,7 @@ impl PageWidget for UpdatesPage {
                 if let Some(ref pill) = u_ref.apt_probe_pill {
                     if total_n > 0 {
                         if bad_n > 0 {
-                            set_pill_tone(pill, &format!("{bad_n} repo unreachable"), "warn");
+                            set_pill_tone(pill, &format_unreachable_repos_label(bad_n), "warn");
                         } else {
                             let ok_lbl = if total_n == 1 {
                                 "1 repo OK".to_string()
@@ -1503,7 +1514,7 @@ fn update_all_selected(ui: &Rc<RefCell<UiRefs>>) {
 }
 
 fn update_source_selected(ui: &Rc<RefCell<UiRefs>>, source: &str) {
-    let (rep_opt, items) = {
+    let (rep_opt, items, toast_fn) = {
         let u = ui.borrow();
         let st = u.state.borrow();
         if st.busy {
@@ -1512,14 +1523,26 @@ fn update_source_selected(ui: &Rc<RefCell<UiRefs>>, source: &str) {
         let Some(ref rep) = st.report else {
             return;
         };
+        let mut eff_sel = st.selection.clone();
+        if st.security_only {
+            for item in rep.items() {
+                if !item.security {
+                    eff_sel.excluded_ids.insert(item.id.clone());
+                }
+            }
+        }
         let list: Vec<UpdateItem> =
-            asusius_sys::updates_runner::filter_selected_items(rep, &st.selection)
+            asusius_sys::updates_runner::filter_selected_items(rep, &eff_sel)
                 .into_iter()
                 .filter(|i| i.source == source)
                 .cloned()
                 .collect();
-        (Some(rep.clone()), list)
+        (Some(rep.clone()), list, Rc::clone(&u.ctx.toast))
     };
+    if items.is_empty() {
+        toast_fn(&format!("No updates selected in {}", source_title(source)));
+        return;
+    }
     if let Some(rep) = rep_opt {
         confirm_and_apply(ui, &rep, items, false);
     }
@@ -1766,6 +1789,9 @@ fn show_changelog_dialog(
 
 fn render_page(ui: &Rc<RefCell<UiRefs>>) {
     let (
+        prefs,
+        old_groups,
+        old_hist,
         rep_opt,
         mut sel_snap,
         security_only,
@@ -1776,16 +1802,18 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         busy,
     ) = {
         let mut u = ui.borrow_mut();
+        let prefs = u.prefs.clone();
         let old_groups = std::mem::take(&mut u.dynamic_groups);
-        for w in old_groups {
-            u.prefs.remove(&w);
-        }
-        if let Some(hg) = u.history_group.take() {
-            u.prefs.remove(&hg);
-        }
+        let old_hist = u.history_group.take();
         u.apt_probe_pill = None;
-        let st = u.state.borrow();
+        let mut st = u.state.borrow_mut();
+        if st.report.as_ref().is_some_and(|r| r.security_count() == 0) {
+            st.security_only = false;
+        }
         (
+            prefs,
+            old_groups,
+            old_hist,
             st.report.clone(),
             st.selection.clone(),
             st.security_only,
@@ -1796,6 +1824,12 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             st.busy,
         )
     };
+    for w in old_groups {
+        prefs.remove(&w);
+    }
+    if let Some(hg) = old_hist {
+        prefs.remove(&hg);
+    }
     if security_only {
         if let Some(ref rep) = rep_opt {
             for item in rep.items() {
@@ -1878,6 +1912,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             u.filter_guard.set(true);
             u.all_filter_btn.set_label(&format!("All {total}"));
             u.sec_filter_btn.set_label(&format!("Security {sec}"));
+            u.sec_filter_btn.set_sensitive(sec > 0);
             u.all_filter_btn.set_active(!security_only);
             u.sec_filter_btn.set_active(security_only);
             u.filter_guard.set(false);
@@ -2077,10 +2112,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             if src.source == "system" && src.items.is_empty() {
                 continue;
             }
-            if security_only
-                && !src.items.is_empty()
-                && filter_items_security(&src.items, true).is_empty()
-            {
+            if security_only && filter_items_security(&src.items, true).is_empty() {
                 continue;
             }
             let grp = build_source_group(ui, src, rep, &sel_snap, security_only, bp_level, now);
@@ -2119,19 +2151,23 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
 }
 
 fn refresh_history_group(ui: &Rc<RefCell<UiRefs>>) {
-    let (history, history_loaded, hist_filter, busy) = {
+    let (prefs, old_hist, history, history_loaded, hist_filter, busy) = {
         let mut u = ui.borrow_mut();
-        if let Some(hg) = u.history_group.take() {
-            u.prefs.remove(&hg);
-        }
+        let prefs = u.prefs.clone();
+        let old_hist = u.history_group.take();
         let st = u.state.borrow();
         (
+            prefs,
+            old_hist,
             st.history.clone(),
             st.history_loaded,
             st.hist_filter.clone(),
             st.busy,
         )
     };
+    if let Some(hg) = old_hist {
+        prefs.remove(&hg);
+    }
     let g_hist = build_history_group(
         ui,
         &history,
@@ -2140,17 +2176,19 @@ fn refresh_history_group(ui: &Rc<RefCell<UiRefs>>) {
         now_unix(),
     );
     g_hist.set_sensitive(!busy);
-    let mut u = ui.borrow_mut();
-    u.prefs.add(&g_hist);
-    u.history_group = Some(g_hist);
+    prefs.add(&g_hist);
+    ui.borrow_mut().history_group = Some(g_hist);
 }
 
 fn add_dynamic_group(ui: &Rc<RefCell<UiRefs>>, widget: adw::PreferencesGroup) {
-    let mut u = ui.borrow_mut();
-    let busy = u.state.borrow().busy;
+    let (prefs, busy) = {
+        let u = ui.borrow();
+        let busy = u.state.borrow().busy;
+        (u.prefs.clone(), busy)
+    };
     widget.set_sensitive(!busy);
-    u.prefs.add(&widget);
-    u.dynamic_groups.push(widget);
+    prefs.add(&widget);
+    ui.borrow_mut().dynamic_groups.push(widget);
 }
 
 fn build_source_group(
@@ -2207,7 +2245,7 @@ fn build_source_group(
     if src.source == "apt" && !rep.preflight.is_empty() {
         let bad_n = rep.preflight.iter().filter(|p| !p.reachable).count();
         let pill = if bad_n > 0 {
-            pill_label(&format!("{bad_n} repo unreachable"), "warn")
+            pill_label(&format_unreachable_repos_label(bad_n), "warn")
         } else if rep.preflight.len() == 1 {
             pill_label("1 repo OK", "ok")
         } else {
@@ -2247,7 +2285,7 @@ fn build_source_group(
         if src.source == "apt" && !rep.preflight.is_empty() {
             let bad_n = rep.preflight.iter().filter(|p| !p.reachable).count();
             if bad_n > 0 {
-                extra.push(format!("{bad_n} repo unreachable"));
+                extra.push(format_unreachable_repos_label(bad_n));
             } else {
                 let n = rep.preflight.len();
                 extra.push(if n == 1 {
@@ -2285,8 +2323,9 @@ fn build_source_group(
 
     let mut ordered: Vec<&UpdateItem> = filter_items_security(&src.items, security_only);
     ordered.sort_by(|a, b| {
-        (!a.security)
-            .cmp(&(!b.security))
+        item_is_waiting(a)
+            .cmp(&item_is_waiting(b))
+            .then_with(|| (!a.security).cmp(&(!b.security)))
             .then_with(|| (a.kind != "kernel").cmp(&(b.kind != "kernel")))
             .then_with(|| {
                 a.name
@@ -2301,7 +2340,7 @@ fn build_source_group(
         INITIAL_ROWS
     };
     for item in ordered.iter().take(limit) {
-        g.add(&build_item_row(ui, item, sel, bp_level));
+        g.add(&build_item_row(ui, rep, item, sel, bp_level));
     }
     if ordered.len() > limit {
         let more_n = ordered.len() - limit;
@@ -2330,6 +2369,7 @@ fn build_source_group(
 
 fn build_item_row(
     ui: &Rc<RefCell<UiRefs>>,
+    rep: &UpdatesReport,
     item: &UpdateItem,
     sel: &ApplySelection,
     bp_level: u8,
@@ -2343,27 +2383,44 @@ fn build_item_row(
     }
     row.set_subtitle_lines(0);
 
+    let unreachable_host = if sel.skip_unreachable_repos {
+        item_unreachable_host(rep, item)
+    } else {
+        None
+    };
+
     if item_selectable(item) {
         let cb = gtk4::CheckButton::new();
-        cb.set_active(!sel.excluded_ids.contains(&item.id));
         cb.set_valign(gtk4::Align::Center);
-        cb.set_tooltip_text(Some(&format!("Include {} in Update", item.name)));
-        let ui_w = Rc::downgrade(ui);
-        let iid = item.id.clone();
-        cb.connect_toggled(move |b| {
-            let Some(u) = ui_w.upgrade() else { return };
-            toggle_item_selection(
-                &mut u.borrow().state.borrow_mut().selection.excluded_ids,
-                &iid,
-                b.is_active(),
-            );
-            sync_selection_controls(&u);
-        });
+        if let Some(host) = unreachable_host {
+            cb.set_active(false);
+            cb.set_sensitive(false);
+            cb.set_tooltip_text(Some(&format!(
+                "Skipped because {host} is unreachable (change in Update settings)"
+            )));
+        } else {
+            cb.set_active(!sel.excluded_ids.contains(&item.id));
+            cb.set_tooltip_text(Some(&format!("Include {} in Update", item.name)));
+            let ui_w = Rc::downgrade(ui);
+            let iid = item.id.clone();
+            cb.connect_toggled(move |b| {
+                let Some(u) = ui_w.upgrade() else { return };
+                toggle_item_selection(
+                    &mut u.borrow().state.borrow_mut().selection.excluded_ids,
+                    &iid,
+                    b.is_active(),
+                );
+                sync_selection_controls(&u);
+            });
+        }
         row.add_prefix(&cb);
     }
 
     let narrow = bp_level >= 2;
     let compact = bp_level >= 3;
+    if unreachable_host.is_some() && !compact {
+        row.add_suffix(&pill_label("Unreachable", "warn"));
+    }
     let bl = item.blocker();
     if let Some(b_obj) = bl {
         let code = b_obj
@@ -2652,7 +2709,12 @@ fn build_history_group(
             }
         };
         if changed {
-            refresh_history_group(&u);
+            let ui_idle = Rc::downgrade(&u);
+            glib::idle_add_local_once(move || {
+                if let Some(u2) = ui_idle.upgrade() {
+                    refresh_history_group(&u2);
+                }
+            });
         }
     });
     g.set_header_suffix(Some(&filt));
