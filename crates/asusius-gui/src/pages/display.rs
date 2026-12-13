@@ -134,6 +134,9 @@ struct UiRefs {
     last_state: RefCell<Option<DisplayState>>,
     selected_connector: RefCell<Option<String>>,
     monitor_connectors: RefCell<Vec<String>>,
+    rate_connector: RefCell<Option<String>>,
+    rate_sig: RefCell<Vec<String>>,
+    rate_btns: RefCell<Vec<gtk4::ToggleButton>>,
     rate_options: RefCell<Vec<Option<f64>>>,
     auto_cfg: RefCell<DisplayAutoConfig>,
     quiet: Cell<bool>,
@@ -288,6 +291,9 @@ impl DisplayPage {
             last_state: RefCell::new(None),
             selected_connector: RefCell::new(None),
             monitor_connectors: RefCell::new(Vec::new()),
+            rate_connector: RefCell::new(None),
+            rate_sig: RefCell::new(Vec::new()),
+            rate_btns: RefCell::new(Vec::new()),
             rate_options: RefCell::new(vec![None]),
             auto_cfg: RefCell::new(auto_cfg),
             quiet: Cell::new(false),
@@ -511,8 +517,6 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
     *ui.last_state.borrow_mut() = Some(state.clone());
     sync_display_auto_controls(ui, state);
 
-    clear_rate_box(&ui.rate_box);
-
     if state.monitors.len() > 1 {
         let labels: Vec<String> = state.monitors.iter().map(monitor_dropdown_label).collect();
         let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -545,6 +549,10 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
         .or_else(|| pick_primary_monitor(state));
 
     let Some(mon) = mon_opt else {
+        clear_rate_box(&ui.rate_box);
+        ui.rate_sig.borrow_mut().clear();
+        ui.rate_btns.borrow_mut().clear();
+        *ui.rate_connector.borrow_mut() = None;
         ui.rate_row.set_sensitive(false);
         ui.res_val.set_text("–");
         sync_vrr_controls(ui, None);
@@ -553,6 +561,10 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
     *ui.selected_connector.borrow_mut() = Some(mon.connector.clone());
 
     let Some(cur) = mon.current_mode() else {
+        clear_rate_box(&ui.rate_box);
+        ui.rate_sig.borrow_mut().clear();
+        ui.rate_btns.borrow_mut().clear();
+        *ui.rate_connector.borrow_mut() = None;
         ui.rate_row.set_sensitive(false);
         ui.res_val.set_text("–");
         sync_vrr_controls(ui, Some(mon.vrr_supported));
@@ -564,44 +576,69 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
         .set_text(&format!("{} × {}", cur.width, cur.height));
 
     let opts = mon.refresh_options();
-    ui.quiet.set(true);
-    let mut first: Option<gtk4::ToggleButton> = None;
-    for mode in opts {
-        let lbl = mode.label();
-        let b = gtk4::ToggleButton::with_label(&lbl);
-        b.add_css_class("numeric");
-        if let Some(ref g) = first {
-            b.set_group(Some(g));
-        } else {
-            first = Some(b.clone());
-        }
-        b.set_active(mode.is_current);
+    let new_sig: Vec<String> = opts.iter().map(|m| m.label()).collect();
+    let same_buttons = ui.rate_connector.borrow().as_deref() == Some(mon.connector.as_str())
+        && *ui.rate_sig.borrow() == new_sig
+        && ui.rate_btns.borrow().len() == opts.len();
 
-        let ui_p = Rc::downgrade(ui);
-        let conn = mon.connector.clone();
-        let target_hz = mode.refresh_hz;
-        let prev_hz = cur.refresh_hz;
-        let new_lbl = lbl;
-        b.connect_toggled(move |btn| {
-            let Some(u) = ui_p.upgrade() else { return };
-            if u.quiet.get() || !btn.is_active() {
-                return;
+    ui.quiet.set(true);
+    if same_buttons {
+        let btns = ui.rate_btns.borrow();
+        for (btn, mode) in btns.iter().zip(opts.iter()) {
+            btn.set_active(mode.is_current);
+        }
+    } else {
+        clear_rate_box(&ui.rate_box);
+        let mut first: Option<gtk4::ToggleButton> = None;
+        let mut rebuilt = Vec::with_capacity(opts.len());
+        for mode in opts {
+            let lbl = mode.label();
+            let b = gtk4::ToggleButton::with_label(&lbl);
+            b.add_css_class("numeric");
+            if let Some(ref g) = first {
+                b.set_group(Some(g));
+            } else {
+                first = Some(b.clone());
             }
-            let Some(st) = u.last_state.borrow().clone() else {
-                return;
-            };
-            *u.pending_rate_undo.borrow_mut() = Some(PendingRateUndo {
-                connector: conn.clone(),
-                prev_hz,
-                new_label: new_lbl.clone(),
+            b.set_active(mode.is_current);
+
+            let ui_p = Rc::downgrade(ui);
+            let conn = mon.connector.clone();
+            let target_hz = mode.refresh_hz;
+            let fallback_prev_hz = cur.refresh_hz;
+            let new_lbl = lbl;
+            b.connect_toggled(move |btn| {
+                let Some(u) = ui_p.upgrade() else { return };
+                if u.quiet.get() || !btn.is_active() {
+                    return;
+                }
+                let Some(st) = u.last_state.borrow().clone() else {
+                    return;
+                };
+                let prev_hz = st
+                    .monitors
+                    .iter()
+                    .find(|m| m.connector == conn)
+                    .and_then(|m| m.current_mode())
+                    .map(|m| m.refresh_hz)
+                    .unwrap_or(fallback_prev_hz);
+                *u.pending_rate_undo.borrow_mut() = Some(PendingRateUndo {
+                    connector: conn.clone(),
+                    prev_hz,
+                    new_label: new_lbl.clone(),
+                });
+                u.ctx.hub.send(GuiCommand::ApplyDisplayRefresh {
+                    state: st,
+                    connector: conn.clone(),
+                    hz: target_hz,
+                });
             });
-            u.ctx.hub.send(GuiCommand::ApplyDisplayRefresh {
-                state: st,
-                connector: conn.clone(),
-                hz: target_hz,
-            });
-        });
-        ui.rate_box.append(&b);
+            ui.rate_box.append(&b);
+            rebuilt.push(b);
+        }
+        *ui.rate_connector.borrow_mut() = Some(mon.connector.clone());
+        *ui.rate_sig.borrow_mut() = new_sig;
+        *ui.rate_btns.borrow_mut() = rebuilt;
     }
     ui.quiet.set(false);
     ui.rate_row.set_sensitive(true);
@@ -630,7 +667,7 @@ impl PageWidget for DisplayPage {
     }
 
     fn on_breakpoint(&mut self, level: u8) {
-        let stacked = level >= 2;
+        let stacked = level >= 1;
         self.ui.rate_body.set_orientation(if stacked {
             gtk4::Orientation::Vertical
         } else {

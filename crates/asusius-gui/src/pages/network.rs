@@ -41,6 +41,7 @@ pub fn show_aggregate_panel(active_phys_count: usize) -> bool {
 struct IfaceCard {
     panel: gtk4::Box,
     is_virtual: bool,
+    rates_row: gtk4::Box,
     rx_big: gtk4::Label,
     tx_big: gtk4::Label,
     chart: Chart,
@@ -77,12 +78,14 @@ impl IfaceCard {
             val.add_css_class("stat-value");
             val.add_css_class("numeric");
             val.set_xalign(0.0);
+            val.set_wrap(true);
+            val.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
             col.append(&cap);
             col.append(&val);
             (col, val)
         };
-        let (rx_col, rx_big) = make_rate_col("↓ Receive");
-        let (tx_col, tx_big) = make_rate_col("↑ Send");
+        let (rx_col, rx_big) = make_rate_col("Receive");
+        let (tx_col, tx_big) = make_rate_col("Send");
         rates_row.append(&rx_col);
         rates_row.append(&tx_col);
         panel.append(&rates_row);
@@ -118,7 +121,7 @@ impl IfaceCard {
                 ("Received since boot", "–"),
                 ("Sent since boot", "–"),
             ],
-            2,
+            1,
             3,
         );
         panel.append(&strip);
@@ -126,11 +129,23 @@ impl IfaceCard {
         Self {
             panel,
             is_virtual: n.is_virtual,
+            rates_row,
             rx_big,
             tx_big,
             chart,
             strip_vals,
         }
+    }
+
+    fn apply_breakpoint(&self, level: u8) {
+        let stacked = level >= 2;
+        self.rates_row.set_orientation(if stacked {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.rates_row.set_homogeneous(!stacked);
+        self.rates_row.set_spacing(if stacked { 8 } else { 16 });
     }
 
     fn set_unit_mode(&self, use_bits: bool) {
@@ -176,6 +191,7 @@ struct NetworkInner {
     disconn_exp: adw::ExpanderRow,
     disconn_rows: Vec<gtk4::Widget>,
     disconn_sig: Vec<String>,
+    bp_level: u8,
     last_snap: Option<TelemetrySnapshot>,
 }
 
@@ -243,6 +259,7 @@ impl NetworkInner {
             self.cards.clear();
             for n in &connected {
                 let card = IfaceCard::new(n, self.use_bits);
+                card.apply_breakpoint(self.bp_level);
                 self.ifaces_flow.insert(&card.panel, -1);
                 if let Some(child) = card.panel.parent() {
                     child.set_focusable(false);
@@ -401,6 +418,7 @@ impl NetworkPage {
             disconn_exp,
             disconn_rows: Vec::new(),
             disconn_sig: Vec::new(),
+            bp_level: 0,
             last_snap: None,
         }));
 
@@ -490,10 +508,13 @@ impl PageWidget for NetworkPage {
         } else {
             gtk4::Align::End
         });
-        self.inner
-            .borrow()
-            .ifaces_flow
+        let mut st = self.inner.borrow_mut();
+        st.bp_level = level;
+        st.ifaces_flow
             .set_max_children_per_line(if level >= 2 { 1 } else { 2 });
+        for card in st.cards.values() {
+            card.apply_breakpoint(level);
+        }
     }
 
     fn save_state(&self) -> Option<serde_json::Value> {

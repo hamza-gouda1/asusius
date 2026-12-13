@@ -844,13 +844,28 @@ async fn run_audit(
             wait_for_allocation(ctrl, Duration::from_millis(120), Duration::from_millis(500)).await;
         for entry in &NAV_ENTRIES {
             ctrl.navigate(entry.key);
-            let (aw, ah) =
+            let (mut aw, mut ah) =
                 wait_for_allocation(ctrl, Duration::from_millis(45), Duration::from_millis(400))
                     .await;
+            let ctx_main = glib::MainContext::default();
+            for _ in 0..4 {
+                if !ctx_main.iteration(false) {
+                    break;
+                }
+            }
+            let active_w = ctrl.active_widget();
+            if active_w.as_ref().is_some_and(gtk4::Widget::should_layout) {
+                glib::timeout_future(Duration::from_millis(25)).await;
+                for _ in 0..4 {
+                    if !ctx_main.iteration(false) {
+                        break;
+                    }
+                }
+                (aw, ah) = ctrl.active_allocation();
+            }
             let (ww, _) = ctrl.window_size();
             let overflow_x = aw > ww.max(w) + 8 || ww > w + 8;
-            let findings = ctrl
-                .active_widget()
+            let findings = active_w
                 .map(|widget| inspect_page_layout(&widget))
                 .unwrap_or_default();
             let ok = aw > 0
@@ -1102,13 +1117,28 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
         "storage",
         "battery",
     ];
+    let light_pages = [
+        "dashboard",
+        "processes",
+        "memory",
+        "keyboard",
+        "services",
+        "updates",
+        "storage",
+        "battery",
+    ];
 
     sm.set_color_scheme(adw::ColorScheme::ForceLight);
     ctrl.resize(1280, 800);
     settle_frames(ctrl, 160).await;
-    for key in key_pages {
+    for key in light_pages {
         ctrl.navigate(key);
-        settle_frames(ctrl, if key == "processes" { 300 } else { 160 }).await;
+        let settle_ms = if matches!(key, "processes" | "services") {
+            350
+        } else {
+            160
+        };
+        settle_frames(ctrl, settle_ms).await;
         let p = out_dir.join(format!("light-{key}.png"));
         if let Err(e) = capture_window_png_retry(ctrl, &p).await {
             eprintln!("Screenshot failed {}: {e}", p.display());
