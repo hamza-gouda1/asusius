@@ -8,65 +8,75 @@
 //! and per-interface cards with 120 s charts and 6-cell stat grids.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use asusius_sys::sampler::{NetSample, TelemetrySnapshot};
 use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
 
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
-    hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell, PageContext,
+    esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_strip, PageContext,
 };
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_bytes, fmt_rate_bps};
 
-struct StatCells {
-    flow: gtk4::FlowBox,
-    cells: BTreeMap<&'static str, gtk4::Label>,
+pub fn friendly_iface_title(n: &NetSample) -> &'static str {
+    if n.is_virtual || n.kind.eq_ignore_ascii_case("virtual") {
+        "Virtual"
+    } else if n.is_wireless || n.kind.eq_ignore_ascii_case("wifi") {
+        "Wi-Fi"
+    } else {
+        "Ethernet"
+    }
 }
 
-impl StatCells {
-    fn new(specs: &[(&'static str, &'static str)]) -> Self {
-        let flow = gtk4::FlowBox::new();
-        flow.set_selection_mode(gtk4::SelectionMode::None);
-        flow.set_homogeneous(true);
-        flow.set_min_children_per_line(2);
-        flow.set_max_children_per_line(3);
-        flow.set_column_spacing(10);
-        flow.set_row_spacing(10);
-
-        let mut cells = BTreeMap::new();
-        for &(key, cap) in specs {
-            let (bx, val) = stat_cell(cap, "–", None);
-            flow.insert(&bx, -1);
-            if let Some(child) = bx.parent() {
-                child.set_focusable(false);
-            }
-            cells.insert(key, val);
-        }
-        Self { flow, cells }
-    }
-
-    fn set(&self, key: &str, text: &str) {
-        if let Some(lbl) = self.cells.get(key) {
-            if lbl.text() != text {
-                lbl.set_text(text);
-            }
-        }
-    }
+pub fn show_aggregate_panel(active_phys_count: usize) -> bool {
+    active_phys_count >= 2
 }
 
 struct IfaceCard {
     panel: gtk4::Box,
+    is_virtual: bool,
+    rx_big: gtk4::Label,
+    tx_big: gtk4::Label,
     chart: Chart,
-    stats: StatCells,
+    strip_vals: Vec<gtk4::Label>,
 }
 
 impl IfaceCard {
-    fn new(iface: &str, kind: &str) -> Self {
-        let label_kind = if kind.is_empty() { "interface" } else { kind };
-        let (panel, _) = monitor_panel(&format!("{iface} · {label_kind}"), None, None);
+    fn new(n: &NetSample) -> Self {
+        let title = friendly_iface_title(n);
+        let raw_lbl = gtk4::Label::new(Some(&n.iface));
+        raw_lbl.add_css_class("dim-label");
+        raw_lbl.add_css_class("numeric");
+        raw_lbl.set_valign(gtk4::Align::Center);
+        let (panel, _) = monitor_panel(title, None, Some(raw_lbl.upcast_ref()));
+
+        // Paired ↑ / ↓ live rates directly above chart
+        let rates_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+        rates_row.set_homogeneous(true);
+
+        let make_rate_col = |caption: &str| -> (gtk4::Box, gtk4::Label) {
+            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            let cap = gtk4::Label::new(Some(caption));
+            cap.add_css_class("stat-caption");
+            cap.set_xalign(0.0);
+            let val = gtk4::Label::new(Some("–"));
+            val.add_css_class("stat-value");
+            val.add_css_class("numeric");
+            val.set_xalign(0.0);
+            col.append(&cap);
+            col.append(&val);
+            (col, val)
+        };
+        let (rx_col, rx_big) = make_rate_col("↓ Receive");
+        let (tx_col, tx_big) = make_rate_col("↑ Send");
+        rates_row.append(&rx_col);
+        rates_row.append(&tx_col);
+        panel.append(&rates_row);
 
         let chart = Chart::new(
             ChartConfig {
@@ -89,39 +99,41 @@ impl IfaceCard {
         chart.set_formatter(fmt_rate_bps);
         panel.append(chart.widget());
 
-        let stats = StatCells::new(&[
-            ("rx", "Receive"),
-            ("tx", "Send"),
-            ("state", "State"),
-            ("rxt", "Received since boot"),
-            ("txt", "Sent since boot"),
-            ("link", "Link"),
-        ]);
-        panel.append(&stats.flow);
+        let (strip, strip_vals) = stat_strip(
+            &[
+                ("Link", "–"),
+                ("Received since boot", "–"),
+                ("Sent since boot", "–"),
+            ],
+            2,
+            3,
+        );
+        panel.append(&strip);
 
         Self {
             panel,
+            is_virtual: n.is_virtual,
+            rx_big,
+            tx_big,
             chart,
-            stats,
+            strip_vals,
         }
     }
 
     fn update(&self, n: &NetSample) {
-        self.stats.set("rx", &fmt_rate_bps(n.rx_bps));
-        self.stats.set("tx", &fmt_rate_bps(n.tx_bps));
-        self.stats
-            .set("state", if n.link_up { "up" } else { "down" });
-        self.stats.set("rxt", &fmt_bytes(n.rx_total_bytes));
-        self.stats.set("txt", &fmt_bytes(n.tx_total_bytes));
+        self.rx_big.set_text(&fmt_rate_bps(n.rx_bps));
+        self.tx_big.set_text(&fmt_rate_bps(n.tx_bps));
 
         let link = match (n.signal_dbm, n.quality_70, n.speed_mbps) {
             (Some(sig), Some(q), _) => format!("{sig} dBm · quality {q}/70"),
             (Some(sig), None, _) => format!("{sig} dBm"),
             (None, Some(q), _) => format!("quality {q}/70"),
             (None, None, Some(spd)) => format!("{spd} Mbit/s"),
-            (None, None, None) => "–".into(),
+            (None, None, None) => "Connected".into(),
         };
-        self.stats.set("link", &link);
+        self.strip_vals[0].set_text(&link);
+        self.strip_vals[1].set_text(&fmt_bytes(n.rx_total_bytes));
+        self.strip_vals[2].set_text(&fmt_bytes(n.tx_total_bytes));
     }
 }
 
@@ -129,9 +141,15 @@ struct NetworkInner {
     ctx: PageContext,
     sub_lbl: gtk4::Label,
     virtual_chk: gtk4::CheckButton,
+    agg_panel: gtk4::Box,
     agg_chart: Chart,
     ifaces_flow: gtk4::FlowBox,
     cards: BTreeMap<String, IfaceCard>,
+    connected_order: Vec<String>,
+    disconn_list: gtk4::ListBox,
+    disconn_exp: adw::ExpanderRow,
+    disconn_rows: Vec<gtk4::Widget>,
+    disconn_sig: Vec<String>,
     last_snap: Option<TelemetrySnapshot>,
 }
 
@@ -152,62 +170,99 @@ impl NetworkInner {
     }
 
     fn apply_snapshot(&mut self, snap: &TelemetrySnapshot) {
-        let active_names: BTreeSet<String> = snap.net.iter().map(|n| n.iface.clone()).collect();
-        let gone: Vec<String> = self
-            .cards
-            .keys()
-            .filter(|k| !active_names.contains(*k))
-            .cloned()
-            .collect();
-        for name in gone {
-            if let Some(card) = self.cards.remove(&name) {
-                if let Some(parent) = card.panel.parent() {
-                    self.ifaces_flow.remove(&parent);
-                } else {
-                    self.ifaces_flow.remove(&card.panel);
-                }
-            }
-        }
-
         let show_virtual = self.virtual_chk.is_active();
+
+        let mut connected: Vec<&NetSample> = Vec::new();
+        let mut disconnected: Vec<&NetSample> = Vec::new();
         let mut n_phys = 0usize;
+        let mut active_phys = 0usize;
         let mut tot_rx = 0.0_f64;
         let mut tot_tx = 0.0_f64;
 
         for n in &snap.net {
             if !n.is_virtual {
                 n_phys += 1;
+                if n.link_up {
+                    active_phys += 1;
+                }
                 tot_rx += n.rx_bps;
                 tot_tx += n.tx_bps;
             }
-            if !self.cards.contains_key(&n.iface) {
-                let kind = if n.kind.is_empty() {
-                    if n.is_wireless {
-                        "wifi"
-                    } else if n.is_virtual {
-                        "virtual"
-                    } else {
-                        "ethernet"
-                    }
-                } else {
-                    n.kind.as_str()
-                };
-                let card = IfaceCard::new(&n.iface, kind);
+            if !(show_virtual || !n.is_virtual) {
+                continue;
+            }
+            if n.link_up {
+                connected.push(n);
+            } else {
+                disconnected.push(n);
+            }
+        }
+
+        // Order connected interfaces: physical first, then virtual, then iface name
+        connected.sort_by(|a, b| {
+            a.is_virtual
+                .cmp(&b.is_virtual)
+                .then_with(|| a.iface.cmp(&b.iface))
+        });
+        let want_order: Vec<String> = connected.iter().map(|n| n.iface.clone()).collect();
+
+        // Hide duplicate aggregate chart unless >= 2 active physical NICs carry traffic
+        self.agg_panel
+            .set_visible(show_aggregate_panel(active_phys));
+
+        if self.connected_order != want_order {
+            while let Some(ch) = self.ifaces_flow.first_child() {
+                self.ifaces_flow.remove(&ch);
+            }
+            self.cards.clear();
+            for n in &connected {
+                let card = IfaceCard::new(n);
                 self.ifaces_flow.insert(&card.panel, -1);
                 if let Some(child) = card.panel.parent() {
                     child.set_focusable(false);
                 }
                 self.cards.insert(n.iface.clone(), card);
             }
+            self.connected_order = want_order;
+        }
+
+        for n in &connected {
             if let Some(card) = self.cards.get(&n.iface) {
+                let _ = card.is_virtual;
                 card.update(n);
-                let vis = show_virtual || !n.is_virtual;
-                if let Some(child) = card.panel.parent() {
-                    child.set_visible(vis);
-                } else {
-                    card.panel.set_visible(vis);
-                }
             }
+        }
+
+        // Collapsed disconnected interfaces row
+        let dis_sig: Vec<String> = disconnected.iter().map(|n| n.iface.clone()).collect();
+        if self.disconn_sig != dis_sig {
+            for w in self.disconn_rows.drain(..) {
+                self.disconn_exp.remove(&w);
+            }
+            if disconnected.is_empty() {
+                self.disconn_list.set_visible(false);
+            } else {
+                let names: Vec<&str> = disconnected.iter().map(|n| n.iface.as_str()).collect();
+                self.disconn_exp.set_subtitle(&esc(&format!(
+                    "{} disconnected · {}",
+                    disconnected.len(),
+                    names.join(", ")
+                )));
+                for n in &disconnected {
+                    let row = adw::ActionRow::new();
+                    row.set_title(&esc(&format!("{} · {}", friendly_iface_title(n), n.iface)));
+                    let st_lbl = gtk4::Label::new(Some("Link down"));
+                    st_lbl.add_css_class("dim-label");
+                    st_lbl.add_css_class("caption");
+                    st_lbl.set_valign(gtk4::Align::Center);
+                    row.add_suffix(&st_lbl);
+                    let w: gtk4::Widget = row.upcast();
+                    self.disconn_exp.add_row(&w);
+                    self.disconn_rows.push(w);
+                }
+                self.disconn_list.set_visible(true);
+            }
+            self.disconn_sig = dis_sig;
         }
 
         let n_virt = snap.net.len().saturating_sub(n_phys);
@@ -245,6 +300,7 @@ impl NetworkPage {
             None,
             Some(agg_legend.upcast_ref()),
         );
+        agg_panel.set_visible(false);
         let agg_chart = Chart::new(
             ChartConfig {
                 window_s: 120.0,
@@ -276,17 +332,33 @@ impl NetworkPage {
         ifaces_flow.set_row_spacing(14);
         body.append(&ifaces_flow);
 
+        let disconn_list = gtk4::ListBox::new();
+        disconn_list.set_selection_mode(gtk4::SelectionMode::None);
+        disconn_list.add_css_class("boxed-list");
+        disconn_list.set_visible(false);
+        let disconn_exp = adw::ExpanderRow::new();
+        disconn_exp.set_title(&esc("Disconnected interfaces"));
+        disconn_exp.set_expanded(false);
+        disconn_list.append(&disconn_exp);
+        body.append(&disconn_list);
+
         body.append(&monitor_note(
-            "Rates from /proc/net/dev byte counters. Virtual interfaces (VPN tunnels, bridges, containers) carry traffic that also crosses a physical link, so they are left out of the total.",
+            "Rates come from /proc/net/dev counters. Virtual interfaces (VPN tunnels, bridges, containers) carry traffic that also crosses a physical link, so they are excluded from the physical total.",
         ));
 
         let inner = Rc::new(RefCell::new(NetworkInner {
             ctx,
             sub_lbl,
             virtual_chk: virtual_chk.clone(),
+            agg_panel,
             agg_chart,
             ifaces_flow,
             cards: BTreeMap::new(),
+            connected_order: Vec::new(),
+            disconn_list,
+            disconn_exp,
+            disconn_rows: Vec::new(),
+            disconn_sig: Vec::new(),
             last_snap: None,
         }));
 
@@ -362,5 +434,40 @@ impl PageWidget for NetworkPage {
         if let Some(show) = state.get("show_virtual").and_then(|v| v.as_bool()) {
             self.inner.borrow().virtual_chk.set_active(show);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_net(iface: &str, kind: &str, wireless: bool, virt: bool) -> NetSample {
+        NetSample {
+            iface: iface.into(),
+            kind: kind.into(),
+            is_wireless: wireless,
+            is_virtual: virt,
+            link_up: true,
+            ..NetSample::default()
+        }
+    }
+
+    #[test]
+    fn friendly_titles_and_aggregate_dedup_work() {
+        assert_eq!(
+            friendly_iface_title(&mk_net("wlan0", "wifi", true, false)),
+            "Wi-Fi"
+        );
+        assert_eq!(
+            friendly_iface_title(&mk_net("enp3s0", "ethernet", false, false)),
+            "Ethernet"
+        );
+        assert_eq!(
+            friendly_iface_title(&mk_net("wg0", "virtual", false, true)),
+            "Virtual"
+        );
+        assert!(!show_aggregate_panel(0));
+        assert!(!show_aggregate_panel(1));
+        assert!(show_aggregate_panel(2));
     }
 }
