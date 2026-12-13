@@ -748,3 +748,62 @@ fn a5_scenario_plan_reports_capability_gaps_and_profile_only_fallback() {
     assert!(summary.contains("CPU boost unchanged."), "{summary}");
     assert!(summary.contains("Fan preset unavailable."), "{summary}");
 }
+
+#[test]
+fn d1_field_patch_serializes_independent_edits_rejects_conflicts_and_preserves_malformed() {
+    use asusius_core::config::ConfigPatch;
+
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+
+    // Writer A enables skip_unreachable on Updates; Writer B enables Automation independently.
+    let c1 = AppConfig::apply_patch(
+        Some(&cfg_path),
+        &ConfigPatch::SetUpdatesSkipUnreachable {
+            expected: Some(false),
+            value: true,
+        },
+    )
+    .unwrap();
+    assert!(c1.updates.skip_unreachable);
+
+    let c2 = AppConfig::apply_patch(
+        Some(&cfg_path),
+        &ConfigPatch::SetAutomationEnabled {
+            expected: Some(true),
+            value: false,
+        },
+    )
+    .unwrap();
+    assert!(
+        c2.updates.skip_unreachable,
+        "unrelated updates edit preserved"
+    );
+    assert!(!c2.automation.enabled, "automation edit applied");
+
+    // Stale expected value on the same field fails without clobbering disk.
+    let err = AppConfig::apply_patch(
+        Some(&cfg_path),
+        &ConfigPatch::SetAutomationEnabled {
+            expected: Some(true),
+            value: true,
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("conflicting edit"), "{err}");
+    assert!(!AppConfig::load(Some(&cfg_path)).unwrap().automation.enabled);
+
+    // Malformed syntax on disk fails cleanly AND preserves exact invalid bytes for manual repair.
+    let raw_invalid = "{ broken config syntax";
+    fs::write(&cfg_path, raw_invalid).unwrap();
+    let err_bad = AppConfig::apply_patch(
+        Some(&cfg_path),
+        &ConfigPatch::SetUpdatesEnabled {
+            expected: None,
+            value: false,
+        },
+    )
+    .unwrap_err();
+    assert!(err_bad.to_string().contains("invalid JSON"), "{err_bad}");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), raw_invalid);
+}

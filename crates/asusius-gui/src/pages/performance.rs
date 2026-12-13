@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use asusius_core::config::AppConfig;
+use asusius_core::config::{AppConfig, ConfigPatch};
 use asusius_core::models::{CapStatus, Capability, FirmwareAttribute, PowerLimit, Profile};
 use asusius_core::scenarios::{
     build_scenario_plan, builtin_scenarios, PowerScenario, ScenarioCapabilities,
@@ -566,6 +566,7 @@ impl PerformancePage {
         gm_save_btn.connect_clicked(move |_| {
             let Some(u) = ui_gm.upgrade() else { return };
             let mut cfg = u.cur_cfg.borrow().clone();
+            let prev_gm = cfg.game_mode.clone();
             cfg.game_mode.enabled = u.gm_enabled.is_active();
             let sel_idx = u.gm_scenario.selected() as usize;
             if let Some(sid) = u.gm_scenario_ids.borrow().get(sel_idx).cloned() {
@@ -582,9 +583,13 @@ impl PerformancePage {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            *u.cur_cfg.borrow_mut() = cfg.clone();
-            u.ctx.hub.send(GuiCommand::SaveAppConfig {
-                config: cfg,
+            let next_gm = cfg.game_mode.clone();
+            *u.cur_cfg.borrow_mut() = cfg;
+            u.ctx.hub.send(GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetGameMode {
+                    expected: Some(prev_gm),
+                    value: next_gm,
+                },
                 reload_daemon: true,
             });
         });

@@ -257,6 +257,46 @@ impl Default for UpdatesConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConfigPatch {
+    SetAutomationEnabled {
+        expected: Option<bool>,
+        value: bool,
+    },
+    SetAutomationDryRun {
+        expected: Option<bool>,
+        value: bool,
+    },
+    SetAutomationRules {
+        expected: Option<Vec<serde_json::Value>>,
+        rules: Vec<serde_json::Value>,
+    },
+    SetUpdatesEnabled {
+        expected: Option<bool>,
+        value: bool,
+    },
+    SetUpdatesSkipUnreachable {
+        expected: Option<bool>,
+        value: bool,
+    },
+    SetGameModeEnabled {
+        expected: Option<bool>,
+        value: bool,
+    },
+    SetGameMode {
+        expected: Option<GameModeConfig>,
+        value: GameModeConfig,
+    },
+    SetEffects {
+        expected: Option<EffectsConfig>,
+        value: EffectsConfig,
+    },
+    SetScenarios {
+        expected: Option<Vec<PowerScenario>>,
+        scenarios: Vec<PowerScenario>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -367,6 +407,132 @@ impl AppConfig {
         }
         by_id.into_values().collect()
     }
+
+    /// Apply a single validated field-level patch under an exclusive file lock.
+    /// Rejects conflicting same-field concurrent edits and never overwrites malformed files.
+    pub fn apply_patch(path: Option<&Path>, patch: &ConfigPatch) -> Result<Self> {
+        let p = path.map(PathBuf::from).unwrap_or_else(config_path);
+        let parent = p
+            .parent()
+            .ok_or_else(|| AsusiusError::Config("config path has no parent directory".into()))?;
+        let lock_name = format!(
+            ".{}.lock",
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config.json")
+        );
+        let _guard = acquire_private_lock_blocking(&parent.join(lock_name))?;
+        let mut cfg = Self::load(Some(&p))?;
+
+        match patch {
+            ConfigPatch::SetAutomationEnabled { expected, value } => {
+                if let Some(exp) = expected {
+                    if cfg.automation.enabled != *exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on automation.enabled: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.automation.enabled = *value;
+            }
+            ConfigPatch::SetAutomationDryRun { expected, value } => {
+                if let Some(exp) = expected {
+                    if cfg.automation.dry_run != *exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on automation.dry_run: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.automation.dry_run = *value;
+            }
+            ConfigPatch::SetAutomationRules { expected, rules } => {
+                if let Some(exp) = expected {
+                    if cfg.automation.rules != *exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on automation.rules: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.automation.rules = rules.clone();
+            }
+            ConfigPatch::SetUpdatesEnabled { expected, value } => {
+                if let Some(exp) = expected {
+                    if cfg.updates.enabled != *exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on updates.enabled: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.updates.enabled = *value;
+            }
+            ConfigPatch::SetUpdatesSkipUnreachable { expected, value } => {
+                if let Some(exp) = expected {
+                    if cfg.updates.skip_unreachable != *exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on updates.skip_unreachable: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.updates.skip_unreachable = *value;
+            }
+            ConfigPatch::SetGameModeEnabled { expected, value } => {
+                if let Some(exp) = expected {
+                    if cfg.game_mode.enabled != *exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on game_mode.enabled: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.game_mode.enabled = *value;
+            }
+            ConfigPatch::SetGameMode { expected, value } => {
+                if let Some(exp) = expected {
+                    if &cfg.game_mode != exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on game_mode: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.game_mode = value.clone();
+            }
+            ConfigPatch::SetEffects { expected, value } => {
+                if let Some(exp) = expected {
+                    if &cfg.effects != exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on effects: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.effects = value.clone();
+            }
+            ConfigPatch::SetScenarios {
+                expected,
+                scenarios,
+            } => {
+                if let Some(exp) = expected {
+                    if &cfg.scenarios != exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on scenarios: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.scenarios = scenarios.clone();
+            }
+        }
+
+        cfg.validate()?;
+        write_json_atomic(&p, &cfg, true)?;
+        Ok(cfg)
+    }
 }
 
 pub fn prepare_private_dir(dir: &Path) -> Result<()> {
@@ -462,4 +628,21 @@ pub fn acquire_private_lock(path: &Path) -> Result<Option<File>> {
         Err(err) if err == rustix::io::Errno::WOULDBLOCK => Ok(None),
         Err(err) => Err(AsusiusError::Io(format!("flock failed: {err}"))),
     }
+}
+
+pub fn acquire_private_lock_blocking(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        prepare_private_dir(parent)?;
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(0o400000)
+        .mode(0o600)
+        .open(path)?;
+    flock(&f, FlockOperation::LockExclusive)
+        .map_err(|err| AsusiusError::Io(format!("flock failed: {err}")))?;
+    Ok(f)
 }

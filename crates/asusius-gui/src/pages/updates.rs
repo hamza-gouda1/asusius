@@ -17,7 +17,7 @@ use std::process::Stdio;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use asusius_core::config::{config_path, AppConfig};
+use asusius_core::config::{config_path, AppConfig, ConfigPatch};
 use asusius_core::models::{
     extract_security_advisories, SecurityAdvisory, SourceResult, UpdateItem,
 };
@@ -787,23 +787,23 @@ impl UpdatesPage {
         auto_switch.connect_active_notify(move |sw| {
             let Some(u) = ui_auto.upgrade() else { return };
             let enabled = sw.is_active();
-            let (quiet, hub, new_cfg) = {
+            let (quiet, hub, prev_enabled) = {
                 let u_ref = u.borrow();
                 if u_ref.quiet_cfg.get() {
                     return;
                 }
                 let mut st = u_ref.state.borrow_mut();
+                let prev = st.config.updates.enabled;
                 st.config.updates.enabled = enabled;
-                (
-                    Rc::clone(&u_ref.quiet_cfg),
-                    Rc::clone(&u_ref.ctx.hub),
-                    st.config.clone(),
-                )
+                (Rc::clone(&u_ref.quiet_cfg), Rc::clone(&u_ref.ctx.hub), prev)
             };
             let _ = quiet;
             sync_auto_row_ui(&u);
-            hub.send(GuiCommand::SaveAppConfig {
-                config: new_cfg,
+            hub.send(GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetUpdatesEnabled {
+                    expected: Some(prev_enabled),
+                    value: enabled,
+                },
                 reload_daemon: true,
             });
         });
@@ -812,19 +812,23 @@ impl UpdatesPage {
         skip_switch.connect_active_notify(move |sw| {
             let Some(u) = ui_skip.upgrade() else { return };
             let skip = sw.is_active();
-            let (hub, new_cfg) = {
+            let (hub, prev_skip) = {
                 let u_ref = u.borrow();
                 if u_ref.quiet_cfg.get() {
                     return;
                 }
                 let mut st = u_ref.state.borrow_mut();
+                let prev = st.config.updates.skip_unreachable;
                 st.config.updates.skip_unreachable = skip;
                 st.selection.skip_unreachable_repos = skip;
-                (Rc::clone(&u_ref.ctx.hub), st.config.clone())
+                (Rc::clone(&u_ref.ctx.hub), prev)
             };
             sync_selection_controls(&u);
-            hub.send(GuiCommand::SaveAppConfig {
-                config: new_cfg,
+            hub.send(GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetUpdatesSkipUnreachable {
+                    expected: Some(prev_skip),
+                    value: skip,
+                },
                 reload_daemon: true,
             });
         });

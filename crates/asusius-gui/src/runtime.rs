@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::{summarize_samples, AnalyticsSummary};
 use asusius_core::automation::{parse_rules_from_values, AutomationRule};
-use asusius_core::config::{config_path, runtime_dir, state_dir, write_json_atomic, AppConfig};
+use asusius_core::config::{config_path, runtime_dir, state_dir, AppConfig, ConfigPatch};
 use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
     CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuMode, GpuStatus,
@@ -126,8 +126,8 @@ pub enum GuiCommand {
     ReloadDaemon,
     ControlAsusiusd(ServiceAction),
     FetchDaemonActivity,
-    SaveAppConfig {
-        config: AppConfig,
+    PatchAppConfig {
+        patch: ConfigPatch,
         reload_daemon: bool,
     },
     SignalProcess {
@@ -1681,27 +1681,27 @@ async fn handle_command(
             }
             let _ = ev_tx.send(GuiEvent::DaemonActivityLoaded(lines)).await;
         }
-        GuiCommand::SaveAppConfig {
-            config,
+        GuiCommand::PatchAppConfig {
+            patch,
             reload_daemon,
         } => {
-            if let Err(e) = config.validate() {
-                let _ = ev_tx.send(GuiEvent::ActionErr(e.to_string())).await;
-                return;
-            }
             let path = ctx.effective_config_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match write_json_atomic(&path, &config, true) {
-                Ok(()) => {
-                    if reload_daemon && !ctx.is_simulated() && ctx.sock_path.exists() {
-                        let _ =
-                            send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
-                    }
-                    let _ = ev_tx
-                        .send(GuiEvent::ActionOk("Configuration saved".into()))
-                        .await;
+            match AppConfig::apply_patch(Some(&path), &patch) {
+                Ok(_cfg) => {
+                    let msg = if reload_daemon && !ctx.use_fake_world {
+                        if ctx.sock_path.exists()
+                            && send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({}))
+                                .await
+                                .is_ok()
+                        {
+                            "Saved"
+                        } else {
+                            "Saved · service hasn't reloaded"
+                        }
+                    } else {
+                        "Saved"
+                    };
+                    let _ = ev_tx.send(GuiEvent::ActionOk(msg.into())).await;
                 }
                 Err(e) => {
                     let _ = ev_tx.send(GuiEvent::ActionErr(e.to_string())).await;
@@ -3142,5 +3142,92 @@ mod tests {
         assert_eq!(store.disk_read.len(), 1);
         assert_eq!(store.disk_busy.len(), 1);
         assert!(store.disk_read.contains_key("nvme0n1"));
+    }
+
+    #[tokio::test]
+    async fn d1_patch_app_config_reports_daemon_reload_status_and_preserves_malformed_file() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let (_sim_dir, mut ctx, _) = simulated_test_ctx();
+        // Force live-path daemon reload behavior (non-simulated branch for IPC reload check).
+        ctx.use_fake_world = false;
+        let cfg_path = ctx.sim_config_path.clone().unwrap();
+        let (ev_tx, ev_rx) = async_channel::unbounded();
+
+        // 1) Offline daemon socket -> Saved · service hasn't reloaded
+        handle_command(
+            GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetUpdatesSkipUnreachable {
+                    expected: Some(false),
+                    value: true,
+                },
+                reload_daemon: true,
+            },
+            &ctx,
+            &ev_tx,
+        )
+        .await;
+        match ev_rx.recv().await.unwrap() {
+            GuiEvent::ActionOk(msg) => assert_eq!(msg, "Saved · service hasn't reloaded"),
+            other => panic!("expected ActionOk reload warning, got {other:?}"),
+        }
+
+        // 2) Live daemon responding to IpcOp::Reload -> "Saved"
+        let sock_path = ctx.sock_path.clone();
+        std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(r).read_line(&mut line).await;
+                let req: asusius_core::ipc::IpcRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(req.op, IpcOp::Reload);
+                let resp = asusius_core::ipc::IpcResponse::ok(req.id, serde_json::json!({}));
+                let _ = w.write_all(resp.to_ndjson().unwrap().as_bytes()).await;
+            }
+        });
+        handle_command(
+            GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetAutomationEnabled {
+                    expected: Some(true),
+                    value: false,
+                },
+                reload_daemon: true,
+            },
+            &ctx,
+            &ev_tx,
+        )
+        .await;
+        let _ = srv.await;
+        match ev_rx.recv().await.unwrap() {
+            GuiEvent::ActionOk(msg) => assert_eq!(msg, "Saved"),
+            other => panic!("expected ActionOk Saved, got {other:?}"),
+        }
+        let saved = AppConfig::load(Some(&cfg_path)).unwrap();
+        assert!(saved.updates.skip_unreachable);
+        assert!(!saved.automation.enabled);
+
+        // 3) Malformed syntax on disk -> ActionErr & raw file preserved intact
+        let corrupt_raw = "{not valid json";
+        std::fs::write(&cfg_path, corrupt_raw).unwrap();
+        handle_command(
+            GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetUpdatesEnabled {
+                    expected: None,
+                    value: false,
+                },
+                reload_daemon: false,
+            },
+            &ctx,
+            &ev_tx,
+        )
+        .await;
+        match ev_rx.recv().await.unwrap() {
+            GuiEvent::ActionErr(msg) => assert!(msg.contains("invalid JSON"), "{msg}"),
+            other => panic!("expected ActionErr for corrupt config, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), corrupt_raw);
     }
 }

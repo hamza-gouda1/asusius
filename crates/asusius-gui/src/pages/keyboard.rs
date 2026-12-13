@@ -14,7 +14,7 @@ use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 use std::time::Instant;
 
-use asusius_core::config::{config_path, AppConfig};
+use asusius_core::config::{config_path, AppConfig, ConfigPatch};
 use asusius_core::models::{
     aura_mode_name, AuraMoodSpec, KbdEffect, KbdRgbState, Profile, AURA_MOODS,
 };
@@ -1669,7 +1669,7 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
     if use_blend_soft {
         // TUF 2-colour Breathe software-gradient bridge: apply Breathe firmware + gradient effect
         ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff.clone()));
-        let (cfg_out, need_start) = {
+        let (prev_fx, next_fx, need_start) = {
             let mut s = ui.soft.borrow_mut();
             let mut grad = s
                 .values
@@ -1683,6 +1683,7 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
             s.values.insert("gradient".into(), grad.clone());
             s.selected = Some("gradient".into());
 
+            let prev = s.config.effects.clone();
             let mut cfg = s.config.clone();
             cfg.effects.active = Some("gradient".into());
             let merged = cfg
@@ -1695,8 +1696,9 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
                     obj.insert(k, v);
                 }
             }
-            s.config = cfg.clone();
-            (cfg, !s.daemon_running)
+            let next = cfg.effects.clone();
+            s.config = cfg;
+            (prev, next, !s.daemon_running)
         };
         ui.quiet_soft.set(true);
         if let Some(pos) = SOFTWARE_EFFECTS.iter().position(|fx| fx.id == "gradient") {
@@ -1705,8 +1707,11 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
         ui.quiet_soft.set(false);
         rebuild_soft_param_rows(ui);
 
-        ui.ctx.hub.send(GuiCommand::SaveAppConfig {
-            config: cfg_out,
+        ui.ctx.hub.send(GuiCommand::PatchAppConfig {
+            patch: ConfigPatch::SetEffects {
+                expected: Some(prev_fx),
+                value: next_fx,
+            },
             reload_daemon: true,
         });
         if need_start {
@@ -1717,19 +1722,21 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
         (ui.ctx.toast)("Breathe: Colour 1 – Colour 2 on");
     } else {
         // Release software effect back to hardware if running or configured
-        let (need_release, cfg_opt, wait_for_daemon) = {
+        let (need_release, fx_patch_opt, wait_for_daemon) = {
             let mut s = ui.soft.borrow_mut();
             let daemon_fx_running = s.daemon_running && s.daemon_status.effects.running;
             let cfg_active = s.config.effects.active.is_some() || s.selected.is_some();
             if daemon_fx_running || cfg_active {
                 s.selected = None;
+                let prev = s.config.effects.clone();
                 let mut cfg = s.config.clone();
                 cfg.effects.active = None;
-                s.config = cfg.clone();
+                let next = cfg.effects.clone();
+                s.config = cfg;
                 if daemon_fx_running {
                     s.pending_hw_after_release = Some(eff.clone());
                 }
-                (true, Some(cfg), daemon_fx_running)
+                (true, Some((prev, next)), daemon_fx_running)
             } else {
                 (false, None, false)
             }
@@ -1739,9 +1746,12 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
             ui.soft_pick.set_selected(0);
             ui.quiet_soft.set(false);
             rebuild_soft_param_rows(ui);
-            if let Some(cfg) = cfg_opt {
-                ui.ctx.hub.send(GuiCommand::SaveAppConfig {
-                    config: cfg,
+            if let Some((prev_fx, next_fx)) = fx_patch_opt {
+                ui.ctx.hub.send(GuiCommand::PatchAppConfig {
+                    patch: ConfigPatch::SetEffects {
+                        expected: Some(prev_fx),
+                        value: next_fx,
+                    },
                     reload_daemon: true,
                 });
             }
@@ -2046,8 +2056,9 @@ fn on_soft_edited(ui: &Rc<UiRefs>) {
 }
 
 fn apply_software(ui: &Rc<UiRefs>) {
-    let (cfg, start_daemon, title) = {
+    let (prev_fx, next_fx, start_daemon, title) = {
         let mut s = ui.soft.borrow_mut();
+        let prev = s.config.effects.clone();
         let mut cfg = s.config.clone();
         cfg.effects.active = s.selected.clone();
         cfg.effects.fps = s.fps.clamp(1, 60);
@@ -2073,7 +2084,8 @@ fn apply_software(ui: &Rc<UiRefs>) {
                 }
             }
         }
-        s.config = cfg.clone();
+        let next = cfg.effects.clone();
+        s.config = cfg;
         let title = s
             .selected
             .as_deref()
@@ -2081,12 +2093,15 @@ fn apply_software(ui: &Rc<UiRefs>) {
             .map(|m| m.title)
             .unwrap_or("Hardware effect");
         let need_start = s.selected.is_some() && !s.daemon_running;
-        (cfg, need_start, title)
+        (prev, next, need_start, title)
     };
 
     ui.soft_apply.set_sensitive(false);
-    ui.ctx.hub.send(GuiCommand::SaveAppConfig {
-        config: cfg,
+    ui.ctx.hub.send(GuiCommand::PatchAppConfig {
+        patch: ConfigPatch::SetEffects {
+            expected: Some(prev_fx),
+            value: next_fx,
+        },
         reload_daemon: true,
     });
     if start_daemon {

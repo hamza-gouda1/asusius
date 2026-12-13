@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use asusius_core::config::{config_path, AppConfig};
+use asusius_core::config::ConfigPatch;
 use asusius_core::ipc::IpcEventKind;
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::DmiInfo;
@@ -1542,10 +1542,11 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
             }
         }
         "gamemode:on" | "gamemode:off" => {
-            let mut cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();
-            cfg.game_mode.enabled = act_id == "gamemode:on";
-            hub.send(GuiCommand::SaveAppConfig {
-                config: cfg,
+            hub.send(GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetGameModeEnabled {
+                    expected: None,
+                    value: act_id == "gamemode:on",
+                },
                 reload_daemon: true,
             });
             add_toast(

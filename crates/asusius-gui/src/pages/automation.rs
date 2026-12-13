@@ -17,7 +17,7 @@ use asusius_core::automation::{
     parse_rules_from_values, slugify_rule_id, AutomationRule, RuleAction, RuleTrigger, DAYS,
     PPD_NAMES,
 };
-use asusius_core::config::{config_path, AppConfig};
+use asusius_core::config::{config_path, AppConfig, ConfigPatch};
 use asusius_sys::services::ServiceAction;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -438,13 +438,17 @@ impl AutomationPage {
                 return;
             }
             let on = sw.is_active();
-            let cfg_out = {
+            let prev = {
                 let mut c = u.cfg.borrow_mut();
+                let prev = c.automation.enabled;
                 c.automation.enabled = on;
-                c.clone()
+                prev
             };
-            u.ctx.hub.send(GuiCommand::SaveAppConfig {
-                config: cfg_out,
+            u.ctx.hub.send(GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetAutomationEnabled {
+                    expected: Some(prev),
+                    value: on,
+                },
                 reload_daemon: true,
             });
         });
@@ -456,13 +460,17 @@ impl AutomationPage {
                 return;
             }
             let on = sw.is_active();
-            let cfg_out = {
+            let prev = {
                 let mut c = u.cfg.borrow_mut();
+                let prev = c.automation.dry_run;
                 c.automation.dry_run = on;
-                c.clone()
+                prev
             };
-            u.ctx.hub.send(GuiCommand::SaveAppConfig {
-                config: cfg_out,
+            u.ctx.hub.send(GuiCommand::PatchAppConfig {
+                patch: ConfigPatch::SetAutomationDryRun {
+                    expected: Some(prev),
+                    value: on,
+                },
                 reload_daemon: true,
             });
         });
@@ -591,15 +599,20 @@ fn reload_from_disk(ui: &Rc<UiRefs>) {
 }
 
 fn persist_rules(ui: &Rc<UiRefs>, toast_msg: Option<&str>) {
-    let cfg_out = {
+    let (prev_rules, next_rules) = {
         let rules = ui.rules.borrow();
         let mut cfg = ui.cfg.borrow_mut();
-        cfg.automation.rules = rules.iter().map(AutomationRule::to_value).collect();
-        cfg.clone()
+        let prev = cfg.automation.rules.clone();
+        let next: Vec<serde_json::Value> = rules.iter().map(AutomationRule::to_value).collect();
+        cfg.automation.rules = next.clone();
+        (prev, next)
     };
     rebuild_rules_and_suggestions(ui);
-    ui.ctx.hub.send(GuiCommand::SaveAppConfig {
-        config: cfg_out,
+    ui.ctx.hub.send(GuiCommand::PatchAppConfig {
+        patch: ConfigPatch::SetAutomationRules {
+            expected: Some(prev_rules),
+            rules: next_rules,
+        },
         reload_daemon: true,
     });
     if let Some(msg) = toast_msg {
