@@ -11,11 +11,26 @@ export HOME=$T/home XDG_DATA_HOME=$T/home/.local/share XDG_STATE_HOME=$T/home/.l
 unset ASUSIUS_BIN_DIR DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 # never talk to the real systemd user manager from the tests
 export ASUSIUS_NO_SYSTEMD=1 ASUSIUS_SKIP_DEP_CHECK=1 ASUSIUS_SKIP_RUST_BUILD=1
+REPO_VER=$(awk '
+    /^\[workspace\.package\]/ { in_sec = 1; next }
+    /^\[/ { in_sec = 0 }
+    in_sec && /^version[[:space:]]*=/ { sub(/^[^"]*"/, "", $0); sub(/".*/, "", $0); print; exit }
+' "$ROOT/Cargo.toml")
+
+use_stubs=0
 if [ ! -x "$ROOT/target/release/asusius" ] || [ ! -x "$ROOT/target/release/asusius-gui" ] \
     || [ ! -x "$ROOT/target/release/asusiusd" ] || [ ! -x "$ROOT/target/release/asusius-helper" ]; then
+    use_stubs=1
+elif "$ROOT/target/release/asusius-gui" --help 2>&1 | grep -Fq -- '--qa-audit'; then
+    use_stubs=1
+elif [[ "$("$ROOT/target/release/asusius" --version 2>&1 || true)" != *"$REPO_VER"* ]]; then
+    use_stubs=1
+fi
+
+if [ "$use_stubs" = 1 ]; then
     mkdir -p "$T/prebuilt"
     for b in asusius asusius-gui asusiusd asusius-helper; do
-        printf '#!/bin/sh\necho "%s 1.0.0"\nexit 0\n' "$b" >"$T/prebuilt/$b"
+        printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "%s %s"; elif [ "${1:-}" = "--help" ]; then echo "%s stub help"; else echo "%s %s"; fi\nexit 0\n' "$b" "$REPO_VER" "$b" "$b" "$REPO_VER" >"$T/prebuilt/$b"
         chmod +x "$T/prebuilt/$b"
     done
     export ASUSIUS_BIN_SRC=$T/prebuilt
@@ -400,7 +415,7 @@ echo "desktop token and extension disable tests passed"
 export HOME=$T/b6-home XDG_DATA_HOME=$T/b6-home/.local/share XDG_STATE_HOME=$T/b6-home/.local/state XDG_CONFIG_HOME=$T/b6-home/.config
 mkdir -p "$HOME/.local/bin" "$T/b6-good" "$T/b6-partial"
 for b in asusius asusius-gui asusiusd asusius-helper; do
-    printf '#!/bin/sh\necho "%s 1.0.0"\nexit 0\n' "$b" >"$T/b6-good/$b"
+    printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "%s %s"; elif [ "${1:-}" = "--help" ]; then echo "%s stub help"; else echo "%s %s"; fi\nexit 0\n' "$b" "$REPO_VER" "$b" "$b" "$REPO_VER" >"$T/b6-good/$b"
     chmod +x "$T/b6-good/$b"
 done
 for b in asusius asusius-gui asusiusd; do
@@ -452,3 +467,58 @@ rm -f "$b7_launcher" "$b7_desktop"
 grep -Fq "original-launcher" "$b7_launcher" || fail "B7 did not restore launcher when absent"
 grep -Fq "OriginalDesktop" "$b7_desktop" || fail "B7 did not restore desktop when absent"
 echo "B7 safe uninstall ownership tests passed"
+
+# E2: prebuilt verification rejects QA binaries & stale versions, --offline refuses online retry,
+# and GNOME shortcut/mic-mute ownership stays strictly scoped.
+export HOME=$T/e2-home XDG_DATA_HOME=$T/e2-home/.local/share XDG_STATE_HOME=$T/e2-home/.local/state XDG_CONFIG_HOME=$T/e2-home/.config
+mkdir -p "$HOME/.local/bin" "$T/e2-qa" "$T/e2-stale" "$T/e2-cargo"
+
+cp -a "$T/b6-good/." "$T/e2-qa/"
+printf '#!/bin/sh\nif [ "${1:-}" = "--help" ]; then echo "--qa-audit"; fi\nexit 0\n' >"$T/e2-qa/asusius-gui"
+chmod +x "$T/e2-qa/asusius-gui"
+if ASUSIUS_SKIP_RUST_BUILD='' ASUSIUS_BIN_SRC="$T/e2-qa" "$ROOT/install.sh" --prebuilt --no-hotkey --no-extension --no-daemon >/dev/null 2>&1; then
+    fail "E2 --prebuilt accepted a QA-instrumented binary"
+fi
+
+cp -a "$T/b6-good/." "$T/e2-stale/"
+printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "asusius 0.0.1"; fi\nexit 0\n' >"$T/e2-stale/asusius"
+chmod +x "$T/e2-stale/asusius"
+if ASUSIUS_SKIP_RUST_BUILD='' ASUSIUS_BIN_SRC="$T/e2-stale" "$ROOT/install.sh" --prebuilt --no-hotkey --no-extension --no-daemon >/dev/null 2>&1; then
+    fail "E2 --prebuilt accepted a stale-version binary"
+fi
+
+printf '#!/bin/sh\necho "$*" >>"%s"\nexit 1\n' "$T/e2-cargo.log" >"$T/e2-cargo/cargo"
+chmod +x "$T/e2-cargo/cargo"
+if PATH="$T/e2-cargo:$PATH" ASUSIUS_SKIP_RUST_BUILD='' "$ROOT/install.sh" --offline --no-hotkey --no-extension --no-daemon >/dev/null 2>&1; then
+    fail "E2 --offline unexpectedly succeeded when cargo failed"
+fi
+[ "$(wc -l <"$T/e2-cargo.log")" -eq 1 ] || fail "E2 --offline retried online after offline failure"
+grep -Fq -- '--offline' "$T/e2-cargo.log" || fail "E2 --offline did not pass --offline to cargo"
+
+if [ "$HAVE_KB" = 1 ]; then
+    export GSETTINGS_BACKEND=keyfile
+    mkdir -p "$T/e2-stub"
+    printf '#!/bin/sh\nexit 0\n' >"$T/e2-stub/playerctl"
+    chmod +x "$T/e2-stub/playerctl"
+    gsettings reset "$KB" mic-mute 2>/dev/null || gsettings set "$KB" mic-mute "['XF86AudioMicMute']"
+    gsettings set "$KB" mic-mute "['XF86AudioMicMute']"
+    gsettings set "$KB" custom-keybindings "['$KBP/custom0/', '$KBP/asusius-personal/']"
+    gsettings set "$KB.custom-keybinding:$KBP/custom0/" name 'MicMine'
+    gsettings set "$KB.custom-keybinding:$KBP/custom0/" command 'true'
+    gsettings set "$KB.custom-keybinding:$KBP/custom0/" binding 'XF86AudioMicMute'
+    gsettings set "$KB.custom-keybinding:$KBP/asusius-personal/" name 'UserAsusiusPrefixed'
+    gsettings set "$KB.custom-keybinding:$KBP/asusius-personal/" command 'true'
+    gsettings set "$KB.custom-keybinding:$KBP/asusius-personal/" binding '<Super>y'
+
+    PATH="$T/e2-stub:$PATH" XDG_CURRENT_DESKTOP="GNOME" ASUSIUS_BIN_SRC="$T/b6-good" \
+        "$ROOT/install.sh" --prebuilt --with-mic-key --no-extension --no-daemon >/dev/null
+    [ "$(gsettings get "$KB" mic-mute)" = "['XF86AudioMicMute']" ] \
+        || fail "E2 mic-key conflict still cleared GNOME mic-mute"
+
+    PATH="$T/e2-stub:$PATH" XDG_CURRENT_DESKTOP="GNOME" "$ROOT/uninstall.sh" >/dev/null
+    [ "$(gsettings get "$KB" custom-keybindings)" = "['$KBP/custom0/', '$KBP/asusius-personal/']" ] \
+        || fail "E2 uninstall removed foreign $KBP/asusius-personal/: $(gsettings get "$KB" custom-keybindings)"
+    [ "$(gsettings get "$KB.custom-keybinding:$KBP/asusius-personal/" name)" = "'UserAsusiusPrefixed'" ] \
+        || fail "E2 uninstall reset foreign $KBP/asusius-personal/ keys"
+fi
+echo "E2 installer verification and scoped GNOME ownership tests passed"

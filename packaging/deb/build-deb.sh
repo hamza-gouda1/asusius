@@ -6,7 +6,18 @@ set -euo pipefail
 umask 022
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-OUT_DIR=${1:-$ROOT/dist}
+PREBUILT=0
+OFFLINE=0
+OUT_DIR=""
+for arg in "$@"; do
+    case "$arg" in
+        --prebuilt) PREBUILT=1 ;;
+        --offline) OFFLINE=1 ;;
+        -*) echo "Unknown option: $arg" >&2; exit 2 ;;
+        *) OUT_DIR=$arg ;;
+    esac
+done
+OUT_DIR=${OUT_DIR:-$ROOT/dist}
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -14,13 +25,32 @@ VER=$(awk -F': ' '/^Version:/ {print $2; exit}' "$ROOT/packaging/deb/control")
 ARCH=$(awk -F': ' '/^Architecture:/ {print $2; exit}' "$ROOT/packaging/deb/control")
 PKG_DIR="$STAGE/asusius_${VER}_${ARCH}"
 
-for b in asusius asusius-gui asusiusd asusius-helper; do
-    if [ ! -x "$ROOT/target/release/$b" ]; then
+if [ "$PREBUILT" = 0 ]; then
+    if [ "$OFFLINE" = 1 ]; then
+        CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked --offline
+    else
         CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked --offline \
             || CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked
-        break
+    fi
+fi
+
+for b in asusius asusius-gui asusiusd asusius-helper; do
+    if [ ! -x "$ROOT/target/release/$b" ]; then
+        echo "Missing release binary: $ROOT/target/release/$b" >&2
+        exit 1
     fi
 done
+
+ver_out=$("$ROOT/target/release/asusius" --version 2>&1 || true)
+if [[ "$ver_out" != *"$VER"* ]]; then
+    echo "Release binary version mismatch: expected $VER, got '$ver_out'" >&2
+    exit 1
+fi
+gui_help=$("$ROOT/target/release/asusius-gui" --help 2>&1 || true)
+if [[ "$gui_help" == *"--qa-audit"* ]]; then
+    echo "Refusing QA-instrumented binary for .deb packaging; rebuild without --features qa" >&2
+    exit 1
+fi
 
 mkdir -p \
     "$PKG_DIR/DEBIAN" \

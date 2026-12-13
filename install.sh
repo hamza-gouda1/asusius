@@ -41,22 +41,25 @@ CLAUDE_ID=com.anthropic.Claude
 BIN_SRC=${ASUSIUS_BIN_SRC:-$ROOT/target/release}
 
 DRY=0 UNINSTALL=0 SYSTEM=0 WITH_EXT=1 WITH_HOTKEY=1 WITH_COPILOT=0 WITH_MIC=0 WITH_FOCUS=1 \
-WITH_DAEMON=1 EXT_ENABLED=0
+WITH_DAEMON=1 EXT_ENABLED=0 PREBUILT=0 OFFLINE=0
 
 usage() {
     cat <<USAGE
-Usage: ./install.sh [--dry-run] [--uninstall] [--system] [--no-extension]
-                  [--no-hotkey] [--hotkey=KEYSYM]
+Usage: ./install.sh [--dry-run] [--uninstall] [--system] [--prebuilt] [--offline]
+                  [--no-extension] [--no-hotkey] [--hotkey=KEYSYM]
                   [--with-copilot-key] [--copilot-key=ACCEL]
                   [--with-mic-key] [--mic-key=KEYSYM]
                   [--no-focus-keys] [--no-daemon]
 
-  (default)       install for the current user under ~/.local (no root, no downloads)
+  (default)       build locked release binaries and install under ~/.local (no root)
   --dry-run       show what would happen, change nothing
   --uninstall     remove what this script installed (backups are restored)
   --system        also print the exact sudo commands for the polkit helper and policy
                   (they are NOT executed; run them yourself if you want root-only
                   writes through pkexec)
+  --prebuilt      install prebuilt binaries from ASUSIUS_BIN_SRC (or target/release)
+                  after verifying version and non-QA build flags instead of running cargo
+  --offline       pass --offline strictly to cargo build (no network fallback)
   --no-extension  skip the GNOME Shell Quick Settings extension
   --no-hotkey     do not add the GNOME shortcut that opens Asusius from the
                   Armoury Crate key (a custom keybinding named "Asusius", appended to
@@ -98,6 +101,8 @@ for arg in "$@"; do
         --mic-key=*) MIC_KEY=${arg#--mic-key=} ;;
         --no-focus-keys) WITH_FOCUS=0 ;;
         --no-daemon) WITH_DAEMON=0 ;;
+        --prebuilt) PREBUILT=1 ;;
+        --offline) OFFLINE=1 ;;
         -h | --help) usage; exit 0 ;;
         *) echo "unknown option: $arg" >&2; usage >&2; exit 2 ;;
     esac
@@ -262,6 +267,39 @@ have_prebuilt_binaries() {
     return 0
 }
 
+cargo_workspace_version() {
+    awk '
+        /^\[workspace\.package\]/ { in_sec = 1; next }
+        /^\[/ { in_sec = 0 }
+        in_sec && /^version[[:space:]]*=/ {
+            sub(/^[^"]*"/, "", $0)
+            sub(/".*/, "", $0)
+            print
+            exit
+        }
+    ' "$ROOT/Cargo.toml"
+}
+
+verify_prebuilt_binaries() {
+    local expected_ver ver_out gui_help
+    have_prebuilt_binaries || {
+        echo "Missing prebuilt Rust binaries in $BIN_SRC" >&2
+        return 1
+    }
+    expected_ver=$(cargo_workspace_version)
+    ver_out=$("$BIN_SRC/asusius" --version 2>&1 || true)
+    if [ -n "$expected_ver" ] && [[ "$ver_out" != *"$expected_ver"* ]]; then
+        echo "Prebuilt binary version mismatch in $BIN_SRC: expected $expected_ver, got '$ver_out'" >&2
+        return 1
+    fi
+    gui_help=$("$BIN_SRC/asusius-gui" --help 2>&1 || true)
+    if [[ "$gui_help" == *"--qa-audit"* ]]; then
+        echo "Refusing QA-instrumented binary ($BIN_SRC/asusius-gui) for production install; rebuild without --features qa" >&2
+        return 1
+    fi
+    return 0
+}
+
 have_shared_lib() {
     local pat=$1
     command -v ldconfig >/dev/null 2>&1 || return 1
@@ -271,7 +309,7 @@ have_shared_lib() {
 check_deps() {
     [ -z "${ASUSIUS_SKIP_DEP_CHECK:-}" ] || return 0
     local missing=()
-    if ! have_prebuilt_binaries && [ -z "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
+    if [ "$PREBUILT" = 0 ] && [ -z "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
         if ! command -v cargo >/dev/null 2>&1; then
             missing+=("cargo (Rust toolchain)")
         fi
@@ -336,6 +374,14 @@ install_extension() {
             && [ -z "${GSETTINGS_BACKEND:-}" ] \
             && command -v gnome-extensions >/dev/null 2>&1; then
         if gnome-extensions list 2>/dev/null | grep -qxF "$EXT_UUID"; then
+            if [ ! -e "$BACKUP_DIR/extension-enabled.state" ]; then
+                mkdir -p "$BACKUP_DIR"
+                if gnome-extensions list --enabled 2>/dev/null | grep -qxF "$EXT_UUID"; then
+                    printf 'enabled\n' >"$BACKUP_DIR/extension-enabled.state"
+                else
+                    printf 'disabled\n' >"$BACKUP_DIR/extension-enabled.state"
+                fi
+            fi
             if gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1; then
                 EXT_ENABLED=1
                 say "extension $EXT_UUID enabled"
@@ -377,22 +423,28 @@ kb_get() { gsettings get "$KB_ITEM:$1" "$2" 2>/dev/null | sed "s/^'//; s/'\$//";
 KB_CUR=() KB_NEW=()
 
 # add_shortcut SLUG NAME COMMAND BINDING: appends one shortcut of ours unless another custom
-# shortcut already uses the same key.
+# shortcut already uses the same key. Returns 1 when skipped due to conflict.
 add_shortcut() {
-    local slug=$1 name=$2 cmd=$3 bind=$4 p other path
+    local slug=$1 name=$2 cmd=$3 bind=$4 p other path added_log=$BACKUP_DIR/added-keybindings.list
     path="$KB_BASE/$slug/"
     for p in "${KB_CUR[@]}"; do
         [ -n "$p" ] && [ "$p" != "$path" ] || continue
         other=$(kb_get "$p" binding)
         if [ "${other#XF86}" = "${bind#XF86}" ]; then
             say "shortcut: $bind is already used by your custom shortcut $p, not adding \"$name\""
-            return 0
+            return 1
         fi
     done
     say "shortcut $bind -> $cmd (GNOME shortcut \"$name\")"
     act gsettings set "$KB_ITEM:$path" name "$name"
     act gsettings set "$KB_ITEM:$path" command "$cmd"
     act gsettings set "$KB_ITEM:$path" binding "$bind"
+    if [ "$DRY" = 0 ]; then
+        mkdir -p "$BACKUP_DIR"
+        if [ ! -e "$added_log" ] || ! grep -qxF "$path" "$added_log"; then
+            printf '%s\n' "$path" >>"$added_log"
+        fi
+    fi
     KB_NEW+=("$path")
 }
 
@@ -732,11 +784,11 @@ install_hotkey() {
         done
         install_focus_bindings
     else
-        add_shortcut asusius "Asusius" "$BIN_DIR/asusius-gui" "$HOTKEY"
+        add_shortcut asusius "Asusius" "$BIN_DIR/asusius-gui" "$HOTKEY" || true
         if [ "$HOTKEY" = XF86Launch3 ]; then takeover_launch1; fi
         if [ "$WITH_COPILOT" = 1 ]; then
             if claude_installed; then
-                add_shortcut asusius-claude "Claude" "gtk-launch $CLAUDE_ID" "$COPILOT_KEY"
+                add_shortcut asusius-claude "Claude" "gtk-launch $CLAUDE_ID" "$COPILOT_KEY" || true
             else
                 say "shortcut: Claude desktop entry not found, skipping the Copilot key"
             fi
@@ -744,8 +796,11 @@ install_hotkey() {
     fi
     if [ "$WITH_MIC" = 1 ]; then
         if command -v playerctl >/dev/null 2>&1; then
-            add_shortcut asusius-playpause "Play/pause music" "playerctl play-pause" "$MIC_KEY"
-            claim_mic_key
+            if add_shortcut asusius-playpause "Play/pause music" "playerctl play-pause" "$MIC_KEY"; then
+                claim_mic_key
+            else
+                say "shortcut: mic key conflict; leaving GNOME mic-mute untouched"
+            fi
         else
             say "shortcut: playerctl not found, skipping the mic key"
         fi
@@ -760,18 +815,27 @@ install_hotkey() {
 }
 
 uninstall_hotkey() {
-    local cur=() keep=() p k v n c b found=0 raw
+    local cur=() keep=() p k v n c b found=0 raw added_log=$BACKUP_DIR/added-keybindings.list is_ours_kb
     kb_available || return 0
     raw=$(kb_list) || return 0
     mapfile -t cur <<<"$raw"
     for p in "${cur[@]}"; do
         [ -n "$p" ] || continue
-        case $p in
-            "$KB_BASE"/asusius*)
-                found=1
-                for k in name command binding; do act gsettings reset "$KB_ITEM:$p" "$k"; done ;;
-            *) keep+=("$p") ;;
-        esac
+        is_ours_kb=0
+        if [ -e "$added_log" ]; then
+            grep -qxF "$p" "$added_log" && is_ours_kb=1
+        else
+            case $p in
+                "$KB_BASE/asusius/" | "$KB_BASE/asusius-claude/" | "$KB_BASE/asusius-playpause/")
+                    is_ours_kb=1 ;;
+            esac
+        fi
+        if [ "$is_ours_kb" = 1 ]; then
+            found=1
+            for k in name command binding; do act gsettings reset "$KB_ITEM:$p" "$k"; done
+        else
+            keep+=("$p")
+        fi
     done
     if [ "$found" = 1 ]; then
         say "removing our GNOME shortcuts (other custom shortcuts are untouched)"
@@ -798,7 +862,7 @@ uninstall_hotkey() {
         done <"$BACKUP_DIR/media-keys.tsv"
         act rm -f "$BACKUP_DIR/media-keys.tsv"
     fi
-    act rm -f "$BACKUP_DIR/custom-keybindings.list"
+    act rm -f "$added_log" "$BACKUP_DIR/custom-keybindings.list"
 }
 
 print_system() {
@@ -896,21 +960,36 @@ sh_quote() {
 
 install_rust_binaries() {
     local b stage_dir prev_dir
-    if ! have_prebuilt_binaries; then
-        if [ -n "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
-            echo "Missing prebuilt Rust binaries in $BIN_SRC and ASUSIUS_SKIP_RUST_BUILD is set" >&2
+    if [ "$PREBUILT" = 1 ] || [ -n "${ASUSIUS_SKIP_RUST_BUILD:-}" ]; then
+        if ! have_prebuilt_binaries; then
+            echo "Missing prebuilt Rust binaries in $BIN_SRC" >&2
             if [ "$DRY" = 0 ]; then exit 1; fi
-        elif command -v cargo >/dev/null 2>&1; then
+        elif [ "$DRY" = 0 ]; then
+            verify_prebuilt_binaries || exit 1
+        else
+            say "+ verify prebuilt Rust binaries in $BIN_SRC"
+        fi
+    else
+        if command -v cargo >/dev/null 2>&1; then
             say "building Rust release binaries"
             if [ "$DRY" = 0 ]; then
-                CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked --offline >/dev/null 2>&1 \
-                    || CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked
+                if [ "$OFFLINE" = 1 ]; then
+                    CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked --offline
+                else
+                    CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked --offline >/dev/null 2>&1 \
+                        || CARGO_INCREMENTAL=0 cargo build --manifest-path "$ROOT/Cargo.toml" --release --workspace --locked
+                fi
                 BIN_SRC=$ROOT/target/release
+                verify_prebuilt_binaries || exit 1
             else
-                say "+ cargo build --release --workspace --locked"
+                if [ "$OFFLINE" = 1 ]; then
+                    say "+ cargo build --release --workspace --locked --offline"
+                else
+                    say "+ cargo build --release --workspace --locked"
+                fi
             fi
         else
-            echo "cargo is required when prebuilt Rust binaries are not available in $BIN_SRC" >&2
+            echo "cargo is required unless --prebuilt is passed with prebuilt binaries in $BIN_SRC" >&2
             if [ "$DRY" = 0 ]; then exit 1; fi
         fi
     fi
@@ -1072,7 +1151,14 @@ do_uninstall() {
     restore_asset metainfo "$DATA_HOME/metainfo/$APP_ID.metainfo.xml"
     restore_asset package "$APP_DIR"
     if [ "$DRY" = 0 ] && [ -e "$BACKUP_DIR/assets/extension/managed" ] && command -v gnome-extensions >/dev/null 2>&1; then
-        gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1 || true
+        local ext_was_enabled=0
+        if [ -e "$BACKUP_DIR/extension-enabled.state" ] && [ "$(sed -n '1p' "$BACKUP_DIR/extension-enabled.state")" = "enabled" ]; then
+            ext_was_enabled=1
+        fi
+        if [ "$ext_was_enabled" = 0 ]; then
+            gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1 || true
+        fi
+        rm -f "$BACKUP_DIR/extension-enabled.state"
     fi
     restore_asset extension "$EXT_DIR"
     restore_daemon_state
