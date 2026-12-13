@@ -18,6 +18,7 @@ use asusius_sys::sysfs::BatteryHealthSummary;
 use asusius_sys::upower::{
     HistoryPoint, HistoryRange, PowerDevice, PowerDeviceKind, PowerHistorySeries,
 };
+use gtk4::cairo;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::pango;
@@ -25,11 +26,14 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
+use crate::charts::rounded_rect;
 use crate::pages::{
-    a11y_name, action_button, clear_pref_group_rows, esc, info_row, prefs_scroll_page, PageContext,
+    a11y_name, action_button, clear_pref_group_rows, esc, info_row, pill_label, prefs_scroll_page,
+    PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
+use crate::theme::{connect_style_redraw, mono_font_desc, new_layout, palette};
 use crate::viewmodels::fmt_temp;
 use crate::widgets::HistoryChart;
 
@@ -37,6 +41,154 @@ const CHARGE_PRESETS: [i64; 3] = [60, 80, 100];
 const CHARGE_DEBOUNCE_MS: u32 = 700;
 const AGGREGATE_KEY: &str = "aggregate:all";
 const EMPTY_TEXT: &str = "No history recorded for this range yet.";
+
+fn preset_button_label(pct: i64, narrow: bool) -> &'static str {
+    if narrow {
+        match pct {
+            60 => "60%",
+            80 => "80%",
+            100 => "100%",
+            _ => "",
+        }
+    } else {
+        match pct {
+            60 => "60% · Desk",
+            80 => "80% · Everyday",
+            100 => "100% · Travel",
+            _ => "",
+        }
+    }
+}
+
+fn preset_tooltip(pct: i64) -> &'static str {
+    match pct {
+        60 => "60% · Desk: best for battery longevity when mostly plugged in",
+        80 => "80% · Everyday: balanced lifespan and portable runtime",
+        100 => "100% · Travel: full capacity for long trips",
+        _ => "Apply charge limit preset",
+    }
+}
+
+/// Compute primary status headline and caption for the live battery card.
+pub fn battery_status_display(
+    status: Option<&str>,
+    percent: Option<u8>,
+    limit: Option<i64>,
+    power_w: Option<f64>,
+) -> (String, String) {
+    let norm = status
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let paused_kind = matches!(
+        norm.as_str(),
+        "not charging" | "not-charging" | "full" | "fully-charged"
+    );
+    let above_limit = limit.is_some_and(|l| l < 100)
+        && percent.is_some_and(|p| i64::from(p) >= limit.unwrap_or(100));
+    if paused_kind && above_limit {
+        let mut sub = "Your battery is above its charge limit.".to_string();
+        if let Some(w) = power_w.filter(|v| v.is_finite() && *v > 0.2) {
+            sub.push_str(&format!(" · {w:.1} W"));
+        }
+        return ("Charging paused · above limit".to_string(), sub);
+    }
+
+    let headline = state_text(status);
+    let caption = match power_w.filter(|v| v.is_finite()) {
+        Some(w) if norm == "charging" => format!("Charging at {w:.1} W"),
+        Some(w) if norm == "discharging" => format!("Discharging at {w:.1} W"),
+        Some(w) => format!("{w:.1} W"),
+        None => "Waiting for power reading".to_string(),
+    };
+    (headline, caption)
+}
+
+#[derive(Clone)]
+struct ChargeLimitBar {
+    area: gtk4::DrawingArea,
+    state: Rc<RefCell<(Option<u8>, Option<i64>)>>,
+}
+
+impl ChargeLimitBar {
+    fn new() -> Self {
+        let area = gtk4::DrawingArea::new();
+        area.set_content_height(28);
+        area.set_hexpand(true);
+        let state = Rc::new(RefCell::new((None::<u8>, None::<i64>)));
+        connect_style_redraw(&area);
+        let st = Rc::clone(&state);
+        area.set_draw_func(move |_, cr, w, h| {
+            let (pct_opt, lim_opt) = *st.borrow();
+            draw_charge_limit_bar(cr, w as f64, h as f64, pct_opt, lim_opt);
+        });
+        Self { area, state }
+    }
+
+    fn widget(&self) -> &gtk4::DrawingArea {
+        &self.area
+    }
+
+    fn set_values(&self, percent: Option<u8>, limit: Option<i64>) {
+        let mut st = self.state.borrow_mut();
+        if *st != (percent, limit) {
+            *st = (percent, limit);
+            drop(st);
+            self.area.queue_draw();
+        }
+    }
+}
+
+fn draw_charge_limit_bar(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    percent: Option<u8>,
+    limit: Option<i64>,
+) {
+    if w < 12.0 || h < 12.0 {
+        return;
+    }
+    let pal = palette();
+    let track_h = 8.0;
+    let track_y = (h - track_h).max(0.0);
+    let r = track_h * 0.5;
+
+    rounded_rect(cr, 0.0, track_y, w, track_h, r);
+    cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.22);
+    let _ = cr.fill();
+
+    if let Some(pct) = percent {
+        let frac = (f64::from(pct) / 100.0).clamp(0.0, 1.0);
+        let fw = (w * frac).max(0.0);
+        if fw > 1.0 {
+            rounded_rect(cr, 0.0, track_y, fw, track_h, r);
+            let col = if pct <= 20 { pal.gold } else { pal.fill };
+            cr.set_source_rgba(col.r, col.g, col.b, 0.92);
+            let _ = cr.fill();
+        }
+    }
+
+    if let Some(lim) = limit.filter(|&l| (20..100).contains(&l)) {
+        let lx = ((lim as f64) / 100.0 * w).clamp(1.0, (w - 1.0).max(1.0));
+        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.95);
+        cr.set_line_width(2.0);
+        cr.move_to(lx, (track_y - 2.0).max(0.0));
+        cr.line_to(lx, h);
+        let _ = cr.stroke();
+
+        let layout = new_layout(cr);
+        layout.set_font_description(Some(&mono_font_desc(9.0, false)));
+        layout.set_text(&format!("Limit {lim}%"));
+        let (tw, _th) = layout.pixel_size();
+        let twf = f64::from(tw);
+        let tx = (lx - twf * 0.5).clamp(0.0, (w - twf).max(0.0));
+        cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.95);
+        cr.move_to(tx.round(), 0.0);
+        pangocairo::functions::show_layout(cr, &layout);
+    }
+}
 
 fn now_wall_s() -> f64 {
     SystemTime::now()
@@ -247,29 +399,6 @@ fn strip_scale_scroll(scale: &gtk4::Scale) {
     for sc in to_remove {
         scale.remove_controller(&sc);
     }
-}
-
-fn make_stat_cell(parent: &gtk4::FlowBox, caption: &str) -> gtk4::Label {
-    let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    cell.add_css_class("stat-cell");
-    let cap = gtk4::Label::new(Some(caption));
-    cap.add_css_class("stat-caption");
-    cap.set_xalign(0.0);
-    cap.set_wrap(true);
-    cap.set_wrap_mode(pango::WrapMode::WordChar);
-    let val = gtk4::Label::new(Some("–"));
-    val.add_css_class("stat-cell-value");
-    val.add_css_class("numeric");
-    val.set_xalign(0.0);
-    val.set_wrap(true);
-    val.set_wrap_mode(pango::WrapMode::WordChar);
-    cell.append(&cap);
-    cell.append(&val);
-    parent.append(&cell);
-    if let Some(child) = cell.parent() {
-        child.set_focusable(false);
-    }
-    val
 }
 
 fn make_value_row(title: &str, subtitle: &str, numeric: bool) -> (adw::ActionRow, gtk4::Label) {
@@ -686,20 +815,24 @@ struct UiRefs {
     // Live status card
     card_big: gtk4::Label,
     card_state: gtk4::Label,
-    card_w: gtk4::Label,
+    card_sub: gtk4::Label,
+    charge_bar: ChargeLimitBar,
     card_v: gtk4::Label,
     card_cpu: gtk4::Label,
 
     // Charge limit controls
     limit_top: gtk4::Box,
     big_limit: gtk4::Label,
+    custom_pill: gtk4::Label,
     limit_hint: gtk4::Label,
     presets_box: gtk4::Box,
+    preset_btns: Vec<(i64, gtk4::Button)>,
     limit_adj: gtk4::Adjustment,
     limit_scale: gtk4::Scale,
     oneshot_row: adw::ActionRow,
     limit_err_row: adw::ActionRow,
     current_limit: Cell<Option<i64>>,
+    last_known_limit: Cell<Option<i64>>,
     limit_cap_avail: Cell<Option<bool>>,
     quiet: Cell<bool>,
     pending_timer: RefCell<Option<glib::SourceId>>,
@@ -759,33 +892,33 @@ impl BatteryPage {
         let status_group = adw::PreferencesGroup::new();
         status_group.set_title("Battery");
 
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         card.add_css_class("tile");
-        let card_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let card_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
         let card_big = gtk4::Label::new(Some("–"));
         card_big.add_css_class("big-scale-value");
+        card_big.set_valign(gtk4::Align::Center);
+        let status_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        status_box.set_hexpand(true);
+        status_box.set_valign(gtk4::Align::Center);
         let card_state = gtk4::Label::new(Some("–"));
-        card_state.add_css_class("stat-sub");
+        card_state.add_css_class("panel-title");
         card_state.set_xalign(0.0);
         card_state.set_wrap(true);
         card_state.set_wrap_mode(pango::WrapMode::WordChar);
-        card_state.set_hexpand(true);
-        card_state.set_valign(gtk4::Align::Center);
+        let card_sub = gtk4::Label::new(Some("Reading battery status…"));
+        card_sub.add_css_class("stat-sub");
+        card_sub.set_xalign(0.0);
+        card_sub.set_wrap(true);
+        card_sub.set_wrap_mode(pango::WrapMode::WordChar);
+        status_box.append(&card_state);
+        status_box.append(&card_sub);
         card_top.append(&card_big);
-        card_top.append(&card_state);
+        card_top.append(&status_box);
         card.append(&card_top);
 
-        let stats = gtk4::FlowBox::new();
-        stats.set_selection_mode(gtk4::SelectionMode::None);
-        stats.set_homogeneous(true);
-        stats.set_min_children_per_line(1);
-        stats.set_max_children_per_line(3);
-        stats.set_column_spacing(8);
-        stats.set_row_spacing(8);
-        let card_w = make_stat_cell(&stats, "Battery power");
-        let card_v = make_stat_cell(&stats, "Voltage");
-        let card_cpu = make_stat_cell(&stats, "CPU package");
-        card.append(&stats);
+        let charge_bar = ChargeLimitBar::new();
+        card.append(charge_bar.widget());
         status_group.add(&card);
 
         // 2. Charge limit group
@@ -795,11 +928,18 @@ impl BatteryPage {
             "Stopping below 100% slows battery wear when you are mostly plugged in.",
         ));
 
-        let lim_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        let lim_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         lim_box.add_css_class("tile");
         let limit_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let lim_val_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        lim_val_box.set_valign(gtk4::Align::Center);
         let big_limit = gtk4::Label::new(Some("–"));
         big_limit.add_css_class("big-scale-value");
+        let custom_pill = pill_label("Custom", "dim");
+        custom_pill.set_visible(false);
+        lim_val_box.append(&big_limit);
+        lim_val_box.append(&custom_pill);
+
         let limit_hint = gtk4::Label::new(Some(""));
         limit_hint.add_css_class("stat-sub");
         limit_hint.set_xalign(0.0);
@@ -813,9 +953,11 @@ impl BatteryPage {
         presets_box.add_css_class("linked");
 
         let limit_adj = gtk4::Adjustment::new(80.0, 20.0, 100.0, 1.0, 5.0, 0.0);
+        let mut preset_btns = Vec::with_capacity(CHARGE_PRESETS.len());
         for pct in CHARGE_PRESETS {
-            let b = gtk4::Button::with_label(&format!("{pct}%"));
+            let b = gtk4::Button::with_label(preset_button_label(pct, false));
             b.add_css_class("numeric");
+            b.set_tooltip_text(Some(preset_tooltip(pct)));
             let adj_w = limit_adj.downgrade();
             b.connect_clicked(move |_| {
                 if let Some(a) = adj_w.upgrade() {
@@ -823,8 +965,9 @@ impl BatteryPage {
                 }
             });
             presets_box.append(&b);
+            preset_btns.push((pct, b));
         }
-        limit_top.append(&big_limit);
+        limit_top.append(&lim_val_box);
         limit_top.append(&limit_hint);
         limit_top.append(&presets_box);
         lim_box.append(&limit_top);
@@ -838,41 +981,71 @@ impl BatteryPage {
             limit_scale.add_mark(pct as f64, gtk4::PositionType::Bottom, None);
         }
         lim_box.append(&limit_scale);
+
+        let end_labels = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let min_lbl = gtk4::Label::new(Some("20%"));
+        min_lbl.add_css_class("caption");
+        min_lbl.add_css_class("dim-label");
+        min_lbl.add_css_class("numeric");
+        let end_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        end_spacer.set_hexpand(true);
+        let max_lbl = gtk4::Label::new(Some("100%"));
+        max_lbl.add_css_class("caption");
+        max_lbl.add_css_class("dim-label");
+        max_lbl.add_css_class("numeric");
+        end_labels.append(&min_lbl);
+        end_labels.append(&end_spacer);
+        end_labels.append(&max_lbl);
+        lim_box.append(&end_labels);
         limit_group.add(&lim_box);
 
-        let g_extra = adw::PreferencesGroup::new();
         let oneshot_row = adw::ActionRow::new();
         oneshot_row.set_title(&esc("Charge to 100% once"));
-        oneshot_row.set_subtitle(&esc("For a long trip. The limit returns afterwards."));
-        let oneshot_btn = action_button("Charge now", "", None);
+        oneshot_row.set_subtitle(&esc(
+            "For a long trip. Returns to your charge limit afterwards.",
+        ));
+        oneshot_row.set_subtitle_lines(0);
+        let oneshot_btn = action_button("Charge once", "suggested-action", None);
         let hub_os = Rc::clone(&ctx.hub);
         oneshot_btn.connect_clicked(move |_| hub_os.send(GuiCommand::OneShotFullCharge));
         oneshot_row.add_suffix(&oneshot_btn);
 
         let limit_err_row = info_row("Charge limit unavailable", "", "dialog-warning-symbolic");
         limit_err_row.set_visible(false);
-        g_extra.add(&oneshot_row);
-        g_extra.add(&limit_err_row);
+        limit_group.add(&oneshot_row);
+        limit_group.add(&limit_err_row);
 
         // 3. Health & Analytics
         let health_group = adw::PreferencesGroup::new();
-        health_group.set_title("Health");
-        let (h_row, h_val) = make_value_row("Health", "Full charge vs. design capacity", true);
+        health_group.set_title("Battery health");
+        let (h_row, h_val) =
+            make_value_row("Maximum capacity", "Full charge vs. design capacity", true);
         let health_bar = gtk4::LevelBar::for_interval(0.0, 100.0);
         health_bar.set_valign(gtk4::Align::Center);
         health_bar.set_size_request(120, -1);
         h_row.add_suffix(&health_bar);
         let (cap_row, cap_val) = make_value_row("Capacity", "", true);
         let (cyc_row, cyc_val) = make_value_row("Charge cycles", "", true);
-        let (now_row, now_val) = make_value_row("Right now", "", true);
         let (analytics_row, analytics_val) = make_value_row(
             "Power analytics",
             "Rolling average discharge and dGPU impact",
             false,
         );
-        for r in [&h_row, &cap_row, &cyc_row, &now_row, &analytics_row] {
+        for r in [&h_row, &cap_row, &cyc_row, &analytics_row] {
             health_group.add(r);
         }
+
+        let tech_exp = adw::ExpanderRow::new();
+        tech_exp.set_title(&esc("Technical details"));
+        tech_exp.set_subtitle(&esc("Voltage, CPU package and live power breakdown"));
+        tech_exp.set_expanded(false);
+        let (v_row, card_v) = make_value_row("Voltage", "", true);
+        let (cpu_row, card_cpu) = make_value_row("CPU package", "", true);
+        let (now_row, now_val) = make_value_row("Live breakdown", "", true);
+        tech_exp.add_row(&v_row);
+        tech_exp.add_row(&cpu_row);
+        tech_exp.add_row(&now_row);
+        health_group.add(&tech_exp);
 
         // 4. UPower device groups
         let batteries_group = adw::PreferencesGroup::new();
@@ -1026,7 +1199,6 @@ impl BatteryPage {
         let root = prefs_scroll_page(&[
             &status_group,
             &limit_group,
-            &g_extra,
             &health_group,
             &batteries_group,
             &periph_group,
@@ -1038,18 +1210,22 @@ impl BatteryPage {
             ctx,
             card_big,
             card_state,
-            card_w,
+            card_sub,
+            charge_bar,
             card_v,
             card_cpu,
             limit_top,
             big_limit,
+            custom_pill,
             limit_hint,
             presets_box,
+            preset_btns,
             limit_adj: limit_adj.clone(),
             limit_scale,
             oneshot_row,
             limit_err_row,
             current_limit: Cell::new(None),
+            last_known_limit: Cell::new(None),
             limit_cap_avail: Cell::new(None),
             quiet: Cell::new(false),
             pending_timer: RefCell::new(None),
@@ -1094,8 +1270,7 @@ impl BatteryPage {
         limit_adj.connect_value_changed(move |adj| {
             let Some(u) = ui_lim.upgrade() else { return };
             let v = adj.value().round() as i64;
-            u.big_limit.set_text(&format!("{v}%"));
-            u.limit_hint.set_text(charge_limit_hint(v));
+            sync_limit_visuals(&u, v);
             if u.quiet.get() {
                 return;
             }
@@ -1225,6 +1400,26 @@ impl Drop for BatteryPage {
     }
 }
 
+fn sync_limit_visuals(ui: &UiRefs, value: i64) {
+    ui.big_limit.set_text(&format!("{value}%"));
+    ui.limit_hint.set_text(charge_limit_hint(value));
+    let is_preset = CHARGE_PRESETS.contains(&value);
+    ui.custom_pill.set_visible(!is_preset);
+    for (pct, btn) in &ui.preset_btns {
+        if *pct == value {
+            btn.add_css_class("suggested-action");
+        } else {
+            btn.remove_css_class("suggested-action");
+        }
+    }
+    let bat_pct = ui
+        .last_snap
+        .borrow()
+        .as_ref()
+        .and_then(|s| s.battery.percent);
+    ui.charge_bar.set_values(bat_pct, Some(value));
+}
+
 fn commit_charge_limit(ui: &UiRefs) {
     let raw = ui.limit_adj.value().round() as i64;
     match validate_charge_limit(raw) {
@@ -1286,17 +1481,26 @@ fn render_live_card(ui: &UiRefs) {
         .map(|p| format!("{p}%"))
         .unwrap_or_else(|| "–".into());
     ui.card_big.set_text(&pct_txt);
-    ui.card_state
-        .set_text(&state_text(snap.battery.status.as_deref()));
 
-    ui.card_w.set_text(
-        &snap
-            .battery
-            .power_w
-            .filter(|w| w.is_finite())
-            .map(|w| format!("{w:.1} W"))
-            .unwrap_or_else(|| "–".into()),
+    let active_limit = snap
+        .battery
+        .charge_limit
+        .or_else(|| ui.last_known_limit.get())
+        .or_else(|| ui.current_limit.get());
+    if snap.battery.charge_limit.is_some() {
+        ui.last_known_limit.set(snap.battery.charge_limit);
+    }
+
+    let (headline, caption) = battery_status_display(
+        snap.battery.status.as_deref(),
+        snap.battery.percent,
+        active_limit,
+        snap.battery.power_w,
     );
+    ui.card_state.set_text(&headline);
+    ui.card_sub.set_text(&caption);
+    ui.charge_bar.set_values(snap.battery.percent, active_limit);
+
     let v_opt = snap
         .battery
         .voltage_v
@@ -1676,6 +1880,9 @@ impl PageWidget for BatteryPage {
         } else {
             gtk4::Align::Fill
         });
+        for (pct, btn) in &self.ui.preset_btns {
+            btn.set_label(preset_button_label(*pct, narrow));
+        }
         self.ui.hist_head.set_orientation(if narrow {
             gtk4::Orientation::Vertical
         } else {
@@ -1772,12 +1979,13 @@ impl PageWidget for BatteryPage {
 
                 if let Some(lim) = health.charge_limit {
                     self.ui.current_limit.set(Some(lim));
+                    self.ui.last_known_limit.set(Some(lim));
                     self.ui.quiet.set(true);
                     self.ui.limit_adj.set_value(lim as f64);
                     self.ui.quiet.set(false);
-                    self.ui.big_limit.set_text(&format!("{lim}%"));
-                    self.ui.limit_hint.set_text(charge_limit_hint(lim));
+                    sync_limit_visuals(&self.ui, lim);
                     update_limit_availability(&self.ui, None);
+                    render_live_card(&self.ui);
                 } else if self.ui.limit_cap_avail.get() == Some(false) {
                     update_limit_availability(&self.ui, None);
                 }
@@ -1918,6 +2126,23 @@ mod tests {
             }],
             voltage: vec![],
         }
+    }
+
+    #[test]
+    fn battery_status_display_flags_paused_above_limit_calmly() {
+        let (title, sub) =
+            battery_status_display(Some("Not charging"), Some(82), Some(80), Some(0.0));
+        assert_eq!(title, "Charging paused · above limit");
+        assert_eq!(sub, "Your battery is above its charge limit.");
+
+        let (t2, s2) = battery_status_display(Some("Discharging"), Some(65), Some(80), Some(11.4));
+        assert_eq!(t2, "Discharging");
+        assert_eq!(s2, "Discharging at 11.4 W");
+
+        let (t3, s3) =
+            battery_status_display(Some("Not charging"), Some(100), Some(100), Some(0.0));
+        assert_eq!(t3, "Plugged in");
+        assert_eq!(s3, "0.0 W");
     }
 
     #[test]
