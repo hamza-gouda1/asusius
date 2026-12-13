@@ -768,7 +768,7 @@ impl DashboardPage {
         hero_therm_win.set_valign(gtk4::Align::Center);
         hero_therm_win.set_hexpand(true);
         hero_therm_win.set_xalign(0.0);
-        let hero_fans_btn = action_button("Fan curves →", "flat", None);
+        let hero_fans_btn = action_button("Fan curves", "flat", None);
         let nav_hero_fans = Rc::clone(&ctx.navigate);
         hero_fans_btn.connect_clicked(move |_| nav_hero_fans("fans"));
         hero_therm_hdr.append(&hero_therm_title);

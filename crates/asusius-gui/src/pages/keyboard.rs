@@ -1945,7 +1945,7 @@ fn describe_hw(ui: &Rc<UiRefs>) {
         kbd_controls(f.current.mode, f.device_type, f.blend).breathe
     };
     let note = if base == HW_NOTE && soft_active {
-        "Paused while a software effect is selected; switch to Software → Off to resume firmware lighting.".to_string()
+        "Paused while a software effect is selected; switch to Software › Off to resume firmware lighting.".to_string()
     } else if breathe == "blend" && base == HW_NOTE {
         "The firmware breathes Colour 1; Two colours adds the fade to Colour 2 in software."
             .to_string()

@@ -758,9 +758,9 @@ pub fn format_power_policy_summary(
                     h.application_id.as_str()
                 };
                 if h.reason.is_empty() {
-                    format!("{app} → {}", h.profile)
+                    format!("{app}: {}", h.profile)
                 } else {
-                    format!("{app} → {} ({})", h.profile, h.reason)
+                    format!("{app}: {} ({})", h.profile, h.reason)
                 }
             })
             .collect::<Vec<_>>()
@@ -2267,6 +2267,6 @@ mod tests {
         assert!(exp.asusius_holders.contains("Automation rule ac-rule"));
         assert!(exp
             .holds
-            .contains("org.gnome.Boxes → performance (VM active)"));
+            .contains("org.gnome.Boxes: performance (VM active)"));
     }
 }

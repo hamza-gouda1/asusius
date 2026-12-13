@@ -152,10 +152,8 @@ impl SvcCol {
 fn format_state_symbol_text(u: &ServiceUnit) -> String {
     let label = u.state_text();
     match u.state_tone() {
-        "ok" => format!("● {label}"),
-        "dim" => format!("○ {label}"),
-        "err" => format!("✕ {label}"),
-        "warn" => format!("◐ {label}"),
+        "err" => format!("× {label}"),
+        "warn" => format!("• {label}"),
         _ => label,
     }
 }
