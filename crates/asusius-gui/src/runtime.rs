@@ -706,6 +706,24 @@ impl GuiBackendHub {
             .map(|h| h.items().iter().cloned().collect())
             .unwrap_or_default()
     }
+
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        let (cmd_tx, _cmd_rx) = async_channel::bounded::<GuiCommand>(16);
+        Self {
+            cmd_tx,
+            want_processes: Arc::new(AtomicBool::new(false)),
+            want_vmstat: Arc::new(AtomicBool::new(false)),
+            sample_hz: Arc::new(AtomicU8::new(1)),
+            sampling_paused: Arc::new(AtomicBool::new(false)),
+            disk_scan_cancel: Arc::new(AtomicBool::new(false)),
+            updates_cancel: Arc::new(AtomicBool::new(false)),
+            updates_auto_checked: Arc::new(AtomicBool::new(false)),
+            mem_history: Arc::new(std::sync::Mutex::new(MemHistory::default())),
+            telemetry_store: Arc::new(std::sync::Mutex::new(SharedTelemetryStore::default())),
+            join: None,
+        }
+    }
 }
 
 impl Drop for GuiBackendHub {

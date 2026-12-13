@@ -43,8 +43,15 @@ pub trait PageWidget {
     fn can_park(&self) -> bool {
         true
     }
+    fn wants_processes(&self) -> bool {
+        false
+    }
+    fn wants_vmstat(&self) -> bool {
+        false
+    }
     fn on_shown(&mut self) {}
     fn on_hidden(&mut self) {}
+    fn on_disposed(&mut self) {}
     fn on_telemetry(&mut self, _snap: &TelemetrySnapshot, _temp_unit: &str) {}
     fn on_static_info(&mut self, _info: &StaticSystemInfo) {}
     fn on_processes(&mut self, _procs: &[ProcEntry], _apps: &[AppMemoryRow]) {}
@@ -1057,6 +1064,27 @@ fn add_toast_action(
     overlay.add_toast(t);
 }
 
+pub(crate) fn compute_page_demand(
+    active_key: &str,
+    page_wants_procs: bool,
+    page_wants_vmstat: bool,
+    sample_hz: u8,
+) -> (bool, bool, u8) {
+    let want_procs = active_key == "processes" || page_wants_procs;
+    let want_vmstat = active_key == "memory" || page_wants_vmstat;
+    (want_procs, want_vmstat, sample_hz)
+}
+
+fn sync_active_page_demand(st: &WindowState) {
+    let sample_hz = find_nav_entry(&st.active_key).map_or(1, |e| e.sample_hz);
+    let (p_procs, p_vmstat) = st
+        .pages
+        .get(&st.active_key)
+        .map_or((false, false), |p| (p.wants_processes(), p.wants_vmstat()));
+    let (wp, wv, hz) = compute_page_demand(&st.active_key, p_procs, p_vmstat, sample_hz);
+    st.hub.set_page_demand(wp, wv, hz);
+}
+
 fn evict_one_lru(st: &mut WindowState, keep_key: &str) -> bool {
     let victim = st
         .lru_order
@@ -1073,7 +1101,7 @@ fn evict_one_lru(st: &mut WindowState, keep_key: &str) -> bool {
         if let Some(saved) = page.save_state() {
             st.parked_states.insert(vkey.clone(), saved);
         }
-        page.on_hidden();
+        page.on_disposed();
         st.stack.remove(&page.widget());
     }
     st.lru_order.retain(|k| k != &vkey);
@@ -1212,11 +1240,7 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
         st.lru_order.retain(|k| k != key);
         st.lru_order.push(key.to_string());
         st.split_view.set_show_content(true);
-        st.hub.set_page_demand(
-            matches!(key, "processes" | "memory"),
-            key == "memory",
-            entry.sample_hz,
-        );
+        sync_active_page_demand(&st);
 
         let mut evicted_any = false;
         while st.pages.len() > MAX_LIVE_PAGES {
@@ -1282,7 +1306,7 @@ fn schedule_park(state: &Rc<RefCell<WindowState>>, key: &str) {
                     if let Some(saved) = page.save_state() {
                         st.parked_states.insert(key_owned.clone(), saved);
                     }
-                    page.on_hidden();
+                    page.on_disposed();
                     st.stack.remove(&page.widget());
                     parked = true;
                 }
@@ -1741,4 +1765,113 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
 
     sw.add_section(&sec);
     sw.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_page_demand, PageWidget};
+    use crate::runtime::GuiBackendHub;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn c6_compute_page_demand_reflects_visible_page_state() {
+        assert_eq!(
+            compute_page_demand("dashboard", false, false, 1),
+            (false, false, 1)
+        );
+        assert_eq!(
+            compute_page_demand("processes", true, false, 2),
+            (true, false, 2)
+        );
+        assert_eq!(
+            compute_page_demand("memory", false, true, 2),
+            (false, true, 2)
+        );
+        assert_eq!(
+            compute_page_demand("memory", true, true, 2),
+            (true, true, 2)
+        );
+    }
+
+    struct DummyDemandPage {
+        procs: bool,
+        vmstat: bool,
+        disposed: Cell<usize>,
+        hidden: Cell<usize>,
+    }
+
+    impl PageWidget for DummyDemandPage {
+        fn widget(&self) -> gtk4::Widget {
+            panic!("unused in non-display demand test")
+        }
+        fn wants_processes(&self) -> bool {
+            self.procs
+        }
+        fn wants_vmstat(&self) -> bool {
+            self.vmstat
+        }
+        fn on_hidden(&mut self) {
+            self.hidden.set(self.hidden.get() + 1);
+        }
+        fn on_disposed(&mut self) {
+            self.disposed.set(self.disposed.get() + 1);
+        }
+    }
+
+    #[test]
+    fn c6_parking_or_disposing_background_page_never_clears_visible_page_demand() {
+        let hub = GuiBackendHub::new_for_test();
+
+        let mut mem_page = DummyDemandPage {
+            procs: true,
+            vmstat: true,
+            disposed: Cell::new(0),
+            hidden: Cell::new(0),
+        };
+        let mut proc_page = DummyDemandPage {
+            procs: true,
+            vmstat: false,
+            disposed: Cell::new(0),
+            hidden: Cell::new(0),
+        };
+
+        // 1) Memory (app_open=true) -> Processes -> park/dispose Memory after 30s
+        let (wp, wv, hz) = compute_page_demand(
+            "memory",
+            mem_page.wants_processes(),
+            mem_page.wants_vmstat(),
+            2,
+        );
+        hub.set_page_demand(wp, wv, hz);
+        mem_page.on_hidden();
+        proc_page.on_shown();
+        let (wp, wv, hz) = compute_page_demand(
+            "processes",
+            proc_page.wants_processes(),
+            proc_page.wants_vmstat(),
+            2,
+        );
+        hub.set_page_demand(wp, wv, hz);
+        // Simulate park expiry disposing mem_page in background: must keep want_processes == true.
+        mem_page.on_disposed();
+        assert_eq!(mem_page.disposed.get(), 1);
+        assert!(hub.want_processes.load(Ordering::Relaxed));
+        assert!(!hub.want_vmstat.load(Ordering::Relaxed));
+
+        // 2) Processes -> Memory (app_open=true) -> park/dispose Processes after 30s
+        proc_page.on_hidden();
+        mem_page.on_shown();
+        let (wp, wv, hz) = compute_page_demand(
+            "memory",
+            mem_page.wants_processes(),
+            mem_page.wants_vmstat(),
+            2,
+        );
+        hub.set_page_demand(wp, wv, hz);
+        proc_page.on_disposed();
+        assert_eq!(proc_page.disposed.get(), 1);
+        assert!(hub.want_processes.load(Ordering::Relaxed));
+        assert!(hub.want_vmstat.load(Ordering::Relaxed));
+    }
 }

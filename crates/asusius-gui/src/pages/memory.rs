@@ -1699,15 +1699,18 @@ impl PageWidget for MemoryPage {
         self.root.clone().upcast()
     }
 
+    fn wants_processes(&self) -> bool {
+        self.inner.borrow().app_open
+    }
+
+    fn wants_vmstat(&self) -> bool {
+        true
+    }
+
     fn on_shown(&mut self) {
         {
             let mut st = self.inner.borrow_mut();
             st.shown = true;
-            st.ctx.hub.want_vmstat.store(true, Ordering::Relaxed);
-            st.ctx
-                .hub
-                .want_processes
-                .store(st.app_open, Ordering::Relaxed);
         }
         sync_charts(&self.inner);
         refresh_readout(&self.inner);
@@ -1716,8 +1719,6 @@ impl PageWidget for MemoryPage {
     fn on_hidden(&mut self) {
         let mut st = self.inner.borrow_mut();
         st.shown = false;
-        st.ctx.hub.want_vmstat.store(false, Ordering::Relaxed);
-        st.ctx.hub.want_processes.store(false, Ordering::Relaxed);
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {

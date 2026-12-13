@@ -12,7 +12,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asusius_sys::procs::{inspect_process, ProcEntry, ProcessDetails};
@@ -2137,11 +2136,14 @@ impl PageWidget for ProcessesPage {
         self.inner.borrow().inspector.is_none()
     }
 
+    fn wants_processes(&self) -> bool {
+        true
+    }
+
     fn on_shown(&mut self) {
         let hub = {
             let mut st = self.inner.borrow_mut();
             st.shown = true;
-            st.ctx.hub.want_processes.store(true, Ordering::Relaxed);
             Rc::clone(&st.ctx.hub)
         };
         hub.send(GuiCommand::RefreshProcesses);
@@ -2165,7 +2167,6 @@ impl PageWidget for ProcessesPage {
             if let Some(id) = st.insp_timer.take() {
                 id.remove();
             }
-            st.ctx.hub.want_processes.store(false, Ordering::Relaxed);
             st.root_store.remove_all();
             if let Some(ref s) = st.sec_apps.borrow().children {
                 s.remove_all();
