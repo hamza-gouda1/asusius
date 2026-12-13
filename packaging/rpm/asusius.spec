@@ -35,9 +35,10 @@ MCP agent server for ASUS TUF and ROG laptops.
 %autosetup
 
 %build
+# Offline RPM builds require vendored Cargo sources configured in .cargo/config.toml.
 export CARGO_NET_OFFLINE=true
 export CARGO_INCREMENTAL=0
-cargo build --release --workspace --locked || cargo build --release --workspace
+cargo build --release --workspace --locked --offline
 
 %install
 install -Dm0755 target/release/asusius %{buildroot}%{_bindir}/asusius

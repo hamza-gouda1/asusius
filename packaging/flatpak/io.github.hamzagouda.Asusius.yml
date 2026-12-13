@@ -27,6 +27,7 @@ build-options:
   env:
     CARGO_HOME: /run/build/asusius/.cargo
     CARGO_INCREMENTAL: "0"
+    CARGO_NET_OFFLINE: "true"
 modules:
   - name: asusius
     buildsystem: simple
@@ -42,5 +43,7 @@ modules:
       - install -Dm0644 data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg
       - install -Dm0644 data/quirks/models.json ${FLATPAK_DEST}/share/asusius/quirks/models.json
     sources:
+      # Generate offline Flathub Cargo sources with:
+      # flatpak-cargo-generator Cargo.lock -o cargo-sources.json
       - type: dir
         path: ../..
