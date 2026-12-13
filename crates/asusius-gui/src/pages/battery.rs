@@ -34,7 +34,7 @@ use crate::pages::{
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
-use crate::theme::{connect_style_redraw, mono_font_desc, new_layout, palette};
+use crate::theme::{connect_style_redraw, new_layout, palette, sans_font_desc};
 use crate::viewmodels::fmt_temp;
 use crate::widgets::HistoryChart;
 
@@ -180,7 +180,7 @@ fn draw_charge_limit_bar(
         let _ = cr.stroke();
 
         let layout = new_layout(cr);
-        layout.set_font_description(Some(&mono_font_desc(9.0, false)));
+        layout.set_font_description(Some(&sans_font_desc(9.0, false)));
         layout.set_text(&format!("Limit {lim}%"));
         let (tw, _th) = layout.pixel_size();
         let twf = f64::from(tw);
@@ -2257,7 +2257,7 @@ fn format_wear_summary(trend: &[DegradationPoint]) -> (String, String, bool) {
             let delta = last.health_pct - first.health_pct;
             (
                 format!(
-                    "{:.1}% → {:.1}% across {} days ({delta:+.1}%)",
+                    "{:.1}% to {:.1}% across {} days ({delta:+.1}%)",
                     first.health_pct,
                     last.health_pct,
                     valid.len()
@@ -2648,7 +2648,7 @@ mod tests {
             cycle_count: Some(13),
         });
         let (sub2, val2, chart2) = format_wear_summary(&summary.health_trend);
-        assert!(sub2.contains("98.4% → 97.9% across 2 days (-0.5%)"));
+        assert!(sub2.contains("98.4% to 97.9% across 2 days (-0.5%)"));
         assert_eq!(val2, "97.9%");
         assert!(chart2);
     }

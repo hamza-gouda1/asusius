@@ -39,6 +39,7 @@ pub const ICON_SYMBOLIC_SVG: &[u8] = include_bytes!(
 );
 
 static MONO_FAMILY: OnceLock<String> = OnceLock::new();
+static UI_SANS_FAMILY: OnceLock<String> = OnceLock::new();
 
 pub fn mono_family() -> &'static str {
     MONO_FAMILY.get_or_init(|| {
@@ -55,6 +56,20 @@ pub fn mono_family() -> &'static str {
     })
 }
 
+pub fn ui_sans_family() -> &'static str {
+    UI_SANS_FAMILY.get_or_init(|| {
+        gtk4::Settings::default()
+            .and_then(|s| s.gtk_font_name())
+            .and_then(|name| {
+                let desc = pango::FontDescription::from_string(&name);
+                desc.family()
+                    .map(|f| f.to_string())
+                    .filter(|f| !f.trim().is_empty())
+            })
+            .unwrap_or_else(|| "Sans".into())
+    })
+}
+
 thread_local! {
     static FONT_CACHE: RefCell<HashMap<(bool, u32, bool), pango::FontDescription>> = RefCell::new(HashMap::new());
     static ICON_CACHE: RefCell<Option<Option<gdk::Texture>>> = const { RefCell::new(None) };
@@ -62,6 +77,7 @@ thread_local! {
 
 /// Cached Pango monospace `FontDescription` snapped to 3 canonical tiers (7.5 / 9 / 10 pt)
 /// so Pango/Cairo/Pixman share one small set of scaled font faces across all pages.
+#[allow(dead_code)]
 pub fn mono_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
     let snapped: f64 = if size_pt <= 7.8 {
         7.5
@@ -84,23 +100,18 @@ pub fn mono_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
     })
 }
 
-/// Cached Pango UI sans `FontDescription` snapped to 9 / 10 / 11 pt tiers for Cairo labels.
+/// Cached Pango UI sans `FontDescription` snapped to 9 / 10 pt tiers using the active GTK UI font family.
 pub fn sans_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
-    let snapped: f64 = if size_pt <= 9.2 {
-        9.0
-    } else if size_pt <= 10.4 {
-        10.0
-    } else {
-        11.0
-    };
+    let snapped: f64 = if size_pt <= 9.6 { 9.0 } else { 10.0 };
     let key = (false, (snapped * 10.0).round() as u32, bold);
     FONT_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if let Some(existing) = map.get(&key) {
             return existing.clone();
         }
+        let fam = ui_sans_family();
         let weight = if bold { "Bold " } else { "" };
-        let desc = pango::FontDescription::from_string(&format!("Sans {weight}{snapped}"));
+        let desc = pango::FontDescription::from_string(&format!("{fam} {weight}{snapped}"));
         map.insert(key, desc.clone());
         desc
     })

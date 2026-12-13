@@ -18,9 +18,7 @@ use gtk4::prelude::*;
 
 use crate::chartmath::{axis_span, bezier_controls, segments, window_points, SeriesRing};
 use crate::palette::{ChartPalette, Rgba};
-use crate::theme::{
-    connect_style_redraw, is_dark, mono_font_desc, new_layout, palette, sans_font_desc,
-};
+use crate::theme::{connect_style_redraw, is_dark, new_layout, palette, sans_font_desc};
 use crate::viewmodels::temp_value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1215,8 +1213,8 @@ fn draw_core_grid(
     let cw = ((w - gap * ((cols - 1) as f64)) / (cols as f64)).max(40.0);
 
     let lay = new_layout(cr);
-    let small = mono_font_desc(9.0, false);
-    let big = mono_font_desc(10.5, true);
+    let small = sans_font_desc(9.0, false);
+    let big = sans_font_desc(10.0, true);
 
     let mut latest_t = f64::NEG_INFINITY;
     for info in infos {

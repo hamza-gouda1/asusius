@@ -28,7 +28,7 @@ use libadwaita as adw;
 use crate::chartmath::{nice_range, GAP_FACTOR};
 use crate::charts::{legend_widget, rounded_rect};
 use crate::palette::Rgba;
-use crate::theme::{connect_style_redraw, is_dark, mono_font_desc, new_layout, palette};
+use crate::theme::{connect_style_redraw, is_dark, new_layout, palette, sans_font_desc};
 use crate::viewmodels::{
     bubble_rect, clamp_fan_point, fmt_bytes, is_animated, nudge_fan_point,
     pick_contrast_ink_with_ratio, preview_colour, pwm_to_pct, squarify_rects, sunburst_arcs,
@@ -378,7 +378,7 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
     let pw = (w - pl - pr).max(10.0);
     let ph = (h - pt_m - pb).max(10.0);
     let layout = new_layout(cr);
-    layout.set_font_description(Some(&mono_font_desc(9.0, false)));
+    layout.set_font_description(Some(&sans_font_desc(9.0, false)));
 
     cr.set_line_width(1.0);
     for pct in [0, 25, 50, 75, 100] {
@@ -421,7 +421,7 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
 
         let unit_sym = if st.temp_unit == "F" { "°F" } else { "°C" };
         let disp_t = temp_value(lt, &st.temp_unit).round();
-        layout.set_font_description(Some(&mono_font_desc(9.0, true)));
+        layout.set_font_description(Some(&sans_font_desc(9.0, true)));
         layout.set_text(&format!("{disp_t:.0} {unit_sym}"));
         let (tw, th) = layout.pixel_size();
         let (twf, thf) = (f64::from(tw), f64::from(th));
@@ -522,7 +522,7 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
     if st.selected < pts.len() {
         let pt = st.points[st.selected];
         let (px, py) = pts[st.selected];
-        layout.set_font_description(Some(&mono_font_desc(10.0, true)));
+        layout.set_font_description(Some(&sans_font_desc(10.0, true)));
         layout.set_text(&format!("{}° · {:.0}%", pt.temp, pwm_to_pct(pt.pwm)));
         let (tw, th) = layout.pixel_size();
         let (twf, thf) = (f64::from(tw), f64::from(th));
@@ -1177,7 +1177,7 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
             if cell.w >= 11.0 && cell.h >= 8.0 {
                 let is_multi = lbl.len() > 1;
                 let lay = wasd_layout.get_or_insert_with(|| new_layout(cr));
-                lay.set_font_description(Some(&mono_font_desc(
+                lay.set_font_description(Some(&sans_font_desc(
                     if is_multi { 6.0 } else { 7.5 },
                     true,
                 )));
@@ -2328,7 +2328,7 @@ fn tile_plate_rgb(bg: (f64, f64, f64), ink: (f64, f64, f64)) -> (f64, f64, f64) 
 fn draw_empty_disk(cr: &cairo::Context, w: f64, h: f64, title: &str, sub: Option<&str>) {
     let pal = palette();
     let lay = new_layout(cr);
-    lay.set_font_description(Some(&mono_font_desc(10.0, false)));
+    lay.set_font_description(Some(&sans_font_desc(10.0, false)));
     lay.set_width(((w - 32.0).max(10.0) * f64::from(pango::SCALE)) as i32);
     lay.set_text(title);
     let (lw, lh) = lay.pixel_size();
@@ -2340,7 +2340,7 @@ fn draw_empty_disk(cr: &cairo::Context, w: f64, h: f64, title: &str, sub: Option
     pangocairo::functions::show_layout(cr, &lay);
     if let Some(sub_txt) = sub {
         let lay2 = new_layout(cr);
-        lay2.set_font_description(Some(&mono_font_desc(8.5, false)));
+        lay2.set_font_description(Some(&sans_font_desc(8.5, false)));
         lay2.set_width(((w - 32.0).max(10.0) * f64::from(pango::SCALE)) as i32);
         lay2.set_wrap(pango::WrapMode::WordChar);
         lay2.set_text(sub_txt);
@@ -2373,7 +2373,7 @@ fn draw_disk_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut DiskChartState)
     }
     let weights: Vec<f64> = st.items.iter().map(|i| i.bytes as f64).collect();
     let layout = new_layout(cr);
-    layout.set_font_description(Some(&mono_font_desc(8.0, false)));
+    layout.set_font_description(Some(&sans_font_desc(8.0, false)));
 
     match st.mode {
         DiskChartMode::Treemap => {
@@ -2466,12 +2466,12 @@ fn draw_tree_treemap(cr: &cairo::Context, w: f64, h: f64, st: &DiskChartState) {
     }
 
     let name_l = new_layout(cr);
-    name_l.set_font_description(Some(&mono_font_desc(9.5, true)));
+    name_l.set_font_description(Some(&sans_font_desc(9.5, true)));
     name_l.set_single_paragraph_mode(true);
     name_l.set_ellipsize(pango::EllipsizeMode::End);
 
     let size_l = new_layout(cr);
-    size_l.set_font_description(Some(&mono_font_desc(8.5, false)));
+    size_l.set_font_description(Some(&sans_font_desc(8.5, false)));
     size_l.set_single_paragraph_mode(true);
     size_l.set_ellipsize(pango::EllipsizeMode::End);
 
@@ -2579,7 +2579,7 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
 
     // Depth-1 readable labels when wedge span is spacious enough
     let wl = new_layout(cr);
-    wl.set_font_description(Some(&mono_font_desc(8.0, false)));
+    wl.set_font_description(Some(&sans_font_desc(8.0, false)));
     wl.set_ellipsize(pango::EllipsizeMode::End);
     for seg in &st.segs {
         let sweep = seg.a1 - seg.a0;
@@ -2623,7 +2623,7 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
     if let Some(vnode) = tree.nodes.get(st.view_idx) {
         let avail = ((2.0 * center_r - 16.0).max(20.0) * f64::from(pango::SCALE)) as i32;
         let total_l = new_layout(cr);
-        total_l.set_font_description(Some(&mono_font_desc(11.5, true)));
+        total_l.set_font_description(Some(&sans_font_desc(11.5, true)));
         total_l.set_ellipsize(pango::EllipsizeMode::End);
         total_l.set_width(avail);
         total_l.set_text(&fmt_bytes(node_size(tree, st.view_idx, st.apparent)));
@@ -2636,7 +2636,7 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
         pangocairo::functions::show_layout(cr, &total_l);
         if center_r >= 44.0 {
             let name_l = new_layout(cr);
-            name_l.set_font_description(Some(&mono_font_desc(8.5, false)));
+            name_l.set_font_description(Some(&sans_font_desc(8.5, false)));
             name_l.set_ellipsize(pango::EllipsizeMode::End);
             name_l.set_width(avail);
             name_l.set_text(&vnode.name);
@@ -3120,7 +3120,7 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
     let pal = palette();
     let dark = is_dark();
     let layout = new_layout(cr);
-    layout.set_font_description(Some(&mono_font_desc(9.0, false)));
+    layout.set_font_description(Some(&sans_font_desc(9.0, false)));
 
     if st.empty {
         layout.set_text(if st.empty_text.is_empty() {
