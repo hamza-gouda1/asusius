@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use asusius_core::analytics::{AnalyticsSummary, DegradationPoint};
 use asusius_core::models::{validate_charge_limit, CapStatus, Capability};
 use asusius_sys::sampler::TelemetrySnapshot;
 use asusius_sys::sysfs::BatteryHealthSummary;
@@ -26,7 +27,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::rounded_rect;
+use crate::charts::{rounded_rect, Chart, ChartConfig, ChartEmptyState, ChartSeriesSpec};
 use crate::pages::{
     a11y_name, action_button, clear_pref_group_rows, esc, info_row, pill_label, prefs_scroll_page,
     PageContext,
@@ -847,6 +848,13 @@ struct UiRefs {
     analytics_row: adw::ActionRow,
     analytics_val: gtk4::Label,
 
+    // Efficiency comparison & wear trend
+    eff_group: adw::PreferencesGroup,
+    eff_rows: RefCell<Vec<gtk4::Widget>>,
+    wear_row: adw::ActionRow,
+    wear_val: gtk4::Label,
+    wear_chart: Chart,
+
     // UPower device groups
     batteries_group: adw::PreferencesGroup,
     battery_rows: RefCell<Vec<gtk4::Widget>>,
@@ -1047,6 +1055,72 @@ impl BatteryPage {
         tech_exp.add_row(&now_row);
         health_group.add(&tech_exp);
 
+        // 3b. Profile / preset efficiency comparison & wear trend
+        let eff_group = adw::PreferencesGroup::new();
+        eff_group.set_title("Efficiency & wear");
+        eff_group.set_description(Some(
+            "Observed 7-day discharging draw by profile or preset, screen-on estimates, and daily wear.",
+        ));
+        let eff_info_btn = gtk4::MenuButton::new();
+        eff_info_btn.set_icon_name("help-about-symbolic");
+        eff_info_btn.add_css_class("flat");
+        eff_info_btn.add_css_class("circular");
+        eff_info_btn.set_valign(gtk4::Align::Center);
+        a11y_name(&eff_info_btn, "Efficiency measurement details");
+        let eff_pop = gtk4::Popover::new();
+        let eff_pop_lbl = gtk4::Label::new(Some(
+            "Averages come from rolling 7-day discharging samples while power draw is stable. Rows with fewer than 10 samples are marked Provisional.",
+        ));
+        eff_pop_lbl.set_wrap(true);
+        eff_pop_lbl.set_max_width_chars(34);
+        eff_pop_lbl.set_margin_top(6);
+        eff_pop_lbl.set_margin_bottom(6);
+        eff_pop_lbl.set_margin_start(8);
+        eff_pop_lbl.set_margin_end(8);
+        eff_pop.set_child(Some(&eff_pop_lbl));
+        eff_info_btn.set_popover(Some(&eff_pop));
+        eff_group.set_header_suffix(Some(&eff_info_btn));
+
+        let collecting_row = adw::ActionRow::new();
+        collecting_row.set_title(&esc("Waiting for discharging samples"));
+        collecting_row.set_subtitle(&esc(
+            "Averages by profile and preset appear once discharging history accumulates.",
+        ));
+        collecting_row.set_subtitle_lines(0);
+        eff_group.add(&collecting_row);
+
+        let (wear_row, wear_val) = make_value_row(
+            "Health over time",
+            "No daily health snapshots recorded yet.",
+            true,
+        );
+        wear_val.set_text("Collecting…");
+        let wear_cfg = ChartConfig {
+            window_s: 1.0,
+            sample_interval_s: 1.0,
+            y_fixed: Some((60.0, 100.0)),
+            y_floor: Some(0.0),
+            min_span: 5.0,
+            unit_suffix: "%".into(),
+            compact: true,
+            stacked: false,
+            dense_grid: false,
+            monitor: false,
+            tooltip: false,
+            use_max: false,
+        };
+        let wear_chart = Chart::sparkline(
+            wear_cfg,
+            vec![ChartSeriesSpec::new("Health", "green", true, false)],
+            38,
+        );
+        wear_chart.set_empty_state(ChartEmptyState::ReadingSensors);
+        wear_chart.widget().set_visible(false);
+        wear_row.add_suffix(wear_chart.widget());
+        eff_group.add(&wear_row);
+
+        let eff_rows_init: Vec<gtk4::Widget> = vec![collecting_row.upcast()];
+
         // 4. UPower device groups
         let batteries_group = adw::PreferencesGroup::new();
         batteries_group.set_title("Installed batteries");
@@ -1200,6 +1274,7 @@ impl BatteryPage {
             &status_group,
             &limit_group,
             &health_group,
+            &eff_group,
             &batteries_group,
             &periph_group,
             &ups_group,
@@ -1237,6 +1312,11 @@ impl BatteryPage {
             now_val,
             analytics_row,
             analytics_val,
+            eff_group,
+            eff_rows: RefCell::new(eff_rows_init),
+            wear_row,
+            wear_val,
+            wear_chart,
             batteries_group,
             battery_rows: RefCell::new(Vec::new()),
             periph_group,
@@ -2062,6 +2142,7 @@ impl PageWidget for BatteryPage {
                         self.ui.analytics_row.set_subtitle(&esc(&parts.join(" · ")));
                     }
                 }
+                rebuild_efficiency_and_wear(&self.ui, summary);
             }
             GuiEvent::ActionErr(_) if self.ui.pending_timer.borrow().is_none() => {
                 // Re-sync charge limit from hardware if a write failed.
@@ -2070,6 +2151,199 @@ impl PageWidget for BatteryPage {
             _ => {}
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EfficiencyRowSpec {
+    title: String,
+    subtitle: String,
+    watts_text: String,
+    bar_fraction: f64,
+}
+
+fn friendly_segment_label(prefix: &str, key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        format!("{prefix} · Unknown")
+    } else {
+        format!("{prefix} · {trimmed}")
+    }
+}
+
+fn format_efficiency_rows(summary: &AnalyticsSummary) -> Vec<EfficiencyRowSpec> {
+    let mut entries: Vec<(String, &asusius_core::analytics::SegmentWattSummary)> = Vec::new();
+    for s in &summary.by_profile {
+        if s.avg_watts.is_finite() && s.avg_watts > 0.0 && s.sample_count > 0 {
+            entries.push((friendly_segment_label("Profile", &s.key), s));
+        }
+    }
+    for s in &summary.by_scenario {
+        if s.avg_watts.is_finite() && s.avg_watts > 0.0 && s.sample_count > 0 {
+            entries.push((friendly_segment_label("Preset", &s.key), s));
+        }
+    }
+    let max_avg = entries
+        .iter()
+        .map(|(_, s)| s.avg_watts)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+
+    entries
+        .into_iter()
+        .map(|(title, s)| {
+            let range = if s.min_watts.is_finite() && s.max_watts.is_finite() {
+                format!("{:.1}–{:.1} W", s.min_watts, s.max_watts)
+            } else {
+                format!("{:.1} W", s.avg_watts)
+            };
+            let sample_tag = if s.sample_count < 10 {
+                format!("Provisional · n={}", s.sample_count)
+            } else {
+                format!("n={}", s.sample_count)
+            };
+            EfficiencyRowSpec {
+                title,
+                subtitle: format!("{range} · {sample_tag}"),
+                watts_text: format!("{:.1} W", s.avg_watts),
+                bar_fraction: (s.avg_watts / max_avg).clamp(0.0, 1.0),
+            }
+        })
+        .collect()
+}
+
+fn format_screen_on_rows(summary: &AnalyticsSummary) -> Vec<(String, String, String)> {
+    summary
+        .screen_on_estimates
+        .iter()
+        .filter(|e| e.avg_watts.is_finite() && e.avg_watts > 0.0 && e.sample_count > 0)
+        .map(|e| {
+            let mut parts = vec![format!("{:.1} W avg · n={}", e.avg_watts, e.sample_count)];
+            if let Some(full_h) = e.estimated_hours_from_full.filter(|h| h.is_finite()) {
+                parts.push(format!("{full_h:.1} h from full"));
+            }
+            let val = e
+                .estimated_hours_at_current
+                .filter(|h| h.is_finite())
+                .map_or_else(|| "–".into(), |h| format!("{h:.1} h left"));
+            (
+                format!("Estimated screen-on · {}", e.workload),
+                parts.join(" · "),
+                val,
+            )
+        })
+        .collect()
+}
+
+fn format_wear_summary(trend: &[DegradationPoint]) -> (String, String, bool) {
+    let valid: Vec<&DegradationPoint> = trend
+        .iter()
+        .filter(|p| p.health_pct.is_finite() && p.wear_pct.is_finite())
+        .collect();
+    match valid.as_slice() {
+        [] => (
+            "No daily health snapshots recorded yet.".into(),
+            "Collecting…".into(),
+            false,
+        ),
+        [only] => (
+            format!(
+                "Baseline recorded · {:.1}% health ({:.1}% wear)",
+                only.health_pct, only.wear_pct
+            ),
+            format!("{:.1}%", only.health_pct),
+            false,
+        ),
+        [first, .., last] => {
+            let delta = last.health_pct - first.health_pct;
+            (
+                format!(
+                    "{:.1}% → {:.1}% across {} days ({delta:+.1}%)",
+                    first.health_pct,
+                    last.health_pct,
+                    valid.len()
+                ),
+                format!("{:.1}%", last.health_pct),
+                true,
+            )
+        }
+    }
+}
+
+fn rebuild_efficiency_and_wear(ui: &UiRefs, summary: &AnalyticsSummary) {
+    if ui.wear_row.parent().is_some() {
+        ui.eff_group.remove(&ui.wear_row);
+    }
+    clear_pref_group_rows(&ui.eff_group, &mut ui.eff_rows.borrow_mut());
+
+    let eff_specs = format_efficiency_rows(summary);
+    let est_rows = format_screen_on_rows(summary);
+
+    let mut new_widgets: Vec<gtk4::Widget> = Vec::new();
+    if eff_specs.is_empty() && est_rows.is_empty() {
+        let row = adw::ActionRow::new();
+        row.set_title(&esc("Waiting for discharging samples"));
+        row.set_subtitle(&esc(
+            "Averages by profile and preset appear once discharging history accumulates.",
+        ));
+        row.set_subtitle_lines(0);
+        ui.eff_group.add(&row);
+        new_widgets.push(row.upcast());
+    } else {
+        for spec in eff_specs {
+            let (row, val_lbl) = make_value_row(&spec.title, &spec.subtitle, true);
+            val_lbl.set_text(&spec.watts_text);
+            let bar = gtk4::LevelBar::for_interval(0.0, 1.0);
+            bar.set_value(spec.bar_fraction);
+            bar.set_valign(gtk4::Align::Center);
+            bar.set_size_request(88, -1);
+            row.add_suffix(&bar);
+            ui.eff_group.add(&row);
+            new_widgets.push(row.upcast());
+        }
+        for (title, sub, val_txt) in est_rows {
+            let (row, val_lbl) = make_value_row(&title, &sub, true);
+            val_lbl.set_text(&val_txt);
+            ui.eff_group.add(&row);
+            new_widgets.push(row.upcast());
+        }
+    }
+    *ui.eff_rows.borrow_mut() = new_widgets;
+
+    let (wear_sub, wear_txt, show_chart) = format_wear_summary(&summary.health_trend);
+    ui.wear_row.set_subtitle(&esc(&wear_sub));
+    ui.wear_val.set_text(&wear_txt);
+    ui.wear_chart.clear();
+    if show_chart {
+        let valid: Vec<&DegradationPoint> = summary
+            .health_trend
+            .iter()
+            .filter(|p| p.health_pct.is_finite())
+            .collect();
+        let lo = valid
+            .iter()
+            .map(|p| p.health_pct)
+            .fold(f64::INFINITY, f64::min)
+            .floor()
+            .clamp(0.0, 95.0);
+        let hi = (valid
+            .iter()
+            .map(|p| p.health_pct)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .ceil()
+            + 1.0)
+            .min(100.0)
+            .max(lo + 5.0);
+        ui.wear_chart.set_y_fixed(Some((lo, hi)));
+        ui.wear_chart
+            .set_window_s(valid.len().saturating_sub(1).max(1) as f64);
+        for (idx, pt) in valid.iter().enumerate() {
+            ui.wear_chart.push_values(idx as f64, &[pt.health_pct]);
+        }
+        ui.wear_chart.widget().set_visible(true);
+    } else {
+        ui.wear_chart.widget().set_visible(false);
+    }
+    ui.eff_group.add(&ui.wear_row);
 }
 
 #[cfg(test)]
@@ -2285,5 +2559,97 @@ mod tests {
             }
             other => panic!("expected aggregate render, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn efficiency_and_wear_formatting_handles_provisional_and_trend_states() {
+        use asusius_core::analytics::{ScreenOnEstimate, SegmentWattSummary};
+
+        let mut summary = AnalyticsSummary {
+            unknown_ac_samples: 0,
+            dgpu_unknown_samples: 0,
+            total_samples: 25,
+            discharging_samples: 20,
+            avg_discharge_watts: Some(12.0),
+            dgpu_sleeping_avg_watts: Some(10.5),
+            dgpu_sleeping_samples: 15,
+            dgpu_active_avg_watts: Some(24.0),
+            dgpu_active_samples: 5,
+            by_profile: vec![
+                SegmentWattSummary {
+                    key: "Quiet".into(),
+                    sample_count: 14,
+                    avg_watts: 10.0,
+                    min_watts: 8.2,
+                    max_watts: 12.1,
+                },
+                SegmentWattSummary {
+                    key: "Balanced".into(),
+                    sample_count: 6,
+                    avg_watts: 20.0,
+                    min_watts: 15.0,
+                    max_watts: 25.0,
+                },
+            ],
+            by_scenario: vec![SegmentWattSummary {
+                key: "Everyday".into(),
+                sample_count: 12,
+                avg_watts: 12.0,
+                min_watts: 9.5,
+                max_watts: 16.0,
+            }],
+            health_trend: Vec::new(),
+            screen_on_estimates: vec![ScreenOnEstimate {
+                workload: "dGPU asleep".into(),
+                avg_watts: 10.5,
+                sample_count: 15,
+                estimated_hours_at_current: Some(5.2),
+                estimated_hours_from_full: Some(7.6),
+            }],
+        };
+
+        let rows = format_efficiency_rows(&summary);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].title, "Profile · Quiet");
+        assert!(rows[0].subtitle.contains("n=14"));
+        assert!(!rows[0].subtitle.contains("Provisional"));
+        assert!((rows[0].bar_fraction - 0.5).abs() < 1e-6);
+        assert!(rows[1].subtitle.contains("Provisional · n=6"));
+        assert!((rows[1].bar_fraction - 1.0).abs() < 1e-6);
+        assert_eq!(rows[2].title, "Preset · Everyday");
+
+        let est = format_screen_on_rows(&summary);
+        assert_eq!(est.len(), 1);
+        assert_eq!(est[0].2, "5.2 h left");
+
+        assert_eq!(
+            format_wear_summary(&summary.health_trend),
+            (
+                "No daily health snapshots recorded yet.".into(),
+                "Collecting…".into(),
+                false
+            )
+        );
+        summary.health_trend.push(DegradationPoint {
+            ts: 100.0,
+            health_pct: 98.4,
+            wear_pct: 1.6,
+            cycle_count: Some(12),
+        });
+        let (sub1, val1, chart1) = format_wear_summary(&summary.health_trend);
+        assert!(sub1.contains("Baseline recorded"));
+        assert_eq!(val1, "98.4%");
+        assert!(!chart1);
+
+        summary.health_trend.push(DegradationPoint {
+            ts: 86_500.0,
+            health_pct: 97.9,
+            wear_pct: 2.1,
+            cycle_count: Some(13),
+        });
+        let (sub2, val2, chart2) = format_wear_summary(&summary.health_trend);
+        assert!(sub2.contains("98.4% → 97.9% across 2 days (-0.5%)"));
+        assert_eq!(val2, "97.9%");
+        assert!(chart2);
     }
 }
