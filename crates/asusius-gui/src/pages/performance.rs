@@ -197,6 +197,7 @@ struct UiRefs {
     scen_group: adw::PreferencesGroup,
     scen_rows: RefCell<Vec<gtk4::Widget>>,
     scen_badges: RefCell<Vec<(String, gtk4::Label)>>,
+    scen_render_sig: RefCell<String>,
     active_scenario_id: RefCell<Option<String>>,
     last_caps: RefCell<Option<BTreeMap<Capability, CapStatus>>>,
     daemon_running: Cell<bool>,
@@ -487,6 +488,7 @@ impl PerformancePage {
             scen_group,
             scen_rows: RefCell::new(Vec::new()),
             scen_badges: RefCell::new(Vec::new()),
+            scen_render_sig: RefCell::new(String::new()),
             active_scenario_id: RefCell::new(None),
             last_caps: RefCell::new(None),
             daemon_running: Cell::new(false),
@@ -843,19 +845,35 @@ fn build_ui_scenario_caps(ui: &UiRefs) -> ScenarioCapabilities {
 }
 
 fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
+    let sc_caps = build_ui_scenario_caps(ui);
+    let scenarios = ui.cur_cfg.borrow().all_scenarios();
+    let active_id = ui.active_scenario_id.borrow().clone();
+
+    let mut entries = Vec::with_capacity(scenarios.len());
+    let mut sig = String::new();
+    for sc in scenarios {
+        let summary = workflow_card_summary_with_caps(&sc, &sc_caps);
+        sig.push_str(&format!(
+            "{}|{}|{}|{}\n",
+            sc.id, sc.name, sc.builtin, summary
+        ));
+        entries.push((sc, summary));
+    }
+    if *ui.scen_render_sig.borrow() == sig && !ui.scen_rows.borrow().is_empty() {
+        sync_scenario_buttons(ui);
+        return;
+    }
+    *ui.scen_render_sig.borrow_mut() = sig;
+
     {
         let mut rows = ui.scen_rows.borrow_mut();
         clear_pref_group_rows(&ui.scen_group, &mut rows);
     }
     ui.scen_badges.borrow_mut().clear();
 
-    let sc_caps = build_ui_scenario_caps(ui);
-    let scenarios = ui.cur_cfg.borrow().all_scenarios();
-    let active_id = ui.active_scenario_id.borrow().clone();
-
     let mut rows = ui.scen_rows.borrow_mut();
     let mut badges = ui.scen_badges.borrow_mut();
-    for sc in scenarios {
+    for (sc, summary) in entries {
         let icon = match sc.id.as_str() {
             "quiet-study" => "weather-clear-night-symbolic",
             "docked-max" => "power-profile-performance-symbolic",
@@ -863,7 +881,7 @@ fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
         };
         let r = adw::ActionRow::new();
         r.set_title(&esc(&sc.name));
-        r.set_subtitle(&esc(&workflow_card_summary_with_caps(&sc, &sc_caps)));
+        r.set_subtitle(&esc(&summary));
         r.set_subtitle_lines(0);
         r.add_prefix(&gtk4::Image::from_icon_name(icon));
 

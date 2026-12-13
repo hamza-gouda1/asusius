@@ -1246,6 +1246,7 @@ async fn run_bg_loop(
                         std::process::id(),
                         Some(crate::theme::APP_ID.to_string()),
                     );
+                    asusius_sys::mem::trim_heap();
                 }
 
                 if tick_count.is_multiple_of(2) {
