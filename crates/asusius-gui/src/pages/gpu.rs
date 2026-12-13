@@ -42,14 +42,17 @@ const DGPU_LOST_TEXT: &str =
 
 fn gpu_mode_info(m: GpuMode) -> (&'static str, &'static str) {
     match m {
-        GpuMode::Integrated => ("Integrated", "dGPU powered off. Longest battery life"),
-        GpuMode::Hybrid => ("Hybrid", "dGPU wakes on demand. Recommended"),
+        GpuMode::Integrated => (
+            "Integrated",
+            "Dedicated GPU powered off for longest battery life",
+        ),
+        GpuMode::Hybrid => ("Hybrid", "Dedicated GPU wakes on demand (recommended)"),
         GpuMode::AsusMuxDgpu => (
             "Ultimate",
-            "dGPU drives the panel through the MUX. Lowest latency",
+            "Dedicated GPU drives the display directly for lowest latency",
         ),
         GpuMode::NvidiaNoModeset => ("NVIDIA no modeset", "Legacy mode"),
-        GpuMode::Vfio => ("VFIO", "dGPU passed through to a VM"),
+        GpuMode::Vfio => ("VFIO", "Dedicated GPU passed through to a VM"),
         GpuMode::AsusEgpu => ("eGPU", "External GPU"),
         GpuMode::None => ("Unknown", ""),
     }
@@ -139,7 +142,9 @@ struct UiRefs {
 
     power_row: adw::ActionRow,
     power_val: gtk4::Label,
+    temp_row: adw::ActionRow,
     temp_val: gtk4::Label,
+    draw_row: adw::ActionRow,
     draw_val: gtk4::Label,
     dgpu_grp: adw::PreferencesGroup,
     culprit_row: adw::ActionRow,
@@ -165,7 +170,7 @@ impl GpuPage {
         let modes_grp = adw::PreferencesGroup::new();
         modes_grp.set_title("GPU mode");
         modes_grp.set_description(Some(
-            "Managed by supergfxd. Select a different mode below to enable Switch.",
+            "Select a mode below. Changes take effect after logging out or restarting, depending on the mode.",
         ));
         let switch_btn = action_button("Switch…", "suggested-action", None);
         switch_btn.set_sensitive(false);
@@ -178,22 +183,14 @@ impl GpuPage {
 
         let dgpu_grp = adw::PreferencesGroup::new();
         dgpu_grp.set_title("Discrete GPU");
-        let scan_btn = action_button("Scan culprits", "flat", Some("edit-find-symbolic"));
+        let scan_btn = action_button("Find GPU users", "flat", Some("edit-find-symbolic"));
         let hub_scan = Rc::clone(&ctx.hub);
         scan_btn.connect_clicked(move |_| hub_scan.send(GuiCommand::FetchDgpuCulprits));
         dgpu_grp.set_header_suffix(Some(&scan_btn));
 
-        let (power_row, power_val) = make_value_row("State", false);
-        let (temp_row, temp_val) = make_value_row("Temperature", true);
-        let (draw_row, draw_val) = make_value_row("Power draw", true);
-        let (culprit_row, culprit_val) = make_value_row("Wake culprits", false);
-        for r in [&power_row, &temp_row, &draw_row, &culprit_row] {
-            dgpu_grp.add(r);
-        }
-
         let assistant_row = info_row(
             "Sleep Assistant",
-            "Scan culprits to see whether your desktop compositor or closeable user apps keep the dGPU awake.",
+            "Find GPU users to see whether your desktop compositor or user apps are keeping the dedicated GPU awake.",
             "night-light-symbolic",
         );
         let quiet_btn = action_button("Quiet profile", "pill-button", None);
@@ -204,11 +201,13 @@ impl GpuPage {
         assistant_row.add_suffix(&quiet_btn);
         dgpu_grp.add(&assistant_row);
 
-        dgpu_grp.add(&info_row(
-            "Battery tip",
-            "A sleeping dGPU uses almost no power. Asusius only reads its sensors while it is awake.",
-            "battery-level-80-symbolic",
-        ));
+        let (power_row, power_val) = make_value_row("State", false);
+        let (temp_row, temp_val) = make_value_row("Temperature", true);
+        let (draw_row, draw_val) = make_value_row("Power draw", true);
+        let (culprit_row, culprit_val) = make_value_row("Wake culprits", false);
+        for r in [&power_row, &temp_row, &draw_row, &culprit_row] {
+            dgpu_grp.add(r);
+        }
 
         let page = prefs_scroll_page(&[&modes_grp, &dgpu_grp]);
         page.set_vexpand(true);
@@ -229,7 +228,9 @@ impl GpuPage {
             switching: Cell::new(false),
             power_row,
             power_val,
+            temp_row,
             temp_val,
+            draw_row,
             draw_val,
             dgpu_grp,
             culprit_row,
@@ -331,6 +332,13 @@ fn trigger_switch(ui: &Rc<UiRefs>) {
     );
 }
 
+fn sync_dgpu_sleeping_visibility(ui: &UiRefs, asleep: bool) {
+    ui.assistant_row.set_visible(!asleep);
+    ui.temp_row.set_visible(!asleep);
+    ui.draw_row.set_visible(!asleep);
+    ui.culprit_row.set_visible(!asleep);
+}
+
 fn render_dgpu_telemetry(ui: &UiRefs) {
     let snap_opt = ui.last_snap.borrow().clone();
     let Some(snap) = snap_opt else {
@@ -342,6 +350,7 @@ fn render_dgpu_telemetry(ui: &UiRefs) {
     let asleep =
         runtime.is_some_and(|r| r != "active") || (!snap.dgpu.active && runtime != Some("active"));
 
+    sync_dgpu_sleeping_visibility(ui, asleep);
     if asleep {
         ui.temp_val.set_text("–");
         ui.draw_val.set_text("–");
@@ -352,6 +361,10 @@ fn render_dgpu_telemetry(ui: &UiRefs) {
 
     if runtime == Some("error") {
         ui.power_row.set_subtitle(&esc(DGPU_LOST_TEXT));
+    } else if asleep {
+        ui.power_row.set_subtitle(&esc(
+            "Discrete GPU is asleep and drawing almost no power. Sensors are paused while asleep.",
+        ));
     } else {
         ui.power_row.set_subtitle("");
     }
@@ -450,6 +463,15 @@ impl PageWidget for GpuPage {
                                     "Pending log out"
                                 };
                                 row.add_suffix(&pill_label(pill_txt, "gold"));
+                            } else {
+                                let consequence = match gpu_switch_requirement(st.mode, mode) {
+                                    SwitchNeed::Reboot => Some("Requires restart"),
+                                    SwitchNeed::Logout => Some("Requires log out"),
+                                    SwitchNeed::CancelPending => None,
+                                };
+                                if let Some(pill_txt) = consequence {
+                                    row.add_suffix(&pill_label(pill_txt, ""));
+                                }
                             }
 
                             let w: gtk4::Widget = row.upcast();
@@ -503,6 +525,8 @@ impl PageWidget for GpuPage {
             GuiEvent::DgpuCulpritsLoaded(rep) => {
                 clear_pref_group_rows(&self.ui.dgpu_grp, &mut self.ui.closeable_rows.borrow_mut());
                 let analysis = classify_dgpu_culprits(rep);
+                let asleep = !rep.present || !rep.dgpu_active;
+                sync_dgpu_sleeping_visibility(&self.ui, asleep);
                 self.ui.assistant_row.set_title(&esc(&analysis.headline));
                 self.ui.assistant_row.set_subtitle(&esc(&analysis.guidance));
                 self.ui
@@ -515,6 +539,12 @@ impl PageWidget for GpuPage {
                 } else if !rep.dgpu_active {
                     self.ui.culprit_val.set_text("Sleeping (D3cold)");
                     self.ui.culprit_row.set_subtitle(&esc(&rep.note));
+                    if self.ui.last_snap.borrow().is_none() {
+                        self.ui.power_val.set_text("Sleeping (D3cold)");
+                        self.ui.power_row.set_subtitle(&esc(
+                            "Discrete GPU is asleep and drawing almost no power. Sensors are paused while asleep.",
+                        ));
+                    }
                 } else {
                     let n = rep.culprits.len();
                     self.ui
