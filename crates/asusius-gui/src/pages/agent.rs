@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 use crate::pages::{
     a11y_name, action_button, clear_listbox, clear_pref_group_rows, confirm_dialog, esc, info_row,
-    pill_label, prefs_scroll_page, PageContext,
+    pill_label, prefs_scroll_page, set_pill_tone, PageContext,
 };
 use crate::shell::PageWidget;
 
@@ -60,25 +60,62 @@ fn now_unix() -> f64 {
 
 fn level_title(lvl: AccessLevel) -> &'static str {
     match lvl {
-        AccessLevel::None => "No access",
+        AccessLevel::None => "Off",
         AccessLevel::Read => "Read only",
-        AccessLevel::ControlBasic => "Basic control",
-        AccessLevel::ControlAll => "Full control",
+        AccessLevel::ControlBasic => "Read & basic controls",
+        AccessLevel::ControlAll => "Read & all controls",
     }
 }
 
 fn level_help(lvl: AccessLevel) -> &'static str {
     match lvl {
-        AccessLevel::Read | AccessLevel::None => {
-            "Status, telemetry, processes, fan curves. Nothing can be changed."
+        AccessLevel::None => "All requests are refused.",
+        AccessLevel::Read => {
+            "Telemetry, processes, and hardware status can be read; nothing can be changed."
         }
         AccessLevel::ControlBasic => {
-            "Also profile, charge limit and keyboard. Every change is a dry run until you approve it."
+            "Also allows proposing profile, charge limit, and keyboard changes with your approval."
         }
         AccessLevel::ControlAll => {
-            "Also fan curves, GPU mode, power limits and restore defaults, once high-risk tools are on. Those are approved one call at a time."
+            "Also allows proposing fan curves, GPU mode, and power limits with per-call approval."
         }
     }
+}
+
+fn format_param_val(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "null".into(),
+        Value::Array(a) => format!("[{} items]", a.len()),
+        Value::Object(o) => format!("{{{} keys}}", o.len()),
+    }
+}
+
+pub fn format_params_preview(params: &Value) -> String {
+    let Some(obj) = params.as_object() else {
+        return String::new();
+    };
+    if obj.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = obj
+        .iter()
+        .map(|(k, v)| format!("{k}={}", format_param_val(v)))
+        .collect();
+    let joined = parts.join(" · ");
+    if joined.chars().count() <= 100 {
+        joined
+    } else {
+        let mut truncated: String = joined.chars().take(97).collect();
+        truncated.push_str("...");
+        truncated
+    }
+}
+
+pub fn standing_group_visible(on: bool, level: AccessLevel, has_active_grant: bool) -> bool {
+    (on && level >= AccessLevel::ControlBasic) || has_active_grant
 }
 
 fn format_remaining(seconds: f64) -> String {
@@ -230,18 +267,22 @@ fn client_config_snippet() -> String {
 
 struct UiRefs {
     ctx: PageContext,
+    revoke_btn: gtk4::Button,
+    summary_row: adw::ActionRow,
+    summary_pill: gtk4::Label,
     master_sw: adw::SwitchRow,
     level_dd: adw::ComboRow,
-    level_help_row: adw::ActionRow,
     high_sw: adw::SwitchRow,
+    standing_grp: adw::PreferencesGroup,
     st_row: adw::ActionRow,
     st_dur: gtk4::DropDown,
     st_btn: gtk4::Button,
     pending_grp: adw::PreferencesGroup,
     pending_empty: adw::ActionRow,
     pending_rows: RefCell<Vec<gtk4::Widget>>,
+    activity_exp: adw::ExpanderRow,
     activity_list: gtk4::ListBox,
-    activity_sw: gtk4::ScrolledWindow,
+    activity_sw_row: adw::PreferencesRow,
     activity_empty: adw::ActionRow,
     watcher: RefCell<AgentStoreWatcher>,
     acc: RefCell<AgentAccess>,
@@ -261,19 +302,27 @@ impl AgentPage {
 
         // 1. Access group
         let access_g = adw::PreferencesGroup::new();
-        access_g.set_title("AI Assistant access");
+        access_g.set_title("Agent access");
         access_g.set_description(Some(
-            "Let AI coding assistants and local scripts read laptop stats or propose safe adjustments. Reads work by default; every setting change waits for your approval first, and every action is logged.",
+            "Local assistants and scripts can read laptop telemetry or propose hardware changes with your approval.",
         ));
         let revoke_btn = action_button("Revoke all", "destructive-action", None);
         revoke_btn.set_tooltip_text(Some(
-            "Turn off assistant access immediately, cancel waiting prompts, and clear temporary approvals",
+            "Turn off agent access immediately, cancel waiting requests, and clear temporary auto-approvals",
         ));
         access_g.set_header_suffix(Some(&revoke_btn));
 
+        let summary_row = info_row(
+            "Off",
+            "All requests are refused.",
+            "channel-secure-symbolic",
+        );
+        let summary_pill = pill_label("Off", "dim");
+        summary_row.add_suffix(&summary_pill);
+        access_g.add(&summary_row);
+
         let master_sw = adw::SwitchRow::new();
-        master_sw.set_title("Allow AI assistant access");
-        master_sw.add_prefix(&gtk4::Image::from_icon_name("channel-secure-symbolic"));
+        master_sw.set_title("Allow agent access");
         access_g.add(&master_sw);
 
         let level_titles: Vec<&str> = PAGE_LEVELS.iter().map(|&l| level_title(l)).collect();
@@ -282,13 +331,10 @@ impl AgentPage {
         level_dd.set_model(Some(&gtk4::StringList::new(&level_titles)));
         access_g.add(&level_dd);
 
-        let level_help_row = info_row("About this level", "", "dialog-information-symbolic");
-        access_g.add(&level_help_row);
-
         let high_sw = adw::SwitchRow::new();
         high_sw.set_title("High-risk hardware actions");
         high_sw.set_subtitle(
-            "Fan curves, GPU mode, power limits, and factory defaults. Even when auto-approval is on, each request asks you first.",
+            "Fan curves, GPU mode, power limits, and factory defaults. Each call still waits for your approval.",
         );
         high_sw.set_subtitle_lines(0);
         access_g.add(&high_sw);
@@ -327,10 +373,18 @@ impl AgentPage {
         st_row.add_suffix(&st_btn);
         standing_g.add(&st_row);
 
-        // 4. Activity (Audit log) group
-        let activity_g = adw::PreferencesGroup::new();
-        activity_g.set_title("Activity log");
-        activity_g.set_description(Some("Recent requests and decisions, newest first."));
+        // 4. Collapsed Activity log & MCP setup group
+        let details_g = adw::PreferencesGroup::new();
+        details_g.set_title("Activity & setup");
+
+        let activity_exp = adw::ExpanderRow::new();
+        activity_exp.set_title("Activity log");
+        activity_exp.set_subtitle("No activity yet");
+        activity_exp.set_expanded(false);
+        activity_exp.add_prefix(&gtk4::Image::from_icon_name(
+            "document-open-recent-symbolic",
+        ));
+
         let activity_list = gtk4::ListBox::new();
         activity_list.set_selection_mode(gtk4::SelectionMode::None);
         activity_list.add_css_class("boxed-list");
@@ -339,18 +393,26 @@ impl AgentPage {
         activity_sw.set_propagate_natural_height(true);
         activity_sw.set_max_content_height(5 * ROW_PX);
         activity_sw.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        activity_g.add(&activity_sw);
+
+        let activity_sw_row = adw::PreferencesRow::new();
+        activity_sw_row.set_activatable(false);
+        activity_sw_row.set_child(Some(&activity_sw));
+        activity_exp.add_row(&activity_sw_row);
 
         let activity_empty = info_row(
             "No activity yet",
-            "Connect an AI assistant to inspect read or write history.",
+            "Connect an assistant to inspect read or write history.",
             "document-open-recent-symbolic",
         );
-        activity_g.add(&activity_empty);
+        activity_exp.add_row(&activity_empty);
+        details_g.add(&activity_exp);
 
-        // 5. Connect an assistant group
-        let connect_g = adw::PreferencesGroup::new();
-        connect_g.set_title("Connect an AI assistant");
+        let connect_exp = adw::ExpanderRow::new();
+        connect_exp.set_title("MCP setup &amp; client config");
+        connect_exp.set_subtitle("Connect local MCP clients via asusius mcp");
+        connect_exp.set_expanded(false);
+        connect_exp.add_prefix(&gtk4::Image::from_icon_name("utilities-terminal-symbolic"));
+
         let cmd_row = adw::ActionRow::new();
         cmd_row.set_title("MCP server command");
         cmd_row.set_subtitle("asusius mcp");
@@ -358,27 +420,32 @@ impl AgentPage {
         cmd_row.add_prefix(&gtk4::Image::from_icon_name("utilities-terminal-symbolic"));
         let copy_cfg_btn = action_button("Copy client config", "flat", Some("edit-copy-symbolic"));
         cmd_row.add_suffix(&copy_cfg_btn);
-        connect_g.add(&cmd_row);
-        connect_g.add(&info_row(
+        connect_exp.add_row(&cmd_row);
+        connect_exp.add_row(&info_row(
             "Works with Model Context Protocol (MCP) clients",
             "Runs locally with your normal user permissions. Scripts can also use `asusius agent` with `--json`.",
             "dialog-information-symbolic",
         ));
+        details_g.add(&connect_exp);
 
         let ui = Rc::new(UiRefs {
             ctx,
+            revoke_btn: revoke_btn.clone(),
+            summary_row,
+            summary_pill,
             master_sw: master_sw.clone(),
             level_dd: level_dd.clone(),
-            level_help_row,
             high_sw: high_sw.clone(),
+            standing_grp: standing_g.clone(),
             st_row,
             st_dur,
             st_btn: st_btn.clone(),
             pending_grp: pending_g.clone(),
             pending_empty,
             pending_rows: RefCell::new(Vec::new()),
+            activity_exp,
             activity_list,
-            activity_sw,
+            activity_sw_row,
             activity_empty,
             watcher: RefCell::new(AgentStoreWatcher::from_defaults()),
             acc: RefCell::new(acc),
@@ -574,7 +641,7 @@ impl AgentPage {
         refresh_store(&ui, true);
 
         Self {
-            root: prefs_scroll_page(&[&access_g, &pending_g, &standing_g, &activity_g, &connect_g]),
+            root: prefs_scroll_page(&[&access_g, &pending_g, &standing_g, &details_g]),
             ui,
         }
     }
@@ -636,10 +703,38 @@ fn apply_snapshot(ui: &Rc<UiRefs>, snap: &AgentStoreSnapshot, now: f64) {
     *ui.acc.borrow_mut() = snap.access.clone();
     let acc = &snap.access;
     let on = acc.enabled && acc.error.is_none();
+    let effective = acc.effective_level(now);
+    let active_grant = acc.active_standing(now);
 
     ui.quiet.set(true);
     ui.master_sw.set_active(on);
     ui.master_sw.set_subtitle(&esc(&master_subtitle(acc, now)));
+
+    if let Some(ref err) = acc.error {
+        ui.summary_row.set_title(&esc("Configuration error"));
+        ui.summary_row
+            .set_subtitle(&esc(&format!("agent.json has an error: {err}")));
+        set_pill_tone(&ui.summary_pill, "Error", "err");
+    } else if !on {
+        ui.summary_row.set_title(&esc("Off"));
+        ui.summary_row
+            .set_subtitle(&esc("All requests are refused."));
+        set_pill_tone(&ui.summary_pill, "Off", "dim");
+    } else {
+        let mut desc = level_help(effective).to_string();
+        if let Some(g) = active_grant {
+            let rem = format_remaining(g.expires_at - now);
+            desc.push_str(&format!(" Standing auto-approval active ({rem} left)."));
+        }
+        ui.summary_row.set_title(&esc(level_title(effective)));
+        ui.summary_row.set_subtitle(&esc(&desc));
+        let tone = if effective >= AccessLevel::ControlBasic {
+            "ok"
+        } else {
+            "dim"
+        };
+        set_pill_tone(&ui.summary_pill, level_title(effective), tone);
+    }
 
     let lvl_idx = PAGE_LEVELS
         .iter()
@@ -649,17 +744,27 @@ fn apply_snapshot(ui: &Rc<UiRefs>, snap: &AgentStoreSnapshot, now: f64) {
     ui.level_dd.set_selected(lvl_idx as u32);
     ui.level_dd
         .set_tooltip_text(Some(&format!("Access level: {}", level_title(shown_lvl))));
-    ui.level_help_row.set_subtitle(&esc(level_help(shown_lvl)));
     ui.high_sw.set_active(acc.high_risk_tools);
     ui.quiet.set(false);
 
     ui.level_dd.set_sensitive(on);
     ui.high_sw
+        .set_visible(on && acc.level == AccessLevel::ControlAll);
+    ui.high_sw
         .set_sensitive(on && acc.level == AccessLevel::ControlAll);
 
-    let active_grant = acc.active_standing(now);
+    ui.revoke_btn
+        .set_sensitive(on || active_grant.is_some() || !snap.pending.is_empty());
+
+    let can_grant_new = on && acc.level >= AccessLevel::ControlBasic;
+    ui.standing_grp.set_visible(standing_group_visible(
+        on,
+        acc.level,
+        active_grant.is_some(),
+    ));
     ui.st_row.set_subtitle(&esc(&standing_text(acc, now)));
-    ui.st_dur.set_visible(active_grant.is_none());
+    ui.st_dur
+        .set_visible(can_grant_new && active_grant.is_none());
     ui.st_btn.set_label(if active_grant.is_some() {
         "End now"
     } else {
@@ -670,7 +775,8 @@ fn apply_snapshot(ui: &Rc<UiRefs>, snap: &AgentStoreSnapshot, now: f64) {
     } else {
         ui.st_btn.add_css_class("suggested-action");
     }
-    ui.st_row.set_sensitive(on);
+    ui.st_row
+        .set_sensitive(active_grant.is_some() || can_grant_new);
 
     // Pending approvals
     {
@@ -694,11 +800,25 @@ fn apply_snapshot(ui: &Rc<UiRefs>, snap: &AgentStoreSnapshot, now: f64) {
         if !launcher.is_empty() {
             sub_bits.push(launcher);
         }
-        let ago = ago_text(entry.created_at, now);
-        if !ago.is_empty() {
-            sub_bits.push(ago);
+        if entry.expires_at > now {
+            sub_bits.push(format!(
+                "Expires in {}",
+                format_remaining(entry.expires_at - now)
+            ));
+        } else {
+            let ago = ago_text(entry.created_at, now);
+            if !ago.is_empty() {
+                sub_bits.push(ago);
+            }
         }
         let mut subtitle = sub_bits.join(" · ");
+        let params_preview = format_params_preview(&entry.params);
+        if !params_preview.is_empty() {
+            if !subtitle.is_empty() {
+                subtitle.push('\n');
+            }
+            subtitle.push_str(&format!("Proposed: {params_preview}"));
+        }
         if !entry.reason.trim().is_empty() {
             if !subtitle.is_empty() {
                 subtitle.push('\n');
@@ -789,9 +909,23 @@ fn apply_snapshot(ui: &Rc<UiRefs>, snap: &AgentStoreSnapshot, now: f64) {
     let shown_audit: Vec<&Value> = snap.audit.iter().take(AUDIT_ROWS).collect();
     let has_audit = !shown_audit.is_empty();
     ui.activity_empty.set_visible(!has_audit);
-    ui.activity_sw.set_visible(has_audit);
-    ui.activity_sw
-        .set_min_content_height((shown_audit.len().min(5) as i32) * ROW_PX);
+    ui.activity_sw_row.set_visible(has_audit);
+    ui.activity_exp.set_subtitle(&esc(&if has_audit {
+        format!(
+            "{} recent event{} · newest first",
+            shown_audit.len(),
+            if shown_audit.len() == 1 { "" } else { "s" }
+        )
+    } else {
+        "No activity yet".to_string()
+    }));
+    if let Some(sw) = ui
+        .activity_sw_row
+        .child()
+        .and_downcast::<gtk4::ScrolledWindow>()
+    {
+        sw.set_min_content_height((shown_audit.len().min(5) as i32) * ROW_PX);
+    }
 
     for item in shown_audit {
         let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp");
@@ -896,4 +1030,39 @@ fn decide_and_audit(ui: &Rc<UiRefs>, entry: &ApprovalEntry, approve: bool) {
         }
     }
     refresh_store(ui, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_preview_formats_and_truncates() {
+        assert_eq!(format_params_preview(&json!({})), "");
+        assert_eq!(
+            format_params_preview(&json!({"profile": "Quiet", "limit": 80})),
+            "limit=80 · profile=Quiet"
+        );
+        let long_val = "x".repeat(120);
+        let out = format_params_preview(&json!({"payload": long_val}));
+        assert!(out.ends_with("..."));
+        assert!(out.chars().count() <= 100);
+    }
+
+    #[test]
+    fn standing_group_gating_respects_level_and_active_grant() {
+        assert!(!standing_group_visible(
+            false,
+            AccessLevel::ControlAll,
+            false
+        ));
+        assert!(standing_group_visible(false, AccessLevel::ControlAll, true));
+        assert!(!standing_group_visible(true, AccessLevel::Read, false));
+        assert!(standing_group_visible(true, AccessLevel::Read, true));
+        assert!(standing_group_visible(
+            true,
+            AccessLevel::ControlBasic,
+            false
+        ));
+    }
 }
