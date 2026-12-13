@@ -1082,7 +1082,7 @@ pub struct CoreGrid {
 
 impl CoreGrid {
     const CELL_W: i32 = 168;
-    const CELL_H: i32 = 74;
+    const CELL_H: i32 = 82;
     const GAP: i32 = 8;
 
     pub fn new(width: i32, height: i32) -> Self {
@@ -1215,7 +1215,7 @@ fn draw_core_grid(
     let cw = ((w - gap * ((cols - 1) as f64)) / (cols as f64)).max(40.0);
 
     let lay = new_layout(cr);
-    let small = mono_font_desc(7.5, false);
+    let small = mono_font_desc(9.0, false);
     let big = mono_font_desc(10.5, true);
 
     let mut latest_t = f64::NEG_INFINITY;
@@ -1254,8 +1254,8 @@ fn draw_core_grid(
         let is_ecore = info.kind.as_deref() == Some("E");
         let rgb = if is_ecore { pal.gold } else { pal.line };
 
-        // Lower sparkline (height 32px)
-        let (gx, gy, gw, gh) = (x0 + 1.0, y0 + ch - 34.0, (cw - 2.0).max(4.0), 32.0);
+        // Lower sparkline (height 28px)
+        let (gx, gy, gw, gh) = (x0 + 1.0, y0 + ch - 30.0, (cw - 2.0).max(4.0), 28.0);
         let (ts, vs) = info.ring.to_slices();
         if !ts.is_empty() {
             window_points(&ts, &vs, t0, t1, gw, 2.0, true, 1.0, &mut ox, &mut oy);
@@ -1292,7 +1292,7 @@ fn draw_core_grid(
             &lay,
             &format!("CPU {}", info.cpu_idx),
             x0 + 10.0,
-            y0 + 7.0,
+            y0 + 6.0,
             pal.dim,
             "left",
             "top",
@@ -1308,7 +1308,7 @@ fn draw_core_grid(
                 &lay,
                 &tag,
                 x0 + cw - 9.0,
-                y0 + 7.0,
+                y0 + 6.0,
                 Rgba::new(rgb.r, rgb.g, rgb.b, 0.92),
                 "right",
                 "top",
@@ -1322,7 +1322,7 @@ fn draw_core_grid(
             &lay,
             &format!("{:.0}%", info.pct),
             x0 + 10.0,
-            y0 + 20.0,
+            y0 + 22.0,
             pal.fg,
             "left",
             "top",
@@ -1340,7 +1340,7 @@ fn draw_core_grid(
             &lay,
             &sub,
             x0 + cw - 9.0,
-            y0 + 24.0,
+            y0 + 25.0,
             pal.dim,
             "right",
             "top",

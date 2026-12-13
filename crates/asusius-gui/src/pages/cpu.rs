@@ -8,13 +8,19 @@
 //! stacked Utilisation 120s chart + 10-cell stat grid + RAPL note, structured Caches stat grid,
 //! CoreGrid with P/E legend, and Clock & Temperature 120s charts + 4-cell policy grid.
 
+use std::cell::RefCell;
+
 use asusius_sys::sampler::{CacheLevelInfo, StaticSystemInfo, TelemetrySnapshot};
 use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
 
 use crate::chartmath::SeriesRing;
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec, CoreGrid, CoreGridInfo};
+use crate::charts::{
+    legend_widget, Chart, ChartConfig, ChartSeriesSpec, CoreGrid, CoreGridInfo, LiveLegend,
+};
 use crate::pages::{
-    hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_grid, PageContext,
+    esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_strip, PageContext,
 };
 use crate::prefs::load_prefs;
 use crate::runtime::SharedTelemetryStore;
@@ -24,6 +30,29 @@ use crate::viewmodels::{
 };
 
 const WINDOW_S: f64 = 120.0;
+
+pub fn clean_cpu_model(raw: &str) -> String {
+    let before_at = raw.split(" @ ").next().unwrap_or(raw);
+    let no_marks = before_at
+        .replace("(R)", "")
+        .replace("(r)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace("(C)", "")
+        .replace("(c)", "");
+    let mut tokens: Vec<&str> = no_marks
+        .split_whitespace()
+        .filter(|t| !t.eq_ignore_ascii_case("CPU") && !t.eq_ignore_ascii_case("Processor"))
+        .collect();
+    if tokens.len() >= 3
+        && tokens[1].eq_ignore_ascii_case("Gen")
+        && tokens[2].eq_ignore_ascii_case("Intel")
+        && tokens[0].chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        tokens.drain(0..2);
+    }
+    tokens.join(" ")
+}
 
 fn fmt_count_rate(v: f64) -> String {
     if !v.is_finite() || v < 0.0 {
@@ -107,14 +136,17 @@ fn set_stat_cell_tooltip(val_lbl: &gtk4::Label, tip: &str) {
     }
 }
 
-fn set_stat_cell_caption(val_lbl: &gtk4::Label, caption: &str) {
-    if let Some(cell_box) = val_lbl.parent() {
-        if let Some(cap) = cell_box.first_child().and_downcast::<gtk4::Label>() {
-            if cap.text() != caption {
-                cap.set_text(caption);
-            }
-        }
-    }
+fn make_detail_row(title: &str) -> (adw::ActionRow, gtk4::Label) {
+    let row = adw::ActionRow::new();
+    row.set_title(&esc(title));
+    let val = gtk4::Label::new(Some("–"));
+    val.add_css_class("numeric");
+    val.add_css_class("dim-label");
+    val.set_xalign(1.0);
+    val.set_valign(gtk4::Align::Center);
+    val.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    row.add_suffix(&val);
+    (row, val)
 }
 
 pub struct CpuPage {
@@ -122,17 +154,22 @@ pub struct CpuPage {
     ctx: PageContext,
     hero_title: gtk4::Label,
     hero_sub: gtk4::Label,
+    hero_vals: Vec<gtk4::Label>,
+    util_legend: LiveLegend,
     util_chart: Chart,
-    stat_vals: Vec<gtk4::Label>,
+    sub_vals: Vec<gtk4::Label>,
     rapl_note: gtk4::Label,
-    caches_panel: gtk4::Box,
-    cache_flow: gtk4::FlowBox,
+    hybrid_lbl: gtk4::Label,
     pe_legend: gtk4::FlowBox,
     core_grid: CoreGrid,
     clock_chart: Chart,
     temp_legend: gtk4::FlowBox,
     temp_chart: Chart,
-    policy_vals: Vec<gtk4::Label>,
+    throttle_vals: Vec<gtk4::Label>,
+    detail_vals: Vec<gtk4::Label>,
+    pstate_row: adw::ActionRow,
+    caches_exp: adw::ExpanderRow,
+    cache_rows: RefCell<Vec<gtk4::Widget>>,
     temp_unit: String,
     last_static: Option<StaticSystemInfo>,
     last_snap: Option<TelemetrySnapshot>,
@@ -147,8 +184,8 @@ impl CpuPage {
         let (hdr, hero_title, hero_sub, _) = hero_header("Processor", "Loading topology…");
         root_box.append(&hdr);
 
-        // 1. Utilisation panel
-        let util_legend = legend_widget(&[
+        // 1. Utilisation panel: hero strip ABOVE chart, live legend, compact summary strip below
+        let util_legend = LiveLegend::new(&[
             ("User", "primary", None),
             ("System", "gold", None),
             ("I/O wait", "slate", None),
@@ -156,8 +193,26 @@ impl CpuPage {
         let (util_panel, _) = monitor_panel(
             "Utilisation",
             None,
-            Some(util_legend.upcast_ref::<gtk4::Widget>()),
+            Some(util_legend.flow.upcast_ref::<gtk4::Widget>()),
         );
+        let (hero_strip, hero_vals) = stat_strip(
+            &[
+                ("Utilisation", "–"),
+                ("Temperature", "–"),
+                ("Package power", "–"),
+                ("Average clock", "–"),
+            ],
+            2,
+            4,
+        );
+        set_stat_cell_tooltip(
+            &hero_vals[0],
+            "Busy time across all logical CPUs (/proc/stat)",
+        );
+        set_stat_cell_tooltip(&hero_vals[1], "CPU package thermal sensor");
+        set_stat_cell_tooltip(&hero_vals[3], "Mean of scaling_cur_freq over all CPUs");
+        util_panel.append(&hero_strip);
+
         let util_chart = Chart::new(
             ChartConfig {
                 window_s: WINDOW_S,
@@ -184,78 +239,54 @@ impl CpuPage {
         util_chart.set_formatter(|v| format!("{v:.0}%"));
         util_panel.append(util_chart.widget());
 
-        let (stat_fb, stat_vals) = stat_grid(
+        let (sub_strip, sub_vals) = stat_strip(
             &[
-                ("Utilisation", "–"),
-                ("Average clock", "–"),
-                ("Package", "–"),
-                ("Package power", "–"),
                 ("Load average", "–"),
                 ("Uptime", "–"),
                 ("Runnable · threads", "–"),
-                ("Context switches", "–"),
-                ("Interrupts", "–"),
-                ("Governor · EPP", "–"),
             ],
             2,
-            5,
+            3,
         );
-        let stat_tips = [
-            Some("Busy time across all logical CPUs (/proc/stat)"),
-            Some("Mean of scaling_cur_freq over all CPUs"),
-            Some("CPU package thermal sensor"),
-            None,
-            Some("1, 5 and 15 minutes (runnable + uninterruptible)"),
-            None,
-            Some("Runnable now / all threads (/proc/loadavg)"),
-            Some("per second"),
-            Some("per second"),
-            None,
-        ];
-        for (lbl, tip) in stat_vals.iter().zip(stat_tips.iter()) {
-            if let Some(t) = tip {
-                set_stat_cell_tooltip(lbl, t);
-            }
-        }
-        util_panel.append(&stat_fb);
+        set_stat_cell_tooltip(
+            &sub_vals[0],
+            "1, 5 and 15 minutes (runnable + uninterruptible)",
+        );
+        set_stat_cell_tooltip(&sub_vals[2], "Runnable now / all threads (/proc/loadavg)");
+        util_panel.append(&sub_strip);
 
         let rapl_note = monitor_note("");
         rapl_note.set_visible(false);
         util_panel.append(&rapl_note);
         root_box.append(&util_panel);
 
-        // 2. Caches panel
-        let (caches_panel, _) = monitor_panel("Caches", None, None);
-        let cache_flow = gtk4::FlowBox::new();
-        cache_flow.set_selection_mode(gtk4::SelectionMode::None);
-        cache_flow.set_homogeneous(true);
-        cache_flow.set_min_children_per_line(2);
-        cache_flow.set_max_children_per_line(4);
-        cache_flow.set_column_spacing(10);
-        cache_flow.set_row_spacing(10);
-        caches_panel.append(&cache_flow);
-        caches_panel.set_visible(false);
-        root_box.append(&caches_panel);
-
-        // 3. Logical CPUs panel
+        // 2. Logical CPUs panel (promoted ABOVE caches & technical counters)
         let pe_legend = legend_widget(&[
             ("Performance core", "primary", None),
             ("Efficient core", "gold", None),
         ]);
         pe_legend.set_visible(false);
+        let hybrid_lbl = gtk4::Label::new(None);
+        hybrid_lbl.add_css_class("section-caption");
+        hybrid_lbl.add_css_class("numeric");
+        hybrid_lbl.set_visible(false);
+        let core_hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        core_hdr_suffix.append(&hybrid_lbl);
+        core_hdr_suffix.append(&pe_legend);
+
         let (cores_panel, _) = monitor_panel(
             "Logical CPUs",
             None,
-            Some(pe_legend.upcast_ref::<gtk4::Widget>()),
+            Some(core_hdr_suffix.upcast_ref::<gtk4::Widget>()),
         );
         cores_panel.append(&monitor_note(
-            "Each tile: usage over the last minute, current clock and the temperature of its physical core.",
+            "Each tile shows usage over the last minute, current clock and physical core temperature.",
         ));
         let core_grid = CoreGrid::new(420, 120);
         cores_panel.append(core_grid.widget());
         root_box.append(&cores_panel);
 
-        // 4. Clock and temperature panel
+        // 3. Clock and temperature panel
         let (freq_panel, _) = monitor_panel("Clock and temperature", None, None);
         freq_panel.append(&legend_widget(&[("Average clock (GHz)", "primary", None)]));
         let clock_chart = Chart::new(
@@ -312,37 +343,69 @@ impl CpuPage {
         temp_chart.set_formatter(move |v| format!("{:.0}°", temp_value(v, &u_init)));
         freq_panel.append(temp_chart.widget());
 
-        let (policy_fb, policy_vals) = stat_grid(
-            &[
-                ("Scaling driver", "–"),
-                ("P-state", "–"),
-                ("Turbo", "–"),
-                ("Clock range", "–"),
-                ("Thermal throttling", "–"),
-                ("Throttle time", "–"),
-            ],
-            2,
-            3,
-        );
-        freq_panel.append(&policy_fb);
+        let (throttle_strip, throttle_vals) =
+            stat_strip(&[("Thermal throttling", "–"), ("Throttle time", "–")], 2, 2);
+        freq_panel.append(&throttle_strip);
         root_box.append(&freq_panel);
+
+        // 4. Collapsed technical details (Counters/Governor + Caches)
+        let tech_grp = adw::PreferencesGroup::new();
+        let counters_exp = adw::ExpanderRow::new();
+        counters_exp.set_title(&esc("Counters, governor & scaling"));
+        counters_exp.set_subtitle(&esc("Interrupts, context switches, driver and clock range"));
+        counters_exp.set_expanded(false);
+
+        let (ctx_row, ctx_val) = make_detail_row("Context switches");
+        let (irq_row, irq_val) = make_detail_row("Interrupts");
+        let (gov_row, gov_val) = make_detail_row("Governor · EPP");
+        let (drv_row, drv_val) = make_detail_row("Scaling driver");
+        let (pstate_row, pstate_val) = make_detail_row("P-state");
+        let (turbo_row, turbo_val) = make_detail_row("Turbo");
+        let (range_row, range_val) = make_detail_row("Clock range");
+        for r in [
+            &ctx_row,
+            &irq_row,
+            &gov_row,
+            &drv_row,
+            &pstate_row,
+            &turbo_row,
+            &range_row,
+        ] {
+            counters_exp.add_row(r);
+        }
+        tech_grp.add(&counters_exp);
+
+        let caches_exp = adw::ExpanderRow::new();
+        caches_exp.set_title(&esc("Cache hierarchy"));
+        caches_exp.set_subtitle(&esc("L1 · L2 · L3"));
+        caches_exp.set_expanded(false);
+        caches_exp.set_visible(false);
+        tech_grp.add(&caches_exp);
+        root_box.append(&tech_grp);
 
         let page = Self {
             root: monitor_scroll_page(&root_box),
             ctx,
             hero_title,
             hero_sub,
+            hero_vals,
+            util_legend,
             util_chart,
-            stat_vals,
+            sub_vals,
             rapl_note,
-            caches_panel,
-            cache_flow,
+            hybrid_lbl,
             pe_legend,
             core_grid,
             clock_chart,
             temp_legend,
             temp_chart,
-            policy_vals,
+            throttle_vals,
+            detail_vals: vec![
+                ctx_val, irq_val, gov_val, drv_val, pstate_val, turbo_val, range_val,
+            ],
+            pstate_row,
+            caches_exp,
+            cache_rows: RefCell::new(Vec::new()),
             temp_unit,
             last_static: None,
             last_snap: None,
@@ -368,28 +431,37 @@ impl CpuPage {
     }
 
     fn rebuild_caches(&self, caches: &[CacheLevelInfo]) {
-        while let Some(child) = self.cache_flow.first_child() {
-            self.cache_flow.remove(&child);
+        {
+            let mut rows = self.cache_rows.borrow_mut();
+            for w in rows.drain(..) {
+                self.caches_exp.remove(&w);
+            }
         }
         if caches.is_empty() {
-            self.caches_panel.set_visible(false);
+            self.caches_exp.set_visible(false);
             return;
         }
         let mut sorted = caches.to_vec();
         sorted.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.kind.cmp(&b.kind)));
+        let mut levels = Vec::new();
         for c in &sorted {
             let cap = format!("L{} · {}", c.level, c.kind);
             let total_bytes = c.size_kb.saturating_mul(1024);
             let per_inst_bytes = total_bytes / u64::from(c.count.max(1));
             let val = format!("{} × {}", c.count, fmt_cache_bytes(per_inst_bytes));
-            let tip = format!("{} total", fmt_cache_bytes(total_bytes));
-            let (cell, _) = crate::pages::stat_cell(&cap, &val, Some(&tip));
-            self.cache_flow.insert(&cell, -1);
-            if let Some(child) = cell.parent() {
-                child.set_focusable(false);
+            let (row, val_lbl) = make_detail_row(&cap);
+            val_lbl.set_text(&val);
+            row.set_tooltip_text(Some(&format!("{} total", fmt_cache_bytes(total_bytes))));
+            let w: gtk4::Widget = row.upcast();
+            self.caches_exp.add_row(&w);
+            self.cache_rows.borrow_mut().push(w);
+            let lvl_tag = format!("L{}", c.level);
+            if !levels.contains(&lvl_tag) {
+                levels.push(lvl_tag);
             }
         }
-        self.caches_panel.set_visible(true);
+        self.caches_exp.set_subtitle(&esc(&levels.join(" · ")));
+        self.caches_exp.set_visible(true);
     }
 
     fn update_header(&self) {
@@ -397,12 +469,12 @@ impl CpuPage {
             return;
         };
         let title = if info.cpu_model.is_empty() {
-            "Processor"
+            "Processor".to_string()
         } else {
-            &info.cpu_model
+            clean_cpu_model(&info.cpu_model)
         };
         if self.hero_title.text() != title {
-            self.hero_title.set_text(title);
+            self.hero_title.set_text(&title);
         }
         let mut sub = format!(
             "{} thread{} · {} core{}",
@@ -429,9 +501,10 @@ impl CpuPage {
                 .filter(|c| c.core_type.as_deref() == Some("E"))
                 .count();
             if p_cnt > 0 && e_cnt > 0 {
-                // Physical P-cores (2 threads per P-core on SMT) + E-cores
                 let p_phys = info.cpu_cores_physical.saturating_sub(e_cnt as u32);
-                sub.push_str(&format!(" ({p_phys} performance + {e_cnt} efficient)"));
+                let topo = format!("{p_phys}P ({p_cnt}T) + {e_cnt}E ({e_cnt}T)");
+                sub.push_str(&format!(" · {topo}"));
+                self.hybrid_lbl.set_text(&topo);
             }
         }
         if self.hero_sub.text() != sub {
@@ -453,35 +526,119 @@ impl CpuPage {
             .unwrap_or("");
         let (pstate_cap, temp_tip, rapl_msg) = cpu_vendor_meta(model, snap.cpu.driver.as_deref());
 
-        self.stat_vals[0].set_text(&format!("{:.1}%", snap.cpu.total_pct));
-        self.stat_vals[1].set_text(&fmt_mhz(snap.cpu.avg_mhz));
-        self.stat_vals[2].set_text(&fmt_temp(snap.cpu.temp_c, &self.temp_unit));
-        set_stat_cell_tooltip(&self.stat_vals[2], temp_tip);
-        self.stat_vals[3].set_text(
+        let u_s = format!("{:.1}%", snap.cpu.user_pct);
+        let s_s = format!("{:.1}%", snap.cpu.sys_pct);
+        let i_s = format!("{:.1}%", snap.cpu.iowait_pct);
+        self.util_legend.set_values(&[&u_s, &s_s, &i_s]);
+
+        // Hero strip
+        self.hero_vals[0].set_text(&format!("{:.1}%", snap.cpu.total_pct));
+        self.hero_vals[1].set_text(&fmt_temp(snap.cpu.temp_c, &self.temp_unit));
+        set_stat_cell_tooltip(&self.hero_vals[1], temp_tip);
+        self.hero_vals[2].set_text(
             &snap
                 .cpu
                 .package_power_w
                 .map(|w| fmt_watts(Some(w)))
-                .unwrap_or_else(|| "needs root".into()),
+                .unwrap_or_else(|| "Unavailable".into()),
         );
-        self.stat_vals[4].set_text(&format!(
+        self.hero_vals[3].set_text(&fmt_mhz(snap.cpu.avg_mhz));
+
+        // Sub strip below utilisation chart
+        self.sub_vals[0].set_text(&format!(
             "{:.2} · {:.2} · {:.2}",
             snap.cpu.load_1, snap.cpu.load_5, snap.cpu.load_15
         ));
-        self.stat_vals[5].set_text(&fmt_duration(snap.uptime_s));
+        self.sub_vals[1].set_text(&fmt_duration(snap.uptime_s));
         let threads_str = match (snap.cpu.runnable_threads, snap.cpu.total_threads) {
             (Some(r), Some(t)) => format!("{r} · {t}"),
             _ => "–".into(),
         };
-        self.stat_vals[6].set_text(&threads_str);
-        self.stat_vals[7].set_text(
+        self.sub_vals[2].set_text(&threads_str);
+
+        if snap.cpu.package_power_w.is_none() || snap.cpu.rapl_root_only {
+            self.rapl_note.set_text(rapl_msg);
+            self.rapl_note.set_visible(true);
+        } else {
+            self.rapl_note.set_visible(false);
+        }
+
+        // CoreGrid + hybrid legend (P-cores first, E-cores second)
+        let has_p = snap
+            .cpu
+            .per_core
+            .iter()
+            .any(|c| c.core_type.as_deref() == Some("P"));
+        let has_e = snap
+            .cpu
+            .per_core
+            .iter()
+            .any(|c| c.core_type.as_deref() == Some("E"));
+        self.hybrid_detected = has_p && has_e;
+        self.pe_legend.set_visible(self.hybrid_detected);
+        self.hybrid_lbl.set_visible(self.hybrid_detected);
+        self.update_header();
+
+        let mut p_idx = 0u32;
+        let mut core_infos: Vec<CoreGridInfo> = snap
+            .cpu
+            .per_core
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let thread = if c.core_type.as_deref() == Some("P") {
+                    let t = p_idx % 2;
+                    p_idx += 1;
+                    t
+                } else {
+                    0
+                };
+                let ring = store_guard
+                    .as_ref()
+                    .and_then(|s| s.cores.get(&(i as u32)).cloned())
+                    .unwrap_or_else(|| SeriesRing::new(90));
+                CoreGridInfo {
+                    cpu_idx: i as u32,
+                    kind: c.core_type.clone(),
+                    core_id: Some(i as u32),
+                    thread,
+                    pct: c.total_pct,
+                    mhz: c.mhz,
+                    temp_c: c.temp_c,
+                    ring,
+                }
+            })
+            .collect();
+        core_infos.sort_by_key(|info| info.kind.as_deref() == Some("E"));
+        drop(store_guard);
+        self.core_grid.update_cores(&core_infos, &self.temp_unit);
+
+        // Thermal throttling readout under Clock & temperature
+        let th_txt = if snap.cpu.throttle_events == 0 {
+            "None".to_string()
+        } else {
+            let active = if snap.cpu.throttle_active {
+                " (ACTIVE)"
+            } else {
+                ""
+            };
+            format!(
+                "{} core / {} pkg{active}",
+                snap.cpu.core_throttle_events, snap.cpu.package_throttle_events
+            )
+        };
+        self.throttle_vals[0].set_text(&th_txt);
+        self.throttle_vals[1].set_text(&format!("{} ms", snap.cpu.throttle_time_ms));
+
+        // Collapsed Counters, governor & scaling expander
+        self.detail_vals[0].set_text(
             &snap
                 .cpu
                 .ctx_switches_s
                 .map(fmt_count_rate)
                 .unwrap_or_else(|| "–".into()),
         );
-        self.stat_vals[8].set_text(
+        self.detail_vals[1].set_text(
             &snap
                 .cpu
                 .interrupts_s
@@ -529,69 +686,12 @@ impl CpuPage {
                     .join(" / ")
             }
         };
-        self.stat_vals[9].set_text(&gov_str);
-        set_stat_cell_tooltip(&self.stat_vals[9], &raw_gov_tip);
-
-        if snap.cpu.package_power_w.is_none() || snap.cpu.rapl_root_only {
-            self.rapl_note.set_text(rapl_msg);
-            self.rapl_note.set_visible(true);
-        } else {
-            self.rapl_note.set_visible(false);
-        }
-
-        // CoreGrid + hybrid legend
-        let has_p = snap
-            .cpu
-            .per_core
-            .iter()
-            .any(|c| c.core_type.as_deref() == Some("P"));
-        let has_e = snap
-            .cpu
-            .per_core
-            .iter()
-            .any(|c| c.core_type.as_deref() == Some("E"));
-        self.hybrid_detected = has_p && has_e;
-        self.pe_legend.set_visible(self.hybrid_detected);
-        self.update_header();
-
-        let mut p_idx = 0u32;
-        let core_infos: Vec<CoreGridInfo> = snap
-            .cpu
-            .per_core
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let thread = if c.core_type.as_deref() == Some("P") {
-                    let t = p_idx % 2;
-                    p_idx += 1;
-                    t
-                } else {
-                    0
-                };
-                let ring = store_guard
-                    .as_ref()
-                    .and_then(|s| s.cores.get(&(i as u32)).cloned())
-                    .unwrap_or_else(|| SeriesRing::new(90));
-                CoreGridInfo {
-                    cpu_idx: i as u32,
-                    kind: c.core_type.clone(),
-                    core_id: Some(i as u32),
-                    thread,
-                    pct: c.total_pct,
-                    mhz: c.mhz,
-                    temp_c: c.temp_c,
-                    ring,
-                }
-            })
-            .collect();
-        drop(store_guard);
-        self.core_grid.update_cores(&core_infos, &self.temp_unit);
-
-        // Policy grid
-        self.policy_vals[0].set_text(snap.cpu.driver.as_deref().unwrap_or("–"));
-        set_stat_cell_caption(&self.policy_vals[1], pstate_cap);
-        self.policy_vals[1].set_text(snap.cpu.pstate_status.as_deref().unwrap_or("not in use"));
-        self.policy_vals[2].set_text(
+        self.detail_vals[2].set_text(&gov_str);
+        self.detail_vals[2].set_tooltip_text(Some(&raw_gov_tip));
+        self.detail_vals[3].set_text(snap.cpu.driver.as_deref().unwrap_or("–"));
+        self.pstate_row.set_title(&esc(pstate_cap));
+        self.detail_vals[4].set_text(snap.cpu.pstate_status.as_deref().unwrap_or("not in use"));
+        self.detail_vals[5].set_text(
             snap.cpu
                 .turbo_enabled
                 .map(|t| if t { "enabled" } else { "disabled" })
@@ -601,22 +701,7 @@ impl CpuPage {
             (Some(lo), Some(hi)) => format!("{} – {}", fmt_mhz(Some(lo)), fmt_mhz(Some(hi))),
             _ => "–".into(),
         };
-        self.policy_vals[3].set_text(&range_txt);
-        let th_txt = if snap.cpu.throttle_events == 0 {
-            "None".to_string()
-        } else {
-            let active = if snap.cpu.throttle_active {
-                " (ACTIVE)"
-            } else {
-                ""
-            };
-            format!(
-                "{} core / {} pkg{active}",
-                snap.cpu.core_throttle_events, snap.cpu.package_throttle_events
-            )
-        };
-        self.policy_vals[4].set_text(&th_txt);
-        self.policy_vals[5].set_text(&format!("{} ms", snap.cpu.throttle_time_ms));
+        self.detail_vals[6].set_text(&range_txt);
     }
 }
 
@@ -658,5 +743,26 @@ impl PageWidget for CpuPage {
         if let Some(ref snap) = self.last_snap.clone() {
             self.render_telemetry(snap);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_cpu_model_strips_trademarks_gen_and_freq() {
+        assert_eq!(
+            clean_cpu_model("14th Gen Intel(R) Core(TM) i7-14650HX CPU @ 2.20GHz"),
+            "Intel Core i7-14650HX"
+        );
+        assert_eq!(
+            clean_cpu_model("Intel(R) Core(TM) i7-14650HX"),
+            "Intel Core i7-14650HX"
+        );
+        assert_eq!(
+            clean_cpu_model("AMD Ryzen 9 7945HX Processor"),
+            "AMD Ryzen 9 7945HX"
+        );
     }
 }
