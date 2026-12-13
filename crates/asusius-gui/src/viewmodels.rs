@@ -449,9 +449,24 @@ pub fn fmt_watts(w: Option<f64>) -> String {
     }
 }
 
+pub fn fmt_thousands(n: u64) -> String {
+    let raw = n.to_string();
+    if raw.len() <= 3 {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (idx, ch) in raw.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
 pub fn fmt_rpm(rpm: Option<u32>) -> String {
     match rpm {
-        Some(r) => format!("{r} RPM"),
+        Some(r) => format!("{} rpm", fmt_thousands(u64::from(r))),
         None => "–".into(),
     }
 }

@@ -415,7 +415,7 @@ fn stage2_additional_invariants_across_modules() {
     assert!((relative_luminance((1.0, 1.0, 1.0)) - 1.0).abs() < 1e-9);
     assert!((relative_luminance((0.0, 0.0, 0.0)) - 0.0).abs() < 1e-9);
     assert_eq!(fmt_watts(Some(0.0)), "0.0 W");
-    assert_eq!(fmt_rpm(Some(0)), "0 RPM");
+    assert_eq!(fmt_rpm(Some(0)), "0 rpm");
     assert_eq!(fmt_percent(Some(100.0)), "100%");
     assert!((temp_value(20.0, "F") - 68.0).abs() < 1e-9);
     assert_eq!(format_hex_rgb([0, 0, 0]), "#000000");

@@ -51,14 +51,15 @@ switch:checked { background-color: @accent_bg_color; }
 }
 switch:checked > slider { background-color: @accent_fg_color; }
 
-/* numerals */
-.stat-value, .mini-value, .scale-value, .live-pill, .readiness-summary {
+/* numerals: tabular sans figures for live telemetry; monospace strictly for IDs/paths */
+.stat-value, .mini-value, .scale-value, .live-pill, .readiness-summary, .numeric {
   font-feature-settings: "tnum";
 }
-.stat-value, .mini-value, .scale-value {
+.mono, .device-id {
   font-family: "@MONO@", monospace;
+  font-size: 0.90em;
+  font-feature-settings: "tnum";
 }
-.numeric { font-feature-settings: "tnum"; }
 
 /* sidebar */
 .navigation-sidebar > row { padding: 4px 10px; margin: 1px 6px; border-radius: 9px; }
@@ -98,15 +99,17 @@ switch:checked > slider { background-color: @accent_fg_color; }
 }
 .tile-title { font-weight: 700; font-size: 0.92em; opacity: 0.72; }
 .tile-icon { opacity: 0.55; }
-.stat-value { font-size: 34px; font-weight: 700; letter-spacing: -0.02em; }
-.stat-unit { font-size: 16px; opacity: 0.72; margin-bottom: 6px; }
-.stat-sub { font-size: 0.85em; opacity: 0.74; }
+.stat-value { font-size: 2.65em; font-weight: 600; letter-spacing: -0.02em; }
+.stat-value.secondary { font-size: 1.80em; font-weight: 600; letter-spacing: -0.015em; }
+.stat-unit { font-size: 1.0em; font-weight: 400; opacity: 0.72; margin-bottom: 5px; }
+.stat-sub { font-size: 0.85em; font-weight: 400; opacity: 0.74; }
 .stat-sub .numeric { font-size: 1em; }
-.mini-value { font-size: 19px; font-weight: 700; }
-.mini-label { font-size: 0.8em; opacity: 0.72; }
+.mini-value { font-size: 1.25em; font-weight: 600; }
+.mini-label { font-size: 0.85em; font-weight: 400; opacity: 0.72; }
 
-.hero-heading { font-size: 26px; font-weight: 700; }
-.section-caption { font-size: 0.85em; opacity: 0.72; }
+.hero-heading { font-size: 1.65em; font-weight: 700; letter-spacing: -0.01em; }
+.section-heading { font-size: 1.10em; font-weight: 600; }
+.section-caption { font-size: 0.85em; font-weight: 400; opacity: 0.72; }
 
 /* chips / pills */
 .pill {
@@ -131,9 +134,8 @@ switch:checked > slider { background-color: @accent_fg_color; }
 .profile-card:checked .card-tick { color: @gold_color; }
 
 /* value next to sliders */
-.scale-value { font-size: 1.05em; font-weight: 700; min-width: 64px; }
-.big-scale-value { font-family: "@MONO@", monospace; font-feature-settings: "tnum";
-  font-size: 34px; font-weight: 700; }
+.scale-value { font-size: 1.0em; font-weight: 600; min-width: 60px; }
+.big-scale-value { font-feature-settings: "tnum"; font-size: 1.80em; font-weight: 600; letter-spacing: -0.015em; }
 
 /* fan curve canvas */
 .curve-frame {
@@ -239,9 +241,8 @@ entry > text > placeholder, searchentry > text > placeholder { opacity: 0.72; }
 /* Bars: the sidebar's and the content's header are the same height, so the lines meet. */
 headerbar.main-headerbar { min-height: 50px; }
 
-/* The content pane reads larger than the stock 11 pt (about +2 px) and rows breathe. */
-.content-area { font-size: 1.14em; }
-.content-area list.boxed-list > row { min-height: 60px; }
+/* Comfortable control row heights and interactive button sizing. */
+.content-area list.boxed-list > row { min-height: 52px; }
 .content-area button, .content-area dropdown > button { min-height: 36px; }
 .content-area switch { min-height: 28px; }
 .bri-toggle > button { padding: 4px 10px; min-width: 0; }

@@ -56,21 +56,21 @@ pub fn mono_family() -> &'static str {
 }
 
 thread_local! {
-    static FONT_CACHE: RefCell<HashMap<(u32, bool), pango::FontDescription>> = RefCell::new(HashMap::new());
+    static FONT_CACHE: RefCell<HashMap<(bool, u32, bool), pango::FontDescription>> = RefCell::new(HashMap::new());
     static ICON_CACHE: RefCell<Option<Option<gdk::Texture>>> = const { RefCell::new(None) };
 }
 
-/// Cached Pango monospace `FontDescription` snapped to 3 canonical tiers (8 / 9 / 10 pt)
+/// Cached Pango monospace `FontDescription` snapped to 3 canonical tiers (7.5 / 9 / 10 pt)
 /// so Pango/Cairo/Pixman share one small set of scaled font faces across all pages.
 pub fn mono_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
-    let snapped: f64 = if size_pt <= 8.2 {
-        8.0
+    let snapped: f64 = if size_pt <= 7.8 {
+        7.5
     } else if size_pt <= 9.6 {
         9.0
     } else {
         10.0
     };
-    let key = ((snapped * 10.0).round() as u32, bold);
+    let key = (true, (snapped * 10.0).round() as u32, bold);
     FONT_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if let Some(existing) = map.get(&key) {
@@ -79,6 +79,28 @@ pub fn mono_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
         let fam = mono_family();
         let weight = if bold { "Bold " } else { "" };
         let desc = pango::FontDescription::from_string(&format!("{fam} {weight}{snapped}"));
+        map.insert(key, desc.clone());
+        desc
+    })
+}
+
+/// Cached Pango UI sans `FontDescription` snapped to 9 / 10 / 11 pt tiers for Cairo labels.
+pub fn sans_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
+    let snapped: f64 = if size_pt <= 9.2 {
+        9.0
+    } else if size_pt <= 10.4 {
+        10.0
+    } else {
+        11.0
+    };
+    let key = (false, (snapped * 10.0).round() as u32, bold);
+    FONT_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(&key) {
+            return existing.clone();
+        }
+        let weight = if bold { "Bold " } else { "" };
+        let desc = pango::FontDescription::from_string(&format!("Sans {weight}{snapped}"));
         map.insert(key, desc.clone());
         desc
     })
