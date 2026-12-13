@@ -265,3 +265,118 @@ fn qa2_simulated_root_refuses_host_slash_and_populates_fx608jhr_fixture() {
     backend.set_battery_threshold(75).unwrap();
     assert_eq!(backend.get_battery_threshold().unwrap(), 75);
 }
+
+#[test]
+fn c9_battery_distinguishes_charge_ah_from_energy_wh_and_rejects_mismatched_pairs() {
+    use asusius_core::analytics::{summarize_samples, DgpuEvidence, PowerSample};
+    use asusius_core::BatteryCapacityUnit;
+
+    // 1) Wh battery with energy_now at 50% gives half current-hours vs full-hours.
+    let td_wh = tempdir().unwrap();
+    mk(
+        td_wh.path(),
+        "sys/class/power_supply/BAT0/type",
+        "Battery\n",
+    );
+    mk(td_wh.path(), "sys/class/power_supply/BAT0/capacity", "50\n");
+    mk(
+        td_wh.path(),
+        "sys/class/power_supply/BAT0/energy_full",
+        "80000000\n",
+    );
+    mk(
+        td_wh.path(),
+        "sys/class/power_supply/BAT0/energy_full_design",
+        "90000000\n",
+    );
+    mk(
+        td_wh.path(),
+        "sys/class/power_supply/BAT0/energy_now",
+        "40000000\n",
+    );
+    let sys_wh = SysfsBackend::with_root(td_wh.path());
+    let summary_wh = sys_wh.read_battery_health_summary();
+    assert_eq!(summary_wh.capacity_unit, BatteryCapacityUnit::Wh);
+    assert_eq!(summary_wh.energy_full_wh, Some(80.0));
+    assert_eq!(summary_wh.energy_now_wh, Some(40.0));
+    assert_eq!(summary_wh.full_energy_wh_if_wh(), Some(80.0));
+    assert_eq!(summary_wh.current_energy_wh_if_wh(), Some(40.0));
+
+    let samples = vec![PowerSample {
+        ts: 100.0,
+        on_ac: false,
+        on_ac_unknown: false,
+        battery_pct: Some(50.0),
+        watts: Some(20.0),
+        energy_full_uwh: Some(80_000_000),
+        energy_full_design_uwh: Some(90_000_000),
+        cycle_count: Some(10),
+        profile: Some("balanced".into()),
+        scenario: None,
+        dgpu_active: false,
+        dgpu_evidence: DgpuEvidence::ConfirmedD3Cold,
+    }];
+    let est = summarize_samples(
+        &samples,
+        summary_wh.current_energy_wh_if_wh(),
+        summary_wh.full_energy_wh_if_wh(),
+    );
+    let p_est = est
+        .screen_on_estimates
+        .iter()
+        .find(|e| e.workload == "Profile: balanced")
+        .unwrap();
+    assert_eq!(p_est.estimated_hours_at_current, Some(2.0));
+    assert_eq!(p_est.estimated_hours_from_full, Some(4.0));
+
+    // 2) Charge-only Ah battery reports Ah, keeps health/wear, and refuses Wh runtime division.
+    let td_ah = tempdir().unwrap();
+    mk(
+        td_ah.path(),
+        "sys/class/power_supply/BAT0/type",
+        "Battery\n",
+    );
+    mk(td_ah.path(), "sys/class/power_supply/BAT0/capacity", "80\n");
+    mk(
+        td_ah.path(),
+        "sys/class/power_supply/BAT0/charge_full",
+        "4500000\n",
+    );
+    mk(
+        td_ah.path(),
+        "sys/class/power_supply/BAT0/charge_full_design",
+        "5000000\n",
+    );
+    let sys_ah = SysfsBackend::with_root(td_ah.path());
+    let summary_ah = sys_ah.read_battery_health_summary();
+    assert_eq!(summary_ah.capacity_unit, BatteryCapacityUnit::Ah);
+    assert_eq!(summary_ah.health_pct, Some(90.0));
+    assert_eq!(summary_ah.wear_pct, Some(10.0));
+    assert_eq!(summary_ah.energy_full_wh, Some(4.5));
+    assert_eq!(summary_ah.energy_now_wh, None);
+    assert_eq!(summary_ah.full_energy_wh_if_wh(), None);
+    assert_eq!(summary_ah.current_energy_wh_if_wh(), None);
+
+    // 3) Mixed energy_full + charge_full_design must never compute bogus 1500% health!
+    let td_mix = tempdir().unwrap();
+    mk(
+        td_mix.path(),
+        "sys/class/power_supply/BAT0/type",
+        "Battery\n",
+    );
+    mk(
+        td_mix.path(),
+        "sys/class/power_supply/BAT0/energy_full",
+        "80000000\n",
+    );
+    mk(
+        td_mix.path(),
+        "sys/class/power_supply/BAT0/charge_full_design",
+        "5000000\n",
+    );
+    let sys_mix = SysfsBackend::with_root(td_mix.path());
+    assert!(sys_mix.get_battery_health().is_err());
+    let summary_mix = sys_mix.read_battery_health_summary();
+    assert_eq!(summary_mix.health_pct, None);
+    assert_eq!(summary_mix.wear_pct, None);
+}

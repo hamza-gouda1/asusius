@@ -425,14 +425,41 @@ impl FanCurve {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatteryCapacityUnit {
+    #[default]
+    Wh,
+    Ah,
+}
+
+impl BatteryCapacityUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wh => "Wh",
+            Self::Ah => "Ah",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatteryHealth {
     pub energy_full_uwh: i64,
     pub energy_full_design_uwh: i64,
+    #[serde(default)]
+    pub capacity_unit: BatteryCapacityUnit,
     pub cycle_count: Option<i64>,
 }
 
 impl BatteryHealth {
+    pub fn full_value(&self) -> f64 {
+        (self.energy_full_uwh as f64) / 1_000_000.0
+    }
+
+    pub fn design_value(&self) -> f64 {
+        (self.energy_full_design_uwh as f64) / 1_000_000.0
+    }
+
     pub fn wear_percent(&self) -> Result<f64> {
         if self.energy_full_design_uwh <= 0 {
             return Err(AsusiusError::Validation(

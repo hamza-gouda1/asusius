@@ -809,6 +809,9 @@ impl McpServer {
                 Ok(bh) => json!({
                     "energy_full_uwh": bh.energy_full_uwh,
                     "energy_full_design_uwh": bh.energy_full_design_uwh,
+                    "capacity_unit": bh.capacity_unit.as_str(),
+                    "full_capacity": bh.full_value(),
+                    "design_capacity": bh.design_value(),
                     "wear_percent": bh.wear_percent().ok(),
                     "health_percent": bh.health_percent().ok(),
                     "cycle_count": bh.cycle_count,

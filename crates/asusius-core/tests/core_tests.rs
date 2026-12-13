@@ -192,6 +192,7 @@ fn battery_health_and_charge_limit_bounds() {
     let bh = BatteryHealth {
         energy_full_uwh: 72_000_000,
         energy_full_design_uwh: 90_000_000,
+        capacity_unit: Default::default(),
         cycle_count: Some(42),
     };
     assert_eq!(bh.wear_percent().unwrap(), 20.0);
@@ -199,6 +200,7 @@ fn battery_health_and_charge_limit_bounds() {
     let zero = BatteryHealth {
         energy_full_uwh: 10,
         energy_full_design_uwh: 0,
+        capacity_unit: Default::default(),
         cycle_count: None,
     };
     assert!(zero.wear_percent().is_err());

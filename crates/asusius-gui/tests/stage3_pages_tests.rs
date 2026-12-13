@@ -1095,6 +1095,8 @@ fn battery_wear_guidance_and_history_exports() {
         wear_pct: Some(4.0),
         energy_full_wh: Some(86.4),
         energy_full_design_wh: Some(90.0),
+        energy_now_wh: Some(64.8),
+        capacity_unit: Default::default(),
         cycle_count: Some(42),
         voltage_v: Some(16.25),
         power_w: Some(14.5),

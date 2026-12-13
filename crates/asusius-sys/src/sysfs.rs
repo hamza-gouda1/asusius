@@ -519,50 +519,80 @@ impl SysfsBackend {
         let bat = self
             .battery_dir()
             .ok_or_else(|| AsusiusError::BackendUnavailable("battery energy unreadable".into()))?;
-        let full =
-            read_i64(&bat.join("energy_full")).or_else(|| read_i64(&bat.join("charge_full")));
-        let design = read_i64(&bat.join("energy_full_design"))
-            .or_else(|| read_i64(&bat.join("charge_full_design")));
-        match (full, design) {
-            (Some(f), Some(d)) => Ok(BatteryHealth {
+        let cycle_count = read_i64(&bat.join("cycle_count"));
+        if let (Some(f), Some(d)) = (
+            read_i64(&bat.join("energy_full")),
+            read_i64(&bat.join("energy_full_design")),
+        ) {
+            return Ok(BatteryHealth {
                 energy_full_uwh: f,
                 energy_full_design_uwh: d,
-                cycle_count: read_i64(&bat.join("cycle_count")),
-            }),
-            _ => Err(AsusiusError::BackendUnavailable(
-                "battery energy values unreadable".into(),
-            )),
+                capacity_unit: asusius_core::BatteryCapacityUnit::Wh,
+                cycle_count,
+            });
         }
+        if let (Some(f), Some(d)) = (
+            read_i64(&bat.join("charge_full")),
+            read_i64(&bat.join("charge_full_design")),
+        ) {
+            return Ok(BatteryHealth {
+                energy_full_uwh: f,
+                energy_full_design_uwh: d,
+                capacity_unit: asusius_core::BatteryCapacityUnit::Ah,
+                cycle_count,
+            });
+        }
+        Err(AsusiusError::BackendUnavailable(
+            "battery energy/charge values mismatched or unreadable".into(),
+        ))
     }
 
     pub fn read_battery_health_summary(&self) -> BatteryHealthSummary {
         let (capacity_pct, status, power_w) = self.read_battery_snapshot();
         let charge_limit = self.get_battery_threshold().ok();
-        let voltage_v = self
-            .battery_dir()
+        let bat = self.battery_dir();
+        let voltage_v = bat
+            .as_deref()
             .and_then(|b| read_i64(&b.join("voltage_now")))
             .map(|uv| (uv.abs() as f64) / 1_000_000.0);
         match self.get_battery_health() {
-            Ok(h) => BatteryHealthSummary {
-                capacity_pct,
-                health_pct: h.health_percent().ok(),
-                wear_pct: h.wear_percent().ok(),
-                energy_full_wh: Some((h.energy_full_uwh as f64) / 1_000_000.0),
-                energy_full_design_wh: Some((h.energy_full_design_uwh as f64) / 1_000_000.0),
-                cycle_count: h.cycle_count,
-                voltage_v,
-                power_w,
-                status,
-                charge_limit,
-            },
+            Ok(h) => {
+                let full_val = h.full_value();
+                let design_val = h.design_value();
+                let energy_now_wh = if h.capacity_unit == asusius_core::BatteryCapacityUnit::Wh {
+                    bat.as_deref()
+                        .and_then(|b| read_i64(&b.join("energy_now")))
+                        .filter(|&v| v >= 0)
+                        .map(|uwh| (uwh as f64) / 1_000_000.0)
+                        .or_else(|| capacity_pct.map(|pct| full_val * f64::from(pct) / 100.0))
+                } else {
+                    None
+                };
+                BatteryHealthSummary {
+                    capacity_pct,
+                    health_pct: h.health_percent().ok(),
+                    wear_pct: h.wear_percent().ok(),
+                    energy_full_wh: Some(full_val),
+                    energy_full_design_wh: Some(design_val),
+                    energy_now_wh,
+                    capacity_unit: h.capacity_unit,
+                    cycle_count: h.cycle_count,
+                    voltage_v,
+                    power_w,
+                    status,
+                    charge_limit,
+                }
+            }
             Err(_) => BatteryHealthSummary {
                 capacity_pct,
                 health_pct: None,
                 wear_pct: None,
                 energy_full_wh: None,
                 energy_full_design_wh: None,
-                cycle_count: self
-                    .battery_dir()
+                energy_now_wh: None,
+                capacity_unit: asusius_core::BatteryCapacityUnit::default(),
+                cycle_count: bat
+                    .as_deref()
                     .and_then(|b| read_i64(&b.join("cycle_count"))),
                 voltage_v,
                 power_w,
@@ -832,11 +862,29 @@ pub struct BatteryHealthSummary {
     pub wear_pct: Option<f64>,
     pub energy_full_wh: Option<f64>,
     pub energy_full_design_wh: Option<f64>,
+    #[serde(default)]
+    pub energy_now_wh: Option<f64>,
+    #[serde(default)]
+    pub capacity_unit: asusius_core::BatteryCapacityUnit,
     pub cycle_count: Option<i64>,
     pub voltage_v: Option<f64>,
     pub power_w: Option<f64>,
     pub status: Option<String>,
     pub charge_limit: Option<i64>,
+}
+
+impl BatteryHealthSummary {
+    pub fn full_energy_wh_if_wh(&self) -> Option<f64> {
+        (self.capacity_unit == asusius_core::BatteryCapacityUnit::Wh)
+            .then_some(self.energy_full_wh)
+            .flatten()
+    }
+
+    pub fn current_energy_wh_if_wh(&self) -> Option<f64> {
+        (self.capacity_unit == asusius_core::BatteryCapacityUnit::Wh)
+            .then_some(self.energy_now_wh)
+            .flatten()
+    }
 }
 
 /// Asynchronous pkexec + `asusius-helper` sysfs batch writer (never blocks the UI thread).

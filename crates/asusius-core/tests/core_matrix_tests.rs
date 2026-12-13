@@ -561,6 +561,7 @@ fn miscellaneous_core_model_helpers() {
     let bh = BatteryHealth {
         energy_full_uwh: 95_000_000,
         energy_full_design_uwh: 90_000_000,
+        capacity_unit: Default::default(),
         cycle_count: Some(1),
     };
     assert_eq!(bh.wear_percent().unwrap(), 0.0);

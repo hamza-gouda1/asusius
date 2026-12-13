@@ -94,6 +94,7 @@ fn battery_health_wear_and_health_calculations() {
     let bh = BatteryHealth {
         energy_full_uwh: 81_000_000,
         energy_full_design_uwh: 90_000_000,
+        capacity_unit: Default::default(),
         cycle_count: Some(42),
     };
     assert!((bh.wear_percent().unwrap() - 10.0).abs() < 0.05);
@@ -102,6 +103,7 @@ fn battery_health_wear_and_health_calculations() {
     let full_or_higher = BatteryHealth {
         energy_full_uwh: 92_000_000,
         energy_full_design_uwh: 90_000_000,
+        capacity_unit: Default::default(),
         cycle_count: None,
     };
     assert_eq!(full_or_higher.wear_percent().unwrap(), 0.0);
@@ -109,6 +111,7 @@ fn battery_health_wear_and_health_calculations() {
     let bad = BatteryHealth {
         energy_full_uwh: 1000,
         energy_full_design_uwh: 0,
+        capacity_unit: Default::default(),
         cycle_count: None,
     };
     assert!(bad.wear_percent().is_err());

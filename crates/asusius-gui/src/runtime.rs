@@ -751,24 +751,6 @@ impl GuiBackendHub {
             .map(|h| h.items().iter().cloned().collect())
             .unwrap_or_default()
     }
-
-    #[cfg(test)]
-    pub fn new_for_test() -> Self {
-        let (cmd_tx, _cmd_rx) = async_channel::bounded::<GuiCommand>(16);
-        Self {
-            cmd_tx,
-            want_processes: Arc::new(AtomicBool::new(false)),
-            want_vmstat: Arc::new(AtomicBool::new(false)),
-            sample_hz: Arc::new(AtomicU8::new(1)),
-            sampling_paused: Arc::new(AtomicBool::new(false)),
-            disk_scan_cancel: Arc::new(AtomicBool::new(false)),
-            updates_cancel: Arc::new(AtomicBool::new(false)),
-            updates_auto_checked: Arc::new(AtomicBool::new(false)),
-            mem_history: Arc::new(std::sync::Mutex::new(MemHistory::default())),
-            telemetry_store: Arc::new(std::sync::Mutex::new(SharedTelemetryStore::default())),
-            join: None,
-        }
-    }
 }
 
 impl Drop for GuiBackendHub {
@@ -2021,8 +2003,11 @@ async fn handle_command(
                 ctx.effective_state_dir().join("power_analytics.jsonl"),
             );
             let rows = store.read_since(None, 2000).unwrap_or_default();
-            let summary =
-                summarize_samples(&rows, health.energy_full_wh, health.energy_full_design_wh);
+            let summary = summarize_samples(
+                &rows,
+                health.current_energy_wh_if_wh(),
+                health.full_energy_wh_if_wh(),
+            );
             let _ = ev_tx
                 .send(GuiEvent::BatteryAnalyticsLoaded {
                     health: Box::new(health),
@@ -2852,6 +2837,25 @@ async fn reboot_system_interactive(fake: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl GuiBackendHub {
+        pub fn new_for_test() -> Self {
+            let (cmd_tx, _cmd_rx) = async_channel::bounded::<GuiCommand>(16);
+            Self {
+                cmd_tx,
+                want_processes: Arc::new(AtomicBool::new(false)),
+                want_vmstat: Arc::new(AtomicBool::new(false)),
+                sample_hz: Arc::new(AtomicU8::new(1)),
+                sampling_paused: Arc::new(AtomicBool::new(false)),
+                disk_scan_cancel: Arc::new(AtomicBool::new(false)),
+                updates_cancel: Arc::new(AtomicBool::new(false)),
+                updates_auto_checked: Arc::new(AtomicBool::new(false)),
+                mem_history: Arc::new(std::sync::Mutex::new(MemHistory::default())),
+                telemetry_store: Arc::new(std::sync::Mutex::new(SharedTelemetryStore::default())),
+                join: None,
+            }
+        }
+    }
     use asusius_core::models::FanPoint;
 
     fn simulated_test_ctx() -> (OwnedSimDir, BackendCtx, Arc<MockDbusTransport>) {

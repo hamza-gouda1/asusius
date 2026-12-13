@@ -1802,9 +1802,10 @@ impl PageWidget for BatteryPage {
                     health.energy_full_design_wh.filter(|v| v.is_finite()),
                 ) {
                     (Some(full), Some(design)) => {
-                        self.ui
-                            .cap_val
-                            .set_text(&format!("{full:.1} of {design:.1} Wh"));
+                        self.ui.cap_val.set_text(&format!(
+                            "{full:.1} of {design:.1} {}",
+                            health.capacity_unit.as_str()
+                        ));
                     }
                     _ => self.ui.cap_val.set_text("–"),
                 }
