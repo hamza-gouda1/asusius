@@ -295,7 +295,7 @@ fn make_value_row(title: &str, subtitle: &str, numeric: bool) -> (adw::ActionRow
 }
 
 #[derive(Clone)]
-struct HistEntry {
+pub(crate) struct HistEntry {
     key: String,
     name: String,
     is_aggregate: bool,
@@ -402,6 +402,284 @@ fn series_summary(pts: &[HistoryPoint]) -> Option<(f64, f64, f64)> {
     latest.map(|(_, l)| (l, lo, hi))
 }
 
+fn series_has_finite_points(series: &PowerHistorySeries) -> bool {
+    series
+        .percent
+        .iter()
+        .chain(series.watts.iter())
+        .chain(series.voltage.iter())
+        .any(|pt| pt.ts.is_finite() && pt.value.is_finite())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DisplayedHistory {
+    pub entry_key: String,
+    pub device_label: String,
+    pub range: HistoryRange,
+    pub generation: u64,
+    pub series: PowerHistorySeries,
+}
+
+#[derive(Debug, Clone)]
+enum ActiveHistoryRequest {
+    Single {
+        entry_key: Option<String>,
+        device_label: String,
+        device_path: Option<String>,
+        range: HistoryRange,
+        generation: u64,
+    },
+    Aggregate {
+        entry_key: String,
+        device_label: String,
+        queue: Vec<PowerDevice>,
+        collected: Vec<(PowerDevice, PowerHistorySeries)>,
+        had_err: bool,
+        range: HistoryRange,
+        generation: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HistoryReplyAction {
+    Ignore,
+    FetchNext {
+        range: HistoryRange,
+        device_path: String,
+        generation: u64,
+    },
+    Render {
+        series: PowerHistorySeries,
+        range: HistoryRange,
+        had_err: bool,
+        can_export: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct BatteryHistoryTracker {
+    pub generation: u64,
+    active_req: Option<ActiveHistoryRequest>,
+    pub displayed: Option<DisplayedHistory>,
+}
+
+impl BatteryHistoryTracker {
+    pub fn begin_request(
+        &mut self,
+        entry: Option<&HistEntry>,
+        laptops: &[PowerDevice],
+        range: HistoryRange,
+    ) -> Option<(HistoryRange, Option<String>, u64)> {
+        self.displayed = None;
+        self.generation = self.generation.saturating_add(1);
+        let gen = self.generation;
+        match entry {
+            Some(e) if e.is_aggregate => {
+                let first = laptops.first()?.clone();
+                let first_path = first.object_path.clone();
+                self.active_req = Some(ActiveHistoryRequest::Aggregate {
+                    entry_key: e.key.clone(),
+                    device_label: e.name.clone(),
+                    queue: laptops.to_vec(),
+                    collected: Vec::new(),
+                    had_err: false,
+                    range,
+                    generation: gen,
+                });
+                Some((range, Some(first_path), gen))
+            }
+            Some(e) => {
+                self.active_req = Some(ActiveHistoryRequest::Single {
+                    entry_key: Some(e.key.clone()),
+                    device_label: e.name.clone(),
+                    device_path: e.device_path.clone(),
+                    range,
+                    generation: gen,
+                });
+                Some((range, e.device_path.clone(), gen))
+            }
+            None => {
+                self.active_req = Some(ActiveHistoryRequest::Single {
+                    entry_key: None,
+                    device_label: "Battery".into(),
+                    device_path: None,
+                    range,
+                    generation: gen,
+                });
+                Some((range, None, gen))
+            }
+        }
+    }
+
+    pub fn invalidate_for_disappearance(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.active_req = None;
+        self.displayed = None;
+    }
+
+    pub fn cancel_in_flight(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.active_req = None;
+        self.displayed = None;
+    }
+
+    pub fn on_loaded(
+        &mut self,
+        loaded_dev: Option<&str>,
+        loaded_range: HistoryRange,
+        loaded_gen: u64,
+        series: PowerHistorySeries,
+        had_err: bool,
+        current_entry: Option<&HistEntry>,
+    ) -> HistoryReplyAction {
+        let Some(req) = self.active_req.take() else {
+            return HistoryReplyAction::Ignore;
+        };
+        if loaded_gen != self.generation {
+            self.active_req = Some(req);
+            return HistoryReplyAction::Ignore;
+        }
+        match req {
+            ActiveHistoryRequest::Single {
+                entry_key,
+                device_label,
+                device_path,
+                range,
+                generation,
+            } => {
+                let dev_matches = match (&device_path, loaded_dev) {
+                    (Some(exp), Some(got)) => exp == got,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if loaded_range != range || !dev_matches {
+                    self.active_req = Some(ActiveHistoryRequest::Single {
+                        entry_key,
+                        device_label,
+                        device_path,
+                        range,
+                        generation,
+                    });
+                    return HistoryReplyAction::Ignore;
+                }
+                let final_key = entry_key
+                    .or_else(|| current_entry.map(|e| e.key.clone()))
+                    .or_else(|| loaded_dev.map(ToString::to_string))
+                    .unwrap_or_else(|| "Battery".into());
+                let final_label = current_entry
+                    .filter(|e| entry_key_matches(&e.key, &final_key))
+                    .map(|e| e.name.clone())
+                    .unwrap_or(device_label);
+                let has_pts = series_has_finite_points(&series);
+                if has_pts {
+                    self.displayed = Some(DisplayedHistory {
+                        entry_key: final_key,
+                        device_label: final_label,
+                        range,
+                        generation,
+                        series: series.clone(),
+                    });
+                } else {
+                    self.displayed = None;
+                }
+                HistoryReplyAction::Render {
+                    series,
+                    range,
+                    had_err,
+                    can_export: has_pts,
+                }
+            }
+            ActiveHistoryRequest::Aggregate {
+                entry_key,
+                device_label,
+                mut queue,
+                mut collected,
+                had_err: mut agg_err,
+                range,
+                generation,
+            } => {
+                let expected_first = queue.first().map(|d| d.object_path.as_str());
+                if loaded_range != range || expected_first != loaded_dev || queue.is_empty() {
+                    self.active_req = Some(ActiveHistoryRequest::Aggregate {
+                        entry_key,
+                        device_label,
+                        queue,
+                        collected,
+                        had_err: agg_err,
+                        range,
+                        generation,
+                    });
+                    return HistoryReplyAction::Ignore;
+                }
+                let done_dev = queue.remove(0);
+                if had_err {
+                    agg_err = true;
+                }
+                collected.push((done_dev, series));
+                if let Some(next_dev) = queue.first().cloned() {
+                    let next_path = next_dev.object_path.clone();
+                    self.active_req = Some(ActiveHistoryRequest::Aggregate {
+                        entry_key,
+                        device_label,
+                        queue,
+                        collected,
+                        had_err: agg_err,
+                        range,
+                        generation,
+                    });
+                    HistoryReplyAction::FetchNext {
+                        range,
+                        device_path: next_path,
+                        generation,
+                    }
+                } else {
+                    let agg = aggregate_power_series(&collected);
+                    let has_pts = series_has_finite_points(&agg);
+                    if has_pts {
+                        self.displayed = Some(DisplayedHistory {
+                            entry_key,
+                            device_label,
+                            range,
+                            generation,
+                            series: agg.clone(),
+                        });
+                    } else {
+                        self.displayed = None;
+                    }
+                    HistoryReplyAction::Render {
+                        series: agg,
+                        range,
+                        had_err: agg_err,
+                        can_export: has_pts,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn displayed_for_export(
+        &self,
+        selected_key: Option<&str>,
+        selected_range: HistoryRange,
+    ) -> Option<&DisplayedHistory> {
+        let disp = self.displayed.as_ref()?;
+        let sel = selected_key?;
+        if disp.entry_key == sel
+            && disp.range == selected_range
+            && disp.generation == self.generation
+            && series_has_finite_points(&disp.series)
+        {
+            Some(disp)
+        } else {
+            None
+        }
+    }
+}
+
+fn entry_key_matches(a: &str, b: &str) -> bool {
+    a == b
+}
+
 struct UiRefs {
     ctx: PageContext,
 
@@ -461,12 +739,8 @@ struct UiRefs {
     hist_entries: RefCell<Vec<HistEntry>>,
     laptops: RefCell<Vec<PowerDevice>>,
     last_health: RefCell<Option<BatteryHealthSummary>>,
-    last_series: RefCell<Option<PowerHistorySeries>>,
+    hist_tracker: RefCell<BatteryHistoryTracker>,
     rebuilding_selector: Cell<bool>,
-    in_flight_single: Cell<bool>,
-    agg_queue: RefCell<Vec<PowerDevice>>,
-    agg_collected: RefCell<Vec<(PowerDevice, PowerHistorySeries)>>,
-    agg_had_err: Cell<bool>,
 
     // Live snapshots & unit
     last_snap: RefCell<Option<TelemetrySnapshot>>,
@@ -808,12 +1082,8 @@ impl BatteryPage {
             hist_entries: RefCell::new(Vec::new()),
             laptops: RefCell::new(Vec::new()),
             last_health: RefCell::new(None),
-            last_series: RefCell::new(None),
+            hist_tracker: RefCell::new(BatteryHistoryTracker::default()),
             rebuilding_selector: Cell::new(false),
-            in_flight_single: Cell::new(false),
-            agg_queue: RefCell::new(Vec::new()),
-            agg_collected: RefCell::new(Vec::new()),
-            agg_had_err: Cell::new(false),
             last_snap: RefCell::new(None),
             last_voltage_v: Cell::new(None),
             temp_unit: RefCell::new("C".into()),
@@ -874,14 +1144,18 @@ impl BatteryPage {
             let ui_ex = Rc::downgrade(&ui);
             Rc::new(move |as_json: bool| {
                 let Some(u) = ui_ex.upgrade() else { return };
-                let Some(series) = u.last_series.borrow().clone() else {
-                    (u.ctx.toast)("No battery history loaded to export yet.");
+                let sel_key = current_hist_entry(&u).map(|e| e.key);
+                let cur_rng = u.cur_range.get();
+                let disp = {
+                    let tr = u.hist_tracker.borrow();
+                    tr.displayed_for_export(sel_key.as_deref(), cur_rng)
+                        .cloned()
+                };
+                let Some(disp) = disp else {
+                    (u.ctx.toast)("Battery history is still loading for the selected device.");
                     return;
                 };
-                let dev_name = current_hist_entry(&u)
-                    .map(|e| e.name)
-                    .unwrap_or_else(|| "Battery".to_string());
-                let range_lbl = match u.cur_range.get() {
+                let range_lbl = match disp.range {
                     HistoryRange::H1 => "1h",
                     HistoryRange::H6 => "6h",
                     HistoryRange::H24 => "24h",
@@ -891,12 +1165,17 @@ impl BatteryPage {
                     let h = u.last_health.borrow().clone();
                     (
                         "json",
-                        format_battery_history_json(&dev_name, range_lbl, h.as_ref(), &series),
+                        format_battery_history_json(
+                            &disp.device_label,
+                            range_lbl,
+                            h.as_ref(),
+                            &disp.series,
+                        ),
                     )
                 } else {
                     (
                         "csv",
-                        format_battery_history_csv(&dev_name, range_lbl, &series),
+                        format_battery_history_csv(&disp.device_label, range_lbl, &disp.series),
                     )
                 };
                 let fd = gtk4::FileDialog::builder()
@@ -1093,7 +1372,7 @@ fn set_history_available(ui: &UiRefs, have: bool, device_count_zero_upower_ok: b
         ui.hist_legend.set_visible(false);
         ui.hist_summary.set_visible(false);
         ui.hist_empty.set_visible(false);
-        *ui.last_series.borrow_mut() = None;
+        ui.hist_tracker.borrow_mut().cancel_in_flight();
         ui.export_btn.set_sensitive(false);
     } else {
         ui.hist_head.set_visible(true);
@@ -1101,35 +1380,25 @@ fn set_history_available(ui: &UiRefs, have: bool, device_count_zero_upower_ok: b
 }
 
 fn request_selected_history(ui: &UiRefs) {
-    let Some(entry) = current_hist_entry(ui) else {
-        return;
-    };
+    let entry = current_hist_entry(ui);
     let range = ui.cur_range.get();
     ui.hist_legend.set_visible(false);
     ui.hist_summary.set_visible(false);
     ui.hist_chart_holder.set_visible(false);
     ui.hist_empty.set_text("Loading battery history…");
     ui.hist_empty.set_visible(true);
+    ui.export_btn.set_sensitive(false);
 
-    ui.agg_queue.borrow_mut().clear();
-    ui.agg_collected.borrow_mut().clear();
-    ui.agg_had_err.set(false);
-    ui.in_flight_single.set(false);
-
-    if entry.is_aggregate {
-        let laptops = ui.laptops.borrow().clone();
-        if let Some(first) = laptops.first().cloned() {
-            *ui.agg_queue.borrow_mut() = laptops;
-            ui.ctx.hub.send(GuiCommand::FetchUPowerDeviceHistory {
-                range,
-                device_path: Some(first.object_path),
-            });
-        }
-    } else {
-        ui.in_flight_single.set(true);
+    let laptops = ui.laptops.borrow().clone();
+    let req = ui
+        .hist_tracker
+        .borrow_mut()
+        .begin_request(entry.as_ref(), &laptops, range);
+    if let Some((r, device_path, generation)) = req {
         ui.ctx.hub.send(GuiCommand::FetchUPowerDeviceHistory {
-            range,
-            device_path: entry.device_path,
+            range: r,
+            device_path,
+            generation,
         });
     }
 }
@@ -1168,7 +1437,6 @@ fn render_history_series(
         ui.hist_legend.set_visible(false);
         ui.hist_summary.set_visible(false);
         ui.hist_chart.set_empty_text(msg);
-        *ui.last_series.borrow_mut() = None;
         ui.export_btn.set_sensitive(false);
         for (_, lbl) in &ui.summary_rows {
             lbl.set_text("–");
@@ -1176,8 +1444,13 @@ fn render_history_series(
         return;
     }
 
-    *ui.last_series.borrow_mut() = Some(series.clone());
-    ui.export_btn.set_sensitive(true);
+    let sel_key = current_hist_entry(ui).map(|e| e.key);
+    let ready = ui
+        .hist_tracker
+        .borrow()
+        .displayed_for_export(sel_key.as_deref(), range)
+        .is_some();
+    ui.export_btn.set_sensitive(ready);
 
     if had_err {
         ui.hist_empty.set_text("Some history could not be loaded.");
@@ -1354,12 +1627,20 @@ fn rebuild_upower_inventory(ui: &UiRefs, devices: &[PowerDevice]) {
     ui.hist_selector
         .set_model(Some(&gtk4::StringList::new(&name_refs)));
     ui.hist_selector.set_sensitive(!entries.is_empty());
+    let prev_still_exists = prev_key
+        .as_deref()
+        .is_some_and(|pk| entries.iter().any(|e| e.key == pk));
     let sel_idx = prev_key
         .as_deref()
         .and_then(|pk| entries.iter().position(|e| e.key == pk))
         .unwrap_or(0);
     ui.hist_selector.set_selected(sel_idx as u32);
     ui.rebuilding_selector.set(false);
+    if prev_key.is_some() && !prev_still_exists {
+        ui.hist_tracker.borrow_mut().invalidate_for_disappearance();
+        ui.export_btn.set_sensitive(false);
+        request_selected_history(ui);
+    }
 }
 
 impl PageWidget for BatteryPage {
@@ -1370,34 +1651,13 @@ impl PageWidget for BatteryPage {
     fn on_shown(&mut self) {
         self.ui.ctx.hub.send(GuiCommand::FetchCapabilities);
         self.ui.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
-        let entry = current_hist_entry(&self.ui);
-        let range = self.ui.cur_range.get();
-        if let Some(e) = entry {
-            if e.is_aggregate {
-                request_selected_history(&self.ui);
-            } else {
-                self.ui.in_flight_single.set(true);
-                self.ui.ctx.hub.send(GuiCommand::FetchUPowerDeviceHistory {
-                    range,
-                    device_path: e.device_path,
-                });
-            }
-        } else {
-            self.ui.in_flight_single.set(true);
-            self.ui.ctx.hub.send(GuiCommand::FetchUPowerDeviceHistory {
-                range,
-                device_path: None,
-            });
-        }
+        request_selected_history(&self.ui);
     }
 
     fn on_hidden(&mut self) {
         flush_charge_limit(&self.ui);
-        self.ui.agg_queue.borrow_mut().clear();
-        self.ui.agg_collected.borrow_mut().clear();
-        *self.ui.last_series.borrow_mut() = None;
+        self.ui.hist_tracker.borrow_mut().cancel_in_flight();
         self.ui.export_btn.set_sensitive(false);
-        self.ui.in_flight_single.set(false);
     }
 
     fn on_refresh(&mut self) {
@@ -1453,55 +1713,56 @@ impl PageWidget for BatteryPage {
             }
             GuiEvent::UPowerLoaded {
                 devices,
+                device_path,
                 series,
                 range,
+                generation,
                 err,
             } => {
                 if devices.is_empty() && err.is_some() {
                     set_history_available(&self.ui, false, false);
                     return;
                 }
-                let prev_entries_empty = self.ui.hist_entries.borrow().is_empty();
                 rebuild_upower_inventory(&self.ui, devices);
-                if *range != self.ui.cur_range.get() {
-                    return;
-                }
-
-                // If aggregate queue is active, collect per-laptop series sequentially
-                let has_agg = !self.ui.agg_queue.borrow().is_empty();
-                if has_agg {
-                    let next_opt = {
-                        let mut q = self.ui.agg_queue.borrow_mut();
-                        if q.is_empty() {
-                            None
-                        } else {
-                            let done_dev = q.remove(0);
-                            if err.is_some() {
-                                self.ui.agg_had_err.set(true);
-                            }
-                            self.ui
-                                .agg_collected
-                                .borrow_mut()
-                                .push((done_dev, series.clone()));
-                            q.first().cloned()
-                        }
-                    };
-                    if let Some(next_dev) = next_opt {
+                let cur_entry = current_hist_entry(&self.ui);
+                let action = self.ui.hist_tracker.borrow_mut().on_loaded(
+                    device_path.as_deref(),
+                    *range,
+                    *generation,
+                    series.clone(),
+                    err.is_some(),
+                    cur_entry.as_ref(),
+                );
+                match action {
+                    HistoryReplyAction::Ignore => {}
+                    HistoryReplyAction::FetchNext {
+                        range: r,
+                        device_path: dp,
+                        generation: g,
+                    } => {
                         self.ui.ctx.hub.send(GuiCommand::FetchUPowerDeviceHistory {
-                            range: *range,
-                            device_path: Some(next_dev.object_path),
+                            range: r,
+                            device_path: Some(dp),
+                            generation: g,
                         });
-                    } else {
-                        let collected = std::mem::take(&mut *self.ui.agg_collected.borrow_mut());
-                        let agg = aggregate_power_series(&collected);
-                        render_history_series(&self.ui, agg, *range, self.ui.agg_had_err.get());
                     }
-                    return;
-                }
-
-                if self.ui.in_flight_single.get() || prev_entries_empty {
-                    self.ui.in_flight_single.set(false);
-                    render_history_series(&self.ui, series.clone(), *range, err.is_some());
+                    HistoryReplyAction::Render {
+                        series: ser,
+                        range: r,
+                        had_err,
+                        can_export,
+                    } => {
+                        render_history_series(&self.ui, ser, r, had_err);
+                        let sel_key = current_hist_entry(&self.ui).map(|e| e.key);
+                        let still_valid = can_export
+                            && self
+                                .ui
+                                .hist_tracker
+                                .borrow()
+                                .displayed_for_export(sel_key.as_deref(), self.ui.cur_range.get())
+                                .is_some();
+                        self.ui.export_btn.set_sensitive(still_valid);
+                    }
                 }
             }
             GuiEvent::BatteryAnalyticsLoaded { health, summary } => {
@@ -1584,6 +1845,205 @@ impl PageWidget for BatteryPage {
                 self.ui.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dev(path: &str, name: &str) -> PowerDevice {
+        PowerDevice {
+            object_path: path.into(),
+            kind: asusius_sys::upower::PowerDeviceKind::Laptop,
+            model: name.into(),
+            vendor: "ASUSTeK".into(),
+            native_path: name.into(),
+            serial: String::new(),
+            is_present: true,
+            percentage: Some(80.0),
+            state: "discharging".into(),
+            energy_wh: Some(64.0),
+            energy_full_wh: Some(80.0),
+            energy_full_design_wh: Some(90.0),
+            energy_rate_w: Some(12.0),
+            voltage_v: Some(15.4),
+            time_to_empty_s: Some(18000),
+            time_to_full_s: None,
+            power_supply: true,
+            is_rechargeable: true,
+        }
+    }
+
+    fn mk_entry(path: &str, name: &str, agg: bool) -> HistEntry {
+        HistEntry {
+            key: if agg {
+                AGGREGATE_KEY.into()
+            } else {
+                path.into()
+            },
+            name: name.into(),
+            is_aggregate: agg,
+            device_path: (!agg).then(|| path.into()),
+        }
+    }
+
+    fn mk_series(val: f64) -> PowerHistorySeries {
+        PowerHistorySeries {
+            percent: vec![HistoryPoint {
+                ts: 1000.0,
+                value: val,
+                state: 2,
+            }],
+            watts: vec![HistoryPoint {
+                ts: 1000.0,
+                value: 12.0,
+                state: 2,
+            }],
+            voltage: vec![],
+        }
+    }
+
+    #[test]
+    fn c3_battery_history_tags_device_range_generation_and_guards_export() {
+        let mut tracker = BatteryHistoryTracker::default();
+        let entry_a = mk_entry("/org/upower/BAT0", "Main Battery", false);
+        let entry_b = mk_entry("/org/upower/BAT1", "Aux Battery", false);
+
+        // 1) A -> B switch at SAME range invalidates export and rejects delayed A reply.
+        let (r1, dp1, gen1) = tracker
+            .begin_request(Some(&entry_a), &[], HistoryRange::H24)
+            .unwrap();
+        assert_eq!(r1, HistoryRange::H24);
+        assert_eq!(dp1.as_deref(), Some("/org/upower/BAT0"));
+
+        let (r2, dp2, gen2) = tracker
+            .begin_request(Some(&entry_b), &[], HistoryRange::H24)
+            .unwrap();
+        assert_eq!(r2, HistoryRange::H24);
+        assert_eq!(dp2.as_deref(), Some("/org/upower/BAT1"));
+        assert!(gen2 > gen1);
+        assert!(tracker
+            .displayed_for_export(Some(&entry_b.key), HistoryRange::H24)
+            .is_none());
+
+        assert_eq!(
+            tracker.on_loaded(
+                Some("/org/upower/BAT0"),
+                HistoryRange::H24,
+                gen1,
+                mk_series(55.0),
+                false,
+                Some(&entry_b),
+            ),
+            HistoryReplyAction::Ignore
+        );
+        // Even a spoofed gen2 with BAT0 device_path must be ignored while B is requested.
+        assert_eq!(
+            tracker.on_loaded(
+                Some("/org/upower/BAT0"),
+                HistoryRange::H24,
+                gen2,
+                mk_series(55.0),
+                false,
+                Some(&entry_b),
+            ),
+            HistoryReplyAction::Ignore
+        );
+
+        match tracker.on_loaded(
+            Some("/org/upower/BAT1"),
+            HistoryRange::H24,
+            gen2,
+            mk_series(91.0),
+            false,
+            Some(&entry_b),
+        ) {
+            HistoryReplyAction::Render { can_export, .. } => assert!(can_export),
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Export uses BAT1 displayed identity; CSV and JSON headers carry BAT1 label + 24h range.
+        let disp = tracker
+            .displayed_for_export(Some(&entry_b.key), HistoryRange::H24)
+            .unwrap();
+        let csv = format_battery_history_csv(&disp.device_label, "24h", &disp.series);
+        assert!(csv.contains("# device=Aux Battery, range=24h"), "{csv}");
+        let json_txt = format_battery_history_json(&disp.device_label, "24h", None, &disp.series);
+        let parsed: serde_json::Value = serde_json::from_str(&json_txt).unwrap();
+        assert_eq!(parsed["device"], "Aux Battery");
+        assert_eq!(parsed["range"], "24h");
+
+        // 2) Range change immediately disables export until 7d arrives.
+        let (_, _, gen3) = tracker
+            .begin_request(Some(&entry_b), &[], HistoryRange::D7)
+            .unwrap();
+        assert!(tracker
+            .displayed_for_export(Some(&entry_b.key), HistoryRange::D7)
+            .is_none());
+        assert_eq!(
+            tracker.on_loaded(
+                Some("/org/upower/BAT1"),
+                HistoryRange::H24,
+                gen3,
+                mk_series(91.0),
+                false,
+                Some(&entry_b),
+            ),
+            HistoryReplyAction::Ignore
+        );
+
+        // 3) Device disappearance invalidates displayed series cleanly.
+        tracker.invalidate_for_disappearance();
+        assert!(tracker
+            .displayed_for_export(Some(&entry_b.key), HistoryRange::D7)
+            .is_none());
+
+        // 4) Aggregate requests step through laptops sequentially with generation tag.
+        let laptops = vec![
+            mk_dev("/org/upower/BAT0", "BAT0"),
+            mk_dev("/org/upower/BAT1", "BAT1"),
+        ];
+        let agg_entry = mk_entry("", "All batteries", true);
+        let (_, first_p, agg_gen) = tracker
+            .begin_request(Some(&agg_entry), &laptops, HistoryRange::H6)
+            .unwrap();
+        assert_eq!(first_p.as_deref(), Some("/org/upower/BAT0"));
+        assert_eq!(
+            tracker.on_loaded(
+                Some("/org/upower/BAT0"),
+                HistoryRange::H6,
+                agg_gen,
+                mk_series(70.0),
+                false,
+                Some(&agg_entry),
+            ),
+            HistoryReplyAction::FetchNext {
+                range: HistoryRange::H6,
+                device_path: "/org/upower/BAT1".into(),
+                generation: agg_gen,
+            }
+        );
+        match tracker.on_loaded(
+            Some("/org/upower/BAT1"),
+            HistoryRange::H6,
+            agg_gen,
+            mk_series(80.0),
+            false,
+            Some(&agg_entry),
+        ) {
+            HistoryReplyAction::Render {
+                series,
+                range,
+                can_export,
+                ..
+            } => {
+                assert_eq!(range, HistoryRange::H6);
+                assert!(can_export);
+                assert_eq!(series.percent.len(), 1);
+            }
+            other => panic!("expected aggregate render, got {other:?}"),
         }
     }
 }

@@ -166,6 +166,7 @@ pub enum GuiCommand {
     FetchUPowerDeviceHistory {
         range: HistoryRange,
         device_path: Option<String>,
+        generation: u64,
     },
     FetchBatteryAnalytics,
     FetchGpuStatus,
@@ -240,8 +241,10 @@ pub enum GuiEvent {
     PanelOverdriveLoaded(Result<bool, String>),
     UPowerLoaded {
         devices: Vec<PowerDevice>,
+        device_path: Option<String>,
         series: PowerHistorySeries,
         range: HistoryRange,
+        generation: u64,
         err: Option<String>,
     },
     BatteryAnalyticsLoaded {
@@ -792,6 +795,7 @@ struct BackendCtx {
     in_flight_kbd: AtomicBool,
     in_flight_fans: AtomicBool,
     latest_fans_fetch: std::sync::Mutex<Option<(Profile, u64)>>,
+    latest_upower_fetch: std::sync::Mutex<Option<(HistoryRange, Option<String>, u64)>>,
     last_updates_auto: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -1062,6 +1066,7 @@ async fn run_bg_loop(
         in_flight_kbd: AtomicBool::new(false),
         in_flight_fans: AtomicBool::new(false),
         latest_fans_fetch: std::sync::Mutex::new(None),
+        latest_upower_fetch: std::sync::Mutex::new(None),
         last_updates_auto: std::sync::Mutex::new(None),
     });
 
@@ -1930,10 +1935,21 @@ async fn handle_command(
             .await;
         }
         GuiCommand::FetchUPowerHistory(range) => {
-            Box::pin(handle_upower_history(ctx, ev_tx, range, None)).await;
+            Box::pin(handle_upower_history(ctx, ev_tx, range, None, 0)).await;
         }
-        GuiCommand::FetchUPowerDeviceHistory { range, device_path } => {
-            Box::pin(handle_upower_history(ctx, ev_tx, range, device_path)).await;
+        GuiCommand::FetchUPowerDeviceHistory {
+            range,
+            device_path,
+            generation,
+        } => {
+            Box::pin(handle_upower_history(
+                ctx,
+                ev_tx,
+                range,
+                device_path,
+                generation,
+            ))
+            .await;
         }
         GuiCommand::FetchBatteryAnalytics => {
             let health = ctx.sysfs.read_battery_health_summary();
@@ -2559,84 +2575,103 @@ async fn handle_upower_history(
     ev_tx: &async_channel::Sender<GuiEvent>,
     range: HistoryRange,
     requested_dev: Option<String>,
+    generation: u64,
 ) {
+    if let Ok(mut pending) = ctx.latest_upower_fetch.lock() {
+        *pending = Some((range, requested_dev, generation));
+    }
     let Some(_g) = try_enter(&ctx.in_flight_upower) else {
         return;
     };
-    let dev_res = if ctx.use_fake_world {
-        ctx.upower_fake.enumerate_devices().await
-    } else {
-        ctx.upower_real.enumerate_devices().await
-    };
-    match dev_res {
-        Ok(devices) => {
-            if !ctx.is_simulated() {
-                let summary = ctx.sysfs.read_battery_health_summary();
-                if let Some(v) = summary.voltage_v.filter(|&vv| vv > 0.0) {
-                    let st_code = match summary.status.as_deref() {
-                        Some("Charging") => 1,
-                        Some("Discharging") => 2,
-                        Some("Full") => 4,
-                        _ => 0,
-                    };
-                    let _ =
-                        LocalVoltageStore::default().record(asusius_sys::upower::VoltageSample {
-                            ts: now_s(),
-                            device: "BAT".into(),
-                            voltage_v: v,
-                            state: st_code,
-                        });
+    loop {
+        let next = ctx
+            .latest_upower_fetch
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some((cur_range, cur_dev, cur_gen)) = next else {
+            break;
+        };
+        let dev_res = if ctx.use_fake_world {
+            ctx.upower_fake.enumerate_devices().await
+        } else {
+            ctx.upower_real.enumerate_devices().await
+        };
+        match dev_res {
+            Ok(devices) => {
+                if !ctx.is_simulated() {
+                    let summary = ctx.sysfs.read_battery_health_summary();
+                    if let Some(v) = summary.voltage_v.filter(|&vv| vv > 0.0) {
+                        let st_code = match summary.status.as_deref() {
+                            Some("Charging") => 1,
+                            Some("Discharging") => 2,
+                            Some("Full") => 4,
+                            _ => 0,
+                        };
+                        let _ = LocalVoltageStore::default().record(
+                            asusius_sys::upower::VoltageSample {
+                                ts: now_s(),
+                                device: "BAT".into(),
+                                voltage_v: v,
+                                state: st_code,
+                            },
+                        );
+                    }
                 }
-            }
-            let bat_path = requested_dev.unwrap_or_else(|| {
-                devices
-                    .iter()
-                    .find(|d| d.power_supply && d.is_rechargeable)
-                    .map(|d| d.object_path.clone())
-                    .unwrap_or_else(|| "/org/freedesktop/UPower/devices/DisplayDevice".into())
-            });
-            let hist_res = if ctx.use_fake_world {
-                ctx.upower_fake.get_history(&bat_path, range).await
-            } else {
-                ctx.upower_real.get_history(&bat_path, range).await
-            };
-            let (mut series, err) = match hist_res {
-                Ok(s) => (s, None),
-                Err(e) => (PowerHistorySeries::default(), Some(e.to_string())),
-            };
-            if series.voltage.is_empty() && !ctx.is_simulated() {
-                let vstore = LocalVoltageStore::default();
-                let now = now_s();
-                let min_ts = now - f64::from(range.timespan_secs());
-                series.voltage = vstore
-                    .read_all(None, Some(now))
-                    .into_iter()
-                    .filter(|v| v.ts >= min_ts)
-                    .map(|v| HistoryPoint {
-                        ts: v.ts,
-                        value: v.voltage_v,
-                        state: v.state,
+                let bat_path = cur_dev.unwrap_or_else(|| {
+                    devices
+                        .iter()
+                        .find(|d| d.power_supply && d.is_rechargeable)
+                        .map(|d| d.object_path.clone())
+                        .unwrap_or_else(|| "/org/freedesktop/UPower/devices/DisplayDevice".into())
+                });
+                let hist_res = if ctx.use_fake_world {
+                    ctx.upower_fake.get_history(&bat_path, cur_range).await
+                } else {
+                    ctx.upower_real.get_history(&bat_path, cur_range).await
+                };
+                let (mut series, err) = match hist_res {
+                    Ok(s) => (s, None),
+                    Err(e) => (PowerHistorySeries::default(), Some(e.to_string())),
+                };
+                if series.voltage.is_empty() && !ctx.is_simulated() {
+                    let vstore = LocalVoltageStore::default();
+                    let now = now_s();
+                    let min_ts = now - f64::from(cur_range.timespan_secs());
+                    series.voltage = vstore
+                        .read_all(None, Some(now))
+                        .into_iter()
+                        .filter(|v| v.ts >= min_ts)
+                        .map(|v| HistoryPoint {
+                            ts: v.ts,
+                            value: v.voltage_v,
+                            state: v.state,
+                        })
+                        .collect();
+                }
+                let _ = ev_tx
+                    .send(GuiEvent::UPowerLoaded {
+                        devices,
+                        device_path: Some(bat_path),
+                        series,
+                        range: cur_range,
+                        generation: cur_gen,
+                        err,
                     })
-                    .collect();
+                    .await;
             }
-            let _ = ev_tx
-                .send(GuiEvent::UPowerLoaded {
-                    devices,
-                    series,
-                    range,
-                    err,
-                })
-                .await;
-        }
-        Err(e) => {
-            let _ = ev_tx
-                .send(GuiEvent::UPowerLoaded {
-                    devices: Vec::new(),
-                    series: PowerHistorySeries::default(),
-                    range,
-                    err: Some(e.to_string()),
-                })
-                .await;
+            Err(e) => {
+                let _ = ev_tx
+                    .send(GuiEvent::UPowerLoaded {
+                        devices: Vec::new(),
+                        device_path: cur_dev,
+                        series: PowerHistorySeries::default(),
+                        range: cur_range,
+                        generation: cur_gen,
+                        err: Some(e.to_string()),
+                    })
+                    .await;
+            }
         }
     }
     asusius_sys::mem::trim_heap();
@@ -2804,6 +2839,7 @@ mod tests {
             in_flight_kbd: AtomicBool::new(false),
             in_flight_fans: AtomicBool::new(false),
             latest_fans_fetch: std::sync::Mutex::new(None),
+            latest_upower_fetch: std::sync::Mutex::new(None),
             last_updates_auto: std::sync::Mutex::new(None),
         };
         (sim_dir, ctx, mock)
