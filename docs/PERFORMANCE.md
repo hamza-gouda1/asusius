@@ -7,6 +7,16 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 - **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 - **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
 
+### v1.5.1 Verified Footprint & QA (2026-12-13)
+
+Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer) and Ubuntu 24.04 CI (`--release --locked`):
+
+- **Production binaries (without `qa` feature):** `asusius-gui` `6.28 MiB`, `asusius` `4.44 MiB`, `asusiusd` `3.66 MiB`, `asusius-helper` `311 KiB` (static `#![forbid(unsafe_code)]`).
+- **Live `asusiusd` service:** `6.18 MiB` `VmRSS` (`0 kB` swap), `0.00%` idle CPU, `0` `/dev/nvidia*` file descriptors.
+- **Headless Mutter UI QA (`--qa-audit`):** `105/105` page/viewport/scale checks passed across all 21 pages (`0` collisions, `0` horizontal overflows, `0` missing accessible names, `0` stderr bytes).
+- **5-sweep 21-page `--soak`:** Local FX608JHR Peak RSS `73.81 MiB`, Peak PSS `44.50 MiB`, Peak `Pss_Anon` `20.45 MiB`, `SwapPss` `0.00 MiB`, drift `+0.86 MiB`, `0` violations; Ubuntu 24.04 CI Peak RSS `53.79 MiB`, Peak PSS `38.41 MiB`, Peak `Pss_Anon` `14.50 MiB`, `SwapPss` `0.00 MiB`.
+- **Automated test suite:** `2,485` workspace Rust tests (`+ 64` `--features qa` unit tests = `2,549`), `429` GNOME Shell GJS assertions across 6 test scripts, and `105` headless Mutter UI QA checks.
+
 ## Historical Python baseline (2026-10-23, retired)
 
 Measured on the owner's laptop for the retired 17-page Python implementation: ASUS TUF F16 (FX608JHR), i7-14650HX (24 threads, 8 P + 8 E
