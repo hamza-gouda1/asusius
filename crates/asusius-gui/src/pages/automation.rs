@@ -258,6 +258,7 @@ struct DryRunTarget {
 
 struct UiRefs {
     ctx: PageContext,
+    svc_banner: adw::Banner,
     svc_row: adw::ActionRow,
     svc_pill: gtk4::Label,
     svc_btn: gtk4::Button,
@@ -284,7 +285,7 @@ struct UiRefs {
 }
 
 pub struct AutomationPage {
-    root: adw::PreferencesPage,
+    root: gtk4::Box,
     ui: Rc<UiRefs>,
 }
 
@@ -300,16 +301,49 @@ impl AutomationPage {
         };
         let initial_err = cfg_load_err.or(parse_err);
 
+        let svc_banner = adw::Banner::new(
+            "Background service is stopped. Rules and software lighting effects are paused.",
+        );
+        svc_banner.set_button_label(Some("Start service"));
+        svc_banner.set_revealed(false);
+        let hub_banner = Rc::clone(&ctx.hub);
+        svc_banner.connect_button_clicked(move |_| {
+            hub_banner.send(GuiCommand::ControlAsusiusd(ServiceAction::Start));
+        });
+
         // 1. Service group
         let g_svc = adw::PreferencesGroup::new();
         g_svc.set_title("Service");
         g_svc.set_description(Some(
-            "asusiusd applies your rules and keyboard effects in the background, as you. No root needed.",
+            "Background service runs your rules and software keyboard effects without elevated permissions.",
         ));
-        let reload_btn = action_button("Reload Config", "", Some("view-refresh-symbolic"));
+        let reload_btn = action_button(
+            "Reload configuration",
+            "flat",
+            Some("view-refresh-symbolic"),
+        );
+        let svc_menu_pop = gtk4::Popover::new();
+        let pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        pop_box.set_margin_top(4);
+        pop_box.set_margin_bottom(4);
+        pop_box.set_margin_start(4);
+        pop_box.set_margin_end(4);
+        pop_box.append(&reload_btn);
+        svc_menu_pop.set_child(Some(&pop_box));
         let hub_rl = Rc::clone(&ctx.hub);
-        reload_btn.connect_clicked(move |_| hub_rl.send(GuiCommand::ReloadDaemon));
-        g_svc.set_header_suffix(Some(&reload_btn));
+        let pop_close = svc_menu_pop.clone();
+        reload_btn.connect_clicked(move |_| {
+            pop_close.popdown();
+            hub_rl.send(GuiCommand::ReloadDaemon);
+        });
+        let svc_menu = gtk4::MenuButton::new();
+        svc_menu.set_icon_name("view-more-symbolic");
+        svc_menu.add_css_class("flat");
+        svc_menu.set_valign(gtk4::Align::Center);
+        svc_menu.set_popover(Some(&svc_menu_pop));
+        svc_menu.set_tooltip_text(Some("Service options"));
+        a11y_name(&svc_menu, "Service options");
+        g_svc.set_header_suffix(Some(&svc_menu));
 
         let svc_row = adw::ActionRow::new();
         svc_row.set_title("asusiusd");
@@ -323,18 +357,19 @@ impl AutomationPage {
 
         let enabled_sw = adw::SwitchRow::new();
         enabled_sw.set_title("Run rules");
-        enabled_sw.set_subtitle("Off pauses every rule; effects keep running");
+        enabled_sw
+            .set_subtitle("Saved preference · rules pause while the background service is stopped");
         enabled_sw.set_active(cfg.automation.enabled);
         g_svc.add(&enabled_sw);
 
         let dry_sw = adw::SwitchRow::new();
-        dry_sw.set_title("Dry run");
-        dry_sw.set_subtitle("Log what rules would do without changing anything");
+        dry_sw.set_title("Simulate changes");
+        dry_sw.set_subtitle("Preview what rules would do without changing hardware settings");
         dry_sw.set_active(cfg.automation.dry_run);
         g_svc.add(&dry_sw);
 
         let dry_run_row = adw::ActionRow::new();
-        dry_run_row.set_title("Test with a dry run");
+        dry_run_row.set_title("Test rules now");
         dry_run_row.set_subtitle("Evaluate all enabled rules right now without changing hardware");
         dry_run_row.add_prefix(&gtk4::Image::from_icon_name("system-run-symbolic"));
         let dry_run_btn = action_button("Test", "", None);
@@ -360,10 +395,12 @@ impl AutomationPage {
         rules_grp.set_header_suffix(Some(&add_btn));
 
         let empty_row = info_row(
-            "No rules yet",
-            "Add one, or start from a suggestion below.",
+            "Create your first rule",
+            "Start from a blank rule or pick a suggestion below.",
             "media-playlist-repeat-symbolic",
         );
+        let create_empty_btn = action_button("Create rule", "suggested-action", None);
+        empty_row.add_suffix(&create_empty_btn);
         rules_grp.add(&empty_row);
 
         // 3. Quick Presets (Suggestions) group
@@ -383,6 +420,7 @@ impl AutomationPage {
 
         let ui = Rc::new(UiRefs {
             ctx,
+            svc_banner: svc_banner.clone(),
             svc_row,
             svc_pill,
             svc_btn: svc_btn.clone(),
@@ -451,6 +489,7 @@ impl AutomationPage {
                 },
                 reload_daemon: true,
             });
+            update_run_rules_subtitle(&u);
         });
 
         let ui_e2 = Rc::downgrade(&ui);
@@ -484,21 +523,31 @@ impl AutomationPage {
             u.ctx.hub.send(GuiCommand::AutomationDryRun { rule: None });
         });
 
-        // Wire Add rule button
+        // Wire Add rule button and empty CTA
         let ui_add = Rc::downgrade(&ui);
         add_btn.connect_clicked(move |_| {
             if let Some(u) = ui_add.upgrade() {
                 open_rule_dialog(&u, None);
             }
         });
+        let ui_empty_add = Rc::downgrade(&ui);
+        create_empty_btn.connect_clicked(move |_| {
+            if let Some(u) = ui_empty_add.upgrade() {
+                open_rule_dialog(&u, None);
+            }
+        });
 
         ui.quiet.set(false);
+        update_run_rules_subtitle(&ui);
         rebuild_rules_and_suggestions(&ui);
 
-        Self {
-            root: prefs_scroll_page(&[&g_svc, &rules_grp, &sugg_grp, &activity_grp]),
-            ui,
-        }
+        let prefs = prefs_scroll_page(&[&rules_grp, &sugg_grp, &g_svc, &activity_grp]);
+        prefs.set_vexpand(true);
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        root.append(&svc_banner);
+        root.append(&prefs);
+
+        Self { root, ui }
     }
 }
 
@@ -514,6 +563,7 @@ impl PageWidget for AutomationPage {
 
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
         self.ui.svc_running.set(status.running);
+        self.ui.svc_banner.set_revealed(!status.running);
         if status.running {
             set_pill_tone(&self.ui.svc_pill, "Running", "ok");
             self.ui.svc_btn.set_label("Stop");
@@ -521,7 +571,7 @@ impl PageWidget for AutomationPage {
             let n = status.active_rules.len();
             let mut sub = format!("Running · {n} rule{} active", if n == 1 { "" } else { "s" });
             if self.ui.cfg.borrow().automation.dry_run {
-                sub.push_str(" · dry run");
+                sub.push_str(" · simulate changes");
             }
             if !status.version.is_empty() {
                 sub.push_str(&format!(" · v{}", status.version));
@@ -533,8 +583,9 @@ impl PageWidget for AutomationPage {
             self.ui.svc_btn.add_css_class("suggested-action");
             self.ui
                 .svc_row
-                .set_subtitle("Stopped. Rules and software effects are paused.");
+                .set_subtitle("Stopped. Rules and software lighting effects are paused.");
         }
+        update_run_rules_subtitle(&self.ui);
 
         let active_set: BTreeSet<String> = if status.running {
             status.active_rules.iter().cloned().collect()
@@ -563,6 +614,17 @@ impl PageWidget for AutomationPage {
     }
 }
 
+fn update_run_rules_subtitle(ui: &UiRefs) {
+    let enabled = ui.cfg.borrow().automation.enabled;
+    let running = ui.svc_running.get();
+    let msg = match (enabled, running) {
+        (true, true) => "Saved preference on · rules run automatically.",
+        (true, false) => "Saved preference on · paused while background service is stopped.",
+        (false, _) => "Saved preference off · rules stay paused even when the service runs.",
+    };
+    ui.enabled_sw.set_subtitle(msg);
+}
+
 fn reload_from_disk(ui: &Rc<UiRefs>) {
     let (cfg, err) = match AppConfig::load(Some(&config_path())) {
         Ok(c) => match parse_rules_from_values(&c.automation.rules) {
@@ -586,6 +648,7 @@ fn reload_from_disk(ui: &Rc<UiRefs>) {
     ui.dry_sw.set_active(cfg.automation.dry_run);
     *ui.cfg.borrow_mut() = cfg;
     ui.quiet.set(false);
+    update_run_rules_subtitle(ui);
 
     if let Some(ref msg) = err {
         ui.cfg_err.set_subtitle(&esc(&format!(
@@ -1412,8 +1475,8 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
     err_row.set_visible(false);
     test_g.add(&err_row);
     let trow = adw::ActionRow::new();
-    trow.set_title("Test with a dry run");
-    trow.set_subtitle("Each action goes through the daemon's checks; nothing is changed");
+    trow.set_title("Test this rule now");
+    trow.set_subtitle("Runs checks through the service without changing hardware");
     trow.add_prefix(&gtk4::Image::from_icon_name("system-run-symbolic"));
     let test_btn = action_button("Test", "", None);
     trow.add_suffix(&test_btn);
