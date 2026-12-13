@@ -1980,7 +1980,7 @@ fn open_inspector_for_selected(rc: &Rc<RefCell<ProcPageInner>>) {
             insp.pending_nice = Some(nice);
             drop(st);
             if fake_mode {
-                toast("Fake hardware: priority not changed");
+                toast("Demo mode: priority not changed");
             } else {
                 hub.send(GuiCommand::SetProcessPriority {
                     pid: pid_i,

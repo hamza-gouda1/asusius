@@ -107,8 +107,8 @@ pub fn builtin_scenarios() -> Vec<PowerScenario> {
         },
         PowerScenario {
             id: "balanced".into(),
-            name: "Balanced".into(),
-            description: "Responsive daily driver balancing thermals, acoustics, and boost.".into(),
+            name: "Everyday".into(),
+            description: "Balanced performance for everyday use.".into(),
             profile: Profile::Balanced,
             cpu_epp: Some("balance_performance".into()),
             turbo_boost: Some(true),

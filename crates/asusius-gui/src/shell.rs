@@ -167,8 +167,8 @@ const PALETTE_ACTIONS: [(&str, &str, &str, &str); 16] = [
     ),
     (
         "dgpu:culprits",
-        "Scan dGPU wake culprits",
-        "nvidia gpu dgpu wake culprit d3cold",
+        "Find GPU users",
+        "nvidia gpu dgpu wake culprit d3cold users",
         "video-display-symbolic",
     ),
     (
@@ -179,38 +179,38 @@ const PALETTE_ACTIONS: [(&str, &str, &str, &str); 16] = [
     ),
     (
         "gamemode:on",
-        "Enable Smart Game Mode",
-        "game mode enable auto scenario",
+        "Enable Game Mode",
+        "game mode enable auto preset rule",
         "input-gaming-symbolic",
     ),
     (
         "gamemode:off",
-        "Disable Smart Game Mode",
+        "Disable Game Mode",
         "game mode disable off",
         "input-gaming-symbolic",
     ),
     (
         "scenario:quiet-study",
-        "Apply workflow: Quiet Study",
-        "quiet study silent library workflow scenario battery",
+        "Apply preset: Quiet Study",
+        "quiet study silent library preset battery",
         "weather-clear-night-symbolic",
     ),
     (
         "scenario:balanced",
-        "Apply workflow: Balanced",
-        "balanced daily workflow scenario",
+        "Apply preset: Everyday",
+        "everyday balanced daily preset",
         "power-profile-balanced-symbolic",
     ),
     (
         "scenario:docked-max",
-        "Apply workflow: Docked Max",
-        "docked max gaming compile performance workflow scenario",
+        "Apply preset: Docked Max",
+        "docked max gaming compile performance preset",
         "power-profile-performance-symbolic",
     ),
     (
         "scenario:restore",
-        "Restore saved scenario",
-        "restore scenario snapshot performance",
+        "Restore previous settings",
+        "restore preset snapshot performance",
         "edit-undo-symbolic",
     ),
     (
@@ -708,7 +708,7 @@ fn build_main_window_internal(
         foot.set_margin_end(12);
         foot.set_margin_bottom(12);
         foot.set_margin_top(6);
-        let mode_lbl = gtk4::Label::new(Some("Fake hardware (safe)"));
+        let mode_lbl = gtk4::Label::new(Some("Demo mode · Simulated hardware"));
         mode_lbl.add_css_class("sidebar-mode");
         mode_lbl.set_xalign(0.0);
         foot.append(&mode_lbl);
@@ -1640,7 +1640,7 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
             hub.send(GuiCommand::FetchDgpuCulprits);
             add_toast(
                 &toast_overlay,
-                "Scanning processes keeping the dGPU awake…",
+                "Checking which apps are using NVIDIA graphics…",
                 3,
             );
         }
@@ -1672,9 +1672,9 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
             add_toast(
                 &toast_overlay,
                 if act_id == "gamemode:on" {
-                    "Smart Game Mode enabled"
+                    "Game Mode enabled"
                 } else {
-                    "Smart Game Mode disabled"
+                    "Game Mode disabled"
                 },
                 3,
             );
@@ -1684,10 +1684,10 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
                 let name = match sid {
                     "quiet-study" => "Quiet Study",
                     "docked-max" => "Docked Max",
-                    _ => "Balanced",
+                    _ => "Everyday",
                 };
                 hub.send(GuiCommand::ApplyScenario(sid.to_string()));
-                add_toast(&toast_overlay, &format!("Applying {name} workflow…"), 3);
+                add_toast(&toast_overlay, &format!("Applying {name} preset…"), 3);
             }
         }
         "scenario:restore" => hub.send(GuiCommand::RestoreScenario),

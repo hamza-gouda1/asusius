@@ -1117,6 +1117,22 @@ impl DashboardPage {
                 return;
             }
         }
+        let cap_labels: Vec<&str> = caps
+            .as_ref()
+            .map(|map| {
+                [
+                    (Capability::Profile, "power profiles"),
+                    (Capability::FanCurves, "fan curves"),
+                    (Capability::BatteryThreshold, "battery limit"),
+                    (Capability::GpuMode, "GPU mode"),
+                    (Capability::KbdBrightness, "keyboard brightness"),
+                    (Capability::KbdRgb, "keyboard lighting"),
+                ]
+                .into_iter()
+                .filter_map(|(k, name)| map.get(&k).filter(|s| s.available).map(|_| name))
+                .collect()
+            })
+            .unwrap_or_default();
         drop(caps);
 
         let ds = self.last_daemon.borrow();
@@ -1124,12 +1140,17 @@ impl DashboardPage {
             if !st.running {
                 self.setup_icon
                     .set_icon_name(Some("dialog-information-symbolic"));
-                self.setup_title
-                    .set_text("Background service is not running");
-                self.setup_body.set_text(
-                    "Start asusiusd to enable automation rules, profile persistence, and keyboard software effects.",
-                );
-                self.setup_btn.set_label("Start service");
+                self.setup_title.set_text("Background service is stopped");
+                let body = if cap_labels.is_empty() {
+                    "Start the background service to enable automation rules, profile persistence, and keyboard software effects.".to_string()
+                } else {
+                    format!(
+                        "Detected hardware support: {}. Start the background service to enable automation rules, profile persistence, and keyboard software effects.",
+                        cap_labels.join(", ")
+                    )
+                };
+                self.setup_body.set_text(&body);
+                self.setup_btn.set_label("Start background service");
                 self.setup_btn.set_sensitive(true);
                 *self.setup_action.borrow_mut() = Some(SetupAction::StartDaemon);
                 self.setup_card.set_visible(true);
