@@ -1123,6 +1123,7 @@ fn updates_history_lazy_expansion_and_shared_error_dedup() {
             new_version: Some("1.1".into()),
             status: "failed".into(),
             error: Some(err_msg.into()),
+            ..Default::default()
         })
         .collect();
     let deduped = shared_run_error(&identical).expect("identical multi-item error should dedup");

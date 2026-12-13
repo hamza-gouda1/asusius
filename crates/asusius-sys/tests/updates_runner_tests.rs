@@ -193,6 +193,7 @@ fn updates_history_rotation_corrupt_tolerance_and_cap() {
                 new_version: Some(format!("1.{i}")),
                 status: "installed".into(),
                 error: None,
+                ..Default::default()
             }],
             diffs: Vec::new(),
         };
@@ -778,4 +779,161 @@ async fn b2_cancel_stops_at_dispatch_boundaries_and_lets_committed_fwupd_finish(
     assert_ne!(r3.items[0].status, "failed");
     assert_ne!(r3.items[0].status, "skipped");
     assert_eq!(r3.items[1].status, "skipped");
+}
+
+#[tokio::test]
+async fn b3_separates_requested_reported_and_observed_versions_honestly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = RUNNER_ENV_LOCK.lock().await;
+    let td = tempdir().unwrap();
+    let bin_dir = td.path().join("bin");
+    let st_dir = td.path().join("state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+
+    // Stub flatpak returns 0 on update, and reports controlled installed versions via 5-column TSV.
+    let flatpak_stub = bin_dir.join("flatpak");
+    fs::write(
+        &flatpak_stub,
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "update" ]; then
+  echo "Updating apps"
+  exit 0
+fi
+if [ "${1:-}" = "list" ]; then
+  printf "org.example.Same\t1.0\tstable\tx86_64\tuser\n"
+  printf "org.example.Expected\t2.0\tstable\tx86_64\tuser\n"
+  printf "org.example.Unexpected\t1.9\tstable\tx86_64\tuser\n"
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&flatpak_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _env = EnvPathStateGuard::set(&bin_dir, &st_dir);
+
+    let mk_fp = |app_id: &str, cur: &str, avail: &str, reboot: bool| {
+        let fp_ref = format!("{app_id}/x86_64/stable");
+        let mut extra = BTreeMap::new();
+        extra.insert("ref".into(), serde_json::json!(fp_ref));
+        UpdateItem {
+            id: format!("flatpak:user:{fp_ref}"),
+            source: "flatpak".into(),
+            name: app_id.into(),
+            current: Some(cur.into()),
+            available: Some(avail.into()),
+            size: None,
+            security: false,
+            description: String::new(),
+            needs_reboot: reboot,
+            apply_method: "flatpak-user".into(),
+            kind: "app".into(),
+            extra,
+        }
+    };
+
+    let report = UpdatesReport {
+        checked_ts: 100.0,
+        sources: vec![SourceResult {
+            source: "flatpak".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![
+                mk_fp("org.example.Same", "1.0", "2.0", false),
+                mk_fp("org.example.Expected", "1.0", "2.0", false),
+                mk_fp("org.example.Unexpected", "1.0", "2.0", false),
+                mk_fp("org.example.Missing", "1.0", "2.0", false),
+                mk_fp("org.example.Reboot", "1.0", "2.0", true),
+            ],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        reboot_required: false,
+        reboot_reasons: Vec::new(),
+        preflight: Vec::new(),
+        fake: false,
+    };
+
+    let runner = SystemUpdatesRunner::default();
+    let rec = runner
+        .apply_with_progress(&report, &ApplySelection::default(), None, |_| {})
+        .await
+        .unwrap();
+    let by_name = |n: &str| rec.items.iter().find(|i| i.name == n).unwrap().clone();
+
+    let same = by_name("org.example.Same");
+    assert_eq!(same.status, "pending");
+    assert_eq!(same.observed_version.as_deref(), Some("1.0"));
+
+    let expected = by_name("org.example.Expected");
+    assert_eq!(expected.status, "installed");
+    assert_eq!(expected.requested_version.as_deref(), Some("2.0"));
+    assert_eq!(expected.observed_version.as_deref(), Some("2.0"));
+
+    let unexpected = by_name("org.example.Unexpected");
+    assert_eq!(unexpected.status, "installed");
+    assert_eq!(unexpected.requested_version.as_deref(), Some("2.0"));
+    assert_eq!(unexpected.observed_version.as_deref(), Some("1.9"));
+
+    let missing = by_name("org.example.Missing");
+    assert_eq!(missing.status, "unverified");
+    assert_eq!(missing.new_version, None);
+    assert_eq!(missing.observed_version, None);
+    assert_eq!(missing.requested_version.as_deref(), Some("2.0"));
+
+    let reboot = by_name("org.example.Reboot");
+    assert_eq!(reboot.status, "restart");
+}
+
+#[tokio::test]
+async fn b4_drains_large_stderr_without_stalling_and_times_out_silent_child() {
+    use asusius_sys::updates_runner::{stream_command_progress_with_timeout, CancelPolicy};
+    use tokio::process::Command;
+
+    // 1) Child emits one stdout line, closes stdout, and writes 512 KiB to stderr (no newlines!).
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "echo 'Downloading metadata'; exec 1>&-; head -c 524288 /dev/zero | tr '\\0' 'E' >&2",
+    ]);
+    let mut stages = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream_command_progress_with_timeout(
+            cmd,
+            "flatpak",
+            None,
+            CancelPolicy::TerminateChild,
+            std::time::Duration::from_secs(5),
+            &mut |p| stages.push(p.line),
+        ),
+    )
+    .await
+    .expect("must not deadlock on full stderr pipe")
+    .expect("stderr storm child exited 0");
+    assert!(stages.iter().any(|l| l.contains("Downloading metadata")));
+
+    // 2) Silent hanging child exceeds short deadline, reports last confirmed stage, and exits.
+    let mut hang_cmd = Command::new("/bin/sh");
+    hang_cmd.args(["-c", "echo 'Applying payload'; exec 1>&-; sleep 10"]);
+    let err = stream_command_progress_with_timeout(
+        hang_cmd,
+        "flatpak",
+        None,
+        CancelPolicy::TerminateChild,
+        std::time::Duration::from_millis(250),
+        &mut |_| {},
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("Applying payload"),
+        "timeout error should preserve last confirmed stage: {err}"
+    );
 }

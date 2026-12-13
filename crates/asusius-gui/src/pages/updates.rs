@@ -2683,11 +2683,28 @@ fn build_history_group(
 }
 
 fn build_history_item_row(it: &UpdateRunItem, omit_shared_err: bool) -> adw::ActionRow {
-    let mut text = format!(
-        "{} › {}",
-        it.old_version.as_deref().unwrap_or("?"),
-        it.new_version.as_deref().unwrap_or("?")
-    );
+    let target_ver = if it.status == "unverified" {
+        it.requested_version
+            .as_deref()
+            .or(it.reported_version.as_deref())
+            .unwrap_or("?")
+    } else {
+        it.new_version
+            .as_deref()
+            .or(it.observed_version.as_deref())
+            .unwrap_or("?")
+    };
+    let mut text = if it.status == "unverified" {
+        format!(
+            "{} › {target_ver} (version unverified)",
+            it.old_version.as_deref().unwrap_or("?"),
+        )
+    } else {
+        format!(
+            "{} › {target_ver}",
+            it.old_version.as_deref().unwrap_or("?"),
+        )
+    };
     let mut tooltip: Option<&str> = None;
     if let Some(ref err) = it.error {
         let trimmed = err.trim();
@@ -2713,8 +2730,10 @@ fn build_history_item_row(it: &UpdateRunItem, omit_shared_err: bool) -> adw::Act
         ("Skipped", "dim")
     } else if it.status == "pending" {
         ("Pending", "warn")
+    } else if it.status == "unverified" {
+        ("Finished · version unverified", "warn")
     } else if it.status == "restart" {
-        ("Restart", "ok")
+        ("Pending restart", "ok")
     } else {
         ("Installed", "ok")
     };

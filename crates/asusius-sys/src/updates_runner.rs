@@ -245,7 +245,7 @@ pub fn filter_selected_items<'a>(
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateRunItem {
     pub id: String,
     pub source: String,
@@ -254,6 +254,12 @@ pub struct UpdateRunItem {
     pub old_version: Option<String>,
     #[serde(default)]
     pub new_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_version: Option<String>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -1889,7 +1895,10 @@ impl SystemUpdatesRunner {
                     source: i.source.clone(),
                     name: i.name.clone(),
                     old_version: i.current.clone(),
-                    new_version: i.available.clone(),
+                    new_version: None,
+                    requested_version: i.available.clone(),
+                    reported_version: None,
+                    observed_version: None,
                     status: "dry_run".into(),
                     error: None,
                 })
@@ -2118,7 +2127,10 @@ impl SystemUpdatesRunner {
                     source: it.source.clone(),
                     name: it.name.clone(),
                     old_version: it.current.clone(),
-                    new_version: it.current.clone(),
+                    new_version: None,
+                    requested_version: it.available.clone(),
+                    reported_version: None,
+                    observed_version: None,
                     status: "skipped".into(),
                     error: None,
                 });
@@ -2126,27 +2138,31 @@ impl SystemUpdatesRunner {
             }
             let err = errors_by_id.get(&it.id).cloned();
             let after = after_versions.get(&it.id).cloned();
+            let reported = if err.is_none() {
+                it.available.clone()
+            } else {
+                None
+            };
             let status = if err.is_some() {
                 "failed"
             } else if it.needs_reboot {
                 "restart"
-            } else if after.as_deref() != it.current.as_deref() || after == it.available {
-                "installed"
-            } else if it.source == "fwupd" && !errors_by_id.contains_key(&it.id) {
-                if it.needs_reboot {
-                    "restart"
-                } else {
-                    "installed"
-                }
-            } else {
+            } else if after.is_none() {
+                "unverified"
+            } else if after.as_deref() == it.current.as_deref() {
                 "pending"
+            } else {
+                "installed"
             };
             run_items.push(UpdateRunItem {
                 id: it.id.clone(),
                 source: it.source.clone(),
                 name: it.name.clone(),
                 old_version: it.current.clone(),
-                new_version: after.or_else(|| it.available.clone()),
+                new_version: after.clone(),
+                requested_version: it.available.clone(),
+                reported_version: reported,
+                observed_version: after,
                 status: status.into(),
                 error: err,
             });
@@ -2363,7 +2379,7 @@ async fn capture_installed_versions(items: &[&UpdateItem]) -> BTreeMap<String, S
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelPolicy {
+pub enum CancelPolicy {
     TerminateChild,
     LetCommitFinish,
 }
@@ -2372,8 +2388,174 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
-async fn stream_command_progress<F>(
+const MAX_STDERR_TAIL_BYTES: usize = 8192;
+
+fn append_bounded_stderr_tail(tail: &mut String, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    let lossy = String::from_utf8_lossy(chunk);
+    tail.push_str(&lossy);
+    if tail.len() > MAX_STDERR_TAIL_BYTES {
+        let mut cut = tail.len() - MAX_STDERR_TAIL_BYTES;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
+async fn terminate_and_reap(child: &mut tokio::process::Child) {
+    if let Some(raw_pid) = child.id() {
+        if let Some(pid) = rustix::process::Pid::from_raw(raw_pid as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+    }
+    let waited = tokio::time::timeout(Duration::from_millis(400), child.wait()).await;
+    if waited.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+pub async fn stream_command_progress_with_timeout<F>(
     mut cmd: Command,
+    source: &str,
+    cancel: Option<&AtomicBool>,
+    cancel_policy: CancelPolicy,
+    timeout: Duration,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
+    use tokio::io::AsyncReadExt;
+
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AsusiusError::Backend(format!("{source} spawn failed: {e}")))?;
+    let mut lines = child.stdout.take().map(|s| BufReader::new(s).lines());
+    let mut stderr = child.stderr.take();
+    let mut stderr_tail = String::new();
+    let mut err_buf = [0u8; 4096];
+    let mut cancel_noted = false;
+    let mut last_stage = format!("Starting {source}");
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        if is_cancelled(cancel) {
+            match cancel_policy {
+                CancelPolicy::TerminateChild => {
+                    terminate_and_reap(&mut child).await;
+                    return Err(AsusiusError::Backend(format!("{source} cancelled")));
+                }
+                CancelPolicy::LetCommitFinish => {
+                    if !cancel_noted {
+                        cancel_noted = true;
+                        last_stage = format!("Finishing active {source} step safely");
+                        on_progress(UpdateProgress {
+                            source: source.into(),
+                            stage: last_stage.clone(),
+                            fraction: 0.85,
+                            line: "Cancellation requested — letting committed operation finish safely…".into(),
+                        });
+                    }
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            terminate_and_reap(&mut child).await;
+            let tail_note = stderr_tail.trim();
+            return Err(AsusiusError::Backend(if tail_note.is_empty() {
+                format!("{source} timed out during stage: {last_stage}")
+            } else {
+                format!("{source} timed out during stage: {last_stage} ({tail_note})")
+            }));
+        }
+        if lines.is_none() && stderr.is_none() {
+            break;
+        }
+        let has_stdout = lines.is_some();
+        let has_stderr = stderr.is_some();
+        tokio::select! {
+            res = async {
+                match lines.as_mut() {
+                    Some(rd) => rd.next_line().await,
+                    None => std::future::pending().await,
+                }
+            }, if has_stdout => {
+                match res {
+                    Ok(Some(line)) => {
+                        if !line.trim().is_empty() {
+                            last_stage = line.clone();
+                        }
+                        on_progress(UpdateProgress {
+                            source: source.into(),
+                            stage: format!("Running {source}"),
+                            fraction: 0.7,
+                            line,
+                        });
+                    }
+                    _ => {
+                        lines = None;
+                    }
+                }
+            }
+            res = async {
+                match stderr.as_mut() {
+                    Some(se) => se.read(&mut err_buf).await,
+                    None => std::future::pending().await,
+                }
+            }, if has_stderr => {
+                match res {
+                    Ok(0) | Err(_) => {
+                        stderr = None;
+                    }
+                    Ok(n) => {
+                        append_bounded_stderr_tail(&mut stderr_tail, &err_buf[..n]);
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+
+    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
+        Ok(res) => res.map_err(|e| AsusiusError::Backend(format!("{source} wait failed: {e}")))?,
+        Err(_) => {
+            terminate_and_reap(&mut child).await;
+            let tail_note = stderr_tail.trim();
+            return Err(AsusiusError::Backend(if tail_note.is_empty() {
+                format!("{source} timed out waiting for exit after stage: {last_stage}")
+            } else {
+                format!(
+                    "{source} timed out waiting for exit after stage: {last_stage} ({tail_note})"
+                )
+            }));
+        }
+    };
+    if !status.success() {
+        let tail_note = stderr_tail.trim();
+        return Err(AsusiusError::Backend(if tail_note.is_empty() {
+            format!(
+                "{source} exited with status {}",
+                status.code().unwrap_or(-1)
+            )
+        } else {
+            format!(
+                "{source} exited with status {}: {tail_note}",
+                status.code().unwrap_or(-1)
+            )
+        }));
+    }
+    Ok(())
+}
+
+async fn stream_command_progress<F>(
+    cmd: Command,
     source: &str,
     cancel: Option<&AtomicBool>,
     cancel_policy: CancelPolicy,
@@ -2382,80 +2564,15 @@ async fn stream_command_progress<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AsusiusError::Backend(format!("{source} spawn failed: {e}")))?;
-    let stdout = child.stdout.take();
-    let mut lines = stdout.map(|s| BufReader::new(s).lines());
-    let mut cancel_noted = false;
-    loop {
-        if is_cancelled(cancel) {
-            match cancel_policy {
-                CancelPolicy::TerminateChild => {
-                    if let Some(raw_pid) = child.id() {
-                        if let Some(pid) = rustix::process::Pid::from_raw(raw_pid as i32) {
-                            let _ =
-                                rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-                        }
-                    }
-                    let waited =
-                        tokio::time::timeout(Duration::from_millis(400), child.wait()).await;
-                    if waited.is_err() {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                    }
-                    return Err(AsusiusError::Backend(format!("{source} cancelled")));
-                }
-                CancelPolicy::LetCommitFinish => {
-                    if !cancel_noted {
-                        cancel_noted = true;
-                        on_progress(UpdateProgress {
-                            source: source.into(),
-                            stage: format!("Finishing active {source} step safely"),
-                            fraction: 0.85,
-                            line: "Cancellation requested — letting committed operation finish safely…".into(),
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(ref mut rd) = lines {
-            tokio::select! {
-                res = rd.next_line() => {
-                    match res {
-                        Ok(Some(line)) => {
-                            on_progress(UpdateProgress {
-                                source: source.into(),
-                                stage: format!("Running {source}"),
-                                fraction: 0.7,
-                                line,
-                            });
-                        }
-                        _ => {
-                            lines = None;
-                        }
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
-        } else {
-            break;
-        }
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AsusiusError::Backend(format!("{source} wait failed: {e}")))?;
-    if !status.success() {
-        return Err(AsusiusError::Backend(format!(
-            "{source} exited with status {}",
-            status.code().unwrap_or(-1)
-        )));
-    }
-    Ok(())
+    stream_command_progress_with_timeout(
+        cmd,
+        source,
+        cancel,
+        cancel_policy,
+        Duration::from_secs(1800),
+        on_progress,
+    )
+    .await
 }
 
 async fn apply_packagekit_items<F>(
@@ -2795,6 +2912,9 @@ impl UpdatesRunner for FakeUpdatesRunner {
                         name: item.name.clone(),
                         old_version: item.current.clone(),
                         new_version: item.available.clone(),
+                        requested_version: item.available.clone(),
+                        reported_version: item.available.clone(),
+                        observed_version: item.current.clone(),
                         status: "dry_run".into(),
                         error: None,
                     });
@@ -2808,6 +2928,9 @@ impl UpdatesRunner for FakeUpdatesRunner {
                         name: item.name.clone(),
                         old_version: item.current.clone(),
                         new_version: item.available.clone(),
+                        requested_version: item.available.clone(),
+                        reported_version: None,
+                        observed_version: item.current.clone(),
                         status: "failed".into(),
                         error: Some("simulated package failure".into()),
                     });
@@ -2821,6 +2944,9 @@ impl UpdatesRunner for FakeUpdatesRunner {
                         name: item.name.clone(),
                         old_version: item.current.clone(),
                         new_version: item.available.clone(),
+                        requested_version: item.available.clone(),
+                        reported_version: item.available.clone(),
+                        observed_version: item.available.clone(),
                         status: "installed".into(),
                         error: None,
                     });
