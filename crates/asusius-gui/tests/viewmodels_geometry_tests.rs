@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use asusius_gui::charts::{ChartConfig, ChartEmptyState, ChartTier};
 use asusius_gui::palette::wcag_contrast_ratio;
 use asusius_gui::viewmodels::{
     clamp_fan_point, find_nav_entry, fmt_bytes, fmt_duration, fmt_mhz, fmt_percent, fmt_rate_bps,
@@ -213,6 +214,17 @@ hex_rgb_cases! {
 
 #[test]
 fn hex_format_and_geometry_edge_cases() {
+    assert_eq!(
+        ChartEmptyState::ReadingSensors,
+        ChartEmptyState::ReadingSensors
+    );
+    assert_ne!(
+        ChartEmptyState::Sleeping("Sleeping".into()),
+        ChartEmptyState::Unavailable("Unavailable".into())
+    );
+    assert_ne!(ChartTier::Sparkline, ChartTier::Detailed);
+    assert!(ChartConfig::default().tooltip);
+
     assert_eq!(format_hex_rgb([0x9e, 0x2a, 0x47]), "#9e2a47");
     assert!(squarify_rects(&[], 0.0, 0.0, 100.0, 100.0).is_empty());
     assert!(squarify_rects(&[0.0, -5.0, f64::NAN], 0.0, 0.0, 100.0, 100.0).is_empty());

@@ -18,8 +18,24 @@ use gtk4::prelude::*;
 
 use crate::chartmath::{axis_span, bezier_controls, segments, window_points, SeriesRing};
 use crate::palette::{ChartPalette, Rgba};
-use crate::theme::{connect_style_redraw, is_dark, mono_font_desc, new_layout, palette};
+use crate::theme::{
+    connect_style_redraw, is_dark, mono_font_desc, new_layout, palette, sans_font_desc,
+};
 use crate::viewmodels::temp_value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartTier {
+    Sparkline,
+    Overview,
+    Detailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChartEmptyState {
+    ReadingSensors,
+    Sleeping(String),
+    Unavailable(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct ChartSeriesSpec {
@@ -94,10 +110,13 @@ impl Default for ChartConfig {
 #[allow(clippy::type_complexity)]
 struct ChartState {
     cfg: ChartConfig,
+    tier: ChartTier,
+    empty_state: ChartEmptyState,
     series: Vec<ChartSeriesSpec>,
     seen_span: Option<(f64, f64)>,
     hover_x: Option<f64>,
     cursor_ts: Option<f64>,
+    kbd_inspecting: bool,
     plot_bounds: Option<(f64, f64, f64, f64, f64, f64)>,
     formatter: Option<Rc<dyn Fn(f64) -> String>>,
     buf_x: Vec<Vec<f64>>,
@@ -112,6 +131,29 @@ pub struct Chart {
 
 impl Chart {
     pub fn new(cfg: ChartConfig, series: Vec<ChartSeriesSpec>, width: i32, height: i32) -> Self {
+        let tier = if cfg.compact {
+            ChartTier::Overview
+        } else {
+            ChartTier::Detailed
+        };
+        Self::with_tier(cfg, tier, series, width, height)
+    }
+
+    pub fn sparkline(mut cfg: ChartConfig, series: Vec<ChartSeriesSpec>, height: i32) -> Self {
+        cfg.compact = true;
+        cfg.tooltip = false;
+        cfg.dense_grid = false;
+        let h = height.clamp(36, 48);
+        Self::with_tier(cfg, ChartTier::Sparkline, series, 140, h)
+    }
+
+    fn with_tier(
+        cfg: ChartConfig,
+        tier: ChartTier,
+        series: Vec<ChartSeriesSpec>,
+        width: i32,
+        height: i32,
+    ) -> Self {
         let area = gtk4::DrawingArea::new();
         area.set_content_width(width.min(240));
         area.set_content_height(height);
@@ -121,13 +163,16 @@ impl Chart {
         area.set_accessible_role(gtk4::AccessibleRole::Img);
 
         let n = series.len();
-        let tooltip_enabled = !cfg.compact && cfg.tooltip;
+        let tooltip_enabled = !cfg.compact && cfg.tooltip && tier != ChartTier::Sparkline;
         let state = Rc::new(RefCell::new(ChartState {
             cfg,
+            tier,
+            empty_state: ChartEmptyState::ReadingSensors,
             series,
             seen_span: None,
             hover_x: None,
             cursor_ts: None,
+            kbd_inspecting: false,
             plot_bounds: None,
             formatter: None,
             buf_x: vec![Vec::new(); n],
@@ -141,7 +186,10 @@ impl Chart {
                 #[weak]
                 area,
                 move |_, x, _| {
-                    st_m.borrow_mut().hover_x = Some(x);
+                    let mut st = st_m.borrow_mut();
+                    st.hover_x = Some(x);
+                    st.kbd_inspecting = false;
+                    drop(st);
                     area.queue_draw();
                 }
             ));
@@ -155,6 +203,62 @@ impl Chart {
                 }
             ));
             area.add_controller(motion);
+
+            if tier == ChartTier::Detailed {
+                area.set_focusable(true);
+                let keys = gtk4::EventControllerKey::new();
+                let st_k = Rc::clone(&state);
+                keys.connect_key_pressed(glib::clone!(
+                    #[weak]
+                    area,
+                    #[upgrade_or]
+                    glib::Propagation::Proceed,
+                    move |_, key, _, _| {
+                        let mut st = st_k.borrow_mut();
+                        let Some((_, _, _, _, t0, t1)) = st.plot_bounds else {
+                            return glib::Propagation::Proceed;
+                        };
+                        let step = st.cfg.sample_interval_s.max(1.0);
+                        let cur = st.cursor_ts.unwrap_or(t1);
+                        let handled = match key {
+                            gtk4::gdk::Key::Left => {
+                                st.cursor_ts = Some((cur - step).max(t0));
+                                st.kbd_inspecting = true;
+                                true
+                            }
+                            gtk4::gdk::Key::Right => {
+                                let next = cur + step;
+                                if next >= t1 - 0.1 {
+                                    st.cursor_ts = None;
+                                    st.kbd_inspecting = false;
+                                } else {
+                                    st.cursor_ts = Some(next);
+                                    st.kbd_inspecting = true;
+                                }
+                                true
+                            }
+                            gtk4::gdk::Key::Home => {
+                                st.cursor_ts = Some(t0);
+                                st.kbd_inspecting = true;
+                                true
+                            }
+                            gtk4::gdk::Key::End | gtk4::gdk::Key::Escape => {
+                                st.cursor_ts = None;
+                                st.kbd_inspecting = false;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !handled {
+                            return glib::Propagation::Proceed;
+                        }
+                        drop(st);
+                        area.queue_draw();
+                        glib::Propagation::Stop
+                    }
+                ));
+                area.add_controller(keys);
+            }
         }
 
         connect_style_redraw(&area);
@@ -165,6 +269,26 @@ impl Chart {
         });
 
         Self { area, state }
+    }
+
+    pub fn set_tier(&self, tier: ChartTier) {
+        let mut st = self.state.borrow_mut();
+        if st.tier != tier {
+            st.tier = tier;
+            drop(st);
+            self.area.queue_draw();
+        }
+    }
+
+    pub fn set_empty_state(&self, empty_state: ChartEmptyState) {
+        let mut st = self.state.borrow_mut();
+        if st.empty_state != empty_state {
+            st.empty_state = empty_state;
+            drop(st);
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
     }
 
     pub fn widget(&self) -> &gtk4::DrawingArea {
@@ -305,6 +429,50 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         return;
     }
 
+    match &st.empty_state {
+        ChartEmptyState::Sleeping(msg) => {
+            let layout = new_layout(cr);
+            layout.set_font_description(Some(&sans_font_desc(10.0, false)));
+            let label = if msg.is_empty() {
+                "\u{263E} Sleeping".to_string()
+            } else {
+                format!("\u{263E} {msg}")
+            };
+            draw_text_aligned(
+                cr,
+                &layout,
+                &label,
+                w * 0.5,
+                h * 0.5,
+                pal.dim,
+                "center",
+                "middle",
+            );
+            return;
+        }
+        ChartEmptyState::Unavailable(msg) => {
+            let layout = new_layout(cr);
+            layout.set_font_description(Some(&sans_font_desc(10.0, false)));
+            let label = if msg.is_empty() {
+                "Sensor unavailable"
+            } else {
+                msg.as_str()
+            };
+            draw_text_aligned(
+                cr,
+                &layout,
+                label,
+                w * 0.5,
+                h * 0.5,
+                pal.dim,
+                "center",
+                "middle",
+            );
+            return;
+        }
+        ChartEmptyState::ReadingSensors => {}
+    }
+
     let mut t1 = f64::NEG_INFINITY;
     for ser in &st.series {
         if let Some((t, _)) = ser.ring.latest() {
@@ -313,11 +481,22 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     }
     if !t1.is_finite() {
         let layout = new_layout(cr);
-        layout.set_font_description(Some(&mono_font_desc(9.0, false)));
+        layout.set_font_description(Some(&sans_font_desc(
+            if st.tier == ChartTier::Sparkline {
+                9.0
+            } else {
+                10.0
+            },
+            false,
+        )));
         draw_text_aligned(
             cr,
             &layout,
-            "Waiting for samples",
+            if st.tier == ChartTier::Sparkline {
+                "Reading…"
+            } else {
+                "Reading sensors…"
+            },
             w * 0.5,
             h * 0.5,
             pal.dim,
@@ -337,6 +516,9 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     let mut acc: Option<Vec<f64>> = None;
+    let mut finite_count = 0usize;
+    let mut first_val: Option<f64> = None;
+    let mut first_t = f64::INFINITY;
 
     for idx in 0..n_ser {
         let (ts, mut vs) = st.series[idx].ring.to_slices();
@@ -344,6 +526,11 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         if (scale - 1.0).abs() > f64::EPSILON {
             for v in &mut vs {
                 *v *= scale;
+            }
+        }
+        for (&t, &v) in ts.iter().zip(vs.iter()) {
+            if t >= t0 && v.is_finite() {
+                first_t = first_t.min(t);
             }
         }
         let mut ox = std::mem::take(&mut st.buf_x[idx]);
@@ -382,10 +569,44 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             if v.is_finite() {
                 lo = lo.min(v);
                 hi = hi.max(v);
+                finite_count += 1;
+                if first_val.is_none() && idx == 0 {
+                    first_val = Some(v);
+                }
             }
         }
         st.buf_x[idx] = ox;
         st.buf_y[idx] = oy;
+    }
+
+    if finite_count == 1 && st.tier != ChartTier::Sparkline {
+        if let Some(val) = first_val.or(hi.is_finite().then_some(hi)) {
+            let layout = new_layout(cr);
+            layout.set_font_description(Some(&sans_font_desc(11.0, true)));
+            let txt = format_chart_val(st, val);
+            draw_text_aligned(
+                cr,
+                &layout,
+                &txt,
+                w * 0.5,
+                h * 0.5 - 8.0,
+                pal.fg,
+                "center",
+                "middle",
+            );
+            layout.set_font_description(Some(&sans_font_desc(9.5, false)));
+            draw_text_aligned(
+                cr,
+                &layout,
+                "Live reading · collecting trend",
+                w * 0.5,
+                h * 0.5 + 12.0,
+                pal.dim,
+                "center",
+                "middle",
+            );
+            return;
+        }
     }
 
     if let Some((_, fixed_hi)) = st.cfg.y_fixed {
@@ -416,22 +637,22 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         st.seen_span = Some((ymin, ymax));
     }
 
+    let is_sparkline = st.tier == ChartTier::Sparkline;
+    let layout = new_layout(cr);
+    layout.set_font_description(Some(&sans_font_desc(9.5, false)));
+
     let mut ticks = Vec::new();
     let mut k = 0usize;
-    loop {
-        let tv = ymin + step * (k as f64);
-        if tv > ymax + step * 1e-6 || ticks.len() >= 12 {
-            break;
+    if !is_sparkline {
+        loop {
+            let tv = ymin + step * (k as f64);
+            if tv > ymax + step * 1e-6 || ticks.len() >= 12 {
+                break;
+            }
+            ticks.push(tv);
+            k += 1;
         }
-        ticks.push(tv);
-        k += 1;
     }
-
-    let layout = new_layout(cr);
-    layout.set_font_description(Some(&mono_font_desc(
-        if st.cfg.compact { 8.0 } else { 8.8 },
-        false,
-    )));
     let texts: Vec<String> = ticks.iter().map(|&t| format_chart_val(st, t)).collect();
     let mut lab_w = 0.0_f64;
     for txt in &texts {
@@ -439,7 +660,9 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         lab_w = lab_w.max(layout.pixel_size().0 as f64);
     }
 
-    let (gl, gr, gt, gb) = if st.cfg.compact {
+    let (gl, gr, gt, gb) = if is_sparkline {
+        (2.0, 4.0, 4.0, 4.0)
+    } else if st.cfg.compact {
         (0.0, lab_w + 8.0, 6.0, 16.0)
     } else if st.cfg.monitor {
         (6.0, lab_w + 14.0, 8.0, 20.0)
@@ -451,10 +674,10 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     let span_y = (ymax - ymin).max(1e-9);
     let px_y = |v: f64| gt + (1.0 - (v - ymin) / span_y) * ph;
 
-    // Gridlines & Y labels
+    // Gridlines & Y labels (omitted for Sparkline)
     cr.set_line_width(1.0);
     let lbl_alpha = if !dark {
-        0.85
+        0.90
     } else if st.cfg.compact {
         0.80
     } else {
@@ -462,87 +685,100 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     };
     let lbl_rgba = Rgba::new(pal.dim.r, pal.dim.g, pal.dim.b, lbl_alpha);
 
-    if st.cfg.dense_grid && !st.cfg.compact && ph >= 140.0 {
-        cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a * 0.6);
-        for ki in 0..ticks.len() {
-            let my = px_y(ymin + (ki as f64 + 0.5) * step).round() + 0.5;
-            if my > gt && my < gt + ph {
-                cr.move_to(gl, my);
-                cr.line_to(gl + pw, my);
-                let _ = cr.stroke();
+    if !is_sparkline {
+        if st.cfg.dense_grid && !st.cfg.compact && ph >= 140.0 {
+            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a * 0.6);
+            for ki in 0..ticks.len() {
+                let my = px_y(ymin + (ki as f64 + 0.5) * step).round() + 0.5;
+                if my > gt && my < gt + ph {
+                    cr.move_to(gl, my);
+                    cr.line_to(gl + pw, my);
+                    let _ = cr.stroke();
+                }
             }
         }
-    }
 
-    for (&tick_v, text) in ticks.iter().zip(texts.iter()) {
-        let y = px_y(tick_v).round() + 0.5;
-        cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
-        cr.move_to(gl, y);
-        cr.line_to(gl + pw, y);
-        let _ = cr.stroke();
-        if st.cfg.compact {
-            draw_text_aligned(cr, &layout, text, w, y, lbl_rgba, "right", "middle");
-        } else if st.cfg.monitor {
-            draw_text_aligned(cr, &layout, text, w - 4.0, y, lbl_rgba, "right", "middle");
-        } else {
-            draw_text_aligned(cr, &layout, text, gl - 6.0, y, lbl_rgba, "right", "middle");
-        }
-    }
-
-    if ticks
-        .last()
-        .is_some_and(|&last_t| last_t < ymax - step * 0.05)
-    {
-        let y = px_y(ymax).round() + 0.5;
-        cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
-        cr.set_dash(&[2.0, 3.0], 0.0);
-        cr.move_to(gl, y);
-        cr.line_to(gl + pw, y);
-        let _ = cr.stroke();
-        cr.set_dash(&[], 0.0);
-    }
-
-    // X-axis time marks & vertical gridlines
-    let ty = gt + ph + if st.cfg.compact { 2.0 } else { 5.0 };
-    let marks: &[f64] = if st.cfg.compact {
-        &[0.0, 0.5, 1.0]
-    } else {
-        &[0.0, 0.25, 0.5, 0.75, 1.0]
-    };
-    let end_sample_lbl = format!("-{:.0} s", st.cfg.window_s);
-    layout.set_text(&end_sample_lbl);
-    let label_w = layout.pixel_size().0 as f64;
-    let gap = 1.5 * label_w + 8.0;
-    let label_marks: &[f64] = if pw * 0.5 < gap {
-        &[0.0, 1.0]
-    } else if pw * 0.25 < gap {
-        &[0.0, 0.5, 1.0]
-    } else {
-        marks
-    };
-    for &frac in marks {
-        let x = gl + frac * pw;
-        if (st.cfg.dense_grid || !st.cfg.compact) && frac > 0.0 && frac < 1.0 {
-            let gx = x.round() + 0.5;
+        for (&tick_v, text) in ticks.iter().zip(texts.iter()) {
+            let y = px_y(tick_v).round() + 0.5;
             cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
-            cr.move_to(gx, gt);
-            cr.line_to(gx, gt + ph);
+            cr.move_to(gl, y);
+            cr.line_to(gl + pw, y);
             let _ = cr.stroke();
+            if st.cfg.compact {
+                draw_text_aligned(cr, &layout, text, w, y, lbl_rgba, "right", "middle");
+            } else if st.cfg.monitor {
+                draw_text_aligned(cr, &layout, text, w - 4.0, y, lbl_rgba, "right", "middle");
+            } else {
+                draw_text_aligned(cr, &layout, text, gl - 6.0, y, lbl_rgba, "right", "middle");
+            }
         }
-        if label_marks.iter().any(|m| (m - frac).abs() < 1e-4) {
-            let lbl = if (frac - 1.0).abs() < 1e-4 {
-                "now".to_string()
-            } else {
-                format!("-{:.0} s", (st.cfg.window_s * (1.0 - frac)).round())
-            };
-            let align = if frac < 1e-4 {
-                "left"
-            } else if frac > 0.999 {
-                "right"
-            } else {
-                "center"
-            };
-            draw_text_aligned(cr, &layout, &lbl, x, ty, lbl_rgba, align, "top");
+
+        if ticks
+            .last()
+            .is_some_and(|&last_t| last_t < ymax - step * 0.05)
+        {
+            let y = px_y(ymax).round() + 0.5;
+            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
+            cr.set_dash(&[2.0, 3.0], 0.0);
+            cr.move_to(gl, y);
+            cr.line_to(gl + pw, y);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        }
+
+        // X-axis time marks & vertical gridlines
+        let ty = gt + ph + if st.cfg.compact { 2.0 } else { 5.0 };
+        let marks: &[f64] = if st.cfg.compact {
+            &[0.0, 0.5, 1.0]
+        } else {
+            &[0.0, 0.25, 0.5, 0.75, 1.0]
+        };
+        let elapsed = if first_t.is_finite() {
+            (t1 - first_t).max(0.0)
+        } else {
+            st.cfg.window_s
+        };
+        let end_sample_lbl = if elapsed > 1.0 && elapsed < st.cfg.window_s * 0.85 {
+            format!("{:.0} s window", elapsed.round())
+        } else {
+            format!("-{:.0} s", st.cfg.window_s)
+        };
+        layout.set_text(&end_sample_lbl);
+        let label_w = layout.pixel_size().0 as f64;
+        let gap = 1.5 * label_w + 8.0;
+        let label_marks: &[f64] = if pw * 0.5 < gap {
+            &[0.0, 1.0]
+        } else if pw * 0.25 < gap {
+            &[0.0, 0.5, 1.0]
+        } else {
+            marks
+        };
+        for &frac in marks {
+            let x = gl + frac * pw;
+            if (st.cfg.dense_grid || !st.cfg.compact) && frac > 0.0 && frac < 1.0 {
+                let gx = x.round() + 0.5;
+                cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
+                cr.move_to(gx, gt);
+                cr.line_to(gx, gt + ph);
+                let _ = cr.stroke();
+            }
+            if label_marks.iter().any(|m| (m - frac).abs() < 1e-4) {
+                let lbl = if (frac - 1.0).abs() < 1e-4 {
+                    "now".to_string()
+                } else if frac < 1e-4 && elapsed > 1.0 && elapsed < st.cfg.window_s * 0.85 {
+                    end_sample_lbl.clone()
+                } else {
+                    format!("-{:.0} s", (st.cfg.window_s * (1.0 - frac)).round())
+                };
+                let align = if frac < 1e-4 {
+                    "left"
+                } else if frac > 0.999 {
+                    "right"
+                } else {
+                    "center"
+                };
+                draw_text_aligned(cr, &layout, &lbl, x, ty, lbl_rgba, align, "top");
+            }
         }
     }
 
@@ -705,10 +941,20 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         }
     }
 
-    // Hover vertical guide & readout tooltip card
-    if let Some(hx) = st.hover_x.filter(|_| !st.cfg.compact && st.cfg.tooltip) {
-        let clamped_x = hx.clamp(gl, gl + pw);
-        let ht = t0 + (clamped_x - gl) / pw * st.cfg.window_s;
+    // Hover or keyboard vertical guide & readout tooltip card
+    let inspect_target_t = if !is_sparkline && !st.cfg.compact && st.cfg.tooltip {
+        if let Some(hx) = st.hover_x {
+            let clamped_x = hx.clamp(gl, gl + pw);
+            Some(t0 + (clamped_x - gl) / pw * st.cfg.window_s)
+        } else if st.kbd_inspecting {
+            st.cursor_ts
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(ht) = inspect_target_t {
         let max_d = st.cfg.sample_interval_s.max(0.5) * 2.2;
         let mut best_t: Option<f64> = None;
         let mut best_dist = f64::INFINITY;
@@ -1206,6 +1452,51 @@ pub fn legend_widget(items: &[(&str, &'static str, Option<&'static [f64]>)]) -> 
         }
     }
     fb
+}
+
+#[derive(Clone)]
+pub struct LiveLegend {
+    pub flow: gtk4::FlowBox,
+    values: Vec<gtk4::Label>,
+}
+
+impl LiveLegend {
+    pub fn new(items: &[(&str, &'static str, Option<&'static [f64]>)]) -> Self {
+        let flow = gtk4::FlowBox::new();
+        flow.set_selection_mode(gtk4::SelectionMode::None);
+        flow.set_column_spacing(16);
+        flow.set_row_spacing(4);
+        flow.set_max_children_per_line(items.len().max(1) as u32);
+        flow.set_homogeneous(false);
+        flow.set_valign(gtk4::Align::Center);
+        flow.add_css_class("chart-legend");
+        let mut values = Vec::with_capacity(items.len());
+        for &(text, role, pat) in items {
+            let bx = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            bx.append(&legend_swatch_pattern(role, pat));
+            let lbl = gtk4::Label::new(Some(text));
+            lbl.set_xalign(0.0);
+            let val = gtk4::Label::new(Some("–"));
+            val.add_css_class("numeric");
+            val.set_xalign(0.0);
+            bx.append(&lbl);
+            bx.append(&val);
+            flow.insert(&bx, -1);
+            if let Some(child) = bx.parent() {
+                child.set_focusable(false);
+            }
+            values.push(val);
+        }
+        Self { flow, values }
+    }
+
+    pub fn set_values(&self, vals: &[&str]) {
+        for (lbl, &txt) in self.values.iter().zip(vals.iter()) {
+            if lbl.text() != txt {
+                lbl.set_text(txt);
+            }
+        }
+    }
 }
 
 pub(crate) fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
