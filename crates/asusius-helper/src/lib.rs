@@ -52,6 +52,8 @@ enum RuleKind {
     KbdRgbMode,
     KbdRgbState,
     Fan,
+    CpuTurbo,
+    CpuEpp,
 }
 
 fn is_valid_value_chars(value: &str) -> bool {
@@ -141,6 +143,10 @@ fn is_hwmon_dir(s: &str) -> bool {
     s.starts_with("hwmon") && s.len() > 5 && s[5..].bytes().all(|b| b.is_ascii_digit())
 }
 
+fn is_policy_dir(s: &str) -> bool {
+    s.starts_with("policy") && s.len() > 6 && s[6..].bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_fan_leaf(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("pwm") else {
         return false;
@@ -213,6 +219,13 @@ fn match_rule(rel: &str) -> Option<RuleKind> {
         }
         ["sys", "class", "hwmon", hwmon, leaf] if is_hwmon_dir(hwmon) && is_fan_leaf(leaf) => {
             Some(RuleKind::Fan)
+        }
+        ["sys", "devices", "system", "cpu", "intel_pstate", "no_turbo"]
+        | ["sys", "devices", "system", "cpu", "cpufreq", "boost"] => Some(RuleKind::CpuTurbo),
+        ["sys", "devices", "system", "cpu", "cpufreq", pol, "energy_performance_preference"]
+            if is_policy_dir(pol) =>
+        {
+            Some(RuleKind::CpuEpp)
         }
         _ => None,
     }
@@ -357,6 +370,27 @@ fn validate_by_rule(
                 parse_ascii_uint(value, 0, 125, "temperature")?;
             } else {
                 parse_ascii_uint(value, 0, 255, "pwm")?;
+            }
+            Ok(())
+        }
+        RuleKind::CpuTurbo => {
+            parse_ascii_uint(value, 0, 1, "cpu turbo")?;
+            Ok(())
+        }
+        RuleKind::CpuEpp => {
+            if !matches!(
+                value,
+                "default" | "performance" | "balance_performance" | "balance_power" | "power"
+            ) {
+                return Err(HelperError::Rejected("unknown CPU EPP preference".into()));
+            }
+            if let Some(avail) = read_sibling(parent_fd, "energy_performance_available_preferences")
+            {
+                if !avail.split_whitespace().any(|v| v == value) {
+                    return Err(HelperError::Rejected(
+                        "EPP preference not offered by cpufreq policy".into(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -640,5 +674,75 @@ pub fn run_cli(args: &[String], root: &Path) -> i32 {
             eprintln!("asusius-helper: write failed: {msg}");
             4
         }
+    }
+}
+
+#[cfg(test)]
+mod cpu_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_turbo_and_epp_allowlist_validates_and_rejects_bad_values() {
+        let root = std::env::temp_dir().join(format!("asusius-helper-cpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let no_turbo = root.join("sys/devices/system/cpu/intel_pstate/no_turbo");
+        let boost = root.join("sys/devices/system/cpu/cpufreq/boost");
+        let pol0 = root.join("sys/devices/system/cpu/cpufreq/policy0");
+        fs::create_dir_all(no_turbo.parent().unwrap()).unwrap();
+        fs::create_dir_all(&pol0).unwrap();
+        fs::write(&no_turbo, "0\n").unwrap();
+        fs::write(&boost, "1\n").unwrap();
+        fs::write(
+            pol0.join("energy_performance_available_preferences"),
+            "default performance balance_performance balance_power power\n",
+        )
+        .unwrap();
+        fs::write(pol0.join("energy_performance_preference"), "").unwrap();
+
+        assert!(write_batch_at(
+            &root,
+            &[("/sys/devices/system/cpu/intel_pstate/no_turbo", "1")]
+        )
+        .is_ok());
+        assert_eq!(fs::read_to_string(&no_turbo).unwrap().trim(), "1");
+        assert!(write_batch_at(&root, &[("/sys/devices/system/cpu/cpufreq/boost", "0")]).is_ok());
+        assert!(write_batch_at(
+            &root,
+            &[(
+                "/sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference",
+                "power"
+            )]
+        )
+        .is_ok());
+        assert_eq!(
+            fs::read_to_string(pol0.join("energy_performance_preference"))
+                .unwrap()
+                .trim(),
+            "power"
+        );
+
+        assert!(write_batch_at(
+            &root,
+            &[("/sys/devices/system/cpu/intel_pstate/no_turbo", "2")]
+        )
+        .is_err());
+        assert!(write_batch_at(
+            &root,
+            &[(
+                "/sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference",
+                "turbo_fake"
+            )]
+        )
+        .is_err());
+        assert!(write_batch_at(
+            &root,
+            &[(
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+                "performance"
+            )]
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

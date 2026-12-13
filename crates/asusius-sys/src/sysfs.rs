@@ -26,6 +26,21 @@ pub struct PciDisplayDevice {
     pub boot_vga: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CpuTuningState {
+    pub turbo_boost: Option<bool>,
+    pub epp: Option<String>,
+    pub epp_choices: Vec<String>,
+}
+
+const KNOWN_EPP_CHOICES: [&str; 5] = [
+    "default",
+    "performance",
+    "balance_performance",
+    "balance_power",
+    "power",
+];
+
 #[derive(Debug, Clone)]
 pub struct SysfsBackend {
     root: PathBuf,
@@ -646,6 +661,89 @@ impl SysfsBackend {
         self.write_sysfs(&rel, &level.to_string())
     }
 
+    pub fn available_cpu_epp(&self) -> Vec<String> {
+        let Some(raw) =
+            read_trimmed(&self.p(
+                "sys/devices/system/cpu/cpufreq/policy0/energy_performance_available_preferences",
+            ))
+        else {
+            return Vec::new();
+        };
+        raw.split_whitespace()
+            .filter(|tok| KNOWN_EPP_CHOICES.contains(tok))
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    pub fn cpu_tuning_state(&self) -> CpuTuningState {
+        let epp = self.get_cpu_epp();
+        let mut epp_choices = self.available_cpu_epp();
+        if epp_choices.is_empty() && epp.is_some() {
+            epp_choices = KNOWN_EPP_CHOICES.iter().map(|s| (*s).to_string()).collect();
+        }
+        CpuTuningState {
+            turbo_boost: self.get_turbo_boost(),
+            epp,
+            epp_choices,
+        }
+    }
+
+    pub fn turbo_boost_sysfs_pair(&self, enable: bool) -> Result<(String, String)> {
+        let intel = "sys/devices/system/cpu/intel_pstate/no_turbo";
+        if self.p(intel).exists() {
+            return Ok((
+                "/sys/devices/system/cpu/intel_pstate/no_turbo".into(),
+                if enable { "0" } else { "1" }.into(),
+            ));
+        }
+        let amd = "sys/devices/system/cpu/cpufreq/boost";
+        if self.p(amd).exists() {
+            return Ok((
+                "/sys/devices/system/cpu/cpufreq/boost".into(),
+                if enable { "1" } else { "0" }.into(),
+            ));
+        }
+        Err(AsusiusError::BackendUnavailable(
+            "turbo/boost control not exposed by kernel".into(),
+        ))
+    }
+
+    pub fn cpu_epp_sysfs_pairs(&self, epp: &str) -> Result<Vec<(String, String)>> {
+        if !KNOWN_EPP_CHOICES.contains(&epp) {
+            return Err(AsusiusError::Validation(format!("unknown cpu_epp {epp:?}")));
+        }
+        let base = self.p("sys/devices/system/cpu/cpufreq");
+        let mut policies: Vec<PathBuf> = fs::read_dir(&base)
+            .map_err(|e| AsusiusError::BackendUnavailable(format!("cpufreq unavailable: {e}")))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("policy"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        policies.sort();
+        let mut out = Vec::new();
+        for pol in policies {
+            let name = pol.file_name().unwrap_or_default().to_string_lossy();
+            let rel =
+                format!("sys/devices/system/cpu/cpufreq/{name}/energy_performance_preference");
+            if self.p(&rel).exists() {
+                out.push((
+                    format!("/sys/devices/system/cpu/cpufreq/{name}/energy_performance_preference"),
+                    epp.to_string(),
+                ));
+            }
+        }
+        if out.is_empty() {
+            return Err(AsusiusError::BackendUnavailable(
+                "energy_performance_preference not exposed".into(),
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn get_cpu_epp(&self) -> Option<String> {
         read_trimmed(
             &self.p("sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference"),
@@ -1153,6 +1251,15 @@ pub fn populate_fake_world_root(root: &Path) -> Result<()> {
     write_rel(
         "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/possible_values",
         "0;1\n",
+    )?;
+    write_rel("sys/devices/system/cpu/intel_pstate/no_turbo", "0\n")?;
+    write_rel(
+        "sys/devices/system/cpu/cpufreq/policy0/energy_performance_available_preferences",
+        "default performance balance_performance balance_power power\n",
+    )?;
+    write_rel(
+        "sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference",
+        "balance_performance\n",
     )?;
     write_rel("sys/class/hwmon/hwmon0/name", "asus_custom_fan_curve\n")?;
     let temps = [35, 45, 55, 65, 75, 85, 92, 98];

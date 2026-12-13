@@ -47,7 +47,8 @@ use asusius_sys::services::{
     SystemdDbusServices,
 };
 use asusius_sys::sysfs::{
-    populate_fake_world_root, write_via_helper_async, BatteryHealthSummary, SysfsBackend,
+    populate_fake_world_root, write_via_helper_async, BatteryHealthSummary, CpuTuningState,
+    SysfsBackend,
 };
 use asusius_sys::updates_runner::{
     default_updates_history_path, diff_package_versions, extract_failed_apt_hosts,
@@ -191,6 +192,8 @@ pub enum GuiCommand {
         name: String,
         value: i64,
     },
+    SetCpuTurboBoost(bool),
+    SetCpuEpp(String),
     ApplyScenario(String),
     RestoreScenario,
     AutomationDryRun {
@@ -266,6 +269,7 @@ pub enum GuiEvent {
     PowerAndFirmwareLoaded {
         limits: Vec<PowerLimit>,
         attrs: Vec<FirmwareAttribute>,
+        cpu_tuning: CpuTuningState,
         config: Box<AppConfig>,
     },
     KbdStateLoaded {
@@ -2167,15 +2171,17 @@ async fn handle_command(
             let Some(_g) = try_enter(&ctx.in_flight_power_fw) else {
                 return;
             };
-            let (limits, attrs, cfg) = (
+            let (limits, attrs, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
+                ctx.sysfs.cpu_tuning_state(),
                 AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
             );
             let _ = ev_tx
                 .send(GuiEvent::PowerAndFirmwareLoaded {
                     limits,
                     attrs,
+                    cpu_tuning,
                     config: Box::new(cfg),
                 })
                 .await;
@@ -2208,6 +2214,74 @@ async fn handle_command(
                     .map(|()| format!("{name} set to {value}"))
             };
             notify_res(ev_tx, res).await;
+        }
+        GuiCommand::SetCpuTurboBoost(enable) => {
+            let res = match ctx.sysfs.set_turbo_boost(enable) {
+                Ok(()) => Ok(format!(
+                    "CPU turbo boost {}",
+                    if enable { "enabled" } else { "disabled" }
+                )),
+                Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !ctx.is_simulated() => {
+                    match ctx.sysfs.turbo_boost_sysfs_pair(enable) {
+                        Ok(pair) => write_via_helper_async(&[pair], None, true)
+                            .await
+                            .map(|()| {
+                                format!(
+                                    "CPU turbo boost {}",
+                                    if enable { "enabled" } else { "disabled" }
+                                )
+                            })
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            notify_res(ev_tx, res).await;
+            let (limits, attrs, cpu_tuning, cfg) = (
+                ctx.sysfs.get_limits().unwrap_or_default(),
+                ctx.sysfs.get_attributes().unwrap_or_default(),
+                ctx.sysfs.cpu_tuning_state(),
+                AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
+            );
+            let _ = ev_tx
+                .send(GuiEvent::PowerAndFirmwareLoaded {
+                    limits,
+                    attrs,
+                    cpu_tuning,
+                    config: Box::new(cfg),
+                })
+                .await;
+        }
+        GuiCommand::SetCpuEpp(epp) => {
+            let res = match ctx.sysfs.set_cpu_epp(&epp) {
+                Ok(()) => Ok(format!("CPU energy preference set to {epp}")),
+                Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !ctx.is_simulated() => {
+                    match ctx.sysfs.cpu_epp_sysfs_pairs(&epp) {
+                        Ok(pairs) => write_via_helper_async(&pairs, None, true)
+                            .await
+                            .map(|()| format!("CPU energy preference set to {epp}"))
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            notify_res(ev_tx, res).await;
+            let (limits, attrs, cpu_tuning, cfg) = (
+                ctx.sysfs.get_limits().unwrap_or_default(),
+                ctx.sysfs.get_attributes().unwrap_or_default(),
+                ctx.sysfs.cpu_tuning_state(),
+                AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
+            );
+            let _ = ev_tx
+                .send(GuiEvent::PowerAndFirmwareLoaded {
+                    limits,
+                    attrs,
+                    cpu_tuning,
+                    config: Box::new(cfg),
+                })
+                .await;
         }
         GuiCommand::ApplyScenario(id) => {
             if !ctx.is_simulated() && ctx.sock_path.exists() {

@@ -19,6 +19,7 @@ use asusius_core::scenarios::{
     ScenarioFieldStatus,
 };
 use asusius_sys::sampler::TelemetrySnapshot;
+use asusius_sys::sysfs::CpuTuningState;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
@@ -214,6 +215,8 @@ struct UiRefs {
     last_limits: RefCell<Option<Vec<PowerLimit>>>,
     last_attrs: RefCell<Vec<FirmwareAttribute>>,
     last_limit_cap: RefCell<Option<CapStatus>>,
+    last_cpu_tuning: RefCell<CpuTuningState>,
+    quiet_cpu_tuning: Cell<bool>,
     pending_limit_writes: Cell<usize>,
 
     // Telemetry state for temp unit refresh
@@ -454,6 +457,8 @@ impl PerformancePage {
             last_limits: RefCell::new(None),
             last_attrs: RefCell::new(Vec::new()),
             last_limit_cap: RefCell::new(None),
+            last_cpu_tuning: RefCell::new(CpuTuningState::default()),
+            quiet_cpu_tuning: Cell::new(false),
             pending_limit_writes: Cell::new(0),
             last_snap: RefCell::new(None),
             temp_unit: RefCell::new("C".into()),
@@ -618,10 +623,11 @@ fn build_ui_scenario_caps(ui: &UiRefs) -> ScenarioCapabilities {
                 .collect()
         })
         .unwrap_or_default();
+    let tuning = ui.last_cpu_tuning.borrow();
     ScenarioCapabilities {
         profile: avail(Capability::Profile),
-        cpu_epp: true,
-        turbo_boost: true,
+        cpu_epp: !tuning.epp_choices.is_empty(),
+        turbo_boost: tuning.turbo_boost.is_some(),
         kbd_brightness: avail(Capability::KbdBrightness),
         charge_limit: avail(Capability::BatteryThreshold),
         fan_curve_preset: avail(Capability::FanCurves),
@@ -1377,6 +1383,17 @@ fn sync_limits_dirty(ui: &UiRefs) {
     }
 }
 
+fn epp_display_label(tok: &str) -> &str {
+    match tok {
+        "default" => "Default",
+        "performance" => "Performance",
+        "balance_performance" => "Balanced performance",
+        "balance_power" => "Balanced power",
+        "power" => "Power saving",
+        other => other,
+    }
+}
+
 fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
     let limits_opt = ui.last_limits.borrow().clone();
     let cap_opt = ui.last_limit_cap.borrow().clone();
@@ -1621,8 +1638,63 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
         .collect();
 
     let mut adv_rows = ui.adv_rows.borrow_mut();
+    let cpu_tuning = ui.last_cpu_tuning.borrow().clone();
+    let mut added_any_adv = false;
+    ui.quiet_cpu_tuning.set(true);
+    if let Some(turbo_on) = cpu_tuning.turbo_boost {
+        let sw = adw::SwitchRow::new();
+        sw.set_title(&esc("CPU turbo boost"));
+        sw.set_subtitle(&esc(
+            "Allow Intel Turbo Boost or AMD Core Performance Boost above base clocks",
+        ));
+        sw.set_active(turbo_on);
+        let ui_w = Rc::downgrade(ui);
+        sw.connect_active_notify(move |s| {
+            let Some(u) = ui_w.upgrade() else { return };
+            if u.quiet_cpu_tuning.get() {
+                return;
+            }
+            u.ctx.hub.send(GuiCommand::SetCpuTurboBoost(s.is_active()));
+        });
+        let w: gtk4::Widget = sw.upcast();
+        ui.adv_exp.add_row(&w);
+        adv_rows.push(w);
+        added_any_adv = true;
+    }
+    if !cpu_tuning.epp_choices.is_empty() {
+        let choices = cpu_tuning.epp_choices.clone();
+        let labels: Vec<&str> = choices.iter().map(|s| epp_display_label(s)).collect();
+        let row = adw::ComboRow::new();
+        row.set_title(&esc("CPU energy preference (EPP)"));
+        row.set_subtitle(&esc(
+            "Hints the hardware frequency governor toward speed or efficiency",
+        ));
+        row.set_model(Some(&gtk4::StringList::new(&labels)));
+        let sel_idx = cpu_tuning
+            .epp
+            .as_deref()
+            .and_then(|cur| choices.iter().position(|c| c == cur))
+            .unwrap_or(0);
+        row.set_selected(sel_idx as u32);
+        let ui_w = Rc::downgrade(ui);
+        row.connect_selected_notify(move |r| {
+            let Some(u) = ui_w.upgrade() else { return };
+            if u.quiet_cpu_tuning.get() {
+                return;
+            }
+            if let Some(tok) = choices.get(r.selected() as usize) {
+                u.ctx.hub.send(GuiCommand::SetCpuEpp(tok.clone()));
+            }
+        });
+        let w: gtk4::Widget = row.upcast();
+        ui.adv_exp.add_row(&w);
+        adv_rows.push(w);
+        added_any_adv = true;
+    }
+    ui.quiet_cpu_tuning.set(false);
+
     if shown_attrs.is_empty() {
-        if adv_rows.is_empty() {
+        if !added_any_adv && adv_rows.is_empty() {
             let r = adw::ActionRow::new();
             r.set_title(&esc("No toggleable firmware attributes exposed"));
             let w: gtk4::Widget = r.upcast();
@@ -1760,8 +1832,10 @@ impl PageWidget for PerformancePage {
             GuiEvent::PowerAndFirmwareLoaded {
                 limits,
                 attrs,
+                cpu_tuning,
                 config,
             } => {
+                *self.ui.last_cpu_tuning.borrow_mut() = cpu_tuning.clone();
                 *self.ui.cur_cfg.borrow_mut() = (**config).clone();
                 self.ui.quiet_gm.set(true);
                 self.ui.gm_enabled.set_active(config.game_mode.enabled);
