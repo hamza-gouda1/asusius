@@ -21,6 +21,7 @@
             version = "1.1.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
+            ASUSIUS_HELPER_BIN = "${placeholder "out"}/libexec/asusius-helper";
 
             nativeBuildInputs = with pkgs; [
               pkg-config
@@ -41,6 +42,8 @@
               ln -s asusius $out/bin/asusius-mcp
               install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
                 $out/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
+              sed -i "s|/usr/libexec/asusius-helper|$out/libexec/asusius-helper|g" \
+                $out/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
               install -Dm0644 data/Asusius.desktop \
                 $out/share/applications/io.github.hamzagouda.Asusius.desktop
               install -Dm0644 data/Asusius.metainfo.xml \
@@ -50,6 +53,8 @@
               install -Dm0644 data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg \
                 $out/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg
               install -Dm0644 data/systemd/asusiusd.service \
+                $out/lib/systemd/user/asusiusd.service
+              sed -i "s|ExecStart=/usr/bin/env asusiusd|ExecStart=$out/bin/asusiusd|g" \
                 $out/lib/systemd/user/asusiusd.service
               install -Dm0644 data/quirks/models.json \
                 $out/share/asusius/quirks/models.json

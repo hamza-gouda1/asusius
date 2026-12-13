@@ -29,6 +29,7 @@ build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_INCREMENTAL=0
+  export ASUSIUS_HELPER_BIN=/usr/lib/asusius/asusius-helper
   cargo build --frozen --release --workspace
 }
 

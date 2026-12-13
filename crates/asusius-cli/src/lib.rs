@@ -1145,14 +1145,10 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
 
     let mut tools = Value::Null;
     if !sysfs.is_fake() {
-        let helper_path = [
-            "/usr/local/libexec/asusius-helper",
-            "/usr/libexec/asusius-helper",
-            "/usr/lib/asusius/asusius-helper",
-        ]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
-        .map(|p| p.to_string());
+        let resolved_helper = asusius_sys::sysfs::resolve_helper_bin(None);
+        let helper_path = resolved_helper
+            .exists()
+            .then(|| resolved_helper.display().to_string());
 
         let ext_uuid = "asusius-quick@hamza-gouda";
         let mut ext_dirs = Vec::new();

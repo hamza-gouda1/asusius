@@ -962,6 +962,75 @@ pub fn format_partial_helper_error(stderr: &str) -> String {
     format!("{heading}: {}", parts.join("; "))
 }
 
+/// Standard distribution installation locations for the privileged `asusius-helper` binary.
+pub const HELPER_CANDIDATE_PATHS: &[&str] = &[
+    "/usr/local/libexec/asusius-helper",
+    "/usr/libexec/asusius-helper",
+    "/usr/lib/asusius/asusius-helper",
+];
+
+/// Pure, testable helper path resolver parameterized by overrides and executable location.
+pub fn resolve_helper_bin_in(
+    explicit: Option<&Path>,
+    env_override: Option<&str>,
+    compile_time_override: Option<&str>,
+    exe_path: Option<&Path>,
+    candidates: &[&str],
+) -> PathBuf {
+    if let Some(p) = explicit {
+        if !p.as_os_str().is_empty() {
+            return p.to_path_buf();
+        }
+    }
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(raw) = compile_time_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(exe) = exe_path {
+        if let Some(grandparent) = exe.parent().and_then(|p| p.parent()) {
+            let sibling = grandparent.join("libexec").join("asusius-helper");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    for candidate in candidates {
+        let p = Path::new(candidate);
+        if p.exists() {
+            return p.to_path_buf();
+        }
+    }
+    if let Some(raw) = compile_time_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    PathBuf::from("/usr/libexec/asusius-helper")
+}
+
+/// Resolve the `asusius-helper` binary location from explicit path, runtime env,
+/// compile-time packaging path (`ASUSIUS_HELPER_BIN`), sibling `../libexec`, or distro candidates.
+pub fn resolve_helper_bin(explicit: Option<&Path>) -> PathBuf {
+    let env_val = std::env::var("ASUSIUS_HELPER_BIN").ok();
+    let exe = std::env::current_exe().ok();
+    resolve_helper_bin_in(
+        explicit,
+        env_val.as_deref(),
+        option_env!("ASUSIUS_HELPER_BIN"),
+        exe.as_deref(),
+        HELPER_CANDIDATE_PATHS,
+    )
+}
+
 /// Asynchronous pkexec + `asusius-helper` sysfs batch writer (never blocks the UI thread).
 pub async fn write_via_helper_async(
     pairs: &[(String, String)],
@@ -990,9 +1059,7 @@ pub async fn write_via_helper_async(
             )));
         }
     }
-    let bin = helper_bin
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/libexec/asusius-helper"));
+    let bin = resolve_helper_bin(helper_bin);
     let mut cmd = if use_pkexec {
         let mut c = tokio::process::Command::new("pkexec");
         c.arg(&bin);

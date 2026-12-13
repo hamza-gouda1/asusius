@@ -406,3 +406,105 @@ fn d4_parse_and_format_partial_helper_batch_error_reports_changed_and_failed_tar
     assert!(msg.contains("failed: /sys/class/leds/asus::kbd_backlight/brightness (simulated EIO)"));
     assert!(msg.contains("unapplied: /sys/firmware/acpi/platform_profile"));
 }
+
+#[test]
+fn e1_resolve_helper_bin_handles_explicit_env_compile_time_nix_and_candidates() {
+    use asusius_sys::sysfs::resolve_helper_bin_in;
+
+    let td = tempdir().unwrap();
+    let explicit = td.path().join("explicit-helper");
+    let env_bin = td.path().join("env-helper");
+    let compile_bin = td.path().join("compile-helper");
+    let nix_prefix = td.path().join("nix/store/hash-asusius");
+    let nix_exe = nix_prefix.join("bin/asusius");
+    let nix_libexec = nix_prefix.join("libexec/asusius-helper");
+    let cand_bin = td.path().join("arch/asusius-helper");
+
+    fs::create_dir_all(nix_exe.parent().unwrap()).unwrap();
+    fs::create_dir_all(nix_libexec.parent().unwrap()).unwrap();
+    fs::create_dir_all(cand_bin.parent().unwrap()).unwrap();
+    fs::write(&compile_bin, "").unwrap();
+    fs::write(&nix_libexec, "").unwrap();
+    fs::write(&cand_bin, "").unwrap();
+
+    let cand_str = cand_bin.to_string_lossy().to_string();
+    let missing_cand = td.path().join("missing/asusius-helper");
+    let missing_str = missing_cand.to_string_lossy().to_string();
+
+    // 1. Explicit wins over everything.
+    assert_eq!(
+        resolve_helper_bin_in(
+            Some(&explicit),
+            Some(env_bin.to_str().unwrap()),
+            Some(compile_bin.to_str().unwrap()),
+            Some(&nix_exe),
+            &[&cand_str],
+        ),
+        explicit
+    );
+
+    // 2. Runtime env wins over compile-time and sibling/candidates.
+    assert_eq!(
+        resolve_helper_bin_in(
+            None,
+            Some(env_bin.to_str().unwrap()),
+            Some(compile_bin.to_str().unwrap()),
+            Some(&nix_exe),
+            &[&cand_str],
+        ),
+        env_bin
+    );
+
+    // 3. Existing compile-time override wins over sibling/candidates.
+    assert_eq!(
+        resolve_helper_bin_in(
+            None,
+            Some("   "),
+            Some(compile_bin.to_str().unwrap()),
+            Some(&nix_exe),
+            &[&cand_str],
+        ),
+        compile_bin
+    );
+
+    // 4. Nix sibling ../libexec/asusius-helper wins over candidates when compile-time path doesn't exist.
+    let nonexistent_compile = td.path().join("nonexistent-compile-helper");
+    assert_eq!(
+        resolve_helper_bin_in(
+            None,
+            None,
+            Some(nonexistent_compile.to_str().unwrap()),
+            Some(&nix_exe),
+            &[&cand_str],
+        ),
+        nix_libexec
+    );
+
+    // 5. Existing candidate wins when no sibling exists.
+    assert_eq!(
+        resolve_helper_bin_in(
+            None,
+            None,
+            None,
+            Some(td.path().join("plain/bin/asusius").as_path()),
+            &[&missing_str, &cand_str],
+        ),
+        cand_bin
+    );
+
+    // 6. When nothing exists on disk, falls back to compile-time override if given, else default path.
+    assert_eq!(
+        resolve_helper_bin_in(
+            None,
+            None,
+            Some(nonexistent_compile.to_str().unwrap()),
+            None,
+            &[&missing_str],
+        ),
+        nonexistent_compile
+    );
+    assert_eq!(
+        resolve_helper_bin_in(None, None, None, None, &[&missing_str]),
+        Path::new("/usr/libexec/asusius-helper")
+    );
+}
