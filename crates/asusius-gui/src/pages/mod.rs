@@ -566,8 +566,12 @@ pub fn open_app_picker_dialog(ctx: &PageContext, title: &str, on_pick: impl Fn(S
 
     let bar = adw::HeaderBar::new();
     let cancel_btn = action_button("Cancel", "", None);
-    let win_c = win.clone();
-    cancel_btn.connect_clicked(move |_| win_c.close());
+    let win_c = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(w) = win_c.upgrade() {
+            w.close();
+        }
+    });
     bar.pack_start(&cancel_btn);
 
     let search = gtk4::SearchEntry::new();
@@ -612,12 +616,13 @@ pub fn open_app_picker_dialog(ctx: &PageContext, title: &str, on_pick: impl Fn(S
     let on_pick: Rc<dyn Fn(String)> = Rc::new(on_pick);
 
     let populate = {
-        let list = list.clone();
+        let list = list.downgrade();
         let items = Rc::clone(&items);
         let on_pick = Rc::clone(&on_pick);
-        let win = win.clone();
+        let win = win.downgrade();
         move |query: &str| {
-            clear_listbox(&list);
+            let Some(list_w) = list.upgrade() else { return };
+            clear_listbox(&list_w);
             let q = query.trim().to_ascii_lowercase();
             let mut count = 0usize;
             for item in items.iter() {
@@ -645,17 +650,21 @@ pub fn open_app_picker_dialog(ctx: &PageContext, title: &str, on_pick: impl Fn(S
                 let w_close = win.clone();
                 pick_btn.connect_clicked(move |_| {
                     cb(tok.clone());
-                    w_close.close();
+                    if let Some(w) = w_close.upgrade() {
+                        w.close();
+                    }
                 });
                 let tok2 = item.token.clone();
                 let cb2 = Rc::clone(&on_pick);
                 let w_close2 = win.clone();
                 row.connect_activated(move |_| {
                     cb2(tok2.clone());
-                    w_close2.close();
+                    if let Some(w) = w_close2.upgrade() {
+                        w.close();
+                    }
                 });
                 row.add_suffix(&pick_btn);
-                list.append(&row);
+                list_w.append(&row);
                 count += 1;
                 if count >= 80 {
                     break;
@@ -665,7 +674,7 @@ pub fn open_app_picker_dialog(ctx: &PageContext, title: &str, on_pick: impl Fn(S
                 let empty = adw::ActionRow::new();
                 empty.set_title(&esc("No matching apps found"));
                 empty.set_subtitle(&esc("Type any executable name or desktop id manually."));
-                list.append(&empty);
+                list_w.append(&empty);
             }
         }
     };

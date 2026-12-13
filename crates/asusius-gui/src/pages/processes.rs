@@ -1023,19 +1023,21 @@ impl ProcessesPage {
         // Signals using weak references
         {
             let w = Rc::downgrade(&inner);
-            let p_ico = pause_ico.clone();
-            let p_lbl = pause_lbl.clone();
+            let p_ico = pause_ico.downgrade();
+            let p_lbl = pause_lbl.downgrade();
             pause_btn.connect_toggled(move |b| {
                 let Some(rc) = w.upgrade() else { return };
                 let paused = b.is_active();
-                if paused {
-                    p_ico.set_icon_name(Some("media-playback-start-symbolic"));
-                    p_lbl.set_text("Resume");
-                    b.set_tooltip_text(Some("Resume live process list updates"));
-                } else {
-                    p_ico.set_icon_name(Some("media-playback-pause-symbolic"));
-                    p_lbl.set_text("Pause");
-                    b.set_tooltip_text(Some("Pause live process list updates"));
+                if let (Some(ico), Some(lbl)) = (p_ico.upgrade(), p_lbl.upgrade()) {
+                    if paused {
+                        ico.set_icon_name(Some("media-playback-start-symbolic"));
+                        lbl.set_text("Resume");
+                        b.set_tooltip_text(Some("Resume live process list updates"));
+                    } else {
+                        ico.set_icon_name(Some("media-playback-pause-symbolic"));
+                        lbl.set_text("Pause");
+                        b.set_tooltip_text(Some("Pause live process list updates"));
+                    }
                 }
                 let buffered = {
                     let st = &mut *rc.borrow_mut();
@@ -1053,8 +1055,11 @@ impl ProcessesPage {
         }
         {
             let w = Rc::downgrade(&inner);
+            let pop_w = opts_pop.downgrade();
             collapse_btn.connect_clicked(move |_| {
-                opts_pop.popdown();
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
                 if let Some(rc) = w.upgrade() {
                     collapse_all(&rc);
                 }
@@ -1114,8 +1119,11 @@ impl ProcessesPage {
         }
         {
             let w = Rc::downgrade(&inner);
+            let pop_w = more_pop.downgrade();
             kill_btn.connect_clicked(move |_| {
-                more_pop.popdown();
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
                 if let Some(rc) = w.upgrade() {
                     end_selected_task(&rc, true);
                 }

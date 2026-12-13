@@ -627,12 +627,14 @@ impl PerformancePage {
         }
         {
             let ui_p = Rc::downgrade(&ui);
-            let gp = gm_procs.clone();
+            let gp = gm_procs.downgrade();
             pick_gm_btn.connect_clicked(move |_| {
                 let Some(u) = ui_p.upgrade() else { return };
                 let gp2 = gp.clone();
                 open_app_picker_dialog(&u.ctx, "Add game process or app", move |tok| {
-                    gp2.set_text(&append_csv_token(&gp2.text(), &tok));
+                    if let Some(e) = gp2.upgrade() {
+                        e.set_text(&append_csv_token(&e.text(), &tok));
+                    }
                 });
             });
         }
@@ -890,9 +892,11 @@ fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
         let dup_btn = action_button("Duplicate", "flat", Some("edit-copy-symbolic"));
         let ui_dup = Rc::downgrade(ui);
         let sc_dup = sc.clone();
-        let pop_dup = pop.clone();
+        let pop_dup = pop.downgrade();
         dup_btn.connect_clicked(move |_| {
-            pop_dup.popdown();
+            if let Some(p) = pop_dup.upgrade() {
+                p.popdown();
+            }
             let Some(u) = ui_dup.upgrade() else { return };
             let mut copy = sc_dup.clone();
             copy.id.clear();
@@ -906,9 +910,11 @@ fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
             let edit_btn = action_button("Edit", "flat", Some("document-edit-symbolic"));
             let ui_ed = Rc::downgrade(ui);
             let sc_ed = sc.clone();
-            let pop_ed = pop.clone();
+            let pop_ed = pop.downgrade();
             edit_btn.connect_clicked(move |_| {
-                pop_ed.popdown();
+                if let Some(p) = pop_ed.upgrade() {
+                    p.popdown();
+                }
                 let Some(u) = ui_ed.upgrade() else { return };
                 open_preset_editor(&u, Some(sc_ed.id.clone()), sc_ed.clone());
             });
@@ -919,9 +925,11 @@ fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
             let ui_del = Rc::downgrade(ui);
             let del_id = sc.id.clone();
             let del_name = sc.name.clone();
-            let pop_del = pop.clone();
+            let pop_del = pop.downgrade();
             del_btn.connect_clicked(move |_| {
-                pop_del.popdown();
+                if let Some(p) = pop_del.upgrade() {
+                    p.popdown();
+                }
                 let Some(u) = ui_del.upgrade() else { return };
                 let ui_c = Rc::downgrade(&u);
                 let sid_c = del_id.clone();
@@ -1399,8 +1407,12 @@ fn open_game_override_dialog(ui: &Rc<UiRefs>) {
     let bar = adw::HeaderBar::new();
     let cancel_btn = action_button("Cancel", "", None);
     let add_btn = action_button("Add override", "suggested-action", None);
-    let win_c = win.clone();
-    cancel_btn.connect_clicked(move |_| win_c.close());
+    let win_c = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(w) = win_c.upgrade() {
+            w.close();
+        }
+    });
     bar.pack_start(&cancel_btn);
     bar.pack_end(&add_btn);
 
@@ -1411,11 +1423,13 @@ fn open_game_override_dialog(ui: &Rc<UiRefs>) {
     pick_btn.set_valign(gtk4::Align::Center);
     a11y_name(&pick_btn, "Pick running or installed game");
     let ctx_p = ui.ctx.clone();
-    let pat_p = pat_row.clone();
+    let pat_p = pat_row.downgrade();
     pick_btn.connect_clicked(move |_| {
         let pat_target = pat_p.clone();
         open_app_picker_dialog(&ctx_p, "Pick game or application", move |tok| {
-            pat_target.set_text(&tok);
+            if let Some(p) = pat_target.upgrade() {
+                p.set_text(&tok);
+            }
         });
     });
     pat_row.add_suffix(&pick_btn);
@@ -1435,13 +1449,18 @@ fn open_game_override_dialog(ui: &Rc<UiRefs>) {
     win.set_content(Some(&tv));
 
     let ui_ok = Rc::downgrade(ui);
-    let win_ok = win.clone();
+    let win_ok = win.downgrade();
+    let pat_ok = pat_row.downgrade();
+    let combo_ok = sc_combo.downgrade();
     add_btn.connect_clicked(move |_| {
-        let pat = pat_row.text().trim().to_string();
+        let (Some(p_row), Some(c_row)) = (pat_ok.upgrade(), combo_ok.upgrade()) else {
+            return;
+        };
+        let pat = p_row.text().trim().to_string();
         if pat.is_empty() {
             return;
         }
-        let idx = sc_combo.selected() as usize;
+        let idx = c_row.selected() as usize;
         let Some(sid) = sc_ids.get(idx).cloned() else {
             return;
         };
@@ -1450,7 +1469,9 @@ fn open_game_override_dialog(ui: &Rc<UiRefs>) {
             rebuild_gm_override_rows(&u);
             sync_gm_dirty(&u);
         }
-        win_ok.close();
+        if let Some(w) = win_ok.upgrade() {
+            w.close();
+        }
     });
     win.present();
 }

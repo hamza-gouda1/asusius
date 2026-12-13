@@ -328,7 +328,7 @@ impl DgpuPage {
         sleep_card.append(&sleep_ico);
         let sleep_txt = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         sleep_txt.set_hexpand(true);
-        let sleep_title_lbl = gtk4::Label::new(Some("NVIDIA graphics · ☾ Sleeping"));
+        let sleep_title_lbl = gtk4::Label::new(Some("NVIDIA graphics · Sleeping"));
         sleep_title_lbl.add_css_class("panel-title");
         sleep_title_lbl.set_xalign(0.0);
         sleep_title_lbl.set_wrap(true);
@@ -793,9 +793,9 @@ impl DgpuPage {
             let short_name = title
                 .replace("NVIDIA GeForce ", "GeForce ")
                 .replace(" Laptop GPU", "");
-            set_pill_tone(&self.state_pill, "☾ Sleeping", "sleeping");
+            set_pill_tone(&self.state_pill, "Sleeping", "sleeping");
             self.sleep_title_lbl
-                .set_text(&format!("{short_name} · ☾ Sleeping"));
+                .set_text(&format!("{short_name} · Sleeping"));
             let last_txt = match self.last_active_ts {
                 Some(lt) => format!("{} ago", fmt_duration((snap.ts - lt).max(0.0))),
                 None => "Not woken since Asusius opened".to_string(),

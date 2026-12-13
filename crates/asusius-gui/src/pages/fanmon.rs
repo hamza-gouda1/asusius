@@ -398,11 +398,11 @@ impl FanMonPage {
         } else {
             self.gpu_fan.temp_lbl.remove_css_class("stat-value");
             self.gpu_fan.temp_lbl.add_css_class("hero-temp-status");
-            self.gpu_fan.temp_lbl.set_text("☾ Sleeping");
+            self.gpu_fan.temp_lbl.set_text("Sleeping");
         }
         let dgpu_t_txt = match dgpu_t {
             Some(t) => fmt_temp(Some(t), &self.temp_unit),
-            None => "☾ Sleeping".into(),
+            None => "Sleeping".into(),
         };
         let gpu_peak_2m = gpu_win_peak.map(|v| v.round().max(0.0) as u32);
         self.gpu_fan

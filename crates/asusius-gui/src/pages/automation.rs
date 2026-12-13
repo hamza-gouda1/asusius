@@ -333,9 +333,11 @@ impl AutomationPage {
         pop_box.append(&reload_btn);
         svc_menu_pop.set_child(Some(&pop_box));
         let hub_rl = Rc::clone(&ctx.hub);
-        let pop_close = svc_menu_pop.clone();
+        let pop_close = svc_menu_pop.downgrade();
         reload_btn.connect_clicked(move |_| {
-            pop_close.popdown();
+            if let Some(p) = pop_close.upgrade() {
+                p.popdown();
+            }
             hub_rl.send(GuiCommand::ReloadDaemon);
         });
         let svc_menu = gtk4::MenuButton::new();
@@ -409,11 +411,13 @@ impl AutomationPage {
         a11y_name(&sim_pick, "Pick running or installed app for simulator");
         {
             let ctx_sp = ctx.clone();
-            let sa = sim_apps.clone();
+            let sa = sim_apps.downgrade();
             sim_pick.connect_clicked(move |_| {
                 let sa2 = sa.clone();
                 open_app_picker_dialog(&ctx_sp, "Pick app to simulate", move |tok| {
-                    sa2.set_text(&append_csv_token(&sa2.text(), &tok));
+                    if let Some(e) = sa2.upgrade() {
+                        e.set_text(&append_csv_token(&e.text(), &tok));
+                    }
                 });
             });
         }
@@ -621,31 +625,52 @@ impl AutomationPage {
         let sim_results: Rc<RefCell<Vec<gtk4::Widget>>> = Rc::new(RefCell::new(Vec::new()));
         {
             let ui_sim = Rc::downgrade(&ui);
-            let sim_exp_c = sim_exp.clone();
-            let sim_pwr_c = sim_pwr.clone();
-            let sim_bat_c = sim_bat.clone();
-            let sim_apps_c = sim_apps.clone();
-            let sim_day_c = sim_day.clone();
-            let sim_time_c = sim_time.clone();
-            let sim_prof_c = sim_prof.clone();
+            let sim_exp_c = sim_exp.downgrade();
+            let sim_pwr_c = sim_pwr.downgrade();
+            let sim_bat_c = sim_bat.downgrade();
+            let sim_apps_c = sim_apps.downgrade();
+            let sim_day_c = sim_day.downgrade();
+            let sim_time_c = sim_time.downgrade();
+            let sim_prof_c = sim_prof.downgrade();
             let sim_res_c = Rc::clone(&sim_results);
             sim_btn.connect_clicked(move |_| {
-                let Some(u) = ui_sim.upgrade() else { return };
+                let (
+                    Some(u),
+                    Some(sim_exp_w),
+                    Some(sim_pwr_w),
+                    Some(sim_bat_w),
+                    Some(sim_apps_w),
+                    Some(sim_day_w),
+                    Some(sim_time_w),
+                    Some(sim_prof_w),
+                ) = (
+                    ui_sim.upgrade(),
+                    sim_exp_c.upgrade(),
+                    sim_pwr_c.upgrade(),
+                    sim_bat_c.upgrade(),
+                    sim_apps_c.upgrade(),
+                    sim_day_c.upgrade(),
+                    sim_time_c.upgrade(),
+                    sim_prof_c.upgrade(),
+                )
+                else {
+                    return;
+                };
                 for w in sim_res_c.borrow_mut().drain(..) {
-                    sim_exp_c.remove(&w);
+                    sim_exp_w.remove(&w);
                 }
-                let Some(mins) = parse_hhmm_minutes(&sim_time_c.text()) else {
+                let Some(mins) = parse_hhmm_minutes(&sim_time_w.text()) else {
                     let err_row = info_row(
                         "Invalid time",
                         "Enter time as HH:MM between 00:00 and 23:59.",
                         "dialog-warning-symbolic",
                     );
-                    sim_exp_c.add_row(&err_row);
+                    sim_exp_w.add_row(&err_row);
                     sim_res_c.borrow_mut().push(err_row.upcast());
                     return;
                 };
-                let (apps, desktop_ids) = parse_simulated_apps(&sim_apps_c.text());
-                let prof = match sim_prof_c.selected() {
+                let (apps, desktop_ids) = parse_simulated_apps(&sim_apps_w.text());
+                let prof = match sim_prof_w.selected() {
                     0 => "quiet",
                     2 => "performance",
                     _ => "balanced",
@@ -653,9 +678,9 @@ impl AutomationPage {
                 let world = WorldState {
                     now_unix_s: 1_700_000_000,
                     local_minutes: mins,
-                    weekday: (sim_day_c.selected() as usize).min(6),
-                    on_ac: Some(sim_pwr_c.selected() == 0),
-                    battery: Some(sim_bat_c.value().round().clamp(0.0, 100.0) as u8),
+                    weekday: (sim_day_w.selected() as usize).min(6),
+                    on_ac: Some(sim_pwr_w.selected() == 0),
+                    battery: Some(sim_bat_w.value().round().clamp(0.0, 100.0) as u8),
                     apps,
                     desktop_ids,
                     profile: Some(prof.into()),
@@ -669,7 +694,7 @@ impl AutomationPage {
                     row.set_subtitle_lines(0);
                     let pill = pill_label(&item.badge, item.tone);
                     row.add_suffix(&pill);
-                    sim_exp_c.add_row(&row);
+                    sim_exp_w.add_row(&row);
                     built.push(row.upcast());
                 }
                 *sim_res_c.borrow_mut() = built;
@@ -1392,11 +1417,13 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
     a11y_name(&pick_app_btn, "Pick running or installed app");
     {
         let ctx_p = ui.ctx.clone();
-        let ae_p = apps_entry.clone();
+        let ae_p = apps_entry.downgrade();
         pick_app_btn.connect_clicked(move |_| {
             let ae2 = ae_p.clone();
             open_app_picker_dialog(&ctx_p, "Pick running or installed app", move |tok| {
-                ae2.set_text(&append_csv_token(&ae2.text(), &tok));
+                if let Some(e) = ae2.upgrade() {
+                    e.set_text(&append_csv_token(&e.text(), &tok));
+                }
             });
         });
     }
