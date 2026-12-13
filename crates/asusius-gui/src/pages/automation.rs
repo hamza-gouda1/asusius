@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use asusius_core::automation::{
-    parse_rules_from_values, slugify_rule_id, AutomationRule, RuleAction, RuleTrigger, DAYS,
-    PPD_NAMES,
+    evaluate_rules_preview, parse_rules_from_values, slugify_rule_id, AutomationRule, RuleAction,
+    RuleTrigger, WorldState, DAYS, PPD_NAMES,
 };
 use asusius_core::config::{config_path, AppConfig, ConfigPatch};
 use asusius_sys::services::ServiceAction;
@@ -387,6 +387,85 @@ impl AutomationPage {
         }
         g_svc.add(&cfg_err);
 
+        let sim_exp = adw::ExpanderRow::new();
+        sim_exp.set_title(&esc("Interactive rule simulator"));
+        sim_exp.set_subtitle(&esc(
+            "Test conditions offline to inspect matching rules, conflicts, and restoration",
+        ));
+        sim_exp.set_expanded(false);
+
+        let sim_pwr = adw::ComboRow::new();
+        sim_pwr.set_title("Power source");
+        sim_pwr.set_model(Some(&gtk4::StringList::new(&["AC power", "Battery"])));
+
+        let sim_bat = adw::SpinRow::with_range(0.0, 100.0, 1.0);
+        sim_bat.set_title("Battery level (%)");
+        sim_bat.set_value(75.0);
+
+        let sim_apps = adw::EntryRow::new();
+        sim_apps.set_title("Running apps (comma-separated)");
+        let sim_pick = action_button("Pick…", "flat", Some("list-add-symbolic"));
+        sim_pick.set_valign(gtk4::Align::Center);
+        a11y_name(&sim_pick, "Pick running or installed app for simulator");
+        {
+            let ctx_sp = ctx.clone();
+            let sa = sim_apps.clone();
+            sim_pick.connect_clicked(move |_| {
+                let sa2 = sa.clone();
+                open_app_picker_dialog(&ctx_sp, "Pick app to simulate", move |tok| {
+                    sa2.set_text(&append_csv_token(&sa2.text(), &tok));
+                });
+            });
+        }
+        sim_apps.add_suffix(&sim_pick);
+
+        let sim_day = adw::ComboRow::new();
+        sim_day.set_title("Day of week");
+        sim_day.set_model(Some(&gtk4::StringList::new(&[
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ])));
+
+        let sim_time = adw::EntryRow::new();
+        sim_time.set_title("Local time (HH:MM)");
+        sim_time.set_text("20:00");
+
+        let sim_prof = adw::ComboRow::new();
+        sim_prof.set_title("Active profile");
+        sim_prof.set_model(Some(&gtk4::StringList::new(&[
+            "Quiet",
+            "Balanced",
+            "Performance",
+        ])));
+        sim_prof.set_selected(1);
+
+        let sim_run_row = adw::ActionRow::new();
+        sim_run_row.set_title(&esc("Evaluate conditions"));
+        sim_run_row.set_subtitle(&esc(
+            "Uses the same rule evaluator as the background service without touching hardware",
+        ));
+        let sim_btn = action_button("Simulate", "suggested-action", None);
+        sim_btn.set_valign(gtk4::Align::Center);
+        sim_run_row.add_suffix(&sim_btn);
+
+        for row in [
+            sim_pwr.upcast_ref::<gtk4::Widget>(),
+            sim_bat.upcast_ref::<gtk4::Widget>(),
+            sim_apps.upcast_ref::<gtk4::Widget>(),
+            sim_day.upcast_ref::<gtk4::Widget>(),
+            sim_time.upcast_ref::<gtk4::Widget>(),
+            sim_prof.upcast_ref::<gtk4::Widget>(),
+            sim_run_row.upcast_ref::<gtk4::Widget>(),
+        ] {
+            sim_exp.add_row(row);
+        }
+        g_svc.add(&sim_exp);
+
         // 2. Rules group
         let rules_grp = adw::PreferencesGroup::new();
         rules_grp.set_title("Rules");
@@ -538,6 +617,64 @@ impl AutomationPage {
                 open_rule_dialog(&u, None);
             }
         });
+
+        let sim_results: Rc<RefCell<Vec<gtk4::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let ui_sim = Rc::downgrade(&ui);
+            let sim_exp_c = sim_exp.clone();
+            let sim_pwr_c = sim_pwr.clone();
+            let sim_bat_c = sim_bat.clone();
+            let sim_apps_c = sim_apps.clone();
+            let sim_day_c = sim_day.clone();
+            let sim_time_c = sim_time.clone();
+            let sim_prof_c = sim_prof.clone();
+            let sim_res_c = Rc::clone(&sim_results);
+            sim_btn.connect_clicked(move |_| {
+                let Some(u) = ui_sim.upgrade() else { return };
+                for w in sim_res_c.borrow_mut().drain(..) {
+                    sim_exp_c.remove(&w);
+                }
+                let Some(mins) = parse_hhmm_minutes(&sim_time_c.text()) else {
+                    let err_row = info_row(
+                        "Invalid time",
+                        "Enter time as HH:MM between 00:00 and 23:59.",
+                        "dialog-warning-symbolic",
+                    );
+                    sim_exp_c.add_row(&err_row);
+                    sim_res_c.borrow_mut().push(err_row.upcast());
+                    return;
+                };
+                let (apps, desktop_ids) = parse_simulated_apps(&sim_apps_c.text());
+                let prof = match sim_prof_c.selected() {
+                    0 => "quiet",
+                    2 => "performance",
+                    _ => "balanced",
+                };
+                let world = WorldState {
+                    now_unix_s: 1_700_000_000,
+                    local_minutes: mins,
+                    weekday: (sim_day_c.selected() as usize).min(6),
+                    on_ac: Some(sim_pwr_c.selected() == 0),
+                    battery: Some(sim_bat_c.value().round().clamp(0.0, 100.0) as u8),
+                    apps,
+                    desktop_ids,
+                    profile: Some(prof.into()),
+                };
+                let rules = u.rules.borrow();
+                let mut built = Vec::new();
+                for item in simulate_rules_summary(&rules, &world) {
+                    let row = adw::ActionRow::new();
+                    row.set_title(&esc(&item.title));
+                    row.set_subtitle(&esc(&item.subtitle));
+                    row.set_subtitle_lines(0);
+                    let pill = pill_label(&item.badge, item.tone);
+                    row.add_suffix(&pill);
+                    sim_exp_c.add_row(&row);
+                    built.push(row.upcast());
+                }
+                *sim_res_c.borrow_mut() = built;
+            });
+        }
 
         ui.quiet.set(false);
         update_run_rules_subtitle(&ui);
@@ -1881,4 +2018,220 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
 
     sync_trigger_rows();
     dlg.present(Some(&parent_win));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimOutcomeRow {
+    title: String,
+    subtitle: String,
+    badge: String,
+    tone: &'static str,
+}
+
+fn parse_hhmm_minutes(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    let (h, m) = s.split_once(':')?;
+    let hh: u32 = h.trim().parse().ok()?;
+    let mm: u32 = m.trim().parse().ok()?;
+    if hh < 24 && mm < 60 {
+        Some(hh * 60 + mm)
+    } else {
+        None
+    }
+}
+
+fn parse_simulated_apps(raw: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut apps = BTreeSet::new();
+    let mut desktop_ids = BTreeSet::new();
+    for tok in raw.split(',') {
+        let low = tok.trim().to_ascii_lowercase();
+        let norm = low.strip_suffix(".desktop").unwrap_or(&low);
+        if norm.is_empty() {
+            continue;
+        }
+        if norm.contains('.') && !norm.ends_with(".exe") {
+            desktop_ids.insert(norm.to_string());
+            if let Some((_, tail)) = norm.rsplit_once('.') {
+                apps.insert(tail.to_string());
+            }
+        } else {
+            apps.insert(norm.to_string());
+        }
+    }
+    (apps, desktop_ids)
+}
+
+fn format_sim_action(key: &str, val: &Value) -> String {
+    let v_str = match val {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "On" } else { "Off" }.into(),
+        Value::Number(n) => n.to_string(),
+        _ => val.to_string(),
+    };
+    match key {
+        "profile" => format!("Power profile: {v_str}"),
+        "charge_limit" => format!("Charge limit: {v_str}%"),
+        "kbd_brightness" => format!("Keyboard brightness: {v_str}"),
+        "refresh_rate" => format!("Refresh rate: {v_str} Hz"),
+        "scenario" => format!("Power preset: {v_str}"),
+        other => format!("{other}: {v_str}"),
+    }
+}
+
+fn simulate_rules_summary(rules: &[AutomationRule], st: &WorldState) -> Vec<SimOutcomeRow> {
+    if !rules.iter().any(|r| r.enabled) {
+        return vec![SimOutcomeRow {
+            title: "No enabled rules".into(),
+            subtitle: "Add or enable at least one rule to simulate outcomes.".into(),
+            badge: "Idle".into(),
+            tone: "dim",
+        }];
+    }
+    let preview = evaluate_rules_preview(rules, st);
+    let matched: Vec<String> = preview
+        .get("matched")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if matched.is_empty() {
+        return vec![SimOutcomeRow {
+            title: "No rules match these conditions".into(),
+            subtitle: "Hardware would keep its current baseline settings.".into(),
+            badge: "No match".into(),
+            tone: "dim",
+        }];
+    }
+
+    let matched_names: Vec<String> = matched
+        .iter()
+        .map(|id| {
+            rules
+                .iter()
+                .find(|r| &r.id == id)
+                .map_or_else(|| id.clone(), |r| r.name.clone())
+        })
+        .collect();
+    let mut rows = vec![SimOutcomeRow {
+        title: format!(
+            "{} rule{} matched",
+            matched.len(),
+            if matched.len() == 1 { "" } else { "s" }
+        ),
+        subtitle: matched_names.join(", "),
+        badge: "Matched".into(),
+        tone: "info",
+    }];
+
+    if let Some(actions) = preview.get("actions").and_then(|v| v.as_array()) {
+        for act in actions {
+            let key = act.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let rule_id = act.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+            let rule_name = act.get("name").and_then(|v| v.as_str()).unwrap_or(rule_id);
+            let val = act.get("value").unwrap_or(&Value::Null);
+            let rule_obj = rules.iter().find(|r| r.id == rule_id);
+            let prio = rule_obj.map_or(0, |r| r.priority);
+            let restore_txt = if rule_obj.is_some_and(|r| r.restore) {
+                "Restores on exit"
+            } else {
+                "Persists on exit"
+            };
+            let overridden: Vec<&str> = act
+                .get("overrides")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let mut sub = format!("Winner: {rule_name} (priority {prio}) · {restore_txt}");
+            let (badge, tone) = if overridden.is_empty() {
+                ("Applies".into(), "ok")
+            } else {
+                let ov_names: Vec<String> = overridden
+                    .iter()
+                    .map(|oid| {
+                        rules
+                            .iter()
+                            .find(|r| r.id == *oid)
+                            .map_or_else(|| (*oid).to_string(), |r| r.name.clone())
+                    })
+                    .collect();
+                sub.push_str(&format!(" · overrides {}", ov_names.join(", ")));
+                ("Conflict".into(), "warn")
+            };
+            rows.push(SimOutcomeRow {
+                title: format_sim_action(key, val),
+                subtitle: sub,
+                badge,
+                tone,
+            });
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_simulator_reports_winner_priority_conflict_and_restore_plan() {
+        let low = AutomationRule {
+            id: "ac-bal".into(),
+            name: "AC Balanced".into(),
+            enabled: true,
+            priority: 30,
+            debounce_s: 0,
+            restore: false,
+            trigger: RuleTrigger::Power {
+                source: "ac".into(),
+            },
+            actions: vec![RuleAction {
+                action_type: "profile".into(),
+                params: serde_json::json!({ "value": "balanced" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            }],
+        };
+        let high = AutomationRule {
+            id: "steam-perf".into(),
+            name: "Steam Performance".into(),
+            enabled: true,
+            priority: 80,
+            debounce_s: 0,
+            restore: true,
+            trigger: RuleTrigger::App {
+                names: vec!["steam".into()],
+            },
+            actions: vec![RuleAction {
+                action_type: "profile".into(),
+                params: serde_json::json!({ "value": "performance" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            }],
+        };
+        let (apps, desktop_ids) = parse_simulated_apps("com.valvesoftware.Steam");
+        let world = WorldState {
+            now_unix_s: 1_700_000_000,
+            local_minutes: parse_hhmm_minutes("20:30").unwrap(),
+            weekday: 4,
+            on_ac: Some(true),
+            battery: Some(90),
+            apps,
+            desktop_ids,
+            profile: Some("quiet".into()),
+        };
+
+        let out = simulate_rules_summary(&[low, high], &world);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "2 rules matched");
+        assert_eq!(out[1].title, "Power profile: performance");
+        assert_eq!(out[1].badge, "Conflict");
+        assert!(out[1].subtitle.contains("Steam Performance (priority 80)"));
+        assert!(out[1].subtitle.contains("Restores on exit"));
+        assert!(out[1].subtitle.contains("overrides AC Balanced"));
+    }
 }
