@@ -406,10 +406,12 @@ struct UiRefs {
     spin_box: gtk4::Box,
     point_lbl: gtk4::Label,
     avg_lbl: gtk4::Label,
+    t_lbl: gtk4::Label,
     temp_spin: gtk4::SpinButton,
     speed_spin: gtk4::SpinButton,
     canvas: FanCurveCanvas,
     status: adw::ActionRow,
+    reset_btn: gtk4::Button,
     revert_btn: gtk4::Button,
     apply_btn: gtk4::Button,
     quiet: Cell<bool>,
@@ -706,10 +708,12 @@ impl FansPage {
             spin_box,
             point_lbl,
             avg_lbl,
+            t_lbl: t_lbl.clone(),
             temp_spin: temp_spin.clone(),
             speed_spin: speed_spin.clone(),
             canvas: canvas.clone(),
             status,
+            reset_btn: reset_btn.clone(),
             revert_btn: revert_btn.clone(),
             apply_btn: apply_btn.clone(),
             quiet: Cell::new(true),
@@ -1040,7 +1044,7 @@ impl PageWidget for FansPage {
     fn on_breakpoint(&mut self, level: u8) {
         let tablet_or_narrow = level >= 1;
         let compact = level >= 2;
-        let narrow = level >= 3;
+        let narrow = level >= 2;
         self.ui.toolbar_box.set_orientation(if narrow {
             gtk4::Orientation::Vertical
         } else {
@@ -1050,6 +1054,11 @@ impl PageWidget for FansPage {
             gtk4::Align::Start
         } else {
             gtk4::Align::End
+        });
+        self.ui.auto_cta.set_orientation(if compact {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
         });
         self.ui.presets_bar.set_orientation(if compact {
             gtk4::Orientation::Vertical
@@ -1066,11 +1075,17 @@ impl PageWidget for FansPage {
         } else {
             gtk4::Orientation::Horizontal
         });
+        self.ui
+            .t_lbl
+            .set_text(if compact { "Temp" } else { "Temperature" });
         self.ui.foot.set_orientation(if compact {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal
         });
+        self.ui
+            .reset_btn
+            .set_label(if compact { "Reset…" } else { "Reset fans…" });
     }
 
     fn on_temp_unit_changed(&mut self, unit: &str) {

@@ -107,6 +107,7 @@ impl StatCells {
 }
 
 struct FanCard {
+    pair_row: gtk4::Box,
     val_lbl: gtk4::Label,
     temp_lbl: gtk4::Label,
     chart: Chart,
@@ -160,7 +161,7 @@ impl FanCard {
         chart.set_formatter(fmt_rpm_axis);
         panel.append(chart.widget());
 
-        let (strip, vals) = stat_strip(&[("2-min peak", "–"), ("Session peak", "–")], 2, 2);
+        let (strip, vals) = stat_strip(&[("2-min peak", "–"), ("Session peak", "–")], 1, 2);
         panel.append(&strip);
         let mut iter = vals.into_iter();
         let peak_2m_val = iter.next().unwrap();
@@ -169,6 +170,7 @@ impl FanCard {
         (
             panel,
             Self {
+                pair_row,
                 val_lbl,
                 temp_lbl,
                 chart,
@@ -247,7 +249,7 @@ impl FanMonPage {
             ("NVMe", "slate", Some(&[2.0, 2.0])),
             ("Memory", "sage", Some(&[6.0, 2.0, 2.0, 2.0])),
         ]);
-        let (temp_panel, _) = monitor_panel("Temperatures", None, Some(temp_legend.upcast_ref()));
+        let (temp_panel, _) = monitor_panel("Temperatures", None, None);
         let temp_chart = Chart::new(
             ChartConfig {
                 window_s: WINDOW_S,
@@ -270,6 +272,7 @@ impl FanMonPage {
             170,
         );
         Self::apply_temp_chart_formatter(&temp_chart, "C");
+        temp_panel.append(&temp_legend);
         temp_panel.append(temp_chart.widget());
         temp_panel.append(&monitor_note(
             "The dGPU temperature is only read while it is awake. The fans are set by the firmware from its curve; edit the curves in Fan curves.",
@@ -278,7 +281,7 @@ impl FanMonPage {
 
         // Uncapped All sensors panel
         let (sensors_panel, _) = monitor_panel("All sensors", None, None);
-        let sensors_grid = StatCells::new(2, 4);
+        let sensors_grid = StatCells::new(1, 4);
         sensors_panel.append(&sensors_grid.flow);
         body.append(&sensors_panel);
 
@@ -530,20 +533,30 @@ impl PageWidget for FanMonPage {
     }
 
     fn on_breakpoint(&mut self, level: u8) {
-        self.header_box.set_orientation(if level >= 2 {
+        let stacked = level >= 2;
+        self.header_box.set_orientation(if stacked {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal
         });
-        self.pills_box.set_halign(if level >= 2 {
+        self.pills_box.set_halign(if stacked {
             gtk4::Align::Start
         } else {
             gtk4::Align::End
         });
+        for card in [&self.cpu_fan, &self.gpu_fan] {
+            card.pair_row.set_orientation(if stacked {
+                gtk4::Orientation::Vertical
+            } else {
+                gtk4::Orientation::Horizontal
+            });
+            card.pair_row.set_spacing(if stacked { 4 } else { 12 });
+            card.temp_lbl.set_xalign(if stacked { 0.0 } else { 1.0 });
+        }
         self.fans_flow
-            .set_max_children_per_line(if level >= 2 { 1 } else { 2 });
+            .set_max_children_per_line(if stacked { 1 } else { 2 });
         self.sensors_grid
-            .set_max_columns(if level >= 2 { 2 } else { 4 });
+            .set_max_columns(if stacked { 2 } else { 4 });
     }
 
     fn save_state(&self) -> Option<serde_json::Value> {

@@ -30,7 +30,7 @@ use libadwaita::prelude::*;
 
 use crate::pages::{
     a11y_name, action_button, append_csv_token, clear_pref_group_rows, confirm_dialog, esc,
-    open_app_picker_dialog, pill_label, prefs_scroll_page, PageContext,
+    open_app_picker_dialog, pill_label, prefs_scroll_page, wrap_group_title, PageContext,
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -195,6 +195,8 @@ struct UiRefs {
 
     // Presets
     scen_group: adw::PreferencesGroup,
+    scen_new_lbl: gtk4::Label,
+    scen_restore_lbl: gtk4::Label,
     scen_rows: RefCell<Vec<gtk4::Widget>>,
     scen_badges: RefCell<Vec<(String, gtk4::Label)>>,
     scen_render_sig: RefCell<String>,
@@ -363,14 +365,30 @@ impl PerformancePage {
         let scen_group = adw::PreferencesGroup::new();
         scen_group.set_title(&esc("Power presets"));
         scen_group.set_description(Some("Coordinated presets with automatic restore."));
-        let new_preset_btn = action_button("New preset", "flat", Some("list-add-symbolic"));
-        new_preset_btn.set_valign(gtk4::Align::Center);
-        new_preset_btn.set_tooltip_text(Some("Create a custom coordinated power preset"));
-        let restore_btn = action_button("Restore previous", "flat", Some("edit-undo-symbolic"));
-        restore_btn.set_valign(gtk4::Align::Center);
-        restore_btn.set_tooltip_text(Some(
+        let make_hdr_btn = |label: &str, icon: &str, tooltip: &str| {
+            let bx = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            bx.append(&gtk4::Image::from_icon_name(icon));
+            let lbl = gtk4::Label::new(Some(label));
+            bx.append(&lbl);
+            let btn = gtk4::Button::new();
+            btn.set_child(Some(&bx));
+            btn.add_css_class("flat");
+            btn.set_valign(gtk4::Align::Center);
+            btn.set_tooltip_text(Some(tooltip));
+            a11y_name(&btn, label);
+            (btn, lbl)
+        };
+        let (new_preset_btn, scen_new_lbl) = make_hdr_btn(
+            "New preset",
+            "list-add-symbolic",
+            "Create a custom coordinated power preset",
+        );
+        let (restore_btn, scen_restore_lbl) = make_hdr_btn(
+            "Restore previous",
+            "edit-undo-symbolic",
             "Restore settings saved before the last preset was applied",
-        ));
+        );
+        wrap_group_title(&scen_group);
         let scen_hdr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         scen_hdr_box.append(&new_preset_btn);
         scen_hdr_box.append(&restore_btn);
@@ -486,6 +504,8 @@ impl PerformancePage {
             last_ppd: RefCell::new(None),
             last_daemon_status: RefCell::new(None),
             scen_group,
+            scen_new_lbl,
+            scen_restore_lbl,
             scen_rows: RefCell::new(Vec::new()),
             scen_badges: RefCell::new(Vec::new()),
             scen_render_sig: RefCell::new(String::new()),
@@ -2140,6 +2160,12 @@ impl PageWidget for PerformancePage {
 
     fn on_refresh(&mut self) {
         self.on_shown();
+    }
+
+    fn on_breakpoint(&mut self, level: u8) {
+        let compact = level >= 2;
+        self.ui.scen_new_lbl.set_visible(!compact);
+        self.ui.scen_restore_lbl.set_visible(!compact);
     }
 
     fn on_temp_unit_changed(&mut self, unit: &str) {
