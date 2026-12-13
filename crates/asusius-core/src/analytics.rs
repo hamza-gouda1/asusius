@@ -17,11 +17,23 @@ use crate::error::{AsusiusError, Result};
 pub const ANALYTICS_MAX_BYTES: u64 = 1 << 20; // 1 MiB rotation threshold
 const MAX_LINE_BYTES: usize = 4096;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DgpuEvidence {
+    #[default]
+    LegacyBool,
+    Active,
+    ConfirmedD3Cold,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PowerSample {
     pub ts: f64,
     #[serde(default)]
     pub on_ac: bool,
+    #[serde(default)]
+    pub on_ac_unknown: bool,
     #[serde(default)]
     pub battery_pct: Option<f64>,
     #[serde(default)]
@@ -38,6 +50,8 @@ pub struct PowerSample {
     pub scenario: Option<String>,
     #[serde(default)]
     pub dgpu_active: bool,
+    #[serde(default)]
+    pub dgpu_evidence: DgpuEvidence,
 }
 
 impl PowerSample {
@@ -76,6 +90,8 @@ pub struct DegradationPoint {
 pub struct ScreenOnEstimate {
     pub workload: String,
     pub avg_watts: f64,
+    #[serde(default)]
+    pub sample_count: usize,
     pub estimated_hours_at_current: Option<f64>,
     pub estimated_hours_from_full: Option<f64>,
 }
@@ -84,6 +100,14 @@ pub struct ScreenOnEstimate {
 pub struct AnalyticsSummary {
     pub total_samples: usize,
     pub discharging_samples: usize,
+    #[serde(default)]
+    pub unknown_ac_samples: usize,
+    #[serde(default)]
+    pub dgpu_active_samples: usize,
+    #[serde(default)]
+    pub dgpu_sleeping_samples: usize,
+    #[serde(default)]
+    pub dgpu_unknown_samples: usize,
     pub avg_discharge_watts: Option<f64>,
     pub dgpu_active_avg_watts: Option<f64>,
     pub dgpu_sleeping_avg_watts: Option<f64>,
@@ -99,8 +123,10 @@ pub fn summarize_samples(
     full_energy_wh: Option<f64>,
 ) -> AnalyticsSummary {
     let mut discharging = Vec::new();
+    let mut unknown_ac_samples = 0usize;
     let mut active_w = Vec::new();
     let mut sleep_w = Vec::new();
+    let mut dgpu_unknown_samples = 0usize;
     let mut by_profile: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut by_scenario: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut health_trend = Vec::new();
@@ -127,14 +153,25 @@ pub fn summarize_samples(
                 }
             }
         }
+        if s.on_ac_unknown {
+            unknown_ac_samples += 1;
+            continue;
+        }
         if !s.on_ac {
             if let Some(w) = s.watts {
-                if w > 0.1 {
+                if w > 0.05 {
                     discharging.push(w);
-                    if s.dgpu_active {
-                        active_w.push(w);
-                    } else {
-                        sleep_w.push(w);
+                    match s.dgpu_evidence {
+                        DgpuEvidence::Active => active_w.push(w),
+                        DgpuEvidence::ConfirmedD3Cold => sleep_w.push(w),
+                        DgpuEvidence::Unknown => dgpu_unknown_samples += 1,
+                        DgpuEvidence::LegacyBool => {
+                            if s.dgpu_active {
+                                active_w.push(w);
+                            } else {
+                                sleep_w.push(w);
+                            }
+                        }
                     }
                     let prof_key = s.profile.clone().unwrap_or_else(|| "unknown".into());
                     by_profile.entry(prof_key).or_default().push(w);
@@ -156,6 +193,7 @@ pub fn summarize_samples(
         estimates.push(ScreenOnEstimate {
             workload: format!("Profile: {}", seg.key),
             avg_watts: seg.avg_watts,
+            sample_count: seg.sample_count,
             estimated_hours_at_current: current_energy_wh
                 .filter(|&e| e > 0.0 && seg.avg_watts > 0.1)
                 .map(|e| ((e / seg.avg_watts) * 10.0).round() / 10.0),
@@ -168,6 +206,7 @@ pub fn summarize_samples(
         estimates.push(ScreenOnEstimate {
             workload: "dGPU active".into(),
             avg_watts: (w * 10.0).round() / 10.0,
+            sample_count: active_w.len(),
             estimated_hours_at_current: current_energy_wh
                 .filter(|&e| e > 0.0 && w > 0.1)
                 .map(|e| ((e / w) * 10.0).round() / 10.0),
@@ -180,6 +219,7 @@ pub fn summarize_samples(
         estimates.push(ScreenOnEstimate {
             workload: "dGPU sleeping (D3cold)".into(),
             avg_watts: (w * 10.0).round() / 10.0,
+            sample_count: sleep_w.len(),
             estimated_hours_at_current: current_energy_wh
                 .filter(|&e| e > 0.0 && w > 0.1)
                 .map(|e| ((e / w) * 10.0).round() / 10.0),
@@ -192,6 +232,10 @@ pub fn summarize_samples(
     AnalyticsSummary {
         total_samples: samples.len(),
         discharging_samples: discharging.len(),
+        unknown_ac_samples,
+        dgpu_active_samples: active_w.len(),
+        dgpu_sleeping_samples: sleep_w.len(),
+        dgpu_unknown_samples,
         avg_discharge_watts: avg_discharge.map(|w| (w * 10.0).round() / 10.0),
         dgpu_active_avg_watts: mean(&active_w).map(|w| (w * 10.0).round() / 10.0),
         dgpu_sleeping_avg_watts: mean(&sleep_w).map(|w| (w * 10.0).round() / 10.0),

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use asusius_core::analytics::{summarize_samples, AnalyticsStore, PowerSample};
+use asusius_core::analytics::{summarize_samples, AnalyticsStore, DgpuEvidence, PowerSample};
 use asusius_core::config::{AppConfig, CONFIG_VERSION};
 use asusius_core::ipc::{IpcOp, IpcRequest};
 use asusius_core::mcp::{params_hash, AccessLevel, AgentAccess, StandingGrant, ToolTier};
@@ -527,6 +527,7 @@ fn analytics_store_filters_by_since_and_limit_and_handles_empty() {
             .append(&PowerSample {
                 ts: (i as f64) * 100.0,
                 on_ac: false,
+                on_ac_unknown: false,
                 battery_pct: Some(90.0 - i as f64),
                 watts: Some(10.0 + i as f64),
                 energy_full_uwh: None,
@@ -535,6 +536,7 @@ fn analytics_store_filters_by_since_and_limit_and_handles_empty() {
                 profile: Some("balanced".into()),
                 scenario: None,
                 dgpu_active: false,
+                dgpu_evidence: DgpuEvidence::ConfirmedD3Cold,
             })
             .unwrap();
     }

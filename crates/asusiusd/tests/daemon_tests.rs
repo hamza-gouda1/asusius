@@ -1054,3 +1054,59 @@ async fn a5_daemon_apply_plan_marks_actual_capabilities_and_unapplied_fan_preset
     assert!(summary.contains("Quiet profile set."), "{summary}");
     assert!(summary.contains("Fan preset unavailable."), "{summary}");
 }
+
+#[test]
+fn c8_sampler_marks_unknown_ac_and_requires_d3cold_for_sleeping_dgpu() {
+    use asusius_core::analytics::DgpuEvidence;
+    use asusius_sys::nvml::DgpuStateMachine;
+    use asusiusd::analytics_sampler::AnalyticsSampler;
+
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    fs::create_dir_all(&st_dir).unwrap();
+
+    // Unreadable AC -> on_ac_unknown = true; D3hot -> DgpuEvidence::Unknown
+    let dgpu_dir = sys_dir.join("sys/bus/pci/devices/0000:01:00.0");
+    fs::create_dir_all(dgpu_dir.join("power")).unwrap();
+    fs::write(dgpu_dir.join("vendor"), "0x10de\n").unwrap();
+    fs::write(dgpu_dir.join("class"), "0x030000\n").unwrap();
+    fs::write(dgpu_dir.join("power/runtime_status"), "suspended\n").unwrap();
+    fs::write(dgpu_dir.join("power_state"), "D3hot\n").unwrap();
+
+    let bat = sys_dir.join("sys/class/power_supply/BAT0");
+    fs::create_dir_all(&bat).unwrap();
+    fs::write(bat.join("type"), "Battery\n").unwrap();
+    fs::write(bat.join("capacity"), "75\n").unwrap();
+    fs::write(bat.join("power_now"), "12000000\n").unwrap();
+
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let mut sampler = AnalyticsSampler::new(&st_dir).with_interval(1.0);
+    let mut sm = DgpuStateMachine::new();
+
+    let s1 = sampler
+        .maybe_sample_with_sm(&sysfs, &mut sm, None, 100.0)
+        .unwrap();
+    assert!(s1.on_ac_unknown);
+    assert_eq!(s1.dgpu_evidence, DgpuEvidence::Unknown);
+
+    // Confirmed Discharging + D3cold -> on_ac_unknown = false, ConfirmedD3Cold
+    fs::write(bat.join("status"), "Discharging\n").unwrap();
+    fs::write(dgpu_dir.join("power_state"), "D3cold\n").unwrap();
+    let s2 = sampler
+        .maybe_sample_with_sm(&sysfs, &mut sm, None, 200.0)
+        .unwrap();
+    assert!(!s2.on_ac_unknown);
+    assert!(!s2.on_ac);
+    assert_eq!(s2.dgpu_evidence, DgpuEvidence::ConfirmedD3Cold);
+
+    // Active runtime_status -> DgpuEvidence::Active
+    fs::write(dgpu_dir.join("power/runtime_status"), "active\n").unwrap();
+    fs::write(dgpu_dir.join("power_state"), "D0\n").unwrap();
+    let s3 = sampler
+        .maybe_sample_with_sm(&sysfs, &mut sm, None, 300.0)
+        .unwrap();
+    assert!(!s3.on_ac_unknown);
+    assert!(s3.dgpu_active);
+    assert_eq!(s3.dgpu_evidence, DgpuEvidence::Active);
+}

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use asusius_core::analytics::{summarize_samples, AnalyticsStore, PowerSample};
+use asusius_core::analytics::{summarize_samples, AnalyticsStore, DgpuEvidence, PowerSample};
 use asusius_core::ipc::{
     IpcError, IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse, IPC_VERSION, MAX_CLIENT_LINE,
 };
@@ -370,6 +370,7 @@ fn analytics_append_read_and_summarize_handles_corrupt_lines() {
         .append(&PowerSample {
             ts: 1000.0,
             on_ac: false,
+            on_ac_unknown: false,
             battery_pct: Some(80.0),
             watts: Some(12.0),
             energy_full_uwh: Some(80_000_000),
@@ -378,12 +379,14 @@ fn analytics_append_read_and_summarize_handles_corrupt_lines() {
             profile: Some("quiet".into()),
             scenario: Some("silent-study".into()),
             dgpu_active: false,
+            dgpu_evidence: DgpuEvidence::ConfirmedD3Cold,
         })
         .unwrap();
     store
         .append(&PowerSample {
             ts: 2000.0,
             on_ac: false,
+            on_ac_unknown: false,
             battery_pct: Some(70.0),
             watts: Some(36.0),
             energy_full_uwh: Some(80_000_000),
@@ -392,6 +395,7 @@ fn analytics_append_read_and_summarize_handles_corrupt_lines() {
             profile: Some("performance".into()),
             scenario: None,
             dgpu_active: true,
+            dgpu_evidence: DgpuEvidence::Active,
         })
         .unwrap();
     std::fs::OpenOptions::new()
@@ -414,6 +418,7 @@ fn power_sample_rejects_nan_or_oob_watts() {
     let s1 = PowerSample {
         ts: 10.0,
         on_ac: false,
+        on_ac_unknown: false,
         battery_pct: Some(105.0),
         watts: Some(10.0),
         energy_full_uwh: None,
@@ -422,11 +427,13 @@ fn power_sample_rejects_nan_or_oob_watts() {
         profile: None,
         scenario: None,
         dgpu_active: false,
+        dgpu_evidence: DgpuEvidence::LegacyBool,
     };
     assert!(!s1.is_valid());
     let s2 = PowerSample {
         ts: 10.0,
         on_ac: false,
+        on_ac_unknown: false,
         battery_pct: Some(50.0),
         watts: Some(f64::NAN),
         energy_full_uwh: None,
@@ -435,6 +442,7 @@ fn power_sample_rejects_nan_or_oob_watts() {
         profile: None,
         scenario: None,
         dgpu_active: false,
+        dgpu_evidence: DgpuEvidence::LegacyBool,
     };
     assert!(!s2.is_valid());
 }

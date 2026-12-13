@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
-use asusius_core::analytics::{summarize_samples, AnalyticsStore, PowerSample};
+use asusius_core::analytics::{summarize_samples, AnalyticsStore, DgpuEvidence, PowerSample};
 use asusius_core::config::{acquire_private_lock, write_json_atomic, AppConfig};
 use asusius_core::ipc::{
     IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse, IPC_VERSION, MAX_CLIENT_LINE,
@@ -377,6 +377,7 @@ fn analytics_store_rotates_recovers_corrupt_lines_and_summarizes() {
         let s = PowerSample {
             ts: 1700000000.0 + (i as f64) * 30.0,
             on_ac: false,
+            on_ac_unknown: false,
             battery_pct: Some(80.0 - i as f64),
             watts: Some(if i % 2 == 0 { 11.0 } else { 24.0 }),
             energy_full_uwh: Some(81_000_000),
@@ -392,6 +393,11 @@ fn analytics_store_rotates_recovers_corrupt_lines_and_summarizes() {
                 .into(),
             ),
             dgpu_active: i % 2 == 1,
+            dgpu_evidence: if i % 2 == 1 {
+                DgpuEvidence::Active
+            } else {
+                DgpuEvidence::ConfirmedD3Cold
+            },
         };
         store.append(&s).unwrap();
     }
@@ -425,6 +431,7 @@ fn analytics_store_refuses_symlink_target() {
     let sample = PowerSample {
         ts: 1700000000.0,
         on_ac: false,
+        on_ac_unknown: false,
         battery_pct: Some(75.0),
         watts: Some(12.0),
         energy_full_uwh: None,
@@ -433,8 +440,82 @@ fn analytics_store_refuses_symlink_target() {
         profile: None,
         scenario: None,
         dgpu_active: false,
+        dgpu_evidence: DgpuEvidence::Unknown,
     };
     assert!(store.append(&sample).is_err());
+}
+
+#[test]
+fn c8_unknown_ac_and_unknown_dgpu_evidence_are_excluded_and_counted() {
+    let samples = vec![
+        PowerSample {
+            ts: 100.0,
+            on_ac: false,
+            on_ac_unknown: true,
+            battery_pct: Some(80.0),
+            watts: Some(15.0),
+            energy_full_uwh: None,
+            energy_full_design_uwh: None,
+            cycle_count: None,
+            profile: Some("balanced".into()),
+            scenario: None,
+            dgpu_active: false,
+            dgpu_evidence: DgpuEvidence::ConfirmedD3Cold,
+        },
+        PowerSample {
+            ts: 160.0,
+            on_ac: false,
+            on_ac_unknown: false,
+            battery_pct: Some(79.0),
+            watts: Some(18.0),
+            energy_full_uwh: None,
+            energy_full_design_uwh: None,
+            cycle_count: None,
+            profile: Some("balanced".into()),
+            scenario: None,
+            dgpu_active: false,
+            dgpu_evidence: DgpuEvidence::Unknown,
+        },
+        PowerSample {
+            ts: 220.0,
+            on_ac: false,
+            on_ac_unknown: false,
+            battery_pct: Some(78.0),
+            watts: Some(10.0),
+            energy_full_uwh: None,
+            energy_full_design_uwh: None,
+            cycle_count: None,
+            profile: Some("quiet".into()),
+            scenario: None,
+            dgpu_active: false,
+            dgpu_evidence: DgpuEvidence::ConfirmedD3Cold,
+        },
+        PowerSample {
+            ts: 280.0,
+            on_ac: false,
+            on_ac_unknown: false,
+            battery_pct: Some(77.0),
+            watts: Some(40.0),
+            energy_full_uwh: None,
+            energy_full_design_uwh: None,
+            cycle_count: None,
+            profile: Some("performance".into()),
+            scenario: None,
+            dgpu_active: true,
+            dgpu_evidence: DgpuEvidence::Active,
+        },
+    ];
+    let sum = summarize_samples(&samples, Some(40.0), Some(80.0));
+    assert_eq!(sum.total_samples, 4);
+    assert_eq!(sum.unknown_ac_samples, 1);
+    assert_eq!(sum.discharging_samples, 3);
+    assert_eq!(sum.dgpu_unknown_samples, 1);
+    assert_eq!(sum.dgpu_sleeping_samples, 1);
+    assert_eq!(sum.dgpu_active_samples, 1);
+    assert_eq!(sum.dgpu_sleeping_avg_watts, Some(10.0));
+    assert_eq!(sum.dgpu_active_avg_watts, Some(40.0));
+    // Unknown AC sample (15W) excluded: mean of 18, 10, 40 = 22.7 W.
+    assert_eq!(sum.avg_discharge_watts, Some(22.7));
 }
 
 // -- Sanitization & PII scrubbing -----------------------------------------------------------

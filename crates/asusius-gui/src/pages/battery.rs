@@ -1831,10 +1831,24 @@ impl PageWidget for BatteryPage {
                             vec![format!("{} discharge samples", summary.discharging_samples)];
                         if let Some(off) = summary.dgpu_sleeping_avg_watts.filter(|w| w.is_finite())
                         {
-                            parts.push(format!("dGPU asleep {off:.1} W"));
+                            if summary.dgpu_sleeping_samples > 0 {
+                                parts.push(format!(
+                                    "dGPU asleep {off:.1} W (n={})",
+                                    summary.dgpu_sleeping_samples
+                                ));
+                            } else {
+                                parts.push(format!("dGPU asleep {off:.1} W"));
+                            }
                         }
                         if let Some(on) = summary.dgpu_active_avg_watts.filter(|w| w.is_finite()) {
-                            parts.push(format!("dGPU awake {on:.1} W"));
+                            if summary.dgpu_active_samples > 0 {
+                                parts.push(format!(
+                                    "dGPU awake {on:.1} W (n={})",
+                                    summary.dgpu_active_samples
+                                ));
+                            } else {
+                                parts.push(format!("dGPU awake {on:.1} W"));
+                            }
                         }
                         self.ui.analytics_row.set_subtitle(&esc(&parts.join(" · ")));
                     }

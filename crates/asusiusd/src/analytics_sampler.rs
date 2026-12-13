@@ -5,9 +5,9 @@
 
 use std::path::Path;
 
-use asusius_core::analytics::{AnalyticsStore, PowerSample};
+use asusius_core::analytics::{AnalyticsStore, DgpuEvidence, PowerSample};
 use asusius_sys::nvml::{DgpuStateMachine, NvmlProvider};
-use asusius_sys::sysfs::{read_trimmed, SysfsBackend};
+use asusius_sys::sysfs::SysfsBackend;
 
 pub const SAMPLE_INTERVAL_S: f64 = 60.0;
 
@@ -44,18 +44,20 @@ impl AnalyticsSampler {
         now_s: f64,
     ) -> Option<PowerSample> {
         self.sample_inner(sysfs, active_scenario, now_s, |dev| {
-            let dgpu_active = read_trimmed(&dev.dir.join("power/runtime_status"))
-                .map(|s| s == "active")
-                .unwrap_or(false);
-            if dgpu_active {
+            let (rt, pstate) = SysfsBackend::runtime_state(&dev.dir);
+            if rt.as_deref() == Some("active") {
                 let _ = nvml.query_active(&dev.addr);
+                (true, DgpuEvidence::Active)
+            } else if rt.as_deref() == Some("suspended") && pstate.as_deref() == Some("D3cold") {
+                (false, DgpuEvidence::ConfirmedD3Cold)
+            } else {
+                (false, DgpuEvidence::Unknown)
             }
-            dgpu_active
         })
     }
 
     /// Capture one power telemetry sample without touching NVML or holding GPU FDs.
-    /// Reads pure sysfs `power/runtime_status` so background analytics never wake `D3cold`.
+    /// Reads pure sysfs `power/runtime_status` and `power_state` so background analytics never wake `D3cold`.
     pub fn maybe_sample_with_sm(
         &mut self,
         sysfs: &SysfsBackend,
@@ -64,9 +66,14 @@ impl AnalyticsSampler {
         now_s: f64,
     ) -> Option<PowerSample> {
         self.sample_inner(sysfs, active_scenario, now_s, |dev| {
-            read_trimmed(&dev.dir.join("power/runtime_status"))
-                .map(|s| s == "active")
-                .unwrap_or(false)
+            let (rt, pstate) = SysfsBackend::runtime_state(&dev.dir);
+            if rt.as_deref() == Some("active") {
+                (true, DgpuEvidence::Active)
+            } else if rt.as_deref() == Some("suspended") && pstate.as_deref() == Some("D3cold") {
+                (false, DgpuEvidence::ConfirmedD3Cold)
+            } else {
+                (false, DgpuEvidence::Unknown)
+            }
         })
     }
 
@@ -75,10 +82,10 @@ impl AnalyticsSampler {
         sysfs: &SysfsBackend,
         active_scenario: Option<&str>,
         now_s: f64,
-        probe_nvml: F,
+        classify_dgpu: F,
     ) -> Option<PowerSample>
     where
-        F: FnOnce(&asusius_sys::sysfs::PciDisplayDevice) -> bool,
+        F: FnOnce(&asusius_sys::sysfs::PciDisplayDevice) -> (bool, DgpuEvidence),
     {
         if (now_s - self.last_sample_ts) < self.interval_s {
             return None;
@@ -86,7 +93,10 @@ impl AnalyticsSampler {
         self.last_sample_ts = now_s;
 
         let (pct, _st, watts) = sysfs.read_battery_snapshot();
-        let on_ac = sysfs.on_ac().unwrap_or(false);
+        let (on_ac, on_ac_unknown) = match sysfs.on_ac() {
+            Some(v) => (v, false),
+            None => (false, true),
+        };
         let bh = sysfs.get_battery_health().ok();
         let prof = sysfs.get_profile().ok().map(|p| p.as_str().to_string());
 
@@ -95,14 +105,15 @@ impl AnalyticsSampler {
             .into_iter()
             .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"));
 
-        let dgpu_active = match &nvidia_dev {
-            Some(dev) => probe_nvml(dev),
-            None => false,
+        let (dgpu_active, dgpu_evidence) = match &nvidia_dev {
+            Some(dev) => classify_dgpu(dev),
+            None => (false, DgpuEvidence::Unknown),
         };
 
         let sample = PowerSample {
             ts: now_s,
             on_ac,
+            on_ac_unknown,
             battery_pct: pct.map(|p| p as f64),
             watts,
             energy_full_uwh: bh.as_ref().map(|b| b.energy_full_uwh),
@@ -111,6 +122,7 @@ impl AnalyticsSampler {
             profile: prof,
             scenario: active_scenario.map(ToString::to_string),
             dgpu_active,
+            dgpu_evidence,
         };
         if sample.is_valid() {
             let _ = self.store.append(&sample);

@@ -15,6 +15,7 @@ pub mod quirks;
 pub mod sanitize;
 pub mod scenarios;
 
+pub use analytics::DgpuEvidence;
 pub use error::{AsusiusError, Result};
 pub use models::{
     aura_mode_name, extract_security_advisories, validate_charge_limit, AdvisoryKind,
