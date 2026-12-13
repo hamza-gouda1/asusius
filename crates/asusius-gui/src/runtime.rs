@@ -154,6 +154,10 @@ pub enum GuiCommand {
         action: ServiceAction,
     },
     FetchServiceDetails(ServiceUnit),
+    FetchServiceLogs {
+        unit: ServiceUnit,
+        lines: usize,
+    },
     FetchDgpuCulprits,
     StartDiskScan(PathBuf),
     CancelDiskScan,
@@ -239,6 +243,11 @@ pub enum GuiEvent {
     ServiceDetailsLoaded {
         name: String,
         details: ServiceDetails,
+    },
+    ServiceLogsLoaded {
+        name: String,
+        scope: ServiceScope,
+        result: std::result::Result<String, String>,
     },
     DgpuCulpritsLoaded(Box<DgpuCulpritReport>),
     DiskScanDone(Result<DiskScanResult, String>),
@@ -1836,6 +1845,20 @@ async fn handle_command(
                 .send(GuiEvent::ServiceDetailsLoaded {
                     name: unit.name,
                     details,
+                })
+                .await;
+        }
+        GuiCommand::FetchServiceLogs { unit, lines } => {
+            let res = if ctx.use_fake_world {
+                ctx.services_fake.logs(&unit, lines).await
+            } else {
+                ctx.services_real.logs(&unit, lines).await
+            };
+            let _ = ev_tx
+                .send(GuiEvent::ServiceLogsLoaded {
+                    name: unit.name,
+                    scope: unit.scope,
+                    result: res.map_err(|e| e.to_string()),
                 })
                 .await;
         }

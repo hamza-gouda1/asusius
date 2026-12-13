@@ -638,6 +638,8 @@ struct ProcPageInner {
     own_pid: u32,
     own_uid: u32,
     shown: bool,
+    paused: bool,
+    pending_procs: Option<Vec<ProcEntry>>,
     rebuilding: bool,
     aligned: bool,
     include_kthreads: bool,
@@ -696,6 +698,18 @@ impl ProcessesPage {
         let tool_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         tool_btns.set_valign(gtk4::Align::Center);
         tool_btns.set_halign(gtk4::Align::End);
+
+        let pause_btn = gtk4::ToggleButton::new();
+        pause_btn.add_css_class("flat");
+        let pause_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let pause_ico = gtk4::Image::from_icon_name("media-playback-pause-symbolic");
+        let pause_lbl = gtk4::Label::new(Some("Pause"));
+        pause_box.append(&pause_ico);
+        pause_box.append(&pause_lbl);
+        pause_btn.set_child(Some(&pause_box));
+        pause_btn.set_tooltip_text(Some("Pause live process list updates"));
+        a11y_name(&pause_btn, "Pause process updates");
+        tool_btns.append(&pause_btn);
 
         let opts_pop = gtk4::Popover::new();
         let opts_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -970,6 +984,8 @@ impl ProcessesPage {
             own_pid: std::process::id(),
             own_uid: rustix::process::getuid().as_raw(),
             shown: false,
+            paused: false,
+            pending_procs: None,
             rebuilding: false,
             aligned: false,
             include_kthreads: false,
@@ -1005,6 +1021,36 @@ impl ProcessesPage {
         }));
 
         // Signals using weak references
+        {
+            let w = Rc::downgrade(&inner);
+            let p_ico = pause_ico.clone();
+            let p_lbl = pause_lbl.clone();
+            pause_btn.connect_toggled(move |b| {
+                let Some(rc) = w.upgrade() else { return };
+                let paused = b.is_active();
+                if paused {
+                    p_ico.set_icon_name(Some("media-playback-start-symbolic"));
+                    p_lbl.set_text("Resume");
+                    b.set_tooltip_text(Some("Resume live process list updates"));
+                } else {
+                    p_ico.set_icon_name(Some("media-playback-pause-symbolic"));
+                    p_lbl.set_text("Pause");
+                    b.set_tooltip_text(Some("Pause live process list updates"));
+                }
+                let buffered = {
+                    let st = &mut *rc.borrow_mut();
+                    apply_pause_toggle(
+                        &mut st.paused,
+                        &mut st.pending_procs,
+                        &mut st.last_procs,
+                        paused,
+                    )
+                };
+                if buffered {
+                    rebuild(&rc, false);
+                }
+            });
+        }
         {
             let w = Rc::downgrade(&inner);
             collapse_btn.connect_clicked(move |_| {
@@ -2296,9 +2342,11 @@ impl PageWidget for ProcessesPage {
 
     fn on_processes(&mut self, procs: &[ProcEntry], _apps: &[AppMemoryRow]) {
         {
-            let mut st = self.inner.borrow_mut();
-            st.last_procs = procs.to_vec();
-            if !st.shown {
+            let st = &mut *self.inner.borrow_mut();
+            let shown = st.shown;
+            if !buffer_or_apply_procs(st.paused, &mut st.pending_procs, &mut st.last_procs, procs)
+                || !shown
+            {
                 return;
             }
         }
@@ -2465,6 +2513,37 @@ pub fn canonical_app_bucket_key(resolved: &crate::app_info::ResolvedApp) -> Stri
     format!("name:{}", resolved.display_name.trim().to_ascii_lowercase())
 }
 
+fn buffer_or_apply_procs(
+    paused: bool,
+    pending_procs: &mut Option<Vec<ProcEntry>>,
+    last_procs: &mut Vec<ProcEntry>,
+    incoming: &[ProcEntry],
+) -> bool {
+    if paused {
+        *pending_procs = Some(incoming.to_vec());
+        false
+    } else {
+        *last_procs = incoming.to_vec();
+        true
+    }
+}
+
+fn apply_pause_toggle(
+    paused_flag: &mut bool,
+    pending_procs: &mut Option<Vec<ProcEntry>>,
+    last_procs: &mut Vec<ProcEntry>,
+    paused: bool,
+) -> bool {
+    *paused_flag = paused;
+    if !paused {
+        if let Some(buf) = pending_procs.take() {
+            *last_procs = buf;
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2512,5 +2591,47 @@ mod tests {
                 Some("io.github.hamzagouda.Asusius.desktop")
             );
         }
+    }
+
+    #[test]
+    fn pause_toggle_buffers_incoming_snapshots_until_resumed() {
+        let mut paused = false;
+        let mut pending = None;
+        let mut last = vec![ProcEntry {
+            pid: 1,
+            name: "init".into(),
+            ..Default::default()
+        }];
+        assert!(!apply_pause_toggle(
+            &mut paused,
+            &mut pending,
+            &mut last,
+            true
+        ));
+        assert!(paused);
+
+        let newer = [ProcEntry {
+            pid: 42,
+            name: "game".into(),
+            ..Default::default()
+        }];
+        assert!(!buffer_or_apply_procs(
+            paused,
+            &mut pending,
+            &mut last,
+            &newer
+        ));
+        assert_eq!(last[0].pid, 1);
+        assert_eq!(pending.as_ref().unwrap()[0].pid, 42);
+
+        assert!(apply_pause_toggle(
+            &mut paused,
+            &mut pending,
+            &mut last,
+            false
+        ));
+        assert!(!paused);
+        assert!(pending.is_none());
+        assert_eq!(last[0].pid, 42);
     }
 }

@@ -20,7 +20,7 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use crate::pages::{confirm_dialog, PageContext};
+use crate::pages::{a11y_name, action_button, confirm_dialog, PageContext};
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::fmt_bytes;
@@ -289,6 +289,8 @@ struct SvcPageInner {
     d_desc: gtk4::Label,
     d_meta: gtk4::Label,
     d_note: gtk4::Label,
+    logs_exp: gtk4::Expander,
+    logs_buf: gtk4::TextBuffer,
     op_btns: HashMap<ServiceAction, gtk4::Button>,
 }
 
@@ -536,6 +538,39 @@ impl ServicesPage {
         d_note.set_visible(false);
         details_box.append(&d_note);
 
+        let logs_exp = gtk4::Expander::new(Some("Recent logs"));
+        logs_exp.set_expanded(false);
+        let logs_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let logs_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let logs_hint = gtk4::Label::new(Some("Latest journal entries (last 80 lines)"));
+        logs_hint.add_css_class("section-caption");
+        logs_hint.set_xalign(0.0);
+        logs_hint.set_hexpand(true);
+        let logs_refresh = action_button("Refresh", "flat", Some("view-refresh-symbolic"));
+        a11y_name(&logs_refresh, "Refresh unit logs");
+        logs_hdr.append(&logs_hint);
+        logs_hdr.append(&logs_refresh);
+        logs_box.append(&logs_hdr);
+
+        let logs_view = gtk4::TextView::new();
+        logs_view.set_editable(false);
+        logs_view.set_cursor_visible(false);
+        logs_view.set_monospace(true);
+        logs_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+        logs_view.set_top_margin(6);
+        logs_view.set_bottom_margin(6);
+        logs_view.set_left_margin(8);
+        logs_view.set_right_margin(8);
+        let logs_buf = logs_view.buffer();
+        let logs_sc = gtk4::ScrolledWindow::new();
+        logs_sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        logs_sc.set_min_content_height(150);
+        logs_sc.set_max_content_height(180);
+        logs_sc.set_child(Some(&logs_view));
+        logs_box.append(&logs_sc);
+        logs_exp.set_child(Some(&logs_box));
+        details_box.append(&logs_exp);
+
         outer.append(&details_box);
 
         let inner = Rc::new(RefCell::new(SvcPageInner {
@@ -567,6 +602,8 @@ impl ServicesPage {
             d_desc,
             d_meta,
             d_note,
+            logs_exp: logs_exp.clone(),
+            logs_buf: logs_buf.clone(),
             op_btns: op_btns.clone(),
         }));
 
@@ -662,6 +699,24 @@ impl ServicesPage {
             btn.connect_clicked(move |_| {
                 if let Some(rc) = w.upgrade() {
                     ask_service_action(&rc, op);
+                }
+            });
+        }
+        {
+            let w = Rc::downgrade(&inner);
+            logs_exp.connect_expanded_notify(move |exp| {
+                if exp.is_expanded() {
+                    if let Some(rc) = w.upgrade() {
+                        fetch_selected_logs(&rc);
+                    }
+                }
+            });
+        }
+        {
+            let w = Rc::downgrade(&inner);
+            logs_refresh.connect_clicked(move |_| {
+                if let Some(rc) = w.upgrade() {
+                    fetch_selected_logs(&rc);
                 }
             });
         }
@@ -903,8 +958,24 @@ fn rebuild_services(rc: &Rc<RefCell<SvcPageInner>>) {
     }
 }
 
+fn fetch_selected_logs(rc: &Rc<RefCell<SvcPageInner>>) {
+    let (sel, buf, hub) = {
+        let st = rc.borrow();
+        (
+            st.selected.clone(),
+            st.logs_buf.clone(),
+            Rc::clone(&st.ctx.hub),
+        )
+    };
+    let Some(unit) = sel else {
+        return;
+    };
+    buf.set_text("Loading logs…");
+    hub.send(GuiCommand::FetchServiceLogs { unit, lines: 80 });
+}
+
 fn on_selection_changed(rc: &Rc<RefCell<SvcPageInner>>) {
-    let (item_unit, prev_name, details_box) = {
+    let (item_unit, prev_name, details_box, logs_exp, logs_buf) = {
         let st = rc.borrow();
         let unit = st
             .sel
@@ -915,6 +986,8 @@ fn on_selection_changed(rc: &Rc<RefCell<SvcPageInner>>) {
             unit,
             st.selected.as_ref().map(|u| u.name.clone()),
             st.details_box.clone(),
+            st.logs_exp.clone(),
+            st.logs_buf.clone(),
         )
     };
     let Some(u) = item_unit else {
@@ -922,6 +995,8 @@ fn on_selection_changed(rc: &Rc<RefCell<SvcPageInner>>) {
         st.selected = None;
         st.extra_meta.clear();
         drop(st);
+        logs_exp.set_expanded(false);
+        logs_buf.set_text("");
         details_box.set_visible(false);
         return;
     };
@@ -931,6 +1006,8 @@ fn on_selection_changed(rc: &Rc<RefCell<SvcPageInner>>) {
             st.selected = Some(u.clone());
             st.extra_meta.clear();
         }
+        logs_exp.set_expanded(false);
+        logs_buf.set_text("");
         render_details(rc, &u, true);
     }
 }
@@ -1130,6 +1207,8 @@ impl PageWidget for ServicesPage {
         st.selected = None;
         st.extra_meta.clear();
         st.extra_meta.shrink_to_fit();
+        st.logs_exp.set_expanded(false);
+        st.logs_buf.set_text("");
         st.details_box.set_visible(false);
     }
 
@@ -1186,6 +1265,25 @@ impl PageWidget for ServicesPage {
             }
             GuiEvent::ServiceDetailsLoaded { name, details } => {
                 apply_service_details(&self.inner, name, details);
+            }
+            GuiEvent::ServiceLogsLoaded {
+                name,
+                scope,
+                result,
+            } => {
+                let st = self.inner.borrow();
+                let matches = st
+                    .selected
+                    .as_ref()
+                    .is_some_and(|u| u.name == *name && u.scope == *scope);
+                if matches {
+                    match result {
+                        Ok(txt) => st.logs_buf.set_text(txt),
+                        Err(e) => st
+                            .logs_buf
+                            .set_text(&format!("Could not read journal logs: {e}")),
+                    }
+                }
             }
             _ => {}
         }

@@ -9,7 +9,9 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use asusius_core::{AsusiusError, Result};
 use serde::{Deserialize, Serialize};
@@ -401,11 +403,65 @@ pub trait ServicesBackend: Send + Sync {
         force_files: bool,
     ) -> ServiceFuture<'_, Result<Vec<ServiceUnit>>>;
     fn details<'a>(&'a self, unit: &'a ServiceUnit) -> ServiceFuture<'a, ServiceDetails>;
+    fn logs<'a>(&'a self, unit: &'a ServiceUnit, lines: usize)
+        -> ServiceFuture<'a, Result<String>>;
     fn act<'a>(
         &'a self,
         unit: &'a ServiceUnit,
         action: ServiceAction,
     ) -> ServiceFuture<'a, Result<String>>;
+}
+
+pub async fn fetch_unit_journal_logs(
+    scope: ServiceScope,
+    unit_name: &str,
+    lines: usize,
+) -> Result<String> {
+    if !valid_unit_name(unit_name) {
+        return Err(AsusiusError::Validation(format!(
+            "invalid systemd unit name: {unit_name:?}"
+        )));
+    }
+    let count = lines.clamp(1, 200).to_string();
+    let mut cmd = tokio::process::Command::new("journalctl");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .arg("--no-pager")
+        .arg("--output=short-iso")
+        .arg("-n")
+        .arg(&count);
+    if scope == ServiceScope::User {
+        cmd.arg("--user");
+    }
+    cmd.arg("-u").arg(unit_name);
+
+    let out = tokio::time::timeout(Duration::from_millis(2500), cmd.output())
+        .await
+        .map_err(|_| AsusiusError::Backend("journalctl timed out after 2.5s".into()))?
+        .map_err(|e| AsusiusError::Backend(format!("journalctl launch failed: {e}")))?;
+
+    let mut raw = String::from_utf8_lossy(&out.stdout).into_owned();
+    if raw.trim().is_empty() && !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !err.is_empty() {
+            return Err(AsusiusError::Backend(err));
+        }
+    }
+    const MAX_BYTES: usize = 64 * 1024;
+    if raw.len() > MAX_BYTES {
+        let mut end = MAX_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw.truncate(end);
+        raw.push_str("\n… [truncated]");
+    }
+    if raw.trim().is_empty() {
+        Ok("(No recent journal entries)".into())
+    } else {
+        Ok(raw)
+    }
 }
 
 type UnitFilesMap = BTreeMap<String, (String, String)>;
@@ -754,6 +810,14 @@ impl ServicesBackend for SystemdDbusServices {
             Ok(format!("{} {}", action.as_str(), unit.name))
         })
     }
+
+    fn logs<'a>(
+        &'a self,
+        unit: &'a ServiceUnit,
+        lines: usize,
+    ) -> ServiceFuture<'a, Result<String>> {
+        Box::pin(fetch_unit_journal_logs(unit.scope, &unit.name, lines))
+    }
 }
 
 use std::collections::HashMap;
@@ -974,5 +1038,64 @@ impl ServicesBackend for FakeServicesBackend {
                 .push((unit.scope, action, unit.name.clone()));
             Ok(format!("{} {}", action.as_str(), unit.name))
         })
+    }
+
+    fn logs<'a>(
+        &'a self,
+        unit: &'a ServiceUnit,
+        lines: usize,
+    ) -> ServiceFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if !valid_unit_name(&unit.name) {
+                return Err(AsusiusError::Validation(format!(
+                    "invalid systemd unit name: {:?}",
+                    unit.name
+                )));
+            }
+            let n = lines.clamp(1, 200);
+            let mut out = vec![
+                format!(
+                    "2026-12-13T11:00:01+0200 tuf-f16 systemd[1]: Started {} ({}).",
+                    unit.name,
+                    unit.scope.as_str()
+                ),
+                format!(
+                    "2026-12-13T11:00:02+0200 tuf-f16 {}[{}]: Ready ({}, {}; tail {n}).",
+                    unit.name.trim_end_matches(".service"),
+                    unit.main_pid.unwrap_or(1000),
+                    unit.active_state,
+                    unit.sub_state,
+                ),
+            ];
+            if unit.active_state == "failed" {
+                out.push(format!(
+                    "2026-12-13T11:00:03+0200 tuf-f16 systemd[1]: {}: Main process exited with failure status.",
+                    unit.name
+                ));
+            }
+            Ok(out.join("\n"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod w4_log_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_backend_returns_deterministic_logs_and_rejects_bad_unit_names() {
+        let fake = FakeServicesBackend::default();
+        let unit = fake
+            .list_units(ServiceScope::User, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let text = fake.logs(&unit, 50).await.unwrap();
+        assert!(text.contains(&unit.name));
+
+        let err = fetch_unit_journal_logs(ServiceScope::User, "../bad;rm", 10).await;
+        assert!(err.is_err());
     }
 }

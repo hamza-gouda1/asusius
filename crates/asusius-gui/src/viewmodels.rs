@@ -455,6 +455,25 @@ pub fn fmt_rate_bps(bps: f64) -> String {
     }
 }
 
+pub fn fmt_rate_bits(bps: f64) -> String {
+    if !bps.is_finite() || bps < 0.0 {
+        return "0 b/s".into();
+    }
+    let bits = bps * 8.0;
+    const K: f64 = 1000.0;
+    const M: f64 = K * 1000.0;
+    const G: f64 = M * 1000.0;
+    if bits >= G {
+        format!("{:.2} Gbps", bits / G)
+    } else if bits >= M {
+        format!("{:.1} Mbps", bits / M)
+    } else if bits >= K {
+        format!("{:.0} Kbps", bits / K)
+    } else {
+        format!("{bits:.0} b/s")
+    }
+}
+
 pub fn fmt_mhz(mhz: Option<f64>) -> String {
     match mhz {
         Some(m) if m.is_finite() => {
@@ -1360,5 +1379,15 @@ mod dgpu_assistant_tests {
         assert!(out.closeable_apps.is_empty());
         assert!(out.headline.contains("Desktop compositor"));
         assert!(out.guidance.contains("Integrated"));
+    }
+
+    #[test]
+    fn fmt_rate_bits_scales_decimal_units() {
+        assert_eq!(fmt_rate_bits(0.0), "0 b/s");
+        assert_eq!(fmt_rate_bits(-1.0), "0 b/s");
+        assert_eq!(fmt_rate_bits(f64::NAN), "0 b/s");
+        assert_eq!(fmt_rate_bits(125.0), "1 Kbps");
+        assert_eq!(fmt_rate_bits(12_500_000.0), "100.0 Mbps");
+        assert_eq!(fmt_rate_bits(125_000_000.0), "1.00 Gbps");
     }
 }

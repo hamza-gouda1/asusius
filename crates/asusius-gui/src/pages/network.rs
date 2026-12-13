@@ -18,10 +18,11 @@ use libadwaita::prelude::*;
 
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
-    esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_strip, PageContext,
+    a11y_name, esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_strip,
+    PageContext,
 };
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_bytes, fmt_rate_bps};
+use crate::viewmodels::{fmt_bytes, fmt_rate_bits, fmt_rate_bps};
 
 pub fn friendly_iface_title(n: &NetSample) -> &'static str {
     if n.is_virtual || n.kind.eq_ignore_ascii_case("virtual") {
@@ -46,8 +47,16 @@ struct IfaceCard {
     strip_vals: Vec<gtk4::Label>,
 }
 
+fn format_net_rate(bps: f64, use_bits: bool) -> String {
+    if use_bits {
+        fmt_rate_bits(bps)
+    } else {
+        fmt_rate_bps(bps)
+    }
+}
+
 impl IfaceCard {
-    fn new(n: &NetSample) -> Self {
+    fn new(n: &NetSample, use_bits: bool) -> Self {
         let title = friendly_iface_title(n);
         let raw_lbl = gtk4::Label::new(Some(&n.iface));
         raw_lbl.add_css_class("dim-label");
@@ -96,7 +105,11 @@ impl IfaceCard {
             360,
             110,
         );
-        chart.set_formatter(fmt_rate_bps);
+        chart.set_formatter(if use_bits {
+            fmt_rate_bits
+        } else {
+            fmt_rate_bps
+        });
         panel.append(chart.widget());
 
         let (strip, strip_vals) = stat_strip(
@@ -120,9 +133,19 @@ impl IfaceCard {
         }
     }
 
-    fn update(&self, n: &NetSample) {
-        self.rx_big.set_text(&fmt_rate_bps(n.rx_bps));
-        self.tx_big.set_text(&fmt_rate_bps(n.tx_bps));
+    fn set_unit_mode(&self, use_bits: bool) {
+        self.chart.set_formatter(if use_bits {
+            fmt_rate_bits
+        } else {
+            fmt_rate_bps
+        });
+        self.chart
+            .set_unit_suffix(if use_bits { " b/s" } else { " B/s" });
+    }
+
+    fn update(&self, n: &NetSample, use_bits: bool) {
+        self.rx_big.set_text(&format_net_rate(n.rx_bps, use_bits));
+        self.tx_big.set_text(&format_net_rate(n.tx_bps, use_bits));
 
         let link = match (n.signal_dbm, n.quality_70, n.speed_mbps) {
             (Some(sig), Some(q), _) => format!("{sig} dBm · quality {q}/70"),
@@ -141,6 +164,9 @@ struct NetworkInner {
     ctx: PageContext,
     sub_lbl: gtk4::Label,
     virtual_chk: gtk4::CheckButton,
+    bits_btn: gtk4::ToggleButton,
+    bytes_btn: gtk4::ToggleButton,
+    use_bits: bool,
     agg_panel: gtk4::Box,
     agg_chart: Chart,
     ifaces_flow: gtk4::FlowBox,
@@ -216,7 +242,7 @@ impl NetworkInner {
             }
             self.cards.clear();
             for n in &connected {
-                let card = IfaceCard::new(n);
+                let card = IfaceCard::new(n, self.use_bits);
                 self.ifaces_flow.insert(&card.panel, -1);
                 if let Some(child) = card.panel.parent() {
                     child.set_focusable(false);
@@ -229,7 +255,7 @@ impl NetworkInner {
         for n in &connected {
             if let Some(card) = self.cards.get(&n.iface) {
                 let _ = card.is_virtual;
-                card.update(n);
+                card.update(n, self.use_bits);
             }
         }
 
@@ -268,8 +294,8 @@ impl NetworkInner {
         let n_virt = snap.net.len().saturating_sub(n_phys);
         self.sub_lbl.set_text(&format!(
             "{n_phys} physical · {n_virt} virtual · receive {} · send {}",
-            fmt_rate_bps(tot_rx),
-            fmt_rate_bps(tot_tx)
+            format_net_rate(tot_rx, self.use_bits),
+            format_net_rate(tot_tx, self.use_bits)
         ));
         self.sync_charts();
     }
@@ -287,6 +313,19 @@ impl NetworkPage {
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
 
         let (header_box, _title_lbl, sub_lbl, pills_box) = hero_header("Network", "");
+        let unit_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        unit_box.add_css_class("linked");
+        unit_box.set_valign(gtk4::Align::Center);
+        let bytes_btn = gtk4::ToggleButton::with_label("Bytes/s");
+        bytes_btn.set_active(true);
+        a11y_name(&bytes_btn, "Display throughput in bytes per second");
+        let bits_btn = gtk4::ToggleButton::with_label("Bits/s");
+        bits_btn.set_group(Some(&bytes_btn));
+        a11y_name(&bits_btn, "Display throughput in bits per second");
+        unit_box.append(&bytes_btn);
+        unit_box.append(&bits_btn);
+        pills_box.append(&unit_box);
+
         let virtual_chk = gtk4::CheckButton::with_label("Show virtual interfaces");
         virtual_chk.add_css_class("tall-check");
         virtual_chk.set_valign(gtk4::Align::Center);
@@ -350,6 +389,9 @@ impl NetworkPage {
             ctx,
             sub_lbl,
             virtual_chk: virtual_chk.clone(),
+            bits_btn: bits_btn.clone(),
+            bytes_btn: bytes_btn.clone(),
+            use_bits: false,
             agg_panel,
             agg_chart,
             ifaces_flow,
@@ -371,6 +413,30 @@ impl NetworkPage {
                 }
             }
         });
+        {
+            let inner_u = Rc::downgrade(&inner);
+            bits_btn.connect_toggled(move |b| {
+                let Some(in_rc) = inner_u.upgrade() else {
+                    return;
+                };
+                let use_bits = b.is_active();
+                let mut st = in_rc.borrow_mut();
+                st.use_bits = use_bits;
+                st.agg_chart.set_formatter(if use_bits {
+                    fmt_rate_bits
+                } else {
+                    fmt_rate_bps
+                });
+                st.agg_chart
+                    .set_unit_suffix(if use_bits { " b/s" } else { " B/s" });
+                for card in st.cards.values() {
+                    card.set_unit_mode(use_bits);
+                }
+                if let Some(snap) = st.last_snap.clone() {
+                    st.apply_snapshot(&snap);
+                }
+            });
+        }
 
         inner.borrow().sync_charts();
 
@@ -425,14 +491,36 @@ impl PageWidget for NetworkPage {
     }
 
     fn save_state(&self) -> Option<serde_json::Value> {
+        let st = self.inner.borrow();
         Some(serde_json::json!({
-            "show_virtual": self.inner.borrow().virtual_chk.is_active(),
+            "show_virtual": st.virtual_chk.is_active(),
+            "rate_unit": if st.use_bits { "bits" } else { "bytes" },
         }))
     }
 
     fn restore_state(&mut self, state: serde_json::Value) {
-        if let Some(show) = state.get("show_virtual").and_then(|v| v.as_bool()) {
-            self.inner.borrow().virtual_chk.set_active(show);
+        let show = state.get("show_virtual").and_then(|v| v.as_bool());
+        let bits = state
+            .get("rate_unit")
+            .and_then(|v| v.as_str())
+            .map(|u| u == "bits");
+        let (v_chk, b_btn, by_btn) = {
+            let st = self.inner.borrow();
+            (
+                st.virtual_chk.clone(),
+                st.bits_btn.clone(),
+                st.bytes_btn.clone(),
+            )
+        };
+        if let Some(s) = show {
+            v_chk.set_active(s);
+        }
+        if let Some(use_bits) = bits {
+            if use_bits {
+                b_btn.set_active(true);
+            } else {
+                by_btn.set_active(true);
+            }
         }
     }
 }
@@ -469,5 +557,7 @@ mod tests {
         assert!(!show_aggregate_panel(0));
         assert!(!show_aggregate_panel(1));
         assert!(show_aggregate_panel(2));
+        assert_eq!(format_net_rate(1_250_000.0, true), "10.0 Mbps");
+        assert_eq!(format_net_rate(1_048_576.0, false), "1.0 MiB/s");
     }
 }
