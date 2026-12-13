@@ -916,3 +916,25 @@ pub fn find_aura_mood(name: &str) -> Option<&'static AuraMoodSpec> {
     };
     AURA_MOODS.iter().find(|m| m.id == canonical)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PpdHold {
+    #[serde(default)]
+    pub application_id: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PpdStatus {
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    #[serde(default)]
+    pub degraded: Option<String>,
+    #[serde(default)]
+    pub inhibited: Option<String>,
+    #[serde(default)]
+    pub holds: Vec<PpdHold>,
+}

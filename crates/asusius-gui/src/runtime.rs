@@ -19,7 +19,7 @@ use asusius_core::config::{config_path, runtime_dir, state_dir, AppConfig, Confi
 use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
     CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuMode, GpuStatus,
-    KbdEffect, KbdRgbState, PowerLimit, Profile, RepoProbeResult, UpdateItem,
+    KbdEffect, KbdRgbState, PowerLimit, PpdStatus, Profile, RepoProbeResult, UpdateItem,
 };
 use asusius_core::quirks::DmiInfo;
 use asusius_sys::apt_preflight::{
@@ -270,6 +270,7 @@ pub enum GuiEvent {
         limits: Vec<PowerLimit>,
         attrs: Vec<FirmwareAttribute>,
         cpu_tuning: CpuTuningState,
+        ppd: Option<PpdStatus>,
         config: Box<AppConfig>,
     },
     KbdStateLoaded {
@@ -2171,6 +2172,11 @@ async fn handle_command(
             let Some(_g) = try_enter(&ctx.in_flight_power_fw) else {
                 return;
             };
+            let ppd = if let Some(d) = ctx.dbus_transport().await {
+                d.get_ppd_status().await.ok()
+            } else {
+                None
+            };
             let (limits, attrs, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
@@ -2182,6 +2188,7 @@ async fn handle_command(
                     limits,
                     attrs,
                     cpu_tuning,
+                    ppd,
                     config: Box::new(cfg),
                 })
                 .await;
@@ -2238,6 +2245,11 @@ async fn handle_command(
                 Err(e) => Err(e.to_string()),
             };
             notify_res(ev_tx, res).await;
+            let ppd = if let Some(d) = ctx.dbus_transport().await {
+                d.get_ppd_status().await.ok()
+            } else {
+                None
+            };
             let (limits, attrs, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
@@ -2249,6 +2261,7 @@ async fn handle_command(
                     limits,
                     attrs,
                     cpu_tuning,
+                    ppd,
                     config: Box::new(cfg),
                 })
                 .await;
@@ -2268,6 +2281,11 @@ async fn handle_command(
                 Err(e) => Err(e.to_string()),
             };
             notify_res(ev_tx, res).await;
+            let ppd = if let Some(d) = ctx.dbus_transport().await {
+                d.get_ppd_status().await.ok()
+            } else {
+                None
+            };
             let (limits, attrs, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
@@ -2279,6 +2297,7 @@ async fn handle_command(
                     limits,
                     attrs,
                     cpu_tuning,
+                    ppd,
                     config: Box::new(cfg),
                 })
                 .await;

@@ -22,7 +22,7 @@ pub async fn get_or_connect_system(bus: &SharedBusCell) -> Result<&zbus::Connect
 
 use asusius_core::models::{
     aura_direction_from_name, aura_speed_from_name, FanCurve, GpuAction, GpuMode, GpuStatus,
-    KbdEffect, KbdRgbState, Profile,
+    KbdEffect, KbdRgbState, PpdHold, PpdStatus, Profile,
 };
 use asusius_core::{AsusiusError, Result};
 use zbus::OwnedVariant;
@@ -251,6 +251,14 @@ pub trait DbusTransport: Send + Sync {
         Box::pin(async {
             Err(AsusiusError::BackendUnavailable(
                 "set_ppd_profile not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn get_ppd_status(&self) -> BoxFuture<'_, Result<PpdStatus>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "get_ppd_status not implemented on transport".into(),
             ))
         })
     }
@@ -621,6 +629,13 @@ impl DbusTransport for ReconnectingZbusTransport {
         Box::pin(async move {
             let t = self.get_or_connect().await?;
             let r = t.set_ppd_profile(profile).await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_ppd_status(&self) -> BoxFuture<'_, Result<PpdStatus>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_ppd_status().await;
             self.drop_if_bus_error(r).await
         })
     }
@@ -1106,6 +1121,60 @@ impl DbusTransport for ZbusTransport {
                 .map_err(|e| AsusiusError::Backend(e.to_string()))
         })
     }
+
+    fn get_ppd_status(&self) -> BoxFuture<'_, Result<PpdStatus>> {
+        Box::pin(async move {
+            let (bus, path) = self.ppd_endpoint().await.ok_or_else(|| {
+                AsusiusError::BackendUnavailable("power-profiles-daemon unavailable".into())
+            })?;
+            let prop_proxy = self
+                .nocache_proxy(bus, path, "org.freedesktop.DBus.Properties")
+                .await?;
+            let props: HashMap<String, OwnedVariant> = prop_proxy
+                .call("GetAll", &(bus,))
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let str_prop = |k: &str| {
+                props
+                    .get(k)
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let active_profile = str_prop("ActiveProfile");
+            let degraded = str_prop("PerformanceDegraded");
+            let inhibited = str_prop("PerformanceInhibited");
+            let mut holds = Vec::new();
+            if let Some(raw_holds) = props
+                .get("ActiveProfileHolds")
+                .and_then(|v| Vec::<HashMap<String, OwnedVariant>>::try_from(v.clone()).ok())
+            {
+                for item in raw_holds {
+                    let s = |k: &str| {
+                        item.get(k)
+                            .and_then(|v| String::try_from(v.clone()).ok())
+                            .unwrap_or_default()
+                    };
+                    let application_id = s("ApplicationId");
+                    let profile = s("Profile");
+                    let reason = s("Reason");
+                    if !application_id.is_empty() || !profile.is_empty() || !reason.is_empty() {
+                        holds.push(PpdHold {
+                            application_id,
+                            profile,
+                            reason,
+                        });
+                    }
+                }
+            }
+            Ok(PpdStatus {
+                active_profile,
+                degraded,
+                inhibited,
+                holds,
+            })
+        })
+    }
 }
 
 /// Deterministic in-memory mock transport for unit and contract tests.
@@ -1124,6 +1193,7 @@ pub struct MockDbusTransport {
     pub platform_attrs: Mutex<BTreeMap<String, i64>>,
     pub one_shot_count: Mutex<u32>,
     pub ppd_profile: Mutex<String>,
+    pub ppd_holds: Mutex<Vec<PpdHold>>,
 }
 
 fn default_mock_curves() -> BTreeMap<Profile, Vec<FanCurve>> {
@@ -1191,6 +1261,7 @@ impl Default for MockDbusTransport {
             platform_attrs: Mutex::new(attrs),
             one_shot_count: Mutex::new(0),
             ppd_profile: Mutex::new("balanced".into()),
+            ppd_holds: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1363,6 +1434,27 @@ impl DbusTransport for MockDbusTransport {
         })
     }
 
+    fn get_ppd_status(&self) -> BoxFuture<'_, Result<PpdStatus>> {
+        Box::pin(async move {
+            let active = self
+                .ppd_profile
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
+                .clone();
+            let holds = self
+                .ppd_holds
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
+                .clone();
+            Ok(PpdStatus {
+                active_profile: (!active.is_empty()).then_some(active),
+                degraded: None,
+                inhibited: None,
+                holds,
+            })
+        })
+    }
+
     fn get_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<Vec<FanCurve>>> {
         Box::pin(async move {
             let map = self
@@ -1465,4 +1557,23 @@ pub async fn reboot_system_interactive() -> Result<()> {
         .await
         .map(|_| ())
         .map_err(|e| AsusiusError::Backend(format!("Reboot cancelled or failed: {e}")))
+}
+
+#[cfg(test)]
+mod ppd_status_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_dbus_get_ppd_status_returns_profile_and_holds() {
+        let m = MockDbusTransport::default();
+        m.ppd_holds.lock().unwrap().push(PpdHold {
+            application_id: "org.gnome.Settings".into(),
+            profile: "performance".into(),
+            reason: "Compiling".into(),
+        });
+        let st = m.get_ppd_status().await.unwrap();
+        assert_eq!(st.active_profile.as_deref(), Some("balanced"));
+        assert_eq!(st.holds.len(), 1);
+        assert_eq!(st.holds[0].application_id, "org.gnome.Settings");
+    }
 }

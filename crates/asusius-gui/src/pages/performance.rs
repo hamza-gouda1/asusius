@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use asusius_core::config::{AppConfig, ConfigPatch};
-use asusius_core::models::{CapStatus, Capability, FirmwareAttribute, PowerLimit, Profile};
+use asusius_core::models::{
+    CapStatus, Capability, FirmwareAttribute, PowerLimit, PpdStatus, Profile,
+};
 use asusius_core::scenarios::{
     build_scenario_plan, slugify_scenario_id, GameModeConfig, PowerScenario, ScenarioCapabilities,
-    ScenarioFieldStatus,
+    ScenarioFieldStatus, ScenarioOwner,
 };
 use asusius_sys::sampler::TelemetrySnapshot;
 use asusius_sys::sysfs::CpuTuningState;
@@ -183,6 +185,13 @@ struct UiRefs {
     live_power_pill: gtk4::Label,
     live_fan_pill: gtk4::Label,
     live_gov_pill: gtk4::Label,
+    policy_exp: adw::ExpanderRow,
+    policy_fw_row: adw::ActionRow,
+    policy_ppd_row: adw::ActionRow,
+    policy_scen_row: adw::ActionRow,
+    policy_holds_row: adw::ActionRow,
+    last_ppd: RefCell<Option<PpdStatus>>,
+    last_daemon_status: RefCell<Option<DaemonStatus>>,
 
     // Presets
     scen_group: adw::PreferencesGroup,
@@ -326,6 +335,26 @@ impl PerformancePage {
         let live_gov_pill = make_live_pill(true);
         g_prof.add(&live_strip);
 
+        let policy_exp = adw::ExpanderRow::new();
+        policy_exp.set_title(&esc("What controls this?"));
+        policy_exp.set_subtitle(&esc(
+            "Active profile, desktop power mode, and reported holds",
+        ));
+        policy_exp.set_expanded(false);
+        let make_policy_row = |title: &str| {
+            let row = adw::ActionRow::new();
+            row.set_title(&esc(title));
+            row.set_subtitle(&esc("Checking…"));
+            row.set_subtitle_lines(0);
+            policy_exp.add_row(&row);
+            row
+        };
+        let policy_fw_row = make_policy_row("Firmware profile");
+        let policy_ppd_row = make_policy_row("Desktop power mode");
+        let policy_scen_row = make_policy_row("Asusius preset & rules");
+        let policy_holds_row = make_policy_row("Active power holds");
+        g_prof.add(&policy_exp);
+
         // 2. Power presets list (compact setting-delta rows)
         let scen_group = adw::PreferencesGroup::new();
         scen_group.set_title(&esc("Power presets"));
@@ -427,6 +456,13 @@ impl PerformancePage {
             live_power_pill,
             live_fan_pill,
             live_gov_pill,
+            policy_exp,
+            policy_fw_row,
+            policy_ppd_row,
+            policy_scen_row,
+            policy_holds_row,
+            last_ppd: RefCell::new(None),
+            last_daemon_status: RefCell::new(None),
             scen_group,
             scen_rows: RefCell::new(Vec::new()),
             scen_badges: RefCell::new(Vec::new()),
@@ -591,6 +627,131 @@ impl PerformancePage {
 
         Self { root, ui }
     }
+}
+
+fn selected_profile(ui: &UiRefs) -> Option<Profile> {
+    ui.profile_cards
+        .iter()
+        .find(|(_, b, _)| b.is_active())
+        .map(|(p, _, _)| *p)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPolicyExplain {
+    pub summary: String,
+    pub firmware: String,
+    pub desktop_ppd: String,
+    pub asusius_holders: String,
+    pub holds: String,
+}
+
+/// Format observed profile ownership, desktop power-profiles-daemon state, and reported holds.
+pub fn format_power_policy_summary(
+    profile: Option<Profile>,
+    ppd: Option<&PpdStatus>,
+    daemon: Option<&DaemonStatus>,
+) -> PowerPolicyExplain {
+    let fw_name = profile.map(|p| match p {
+        Profile::Quiet => "Quiet",
+        Profile::Balanced => "Balanced",
+        Profile::Performance => "Performance",
+    });
+    let firmware = fw_name.unwrap_or("Unavailable").to_string();
+
+    let desktop_ppd = match ppd {
+        Some(st) => {
+            let base = st
+                .active_profile
+                .as_deref()
+                .unwrap_or("Unknown")
+                .to_string();
+            let mut flags = Vec::new();
+            if let Some(d) = st.degraded.as_deref() {
+                flags.push(format!("degraded: {d}"));
+            }
+            if let Some(i) = st.inhibited.as_deref() {
+                flags.push(format!("inhibited: {i}"));
+            }
+            if flags.is_empty() {
+                base
+            } else {
+                format!("{base} ({})", flags.join("; "))
+            }
+        }
+        None => "Not running or unavailable".to_string(),
+    };
+
+    let mut holder_parts = Vec::new();
+    if let Some(st) = daemon {
+        if let Some(ref sc_id) = st.active_scenario {
+            let owner_txt = match st.active_scenario_owner {
+                Some(ScenarioOwner::Manual) => "Manual",
+                Some(ScenarioOwner::GameMode) => "Game mode",
+                Some(ScenarioOwner::Cli) => "CLI",
+                None => "Active",
+            };
+            holder_parts.push(format!("Preset {sc_id} ({owner_txt})"));
+        }
+        if let Some(rule_id) = st.automation_holders.get("profile") {
+            holder_parts.push(format!("Automation rule {rule_id}"));
+        }
+    }
+    let asusius_holders = if holder_parts.is_empty() {
+        "None active".to_string()
+    } else {
+        holder_parts.join(" · ")
+    };
+
+    let holds = match ppd {
+        Some(st) if !st.holds.is_empty() => st
+            .holds
+            .iter()
+            .map(|h| {
+                let app = if h.application_id.is_empty() {
+                    "App"
+                } else {
+                    h.application_id.as_str()
+                };
+                if h.reason.is_empty() {
+                    format!("{app} → {}", h.profile)
+                } else {
+                    format!("{app} → {} ({})", h.profile, h.reason)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Some(_) => "None reported".to_string(),
+        None => "Unavailable".to_string(),
+    };
+
+    let mut sum_bits = vec![format!("Firmware {}", fw_name.unwrap_or("unknown"))];
+    if let Some(st) = daemon.and_then(|d| d.active_scenario.as_deref()) {
+        sum_bits.push(format!("preset {st}"));
+    }
+    if let Some(n) = ppd.map(|p| p.holds.len()).filter(|&n| n > 0) {
+        sum_bits.push(format!("{n} hold{}", if n == 1 { "" } else { "s" }));
+    } else {
+        sum_bits.push("no active holds".into());
+    }
+    PowerPolicyExplain {
+        summary: sum_bits.join(" · "),
+        firmware,
+        desktop_ppd,
+        asusius_holders,
+        holds,
+    }
+}
+
+fn sync_policy_explainer(ui: &UiRefs) {
+    let prof = selected_profile(ui);
+    let ppd = ui.last_ppd.borrow();
+    let dmn = ui.last_daemon_status.borrow();
+    let exp = format_power_policy_summary(prof, ppd.as_ref(), dmn.as_ref());
+    ui.policy_exp.set_subtitle(&esc(&exp.summary));
+    ui.policy_fw_row.set_subtitle(&esc(&exp.firmware));
+    ui.policy_ppd_row.set_subtitle(&esc(&exp.desktop_ppd));
+    ui.policy_scen_row.set_subtitle(&esc(&exp.asusius_holders));
+    ui.policy_holds_row.set_subtitle(&esc(&exp.holds));
 }
 
 fn sync_profile_ticks(ui: &UiRefs) {
@@ -1819,6 +1980,8 @@ impl PageWidget for PerformancePage {
             *self.ui.active_scenario_id.borrow_mut() = status.active_scenario.clone();
             sync_scenario_buttons(&self.ui);
         }
+        *self.ui.last_daemon_status.borrow_mut() = Some(status.clone());
+        sync_policy_explainer(&self.ui);
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
@@ -1833,9 +1996,12 @@ impl PageWidget for PerformancePage {
                 limits,
                 attrs,
                 cpu_tuning,
+                ppd,
                 config,
             } => {
                 *self.ui.last_cpu_tuning.borrow_mut() = cpu_tuning.clone();
+                *self.ui.last_ppd.borrow_mut() = ppd.clone();
+                sync_policy_explainer(&self.ui);
                 *self.ui.cur_cfg.borrow_mut() = (**config).clone();
                 self.ui.quiet_gm.set(true);
                 self.ui.gm_enabled.set_active(config.game_mode.enabled);
@@ -1885,5 +2051,44 @@ impl PageWidget for PerformancePage {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asusius_core::models::PpdHold;
+
+    #[test]
+    fn format_power_policy_summary_reports_holds_and_holders() {
+        let ppd = PpdStatus {
+            active_profile: Some("power-saver".into()),
+            degraded: Some("high-operating-temperature".into()),
+            inhibited: None,
+            holds: vec![PpdHold {
+                application_id: "org.gnome.Boxes".into(),
+                profile: "performance".into(),
+                reason: "VM active".into(),
+            }],
+        };
+        let mut holders = BTreeMap::new();
+        holders.insert("profile".into(), "ac-rule".into());
+        let daemon = DaemonStatus {
+            running: true,
+            active_scenario: Some("quiet-study".into()),
+            active_scenario_owner: Some(ScenarioOwner::Manual),
+            automation_holders: holders,
+            ..Default::default()
+        };
+        let exp = format_power_policy_summary(Some(Profile::Quiet), Some(&ppd), Some(&daemon));
+        assert!(exp.summary.contains("Firmware Quiet"));
+        assert!(exp.summary.contains("preset quiet-study"));
+        assert!(exp.summary.contains("1 hold"));
+        assert!(exp.desktop_ppd.contains("high-operating-temperature"));
+        assert!(exp.asusius_holders.contains("Preset quiet-study (Manual)"));
+        assert!(exp.asusius_holders.contains("Automation rule ac-rule"));
+        assert!(exp
+            .holds
+            .contains("org.gnome.Boxes → performance (VM active)"));
     }
 }
