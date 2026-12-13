@@ -15,7 +15,7 @@ use crate::pci::lookup_pci_device_name;
 use crate::procs::ProcEntry;
 use crate::sysfs::{read_i64, read_trimmed, SysfsBackend};
 
-pub const MEM_HISTORY_CAP: usize = 360;
+pub const MEM_HISTORY_CAP: usize = 610;
 pub const APP_MEM_MAX_GROUPS: usize = 128;
 pub const APP_MEM_MAX_MEMBERS: usize = 2048;
 pub const APP_MEM_MAX_HOPS: usize = 8;

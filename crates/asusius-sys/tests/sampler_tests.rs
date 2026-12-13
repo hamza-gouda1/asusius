@@ -394,6 +394,24 @@ fn mem_history_ring_wraparound_and_clear() {
     assert_eq!(ring.items().back().unwrap().ts, 6.0);
     ring.clear();
     assert!(ring.is_empty());
+
+    let mut default_ring = MemHistory::default();
+    for i in 0..605 {
+        default_ring.push(MemHistorySlot {
+            ts: i as f64 * 0.5,
+            used_bytes: i * 1000,
+            cached_bytes: 500,
+            swap_used_bytes: 0,
+            psi_some: None,
+            swap_in_s: None,
+            swap_out_s: None,
+        });
+    }
+    assert!(
+        default_ring.len() >= 601,
+        "MemHistory::default must retain >= 601 samples for 2 Hz 5-minute window, got {}",
+        default_ring.len()
+    );
 }
 
 fn mk_proc(

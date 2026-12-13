@@ -1000,32 +1000,42 @@ fn step_sample_ts(st: &MemPageInner, cur: f64, delta: isize) -> Option<f64> {
     win.get(next_idx).copied()
 }
 
+pub(crate) fn resolve_selected_ts(
+    times: &[f64],
+    range_s: u32,
+    pin_ts: &mut Option<f64>,
+    hover_ts: &mut Option<f64>,
+) -> Option<f64> {
+    let Some(&last) = times.last() else {
+        *pin_ts = None;
+        *hover_ts = None;
+        return None;
+    };
+    let first = *times.first().unwrap_or(&last);
+    let earliest = first.max(last - f64::from(range_s));
+    if let Some(pt) = *pin_ts {
+        if earliest <= pt && pt <= last {
+            return Some(pt);
+        }
+        *pin_ts = None;
+    }
+    if let Some(ht) = *hover_ts {
+        if earliest <= ht && ht <= last {
+            return Some(ht);
+        }
+        *hover_ts = None;
+    }
+    Some(last)
+}
+
 fn selected_ts(st: &mut MemPageInner) -> Option<f64> {
     let arc = st.ctx.hub.telemetry_store();
     let Ok(store) = arc.lock() else {
         return None;
     };
     let (times, _) = store.mem_used_gib.to_slices();
-    let Some(&last) = times.last() else {
-        st.pin_ts = None;
-        st.hover_ts = None;
-        return None;
-    };
-    let first = *times.first().unwrap_or(&last);
-    let earliest = first.max(last - f64::from(st.range_s));
-    if let Some(pt) = st.pin_ts {
-        if earliest <= pt && pt <= last {
-            return Some(pt);
-        }
-        st.pin_ts = None;
-    }
-    if let Some(ht) = st.hover_ts {
-        if earliest <= ht && ht <= last {
-            return Some(ht);
-        }
-        st.hover_ts = None;
-    }
-    Some(last)
+    let range_s = st.range_s;
+    resolve_selected_ts(&times, range_s, &mut st.pin_ts, &mut st.hover_ts)
 }
 
 fn on_view_toggled(rc: &Rc<RefCell<MemPageInner>>, btn: &gtk4::ToggleButton, view: RamView) {
@@ -1858,5 +1868,30 @@ impl PageWidget for MemoryPage {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_selected_ts;
+    use crate::runtime::{SharedTelemetryStore, MEM_HISTORY_RING_CAP};
+    use asusius_sys::sampler::TelemetrySnapshot;
+
+    #[test]
+    fn c4_pinned_sample_290s_behind_latest_remains_valid_at_2hz_5m_window() {
+        let mut store = SharedTelemetryStore::default();
+        const { assert!(MEM_HISTORY_RING_CAP >= 601) };
+        let mut snap = TelemetrySnapshot::default();
+        snap.mem.total_bytes = 16 * 1024 * 1024 * 1024;
+        snap.mem.used_bytes = 8 * 1024 * 1024 * 1024;
+        for step in 0..=600 {
+            store.record(step as f64 * 0.5, &snap);
+        }
+        let (times, _) = store.mem_used_gib.to_slices();
+        let mut pin = Some(10.0); // 290s behind latest = 300.0
+        let mut hover = None;
+        let sel = resolve_selected_ts(&times, 300, &mut pin, &mut hover);
+        assert_eq!(sel, Some(10.0));
+        assert_eq!(pin, Some(10.0));
     }
 }

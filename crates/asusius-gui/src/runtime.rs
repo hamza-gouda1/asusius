@@ -302,6 +302,7 @@ pub enum GuiEvent {
 }
 
 const TELEMETRY_RING_CAP: usize = 240;
+pub const MEM_HISTORY_RING_CAP: usize = 610;
 
 fn push_opt_ring(ring: &mut SeriesRing, t: f64, val: Option<f64>) {
     if let Some(v) = val.filter(|x| x.is_finite()) {
@@ -386,21 +387,21 @@ impl Default for SharedTelemetryStore {
             cpu_mhz: SeriesRing::new(TELEMETRY_RING_CAP),
             cpu_temp: SeriesRing::new(TELEMETRY_RING_CAP),
             cores: BTreeMap::new(),
-            mem_used: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_anon: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_file: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_slab: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_shmem: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_used_gib: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_avail_gib: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_anon_gib: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_file_gib: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_slab_gib: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_shmem_gib: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_psi_some: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_psi_full: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_swap_in_bps: SeriesRing::new(TELEMETRY_RING_CAP),
-            mem_swap_out_bps: SeriesRing::new(TELEMETRY_RING_CAP),
+            mem_used: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_anon: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_file: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_slab: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_shmem: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_used_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_avail_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_anon_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_file_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_slab_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_shmem_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_psi_some: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_psi_full: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_swap_in_bps: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_swap_out_bps: SeriesRing::new(MEM_HISTORY_RING_CAP),
             dgpu_util: SeriesRing::new(TELEMETRY_RING_CAP),
             dgpu_vram_pct: SeriesRing::new(TELEMETRY_RING_CAP),
             dgpu_gr_mhz: SeriesRing::new(TELEMETRY_RING_CAP),
@@ -2943,5 +2944,56 @@ mod tests {
             }
             assert!(applied_ok, "run {run} should emit UpdatesApplied(ok=true)");
         }
+    }
+
+    #[test]
+    fn c4_memory_psi_and_swap_rings_retain_full_5_minute_2hz_resolution() {
+        let mut store = SharedTelemetryStore::default();
+        let mut base = TelemetrySnapshot::default();
+        base.mem.total_bytes = 32 * 1024 * 1024 * 1024;
+        base.mem.used_bytes = 12 * 1024 * 1024 * 1024;
+        base.mem.available_bytes = 20 * 1024 * 1024 * 1024;
+        base.mem.psi_some_avg10 = Some(1.25);
+        base.mem.psi_full_avg10 = Some(0.10);
+        base.mem.swap_in_bps = Some(4096.0);
+        base.mem.swap_out_bps = Some(2048.0);
+        base.cpu.total_pct = 15.0;
+
+        for step in 0..=600 {
+            let t = step as f64 * 0.5;
+            store.record(t, &base);
+        }
+
+        assert_eq!(store.mem_used_gib.len(), 601);
+        assert_eq!(store.mem_psi_some.len(), 601);
+        assert_eq!(store.mem_swap_in_bps.len(), 601);
+        assert_eq!(
+            store.mem_used_gib.to_slices().0.first().copied(),
+            Some(0.0),
+            "oldest sample across full 300 s at 2 Hz must be retained"
+        );
+        // Non-memory rings keep their slimmer TELEMETRY_RING_CAP (240).
+        assert_eq!(store.cpu_total.len(), TELEMETRY_RING_CAP);
+    }
+
+    #[test]
+    fn c4_cadence_transition_1hz_to_2hz_retains_oldest_300s_sample() {
+        let mut store = SharedTelemetryStore::default();
+        let mut snap = TelemetrySnapshot::default();
+        snap.mem.total_bytes = 16 * 1024 * 1024 * 1024;
+        snap.mem.used_bytes = 6 * 1024 * 1024 * 1024;
+        snap.mem.available_bytes = 10 * 1024 * 1024 * 1024;
+
+        // First 120s at 1 Hz (0..120), next 180s at 2 Hz (120.5..=300.0) = 481 samples total.
+        for s in 0..=120 {
+            store.record(s as f64, &snap);
+        }
+        for s in 1..=360 {
+            store.record(120.0 + s as f64 * 0.5, &snap);
+        }
+        let (times, _) = store.mem_used_gib.to_slices();
+        assert_eq!(times.len(), 481);
+        assert_eq!(times.first().copied(), Some(0.0));
+        assert_eq!(times.last().copied(), Some(300.0));
     }
 }
