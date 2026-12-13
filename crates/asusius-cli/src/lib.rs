@@ -588,13 +588,17 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                                 None,
                                             );
                                         }
-                                        Err(e) => plan.set_field_status(
-                                            "cpu_epp",
-                                            asusius_core::ScenarioFieldStatus::Failed,
-                                            Some(e.to_string()),
-                                        ),
+                                        Err(e) => {
+                                            snap.prev_cpu_epp = None;
+                                            plan.set_field_status(
+                                                "cpu_epp",
+                                                asusius_core::ScenarioFieldStatus::Failed,
+                                                Some(e.to_string()),
+                                            );
+                                        }
                                     }
                                 } else {
+                                    snap.prev_cpu_epp = None;
                                     plan.set_field_status(
                                         "cpu_epp",
                                         asusius_core::ScenarioFieldStatus::Unchanged,
@@ -613,13 +617,17 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                                 None,
                                             );
                                         }
-                                        Err(e) => plan.set_field_status(
-                                            "turbo_boost",
-                                            asusius_core::ScenarioFieldStatus::Failed,
-                                            Some(e.to_string()),
-                                        ),
+                                        Err(e) => {
+                                            snap.prev_turbo_boost = None;
+                                            plan.set_field_status(
+                                                "turbo_boost",
+                                                asusius_core::ScenarioFieldStatus::Failed,
+                                                Some(e.to_string()),
+                                            );
+                                        }
                                     }
                                 } else {
+                                    snap.prev_turbo_boost = None;
                                     plan.set_field_status(
                                         "turbo_boost",
                                         asusius_core::ScenarioFieldStatus::Unchanged,
@@ -638,12 +646,17 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                                 None,
                                             );
                                         }
-                                        Err(e) => plan.set_field_status(
-                                            "charge_limit",
-                                            asusius_core::ScenarioFieldStatus::Failed,
-                                            Some(e.to_string()),
-                                        ),
+                                        Err(e) => {
+                                            snap.prev_charge_limit = None;
+                                            plan.set_field_status(
+                                                "charge_limit",
+                                                asusius_core::ScenarioFieldStatus::Failed,
+                                                Some(e.to_string()),
+                                            );
+                                        }
                                     }
+                                } else {
+                                    snap.prev_charge_limit = None;
                                 }
                             }
                             if let Some(kb) = s.kbd_brightness {
@@ -657,12 +670,17 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                                 None,
                                             );
                                         }
-                                        Err(e) => plan.set_field_status(
-                                            "kbd_brightness",
-                                            asusius_core::ScenarioFieldStatus::Failed,
-                                            Some(e.to_string()),
-                                        ),
+                                        Err(e) => {
+                                            snap.prev_kbd_brightness = None;
+                                            plan.set_field_status(
+                                                "kbd_brightness",
+                                                asusius_core::ScenarioFieldStatus::Failed,
+                                                Some(e.to_string()),
+                                            );
+                                        }
                                     }
+                                } else {
+                                    snap.prev_kbd_brightness = None;
                                 }
                             }
                             for (k, &v) in &s.ppt_limits {
@@ -677,12 +695,17 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                                 None,
                                             );
                                         }
-                                        Err(e) => plan.set_field_status(
-                                            &fkey,
-                                            asusius_core::ScenarioFieldStatus::Failed,
-                                            Some(e.to_string()),
-                                        ),
+                                        Err(e) => {
+                                            snap.prev_ppt_limits.remove(k);
+                                            plan.set_field_status(
+                                                &fkey,
+                                                asusius_core::ScenarioFieldStatus::Failed,
+                                                Some(e.to_string()),
+                                            );
+                                        }
                                     }
+                                } else {
+                                    snap.prev_ppt_limits.remove(k);
                                 }
                             }
                             let _ = asusius_core::config::save_recovery_snapshot(&snap_path, &snap);

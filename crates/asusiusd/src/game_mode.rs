@@ -570,6 +570,7 @@ impl GameModeController {
             snap.applied_profile = Some(sc.profile);
             plan.set_field_status("profile", ScenarioFieldStatus::Applied, None);
         } else {
+            snap.prev_profile = None;
             plan.set_field_status(
                 "profile",
                 ScenarioFieldStatus::Failed,
@@ -584,6 +585,7 @@ impl GameModeController {
                         plan.set_field_status("cpu_epp", ScenarioFieldStatus::Applied, None);
                     }
                     Err(e) => {
+                        snap.prev_cpu_epp = None;
                         plan.set_field_status(
                             "cpu_epp",
                             ScenarioFieldStatus::Failed,
@@ -592,6 +594,7 @@ impl GameModeController {
                     }
                 }
             } else {
+                snap.prev_cpu_epp = None;
                 plan.set_field_status("cpu_epp", ScenarioFieldStatus::Unchanged, None);
             }
         }
@@ -603,6 +606,7 @@ impl GameModeController {
                         plan.set_field_status("turbo_boost", ScenarioFieldStatus::Applied, None);
                     }
                     Err(e) => {
+                        snap.prev_turbo_boost = None;
                         plan.set_field_status(
                             "turbo_boost",
                             ScenarioFieldStatus::Failed,
@@ -611,6 +615,7 @@ impl GameModeController {
                     }
                 }
             } else {
+                snap.prev_turbo_boost = None;
                 plan.set_field_status("turbo_boost", ScenarioFieldStatus::Unchanged, None);
             }
         }
@@ -622,6 +627,7 @@ impl GameModeController {
                         plan.set_field_status("kbd_brightness", ScenarioFieldStatus::Applied, None);
                     }
                     Err(e) => {
+                        snap.prev_kbd_brightness = None;
                         plan.set_field_status(
                             "kbd_brightness",
                             ScenarioFieldStatus::Failed,
@@ -629,6 +635,8 @@ impl GameModeController {
                         );
                     }
                 }
+            } else {
+                snap.prev_kbd_brightness = None;
             }
         }
         if let Some(lim) = sc.charge_limit {
@@ -639,9 +647,12 @@ impl GameModeController {
                         plan.set_field_status("charge_limit", ScenarioFieldStatus::Applied, None);
                     }
                     Err(e) => {
+                        snap.prev_charge_limit = None;
                         plan.set_field_status("charge_limit", ScenarioFieldStatus::Failed, Some(e));
                     }
                 }
+            } else {
+                snap.prev_charge_limit = None;
             }
         }
         for (name, &val) in &sc.ppt_limits {
@@ -653,6 +664,7 @@ impl GameModeController {
                         plan.set_field_status(&fkey, ScenarioFieldStatus::Applied, None);
                     }
                     Err(e) => {
+                        snap.prev_ppt_limits.remove(name);
                         plan.set_field_status(
                             &fkey,
                             ScenarioFieldStatus::Failed,
@@ -660,6 +672,8 @@ impl GameModeController {
                         );
                     }
                 }
+            } else {
+                snap.prev_ppt_limits.remove(name);
             }
         }
         self.last_apply_plan = Some(plan);
@@ -862,5 +876,90 @@ impl GameModeController {
 
         self.last_restore_report = Some(rep.clone());
         rep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asusius_core::scenarios::builtin_scenarios;
+    use asusius_sys::dbus::MockDbusTransport;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn unapplied_failed_cpu_fields_are_cleared_before_restore() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mk = |rel: &str, txt: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, txt).unwrap();
+            p
+        };
+        mk("sys/firmware/acpi/platform_profile", "performance\n");
+        mk(
+            "sys/firmware/acpi/platform_profile_choices",
+            "quiet balanced performance\n",
+        );
+        mk(
+            "sys/class/power_supply/BAT0/charge_control_end_threshold",
+            "75\n",
+        );
+        mk("sys/class/leds/asus::kbd_backlight/brightness", "3\n");
+        mk("sys/class/leds/asus::kbd_backlight/max_brightness", "3\n");
+        let epp = mk(
+            "sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference",
+            "performance\n",
+        );
+        mk(
+            "sys/devices/system/cpu/cpufreq/policy0/energy_performance_available_preferences",
+            "performance power\n",
+        );
+        let turbo = mk("sys/devices/system/cpu/intel_pstate/no_turbo", "0\n");
+
+        fs::set_permissions(&epp, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&turbo, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let sysfs = SysfsBackend::with_root(root);
+        let dbus = MockDbusTransport::default();
+        *dbus.profile.lock().unwrap() = Profile::Performance;
+        *dbus.threshold.lock().unwrap() = 75;
+        let state_dir = root.join("state");
+        let snap_path = state_dir.join("active-scenario.json");
+        let mut ctrl = GameModeController::new(&state_dir);
+
+        let quiet_study = builtin_scenarios()
+            .into_iter()
+            .find(|s| s.id == "quiet-study")
+            .unwrap();
+        let tr = ctrl
+            .apply_manual_scenario(&quiet_study, &sysfs, &dbus, 100.0)
+            .await;
+        assert_eq!(tr, GameModeTransition::Activated("quiet-study".into()));
+
+        let persisted: ScenarioSnapshot =
+            serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+        assert_eq!(persisted.prev_profile, Some(Profile::Performance));
+        assert_eq!(persisted.applied_profile, Some(Profile::Quiet));
+        assert_eq!(persisted.prev_cpu_epp, None);
+        assert_eq!(persisted.applied_cpu_epp, None);
+        assert_eq!(persisted.prev_turbo_boost, None);
+        assert_eq!(persisted.applied_turbo_boost, None);
+        assert_eq!(persisted.prev_kbd_brightness, Some(3));
+        assert_eq!(persisted.applied_kbd_brightness, Some(1));
+        assert_eq!(persisted.prev_charge_limit, Some(75));
+        assert_eq!(persisted.applied_charge_limit, Some(80));
+
+        let rst = ctrl.restore_manual_scenario(&sysfs, &dbus).await;
+        assert_eq!(rst, GameModeTransition::Restored("quiet-study".into()));
+        assert!(!snap_path.exists());
+        assert_eq!(sysfs.get_profile().unwrap(), Profile::Performance);
+        assert_eq!(sysfs.get_battery_threshold().unwrap(), 75);
+        assert_eq!(sysfs.get_kbd_brightness().unwrap().0, 3);
+
+        // Restore write bits so TempDir cleanup always succeeds.
+        let _ = fs::set_permissions(&epp, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&turbo, fs::Permissions::from_mode(0o644));
     }
 }
