@@ -606,3 +606,49 @@ async fn a8_journal_prereq_blocks_first_write_and_failed_restore_retains_journal
     assert!(!runner_restart.journal_path().exists());
     assert_eq!(dbus.kbd_effects.lock().unwrap().last().unwrap(), &original);
 }
+
+#[tokio::test]
+async fn rapid_consecutive_profile_switches_apply_immediately_without_throttle() {
+    let td = tempdir().unwrap();
+    let dbus = MockDbusTransport::default();
+    let mut cfg = EffectsConfig {
+        active: Some("profile".into()),
+        fps: 30,
+        max_write_hz: 1.0,
+        smoothing_s: 0.25,
+        params: Default::default(),
+        notifications: EffectsNotificationsConfig::default(),
+    };
+    cfg.params.insert(
+        "profile".into(),
+        json!({"quiet": "#2f6fdf", "balanced": "#ffffff", "performance": "#ee0a0a"}),
+    );
+
+    let mut runner = RgbRunner::new(td.path());
+    let mut inputs = RgbInputs {
+        profile: Some(Profile::Balanced),
+        ..Default::default()
+    };
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 10.00, false)
+            .await,
+        Some([255, 255, 255])
+    );
+
+    inputs.profile = Some(Profile::Performance);
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 10.02, false)
+            .await,
+        Some([238, 10, 10])
+    );
+
+    inputs.profile = Some(Profile::Quiet);
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 10.04, false)
+            .await,
+        Some([47, 111, 223])
+    );
+}

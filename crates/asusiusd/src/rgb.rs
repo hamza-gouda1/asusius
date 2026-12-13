@@ -653,8 +653,13 @@ impl RgbRunner {
 
     pub fn invalidate_cache(&mut self) {
         self.last_written_rgb = None;
+        self.last_write_ts = -1000.0;
         self.fail_count = 0;
         self.backoff_until = 0.0;
+        self.last_bri_check_ts = -1000.0;
+    }
+
+    pub fn refresh_brightness_next_tick(&mut self) {
         self.last_bri_check_ts = -1000.0;
     }
 
@@ -963,7 +968,8 @@ impl RgbRunner {
 
         let animated = flash_active || is_animated_effect(cfg);
         let min_dt = 1.0 / cfg.max_write_hz.clamp(0.5, FRAME_HZ);
-        if (now_s - self.last_write_ts) < min_dt
+        if animated
+            && (now_s - self.last_write_ts) < min_dt
             && self.last_written_effect.as_deref() == Some(active_name)
         {
             return None;

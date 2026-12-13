@@ -1506,6 +1506,7 @@ async fn handle_command(
 ) {
     match cmd {
         GuiCommand::SetProfile(p) => {
+            let mut dbus_used = false;
             let res = if ctx.is_simulated() {
                 let r = ctx.sysfs.set_profile(p);
                 if let Some(d) = ctx.dbus_transport().await {
@@ -1513,10 +1514,20 @@ async fn handle_command(
                 }
                 r
             } else if let Some(d) = ctx.dbus().await {
+                dbus_used = true;
                 d.set_profile(p).await.map(|_| ())
             } else {
                 ctx.sysfs.set_profile(p)
             };
+            if res.is_ok() && !ctx.is_simulated() && ctx.sock_path.exists() {
+                if !dbus_used {
+                    let _ = send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if let Ok(st) = query_daemon_status(&ctx.sock_path).await {
+                    let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
+                }
+            }
             notify_res(
                 ev_tx,
                 res.map(|()| format!("Profile set to {}", p.cli_name()))
@@ -1729,12 +1740,14 @@ async fn handle_command(
             let path = ctx.effective_config_path();
             match AppConfig::apply_patch(Some(&path), &patch) {
                 Ok(_cfg) => {
+                    let mut reloaded_ok = false;
                     let msg = if reload_daemon && !ctx.use_fake_world {
                         if ctx.sock_path.exists()
                             && send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({}))
                                 .await
                                 .is_ok()
                         {
+                            reloaded_ok = true;
                             "Saved"
                         } else {
                             "Saved · service hasn't reloaded"
@@ -1742,6 +1755,28 @@ async fn handle_command(
                     } else {
                         "Saved"
                     };
+                    if reloaded_ok {
+                        if let ConfigPatch::SetEffects { value, .. } = &patch {
+                            let want_running = value
+                                .active
+                                .as_deref()
+                                .is_some_and(|s| !s.is_empty() && s != "off");
+                            let mut latest = None;
+                            for _ in 0..10 {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                if let Ok(st) = query_daemon_status(&ctx.sock_path).await {
+                                    let done = st.effects.running == want_running;
+                                    latest = Some(st);
+                                    if done {
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(st) = latest {
+                                let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
+                            }
+                        }
+                    }
                     let _ = ev_tx.send(GuiEvent::ActionOk(msg.into())).await;
                 }
                 Err(e) => {

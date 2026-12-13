@@ -799,6 +799,22 @@ pub fn idle_house_interval(cfg: &AppConfig, eng: &AutomationEngine) -> Duration 
     }
 }
 
+pub fn should_wake_on_props_changed<'a, I>(iface: &str, changed_keys: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    match iface {
+        "xyz.ljones.Platform" => changed_keys
+            .into_iter()
+            .any(|k| matches!(k, "PlatformProfile" | "ChargeControlEndThreshold")),
+        "org.freedesktop.UPower.PowerProfiles" => {
+            changed_keys.into_iter().any(|k| k == "ActiveProfile")
+        }
+        "xyz.ljones.Aura" => changed_keys.into_iter().any(|k| k == "Brightness"),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct KbdIdleController {
     dimmed: bool,
@@ -1010,27 +1026,61 @@ pub async fn run_daemon(
     });
 
     let (sleep_tx, mut sleep_rx) = tokio::sync::mpsc::channel::<bool>(4);
-    let sleep_task = if !sysfs.is_fake() {
+    let wake_for_bus = wake_notify.clone();
+    let sys_signal_task = if !sysfs.is_fake() {
         Some(tokio::spawn(async move {
             use futures_util::StreamExt;
-            if let Ok(conn) = zbus::Connection::system().await {
-                if let Ok(proxy) = zbus::Proxy::new(
-                    &conn,
-                    "org.freedesktop.login1",
-                    "/org/freedesktop/login1",
-                    "org.freedesktop.login1.Manager",
-                )
-                .await
-                {
-                    if let Ok(mut stream) = proxy.receive_signal("PrepareForSleep").await {
-                        while let Some(msg) = stream.next().await {
-                            if let Ok(going) = msg.body().deserialize::<bool>() {
-                                if sleep_tx.send(going).await.is_err() {
-                                    break;
-                                }
+            let Ok(conn) = zbus::Connection::system().await else {
+                return;
+            };
+            if let Ok(dbus_proxy) = zbus::Proxy::new(
+                &conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .await
+            {
+                for rule in [
+                    "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                    "type='signal',path='/xyz/ljones',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+                    "type='signal',path='/org/freedesktop/UPower/PowerProfiles',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+                    "type='signal',path_namespace='/xyz/ljones/aura',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+                ] {
+                    let _ = dbus_proxy.call::<_, _, ()>("AddMatch", &(rule,)).await;
+                }
+            }
+            let mut stream = zbus::MessageStream::from(&conn);
+            while let Some(Ok(msg)) = stream.next().await {
+                match msg.header().member().map(|m| m.as_str()) {
+                    Some("PrepareForSleep") => {
+                        if let Ok(going) = msg.body().deserialize::<bool>() {
+                            if sleep_tx.send(going).await.is_err() {
+                                break;
                             }
                         }
                     }
+                    Some("PropertiesChanged") => {
+                        type PropsChangedBody = (
+                            String,
+                            std::collections::HashMap<String, zbus::OwnedVariant>,
+                            Vec<String>,
+                        );
+                        if let Ok((iface, changed, invalidated)) =
+                            msg.body().deserialize::<PropsChangedBody>()
+                        {
+                            if should_wake_on_props_changed(
+                                &iface,
+                                changed.keys().map(String::as_str),
+                            ) || should_wake_on_props_changed(
+                                &iface,
+                                invalidated.iter().map(String::as_str),
+                            ) {
+                                wake_for_bus.notify_one();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }))
@@ -1153,6 +1203,7 @@ pub async fn run_daemon(
                 }
 
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
+                rgb.refresh_brightness_next_tick();
                 let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
                 let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
                 last_rgb_profile = cur_st.profile.clone();
@@ -1499,7 +1550,7 @@ pub async fn run_daemon(
     }
 
     accept_task.abort();
-    if let Some(t) = sleep_task {
+    if let Some(t) = sys_signal_task {
         t.abort();
     }
     hub.broadcast(&IpcEvent::new(
@@ -1806,5 +1857,33 @@ mod display_auto_tests {
         ctrl.step_with_idle_ms(&cfg, Some(false), Some(50), &sysfs, &dbus)
             .await;
         assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 2);
+    }
+
+    #[test]
+    fn should_wake_on_props_changed_filters_relevant_properties() {
+        assert!(should_wake_on_props_changed(
+            "xyz.ljones.Platform",
+            ["PlatformProfile"]
+        ));
+        assert!(should_wake_on_props_changed(
+            "xyz.ljones.Platform",
+            ["ChargeControlEndThreshold"]
+        ));
+        assert!(should_wake_on_props_changed(
+            "org.freedesktop.UPower.PowerProfiles",
+            ["ActiveProfile"]
+        ));
+        assert!(should_wake_on_props_changed(
+            "xyz.ljones.Aura",
+            ["Brightness"]
+        ));
+        assert!(!should_wake_on_props_changed(
+            "xyz.ljones.Aura",
+            ["LedModeData"]
+        ));
+        assert!(!should_wake_on_props_changed(
+            "org.freedesktop.UPower.PowerProfiles",
+            ["ActiveProfileHolds"]
+        ));
     }
 }
