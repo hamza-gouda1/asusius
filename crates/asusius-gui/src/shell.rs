@@ -8,7 +8,7 @@
 //! 30 s page-parking timer with state preservation, interactive header controls,
 //! IPC push reactivity, QuickJump (`Ctrl+K`), and `ShortcutsWindow`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -31,8 +31,8 @@ use crate::prefs::{load_prefs, save_prefs, UiPrefs};
 use crate::runtime::{DaemonStatus, GuiBackendHub, GuiCommand, GuiEvent};
 use crate::theme::{app_icon_texture, ThemeStyles, APP_ID};
 use crate::viewmodels::{
-    battery_icon_name, find_nav_entry, gpu_vendor_title, power_state_text, profile_display_info,
-    NavSection, NAV_ENTRIES,
+    battery_icon_name, find_nav_entry, gpu_sidebar_label, gpu_vendor_title, nav_section_heading,
+    power_state_text, profile_display_info, NavSection, NAV_ENTRIES,
 };
 
 pub const PARK_AFTER_S: u64 = 30;
@@ -78,7 +78,11 @@ struct WindowState {
     sidebar_list: gtk4::ListBox,
     sidebar_scroll: gtk4::ScrolledWindow,
     row_titles: HashMap<String, gtk4::Label>,
+    page_titles: HashMap<String, String>,
     row_by_key: HashMap<String, gtk4::ListBoxRow>,
+    graphics_row: Option<gtk4::ListBoxRow>,
+    graphics_chevron: Option<gtk4::Image>,
+    graphics_expanded: Rc<Cell<bool>>,
     updates_badge: gtk4::Label,
     header_title: adw::WindowTitle,
     content_page: adw::NavigationPage,
@@ -227,12 +231,21 @@ pub fn all_palette_entries() -> Vec<PaletteEntry> {
     let mut out = Vec::with_capacity(NAV_ENTRIES.len() + PALETTE_ACTIONS.len());
     for entry in &NAV_ENTRIES {
         let badge = match entry.section {
+            NavSection::Overview => "Overview",
             NavSection::Monitor => "Monitor",
-            NavSection::Control => "Control",
+            NavSection::Laptop => "Laptop",
+            NavSection::Automation => "Automation",
+            NavSection::System => "System",
+        };
+        let title = match entry.key {
+            "dgpu" => "NVIDIA graphics",
+            "igpu" => "Intel graphics",
+            "automation" => "Automation rules",
+            _ => entry.title,
         };
         out.push(PaletteEntry {
             id: format!("page:{}", entry.key),
-            title: entry.title,
+            title,
             keywords: entry.keywords,
             badge,
             icon_name: entry.icon_name,
@@ -603,30 +616,66 @@ fn build_main_window_internal(
 
     let mut row_by_key: HashMap<String, gtk4::ListBoxRow> = HashMap::new();
     let mut row_titles: HashMap<String, gtk4::Label> = HashMap::new();
+    let mut page_titles: HashMap<String, String> = HashMap::new();
     let mut last_section: Option<NavSection> = None;
+    let mut graphics_row: Option<gtk4::ListBoxRow> = None;
+    let mut graphics_chevron: Option<gtk4::Image> = None;
+    let graphics_expanded = Rc::new(Cell::new(true));
+
     for entry in &NAV_ENTRIES {
         if last_section != Some(entry.section) {
             last_section = Some(entry.section);
-            let hdr_row = gtk4::ListBoxRow::new();
-            hdr_row.set_selectable(false);
-            hdr_row.set_activatable(false);
-            let lbl = gtk4::Label::new(Some(match entry.section {
-                NavSection::Monitor => "MONITOR",
-                NavSection::Control => "CONTROL",
-            }));
-            lbl.add_css_class("sidebar-section");
-            lbl.set_xalign(0.0);
-            hdr_row.set_child(Some(&lbl));
-            sidebar_list.append(&hdr_row);
+            if let Some(heading) = nav_section_heading(entry.section) {
+                let hdr_row = gtk4::ListBoxRow::new();
+                hdr_row.add_css_class("sidebar-group-header");
+                hdr_row.set_selectable(false);
+                hdr_row.set_activatable(false);
+                let lbl = gtk4::Label::new(Some(heading));
+                lbl.add_css_class("sidebar-section");
+                lbl.set_xalign(0.0);
+                hdr_row.set_child(Some(&lbl));
+                sidebar_list.append(&hdr_row);
+            }
         }
+        if entry.key == "dgpu" {
+            let grp_row = gtk4::ListBoxRow::new();
+            grp_row.set_widget_name("group:graphics");
+            grp_row.set_selectable(false);
+            grp_row.set_activatable(true);
+            let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            hbox.set_margin_top(4);
+            hbox.set_margin_bottom(4);
+            hbox.set_margin_start(6);
+            hbox.set_margin_end(6);
+            let ico = gtk4::Image::from_icon_name("video-display-symbolic");
+            ico.set_pixel_size(16);
+            let lbl = gtk4::Label::new(Some("Graphics"));
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            let chev = gtk4::Image::from_icon_name("pan-down-symbolic");
+            chev.set_pixel_size(14);
+            chev.add_css_class("dim-label");
+            hbox.append(&ico);
+            hbox.append(&lbl);
+            hbox.append(&chev);
+            grp_row.set_child(Some(&hbox));
+            sidebar_list.append(&grp_row);
+            graphics_row = Some(grp_row);
+            graphics_chevron = Some(chev);
+        }
+        let is_gfx_child = matches!(entry.key, "dgpu" | "igpu");
         let row = gtk4::ListBoxRow::new();
         row.set_widget_name(entry.key);
+        if is_gfx_child {
+            row.add_css_class("sidebar-subrow");
+        }
         let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        hbox.set_margin_top(6);
-        hbox.set_margin_bottom(6);
-        hbox.set_margin_start(6);
+        hbox.set_margin_top(4);
+        hbox.set_margin_bottom(4);
+        hbox.set_margin_start(if is_gfx_child { 22 } else { 6 });
         hbox.set_margin_end(6);
         let ico = gtk4::Image::from_icon_name(entry.icon_name);
+        ico.set_pixel_size(16);
         let lbl = gtk4::Label::new(Some(entry.title));
         lbl.set_xalign(0.0);
         lbl.set_hexpand(true);
@@ -638,6 +687,13 @@ fn build_main_window_internal(
         row.set_child(Some(&hbox));
         row_by_key.insert(entry.key.to_string(), row.clone());
         row_titles.insert(entry.key.to_string(), lbl);
+        let full_title = match entry.key {
+            "dgpu" => "NVIDIA graphics",
+            "igpu" => "Intel graphics",
+            "automation" => "Automation",
+            _ => entry.title,
+        };
+        page_titles.insert(entry.key.to_string(), full_title.to_string());
         sidebar_list.append(&row);
     }
 
@@ -685,13 +741,8 @@ fn build_main_window_internal(
     profile_chip.set_tooltip_text(Some("Power profile"));
     profile_chip.set_menu_model(Some(&build_profile_menu()));
     let chip_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let chip_dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    chip_dot.add_css_class("chip-dot");
-    chip_dot.set_size_request(8, 8);
-    chip_dot.set_valign(gtk4::Align::Center);
     let profile_icon = gtk4::Image::from_icon_name("power-profile-balanced-symbolic");
     let profile_label = gtk4::Label::new(Some("Balanced"));
-    chip_box.append(&chip_dot);
     chip_box.append(&profile_icon);
     chip_box.append(&profile_label);
     profile_chip.set_child(Some(&chip_box));
@@ -761,7 +812,11 @@ fn build_main_window_internal(
         sidebar_list: sidebar_list.clone(),
         sidebar_scroll: sb_scroll,
         row_titles,
+        page_titles,
         row_by_key: row_by_key.clone(),
+        graphics_row,
+        graphics_chevron,
+        graphics_expanded: Rc::clone(&graphics_expanded),
         updates_badge,
         header_title,
         content_page,
@@ -820,6 +875,16 @@ fn build_main_window_internal(
     win.connect_suspended_notify(move |w| sv2(w));
     let sv3 = sync_pause;
     win.connect_map(move |w| sv3(w));
+
+    // Collapsible Graphics section toggle on row activation
+    let st_gfx = Rc::clone(&state);
+    sidebar_list.connect_row_activated(move |_, row| {
+        if row.widget_name() == "group:graphics" {
+            let st = st_gfx.borrow();
+            st.graphics_expanded.set(!st.graphics_expanded.get());
+            sync_graphics_rows(&st);
+        }
+    });
 
     // Row selection navigation with unsaved-draft guard
     let st_sel = Rc::clone(&state);
@@ -1034,7 +1099,12 @@ fn build_main_window_internal(
 
 fn apply_updates_badge(badge: &gtk4::Label, count: usize) {
     if count > 0 {
-        badge.set_label(&count.to_string());
+        let txt = if count > 99 {
+            "99+".to_string()
+        } else {
+            count.to_string()
+        };
+        badge.set_label(&txt);
         badge.set_visible(true);
         let tip = if count == 1 {
             "1 update available".to_string()
@@ -1046,6 +1116,34 @@ fn apply_updates_badge(badge: &gtk4::Label, count: usize) {
         badge.set_label("");
         badge.set_visible(false);
         badge.set_tooltip_text(None);
+    }
+}
+
+fn sync_graphics_rows(st: &WindowState) {
+    let dgpu_ok = st
+        .last_static
+        .as_ref()
+        .is_none_or(|info| info.dgpu_pci_addr.is_some() || info.dgpu_name.is_some());
+    let igpu_ok = st
+        .last_static
+        .as_ref()
+        .is_none_or(|info| info.igpu_pci_addr.is_some() || info.igpu_name.is_some());
+    let expanded = st.graphics_expanded.get();
+    if let Some(ref grp) = st.graphics_row {
+        grp.set_visible(dgpu_ok || igpu_ok);
+    }
+    if let Some(ref chev) = st.graphics_chevron {
+        chev.set_icon_name(Some(if expanded {
+            "pan-down-symbolic"
+        } else {
+            "pan-end-symbolic"
+        }));
+    }
+    if let Some(row) = st.row_by_key.get("dgpu") {
+        row.set_visible(dgpu_ok && expanded);
+    }
+    if let Some(row) = st.row_by_key.get("igpu") {
+        row.set_visible(igpu_ok && expanded);
     }
 }
 
@@ -1232,11 +1330,21 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
             }
         }
         st.stack.set_visible_child_name(key);
+        if matches!(key, "dgpu" | "igpu") && !st.graphics_expanded.get() {
+            st.graphics_expanded.set(true);
+            sync_graphics_rows(&st);
+        }
         let dyn_title = st
-            .row_titles
+            .page_titles
             .get(key)
-            .map(|l| l.text().to_string())
             .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| {
+                st.row_titles
+                    .get(key)
+                    .map(|l| l.text().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| entry.title.to_string());
         st.header_title.set_title(&dyn_title);
         st.content_page.set_title(&dyn_title);
@@ -1269,10 +1377,11 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                 let h = f64::from(bounds.height());
                 let page_h = adj.page_size();
                 let val = adj.value();
-                if y < val {
-                    adj.set_value(y);
-                } else if y + h > val + page_h {
-                    adj.set_value((y + h - page_h).max(0.0));
+                const SCROLL_MARGIN: f64 = 28.0;
+                if y - SCROLL_MARGIN < val {
+                    adj.set_value((y - SCROLL_MARGIN).max(0.0));
+                } else if y + h + SCROLL_MARGIN > val + page_h {
+                    adj.set_value((y + h + SCROLL_MARGIN - page_h).max(0.0));
                 }
             }
         });
@@ -1337,23 +1446,26 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
     match &ev {
         GuiEvent::StaticInfo(info) => {
             if let Some(lbl) = st.row_titles.get("dgpu") {
-                let t = gpu_vendor_title(info.dgpu_name.as_deref(), "NVIDIA graphics");
-                lbl.set_text(&t);
+                let short = gpu_sidebar_label(info.dgpu_name.as_deref(), "NVIDIA");
+                lbl.set_text(&short);
             }
             if let Some(lbl) = st.row_titles.get("igpu") {
-                let t = gpu_vendor_title(info.igpu_name.as_deref(), "Intel graphics");
-                lbl.set_text(&t);
+                let short = gpu_sidebar_label(info.igpu_name.as_deref(), "Intel");
+                lbl.set_text(&short);
             }
-            if let Some(row) = st.row_by_key.get("dgpu") {
-                row.set_visible(info.dgpu_pci_addr.is_some() || info.dgpu_name.is_some());
-            }
-            if let Some(row) = st.row_by_key.get("igpu") {
-                row.set_visible(info.igpu_pci_addr.is_some() || info.igpu_name.is_some());
-            }
+            st.page_titles.insert(
+                "dgpu".to_string(),
+                gpu_vendor_title(info.dgpu_name.as_deref(), "NVIDIA graphics"),
+            );
+            st.page_titles.insert(
+                "igpu".to_string(),
+                gpu_vendor_title(info.igpu_name.as_deref(), "Intel graphics"),
+            );
             for p in st.pages.values_mut() {
                 p.on_static_info(info);
             }
             st.last_static = Some((**info).clone());
+            sync_graphics_rows(&st);
         }
         GuiEvent::Telemetry(snap) => {
             let txt = power_state_text(
@@ -1461,9 +1573,12 @@ fn build_primary_menu() -> gio::Menu {
     let root = gio::Menu::new();
 
     let nav_sec = gio::Menu::new();
-    nav_sec.append(Some("Jump to page…"), Some("win.quick-jump"));
+    nav_sec.append(Some("Search pages & actions…"), Some("win.quick-jump"));
     nav_sec.append(Some("Refresh"), Some("win.refresh"));
     root.append_section(None, &nav_sec);
+
+    let prof_sub = build_profile_menu();
+    root.append_submenu(Some("Power profile"), &prof_sub);
 
     let scheme = gio::Menu::new();
     scheme.append(Some("Follow System"), Some("app.scheme::system"));
@@ -1598,7 +1713,7 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
 
 fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowState>>) {
     let dlg = adw::Dialog::builder()
-        .title("Command Palette & Jump")
+        .title("Command palette")
         .content_width(450)
         .content_height(480)
         .build();
@@ -1614,9 +1729,7 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     vbox.set_margin_end(14);
 
     let search = gtk4::SearchEntry::new();
-    search.set_placeholder_text(Some(
-        "Jump to any page or run an action (e.g. quiet, charge 80)…",
-    ));
+    search.set_placeholder_text(Some("Search pages and actions…"));
     vbox.append(&search);
 
     let entries = Rc::new(all_palette_entries());
@@ -1630,10 +1743,10 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
         let dyn_title = match entry.kind {
             PaletteKind::Page(key) => state
                 .borrow()
-                .row_titles
+                .page_titles
                 .get(key)
-                .map(|l| l.text().to_string())
                 .filter(|s| !s.is_empty())
+                .cloned()
                 .unwrap_or_else(|| entry.title.to_string()),
             PaletteKind::Action(_) => entry.title.to_string(),
         };

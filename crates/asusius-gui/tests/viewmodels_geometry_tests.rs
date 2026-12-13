@@ -16,16 +16,27 @@ use proptest::prelude::*;
 #[test]
 fn nav_entries_exact_21_pages_contract() {
     assert_eq!(NAV_ENTRIES.len(), 21);
+    let over = NAV_ENTRIES
+        .iter()
+        .filter(|e| e.section == NavSection::Overview)
+        .count();
     let mon = NAV_ENTRIES
         .iter()
         .filter(|e| e.section == NavSection::Monitor)
         .count();
-    let ctl = NAV_ENTRIES
+    let lap = NAV_ENTRIES
         .iter()
-        .filter(|e| e.section == NavSection::Control)
+        .filter(|e| e.section == NavSection::Laptop)
         .count();
-    assert_eq!(mon, 10);
-    assert_eq!(ctl, 11);
+    let auto_n = NAV_ENTRIES
+        .iter()
+        .filter(|e| e.section == NavSection::Automation)
+        .count();
+    let sys_n = NAV_ENTRIES
+        .iter()
+        .filter(|e| e.section == NavSection::System)
+        .count();
+    assert_eq!((over, mon, lap, auto_n, sys_n), (1, 8, 7, 2, 3));
 
     let keys: BTreeSet<&str> = NAV_ENTRIES.iter().map(|e| e.key).collect();
     assert_eq!(keys.len(), 21);
@@ -53,9 +64,8 @@ macro_rules! nav_key_cases {
 }
 
 nav_key_cases! {
-    nk_dash => ("dashboard", NavSection::Monitor, 1),
+    nk_dash => ("dashboard", NavSection::Overview, 1),
     nk_procs => ("processes", NavSection::Monitor, 1),
-    nk_svcs => ("services", NavSection::Monitor, 1),
     nk_cpu => ("cpu", NavSection::Monitor, 2),
     nk_mem => ("memory", NavSection::Monitor, 2),
     nk_dgpu => ("dgpu", NavSection::Monitor, 2),
@@ -63,17 +73,18 @@ nav_key_cases! {
     nk_fanmon => ("fanmon", NavSection::Monitor, 2),
     nk_storage => ("storage", NavSection::Monitor, 2),
     nk_net => ("network", NavSection::Monitor, 2),
-    nk_perf => ("performance", NavSection::Control, 1),
-    nk_fans => ("fans", NavSection::Control, 1),
-    nk_gpu => ("gpu", NavSection::Control, 1),
-    nk_disp => ("display", NavSection::Control, 1),
-    nk_gest => ("gestures", NavSection::Control, 1),
-    nk_bat => ("battery", NavSection::Control, 1),
-    nk_kbd => ("keyboard", NavSection::Control, 1),
-    nk_auto => ("automation", NavSection::Control, 1),
-    nk_agent => ("agent", NavSection::Control, 1),
-    nk_upd => ("updates", NavSection::Control, 1),
-    nk_about => ("about", NavSection::Control, 1),
+    nk_perf => ("performance", NavSection::Laptop, 1),
+    nk_fans => ("fans", NavSection::Laptop, 1),
+    nk_gpu => ("gpu", NavSection::Laptop, 1),
+    nk_disp => ("display", NavSection::Laptop, 1),
+    nk_bat => ("battery", NavSection::Laptop, 1),
+    nk_kbd => ("keyboard", NavSection::Laptop, 1),
+    nk_gest => ("gestures", NavSection::Laptop, 1),
+    nk_auto => ("automation", NavSection::Automation, 1),
+    nk_agent => ("agent", NavSection::Automation, 1),
+    nk_svcs => ("services", NavSection::System, 1),
+    nk_upd => ("updates", NavSection::System, 1),
+    nk_about => ("about", NavSection::System, 1),
 }
 
 macro_rules! fmt_bytes_cases {

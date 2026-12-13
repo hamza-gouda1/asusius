@@ -574,9 +574,9 @@ macro_rules! nav_section_matrix {
 }
 
 nav_section_matrix! {
-    ns_dash => ("dashboard", NavSection::Monitor, false),
+    ns_dash => ("dashboard", NavSection::Overview, false),
     ns_procs => ("processes", NavSection::Monitor, true),
-    ns_svcs => ("services", NavSection::Monitor, true),
+    ns_svcs => ("services", NavSection::System, true),
     ns_cpu => ("cpu", NavSection::Monitor, true),
     ns_mem => ("memory", NavSection::Monitor, true),
     ns_dgpu => ("dgpu", NavSection::Monitor, true),
@@ -584,17 +584,17 @@ nav_section_matrix! {
     ns_fanmon => ("fanmon", NavSection::Monitor, true),
     ns_stor => ("storage", NavSection::Monitor, true),
     ns_net => ("network", NavSection::Monitor, true),
-    ns_perf => ("performance", NavSection::Control, true),
-    ns_fans => ("fans", NavSection::Control, true),
-    ns_gpu => ("gpu", NavSection::Control, true),
-    ns_disp => ("display", NavSection::Control, true),
-    ns_gest => ("gestures", NavSection::Control, true),
-    ns_bat => ("battery", NavSection::Control, true),
-    ns_kbd => ("keyboard", NavSection::Control, true),
-    ns_auto => ("automation", NavSection::Control, true),
-    ns_agent => ("agent", NavSection::Control, true),
-    ns_upd => ("updates", NavSection::Control, true),
-    ns_abt => ("about", NavSection::Control, true),
+    ns_perf => ("performance", NavSection::Laptop, true),
+    ns_fans => ("fans", NavSection::Laptop, true),
+    ns_gpu => ("gpu", NavSection::Laptop, true),
+    ns_disp => ("display", NavSection::Laptop, true),
+    ns_gest => ("gestures", NavSection::Laptop, true),
+    ns_bat => ("battery", NavSection::Laptop, true),
+    ns_kbd => ("keyboard", NavSection::Laptop, true),
+    ns_auto => ("automation", NavSection::Automation, true),
+    ns_agent => ("agent", NavSection::Automation, true),
+    ns_upd => ("updates", NavSection::System, true),
+    ns_abt => ("about", NavSection::System, true),
 }
 
 #[test]

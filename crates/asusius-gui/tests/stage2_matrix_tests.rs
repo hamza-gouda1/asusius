@@ -426,7 +426,7 @@ fn stage2_additional_invariants_across_modules() {
             .iter()
             .filter(|e| e.section == NavSection::Monitor && e.parkable)
             .count(),
-        9
+        8
     );
     assert!(find_nav_entry("about").unwrap().parkable);
     assert_eq!(axis_span(None, Some(0.0), 10.0, 4, 0.0, 5.0, None).0, 0.0);

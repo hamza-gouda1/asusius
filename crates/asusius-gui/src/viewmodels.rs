@@ -16,8 +16,21 @@ use crate::palette::wcag_contrast_ratio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavSection {
+    Overview,
     Monitor,
-    Control,
+    Laptop,
+    Automation,
+    System,
+}
+
+pub fn nav_section_heading(section: NavSection) -> Option<&'static str> {
+    match section {
+        NavSection::Overview => None,
+        NavSection::Monitor => Some("MONITOR"),
+        NavSection::Laptop => Some("LAPTOP"),
+        NavSection::Automation => Some("AUTOMATION"),
+        NavSection::System => Some("SYSTEM"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +49,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "dashboard",
         title: "Dashboard",
         icon_name: "view-grid-symbolic",
-        section: NavSection::Monitor,
+        section: NavSection::Overview,
         keywords: "dashboard overview summary home",
         parkable: false,
         sample_hz: 1,
@@ -47,15 +60,6 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         icon_name: "view-list-bullet-symbolic",
         section: NavSection::Monitor,
         keywords: "apps tasks top kill priority",
-        parkable: true,
-        sample_hz: 1,
-    },
-    NavEntry {
-        key: "services",
-        title: "Services",
-        icon_name: "system-run-symbolic",
-        section: NavSection::Monitor,
-        keywords: "systemd daemon unit service",
         parkable: true,
         sample_hz: 1,
     },
@@ -79,19 +83,19 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     },
     NavEntry {
         key: "dgpu",
-        title: "NVIDIA graphics",
+        title: "NVIDIA",
         icon_name: "asusius-dgpu-symbolic",
         section: NavSection::Monitor,
-        keywords: "nvidia rtx dgpu vram d3cold",
+        keywords: "nvidia rtx dgpu graphics vram d3cold",
         parkable: true,
         sample_hz: 2,
     },
     NavEntry {
         key: "igpu",
-        title: "Intel graphics",
+        title: "Intel",
         icon_name: "asusius-igpu-symbolic",
         section: NavSection::Monitor,
-        keywords: "intel amd igpu rc6 fdinfo drm",
+        keywords: "intel amd igpu graphics rc6 fdinfo drm",
         parkable: true,
         sample_hz: 2,
     },
@@ -126,8 +130,8 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "performance",
         title: "Performance",
         icon_name: "power-profile-performance-symbolic",
-        section: NavSection::Control,
-        keywords: "profile quiet balanced limits ppt scenarios game mode",
+        section: NavSection::Laptop,
+        keywords: "profile quiet balanced preset limits ppt game mode",
         parkable: true,
         sample_hz: 1,
     },
@@ -135,7 +139,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "fans",
         title: "Fan curves",
         icon_name: "asusius-fan-curve-symbolic",
-        section: NavSection::Control,
+        section: NavSection::Laptop,
         keywords: "fan curve cpu gpu pwm",
         parkable: true,
         sample_hz: 1,
@@ -144,7 +148,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "gpu",
         title: "GPU mode",
         icon_name: "asusius-gpu-mode-symbolic",
-        section: NavSection::Control,
+        section: NavSection::Laptop,
         keywords: "hybrid integrated mux supergfxd culprits",
         parkable: true,
         sample_hz: 1,
@@ -153,17 +157,8 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "display",
         title: "Display",
         icon_name: "preferences-desktop-display-symbolic",
-        section: NavSection::Control,
+        section: NavSection::Laptop,
         keywords: "refresh rate hz overdrive vrr mutter",
-        parkable: true,
-        sample_hz: 1,
-    },
-    NavEntry {
-        key: "gestures",
-        title: "Touchpad & gestures",
-        icon_name: "input-touchpad-symbolic",
-        section: NavSection::Control,
-        keywords: "touchpad swipe pinch quick settings",
         parkable: true,
         sample_hz: 1,
     },
@@ -171,7 +166,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "battery",
         title: "Battery",
         icon_name: "battery-level-80-symbolic",
-        section: NavSection::Control,
+        section: NavSection::Laptop,
         keywords: "charge limit wear cycle upower history analytics",
         parkable: true,
         sample_hz: 1,
@@ -180,17 +175,26 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "keyboard",
         title: "Keyboard",
         icon_name: "input-keyboard-symbolic",
-        section: NavSection::Control,
+        section: NavSection::Laptop,
         keywords: "rgb aura backlight brightness effects",
         parkable: true,
         sample_hz: 1,
     },
     NavEntry {
+        key: "gestures",
+        title: "Touchpad & gestures",
+        icon_name: "input-touchpad-symbolic",
+        section: NavSection::Laptop,
+        keywords: "touchpad swipe pinch quick settings",
+        parkable: true,
+        sample_hz: 1,
+    },
+    NavEntry {
         key: "automation",
-        title: "Automation",
+        title: "Rules",
         icon_name: "media-playlist-repeat-symbolic",
-        section: NavSection::Control,
-        keywords: "rules triggers actions daemon",
+        section: NavSection::Automation,
+        keywords: "automation rules triggers actions daemon",
         parkable: true,
         sample_hz: 1,
     },
@@ -198,8 +202,17 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "agent",
         title: "Agent access",
         icon_name: "channel-secure-symbolic",
-        section: NavSection::Control,
+        section: NavSection::Automation,
         keywords: "mcp claude permissions approvals audit",
+        parkable: true,
+        sample_hz: 1,
+    },
+    NavEntry {
+        key: "services",
+        title: "Services",
+        icon_name: "system-run-symbolic",
+        section: NavSection::System,
+        keywords: "systemd daemon unit service",
         parkable: true,
         sample_hz: 1,
     },
@@ -207,7 +220,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "updates",
         title: "Updates",
         icon_name: "software-update-available-symbolic",
-        section: NavSection::Control,
+        section: NavSection::System,
         keywords: "apt snap flatpak firmware cve changelog",
         parkable: true,
         sample_hz: 1,
@@ -216,7 +229,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         key: "about",
         title: "About",
         icon_name: "help-about-symbolic",
-        section: NavSection::Control,
+        section: NavSection::System,
         keywords: "diagnostics hardware quirks version license",
         parkable: true,
         sample_hz: 1,
@@ -235,6 +248,19 @@ pub fn gpu_vendor_title(name: Option<&str>, fallback: &str) -> String {
         "AMD graphics".into()
     } else if n.contains("intel") {
         "Intel graphics".into()
+    } else {
+        fallback.into()
+    }
+}
+
+pub fn gpu_sidebar_label(name: Option<&str>, fallback: &str) -> String {
+    let n = name.unwrap_or("").to_ascii_lowercase();
+    if n.contains("nvidia") {
+        "NVIDIA".into()
+    } else if n.contains("amd") || n.contains("radeon") {
+        "AMD".into()
+    } else if n.contains("intel") {
+        "Intel".into()
     } else {
         fallback.into()
     }
