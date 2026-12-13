@@ -62,7 +62,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "cpu",
         title: "Processor",
-        icon_name: "computer-symbolic",
+        icon_name: "asusius-cpu-symbolic",
         section: NavSection::Monitor,
         keywords: "cpu processor cores frequency rapl governor",
         parkable: true,
@@ -71,7 +71,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "memory",
         title: "Memory",
-        icon_name: "media-flash-symbolic",
+        icon_name: "asusius-memory-symbolic",
         section: NavSection::Monitor,
         keywords: "ram swap zram zswap psi",
         parkable: true,
@@ -80,7 +80,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "dgpu",
         title: "NVIDIA graphics",
-        icon_name: "applications-graphics-symbolic",
+        icon_name: "asusius-dgpu-symbolic",
         section: NavSection::Monitor,
         keywords: "nvidia rtx dgpu vram d3cold",
         parkable: true,
@@ -89,7 +89,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "igpu",
         title: "Intel graphics",
-        icon_name: "video-display-symbolic",
+        icon_name: "asusius-igpu-symbolic",
         section: NavSection::Monitor,
         keywords: "intel amd igpu rc6 fdinfo drm",
         parkable: true,
@@ -98,7 +98,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "fanmon",
         title: "Fans & temperatures",
-        icon_name: "weather-windy-symbolic",
+        icon_name: "asusius-fan-symbolic",
         section: NavSection::Monitor,
         keywords: "rpm thermal hwmon sensors temp",
         parkable: true,
@@ -134,7 +134,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "fans",
         title: "Fan curves",
-        icon_name: "document-edit-symbolic",
+        icon_name: "asusius-fan-curve-symbolic",
         section: NavSection::Control,
         keywords: "fan curve cpu gpu pwm",
         parkable: true,
@@ -143,7 +143,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
     NavEntry {
         key: "gpu",
         title: "GPU mode",
-        icon_name: "application-x-firmware-symbolic",
+        icon_name: "asusius-gpu-mode-symbolic",
         section: NavSection::Control,
         keywords: "hybrid integrated mux supergfxd culprits",
         parkable: true,

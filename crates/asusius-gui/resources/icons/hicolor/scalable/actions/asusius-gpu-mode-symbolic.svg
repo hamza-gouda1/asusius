@@ -1,0 +1,4 @@
+<!-- Copyright (C) Hamza Gouda; SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<path fill="#241f31" fill-rule="evenodd" d="M2 2h6v6H2ZM3.4 3.4v3.2h3.2V3.4ZM8 8h6v6H8ZM9.4 9.4v3.2h3.2V9.4ZM10 3.2h2.8V5.5l1.8-2.3-1.8-2.2V2.2H10ZM6 12.8H3.2V10.5L1.4 12.8 3.2 15v-1.2H6Z"/>
+</svg>

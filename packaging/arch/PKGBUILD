@@ -54,6 +54,9 @@ package() {
     install -Dm0644 data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg \
       "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg"
   fi
+  for f in data/icons/hicolor/scalable/actions/asusius-*-symbolic.svg; do
+    install -Dm0644 "$f" "$pkgdir/usr/share/icons/hicolor/scalable/actions/$(basename "$f")"
+  done
   install -Dm0644 data/systemd/asusiusd.service \
     "$pkgdir/usr/lib/systemd/user/asusiusd.service"
   install -Dm0644 data/quirks/models.json \

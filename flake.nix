@@ -52,6 +52,9 @@
                 $out/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg
               install -Dm0644 data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg \
                 $out/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg
+              install -d $out/share/icons/hicolor/scalable/actions
+              install -m0644 data/icons/hicolor/scalable/actions/asusius-*-symbolic.svg \
+                $out/share/icons/hicolor/scalable/actions/
               install -Dm0644 data/systemd/asusiusd.service \
                 $out/lib/systemd/user/asusiusd.service
               sed -i "s|ExecStart=/usr/bin/env asusiusd|ExecStart=$out/bin/asusiusd|g" \

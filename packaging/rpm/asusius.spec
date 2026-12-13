@@ -57,6 +57,9 @@ install -Dm0644 data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.sv
     %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg
 install -Dm0644 data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg \
     %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg
+install -d %{buildroot}%{_datadir}/icons/hicolor/scalable/actions
+install -m0644 data/icons/hicolor/scalable/actions/asusius-*-symbolic.svg \
+    %{buildroot}%{_datadir}/icons/hicolor/scalable/actions/
 install -Dm0644 data/systemd/asusiusd.service \
     %{buildroot}%{_userunitdir}/asusiusd.service
 install -Dm0644 data/quirks/models.json \
@@ -80,6 +83,7 @@ glib-compile-schemas \
 %{_datadir}/applications/io.github.hamzagouda.Asusius.desktop
 %{_metainfodir}/io.github.hamzagouda.Asusius.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius*.svg
+%{_datadir}/icons/hicolor/scalable/actions/asusius-*-symbolic.svg
 %{_userunitdir}/asusiusd.service
 %{_datadir}/asusius/quirks/models.json
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda

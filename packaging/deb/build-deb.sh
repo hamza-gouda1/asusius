@@ -85,6 +85,9 @@ install -Dm0644 "$ROOT/data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asu
     "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg"
 install -Dm0644 "$ROOT/data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg" \
     "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg"
+for ico in "$ROOT"/data/icons/hicolor/scalable/actions/asusius-*-symbolic.svg; do
+    install -Dm0644 "$ico" "$PKG_DIR/usr/share/icons/hicolor/scalable/actions/$(basename "$ico")"
+done
 install -Dm0644 "$ROOT/data/systemd/asusiusd.service" \
     "$PKG_DIR/usr/lib/systemd/user/asusiusd.service"
 install -Dm0644 "$ROOT/data/quirks/models.json" \

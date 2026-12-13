@@ -379,6 +379,31 @@ fn icon_assets_and_svg_url_references_are_valid() {
             }
         }
     }
+
+    for action_svg in [
+        "asusius-cpu-symbolic.svg",
+        "asusius-memory-symbolic.svg",
+        "asusius-dgpu-symbolic.svg",
+        "asusius-igpu-symbolic.svg",
+        "asusius-fan-symbolic.svg",
+        "asusius-fan-curve-symbolic.svg",
+        "asusius-gpu-mode-symbolic.svg",
+    ] {
+        let data_txt = read_repo(&format!("data/icons/hicolor/scalable/actions/{action_svg}"));
+        let res_txt = read_repo(&format!(
+            "crates/asusius-gui/resources/icons/hicolor/scalable/actions/{action_svg}"
+        ));
+        assert_eq!(
+            data_txt, res_txt,
+            "symbolic action icon drift: {action_svg}"
+        );
+        assert!(data_txt.contains("viewBox=\"0 0 16 16\""), "{action_svg}");
+        assert!(data_txt.contains("fill=\"#241f31\""), "{action_svg}");
+        assert!(!data_txt.contains("<linearGradient"), "{action_svg}");
+        assert!(!data_txt.contains("<radialGradient"), "{action_svg}");
+        assert!(!data_txt.contains("<filter"), "{action_svg}");
+        assert!(!data_txt.contains("stroke="), "{action_svg}");
+    }
 }
 
 #[test]

@@ -1078,6 +1078,13 @@ do_install() {
         act install -Dm0644 "$sym_icon" \
             "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID-symbolic.svg"
     fi
+    for action_ico in "$ROOT"/data/icons/hicolor/scalable/actions/asusius-*-symbolic.svg; do
+        [ -f "$action_ico" ] || continue
+        local abase
+        abase=$(basename "$action_ico")
+        snapshot_asset "action_${abase%.svg}" "$DATA_HOME/icons/hicolor/scalable/actions/$abase"
+        act install -Dm0644 "$action_ico" "$DATA_HOME/icons/hicolor/scalable/actions/$abase"
+    done
     act install -Dm0644 "$ROOT/data/Asusius.metainfo.xml" "$DATA_HOME/metainfo/$APP_ID.metainfo.xml"
     if [ "$WITH_EXT" = 1 ]; then install_extension; fi
     if [ "$WITH_DAEMON" = 1 ]; then install_daemon; fi
@@ -1148,6 +1155,13 @@ do_uninstall() {
     done
     restore_asset icon "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID.svg"
     restore_asset icon_symbolic "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID-symbolic.svg"
+    for slot in "$BACKUP_DIR"/assets/action_*; do
+        [ -e "$slot/managed" ] || continue
+        local abase
+        abase=$(basename "$slot")
+        abase="${abase#action_}.svg"
+        restore_asset "action_${abase%.svg}" "$DATA_HOME/icons/hicolor/scalable/actions/$abase"
+    done
     restore_asset metainfo "$DATA_HOME/metainfo/$APP_ID.metainfo.xml"
     restore_asset package "$APP_DIR"
     if [ "$DRY" = 0 ] && [ -e "$BACKUP_DIR/assets/extension/managed" ] && command -v gnome-extensions >/dev/null 2>&1; then
