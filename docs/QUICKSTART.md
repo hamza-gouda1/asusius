@@ -5,7 +5,7 @@ data (`ASUSIUS_FAKE_WORLD=1`). It does not need an ASUS laptop, `asusd`, or `sup
 It needs Linux, Rust (`cargo`), GTK 4, Libadwaita 1.5, and a running graphical session.
 
 ![Animated walkthrough of the simulated dashboard, performance controls, and fan curves. The
-sidebar identifies this as fake hardware.](demo/quickstart.gif)
+sidebar identifies this as demo mode with simulated hardware.](demo/quickstart.gif)
 
 ## Run it
 
@@ -38,7 +38,7 @@ when you close the demo window.
 )
 ```
 
-The window shows a **Fake hardware (safe)** mode banner and exercises simulated telemetry
+The window shows a **Demo mode · Simulated hardware** status row and exercises simulated telemetry
 and controls in memory with zero hardware writes. D-Bus is private to this run, and
 settings live under the temporary `HOME`. This quickstart does not install the daemon,
 GNOME extension, shortcuts, privileged helper, or any system service. It does not validate

@@ -1,6 +1,6 @@
 # Release checks
 
-Reviewed on 2026-12-09. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
+Reviewed on 2026-12-13. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
 
 - **Pure-Rust unit, property, and contract suites** (`cargo test --workspace --locked` + `--features qa` `stage4_qa_tests`): state-machine, hardware sysfs/D-Bus fixture, MCP, IPC, update runner, and soak evaluator tests.
 - **Source/parity, packaging metadata, shell, and GJS extension checks:** `parity_gates`, `stage5_packaging_tests` (version sync, contrast, icons, palette sync), `desktop-file-validate`, `appstreamcli validate --no-net`, `shellcheck -S warning`, temporary-home round-trip installer tests (`tests/test_install.sh`), `glib-compile-schemas --strict --dry-run`, and 6 GJS ES-module extension suites (`tests/test_*.js`).
@@ -47,6 +47,13 @@ immutable.
 - **`v0.2.0` GitHub Release (`7b0caa3`)**: superseded by **`v0.2.1`**, with `v0.2.0`
   release notes updated to reference `asusius-0.2.0.tar.gz` and its matching SHA-256.
 - **GitHub Issue `#3`**: updated to instruct testers to run `asusius capabilities --json`.
+
+### Audit & release polish notes (`v1.5.0`, 2026-12-13)
+
+- Separated `Manual`, `GameMode`, and `CLI` scenario ownership, scoped snapshot restoration to touched fields while preserving subsequent manual hardware edits, enforced recovery snapshots before mutations, and restricted `MockDbusTransport` strictly to explicit test/simulation modes.
+- Validated non-empty unique `fwupd` `DeviceId` targets and fresh AC/battery power telemetry before firmware handoff, added pre-dispatch cancellation checks allowing committed firmware transactions to finish cleanly, and unified version-verification and unreachable-source exclusion (`Skip packages from unreachable sources`).
+- Bound Fan curves drafts to `(profile, fan)` with monotonic request IDs and independent per-fan backend verification, isolated `ASUSIUS_FAKE_WORLD` writes completely from host sysfs, switched GUI config saves to atomic field-level `ConfigPatch` updates, and expanded `--qa-audit` collision and `390 px @ 125%` layout gates.
+- Completed the Bordeaux Precision Instrument Panel 21-page redesign (with dial icon emblem) and added AC/battery automatic refresh rates, custom preset editor + per-game overrides, CPU boost/EPP tuning, Battery efficiency & wear comparisons, interactive rule simulator, service journal logs, process pause, and network bit-rate toggle.
 
 ### Audit & release polish notes (`v0.3.4`, 2026-12-08)
 

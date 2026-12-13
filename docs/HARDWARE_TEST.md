@@ -1,13 +1,13 @@
 # A 15-minute hardware report
 
-Use this checklist on an ASUS laptop with Asusius 0.3.4 already installed from
-[the release](https://github.com/hamza-gouda1/asusius/releases/tag/v0.3.4).
+Use this checklist on an ASUS laptop with Asusius 1.5.0 already installed from
+[the release](https://github.com/hamza-gouda1/asusius/releases/tag/v1.5.0).
 Installation time is separate. Run the commands as your desktop user in a terminal.
 Close the simulated demo and open the installed app for these checks. Confirm the
-version in **About** (or `asusius --version`) is 0.3.4. In the collection terminal,
+version in **About** (or `asusius --version`) is 1.5.0. In the collection terminal,
 `echo "${ASUSIUS_FAKE_ROOT:-}"` should print a blank line. If it prints a path, open
 a terminal outside the demo environment before collecting readings.
-Confirm the installed app itself does not show **Fake hardware (safe)** in its sidebar;
+Confirm the installed app itself does not show **Demo mode · Simulated hardware** in its sidebar;
 if it does, close it and relaunch the installed app outside the demo environment before
 recording observations.
 
@@ -31,7 +31,7 @@ export report_dir
     done
     printf '\nSession %s; desktop %s\n' "$XDG_SESSION_TYPE" "$XDG_CURRENT_DESKTOP"
     gnome-shell --version
-    python3 -c 'from asusius import __version__; print(__version__)'
+    asusius --version
 } > "$report_dir/environment.txt" 2>&1
 for command in capabilities status limits doctor; do
     asusius "$command" --json > "$report_dir/$command.json" 2> "$report_dir/$command.stderr"
@@ -40,9 +40,7 @@ done
 printf 'Report directory %s\n' "$report_dir"
 ```
 
-The installed launcher may keep its Python package outside the system interpreter's
-search path. If the version command fails, copy the version from **About** into
-`environment.txt`.
+Compare **About** against `asusius --version` in `environment.txt` before recording the readings below.
 
 ## Minutes 3–9 — inspect the real pages
 

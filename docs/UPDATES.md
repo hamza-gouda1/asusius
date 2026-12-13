@@ -7,7 +7,7 @@ the laptop that needs an update, grouped by source:
 
 | Source | How it is read (no root, changes nothing) | How it is applied |
 |---|---|---|
-| System packages (`apt` on Debian/Ubuntu; read-only `dnf`/`dnf5`, `pacman`, `zypper` detection on Fedora/Arch/openSUSE) | python-apt or distro package queries (read-only) | PackageKit `UpdatePackages` (polkit) where supported |
+| System packages (`apt` on Debian/Ubuntu; read-only `dnf`/`dnf5`, `pacman`, `zypper` detection on Fedora/Arch/openSUSE) | APT `GetUpdates`/`apt-get -s` & dpkg queries (read-only) | PackageKit `UpdatePackages` (polkit) where supported |
 | Snaps | snapd REST on `/run/snapd.socket`: `/v2/snaps` + `/v2/find?select=refresh` | snapd `POST /v2/snaps` with `X-Allow-Interaction` (polkit) |
 | Flatpak (system and per-user) | `flatpak remote-ls --updates --cached` (offline-safe) + `flatpak list` | `flatpak update --user` (no prompt) / `--system` (flatpak's helper, polkit) |
 | Firmware (BIOS/UEFI, EC, Thunderbolt, webcam, Secure Boot dbx…) | fwupd D-Bus `GetDevices`, `GetUpgrades` per updatable device, `GetRemotes` for the LVFS metadata age | download the cabinet from the LVFS (https, checksum from the metadata), fwupd `Install` (fwupd verifies the signature; polkit) |
@@ -38,7 +38,7 @@ download failures only to the affected packages rather than the whole batch.
 
 ### Why a package is kept back
 
-A package apt holds back is classified read-only (python-apt's own upgrade simulation, the
+A package apt holds back is classified read-only (APT upgrade simulation, the
 dpkg hold list, the Phased-Update-Percentage, PackageKit never consulted for this) and the
 row says which case it is, in plain language, with the exact terminal command that would
 take it:

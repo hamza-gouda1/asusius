@@ -79,46 +79,40 @@ GTK 4 + Libadwaita 1.5 in pure Rust (`gtk4-rs`, `libadwaita-rs`, `#![forbid(unsa
 
 ## Pages
 
-Monitor: Dashboard (live cards with 120 s graphs for CPU, memory, NVIDIA and Intel GPU,
-CPU fan, GPU fan, storage, network, battery; a card opens its page), Processes (apps grouped
-by systemd scope plus one "System processes" group, or all processes; columns CPU, Memory,
+Monitor: Dashboard (hero CPU and RTX 5050 thermal/fan telemetry with sleeping dGPU state, quick summary rows, and `Power presets`), Processes (apps grouped
+by systemd scope plus one "System processes" group, flat view, `Pause`/`Resume` live snapshot toggle, columns CPU, Memory,
 Swap (VmSwap), Drive (read + write), GPU, GPU memory and PID, each header carrying the
-machine-wide figure like Mission Center; sort, filter; Stop = SIGTERM and Force Stop =
+machine-wide figure; sort, filter; Stop = SIGTERM and Force Stop =
 SIGKILL, both confirmed, refused for PID 1 and Asusius itself; app names and icons come
 from the cgroup scope, the .desktop id, StartupWMClass or the executable), Services (system
-and user systemd units, search/filter/sort, and safe polkit-mediated start/stop/restart/enable/disable
+and user systemd units, search/filter/sort, collapsed lazy **Recent logs** journalctl viewer, and safe polkit-mediated start/stop/restart/enable/disable
 actions), Processor (stacked user/system/iowait, 24-CPU
-grid with P/E cores, clock, temperatures, load, governor/EPP), Memory (in use / cache stack,
-sample pinning, `App memory` per-app RSS and growth tracking, swap, zswap, pressure),
+grid with labeled **8P (16T) + 8E (8T)** cores, clock, temperatures, load, governor/EPP), Memory (in use / cache stack,
+5-minute full-resolution 2 Hz history, sample pinning, interactive legend rows, `App memory` per-app RSS and growth tracking, swap, zswap, pressure),
 NVIDIA graphics and Intel graphics (utilisation,
-clocks, temperature, power, VRAM, engines, processes; sleeping state; a dGPU whose runtime PM
+clocks, temperature, power, VRAM, engines, processes; calm moon sleeping presentation; a dGPU whose runtime PM
 state is `error` shows "GPU unavailable: the NVIDIA driver lost the GPU" and is never polled),
 Fans & temps (both fans,
 all temperature sensors, link to Fan curves), Storage (per-disk rates, busy, temperature,
-file systems, interactive disk-usage analyzer), Network (per-interface rates; virtual interfaces hidden by default).
+file systems, interactive disk-usage analyzer), Network (per-interface `Bytes/s | Bits/s` toggle; virtual interfaces hidden by default; connected-first layout).
 
 Graph axes never move with the data: percentages are 0 to 100, memory and VRAM 0 to the
 total, temperatures 20 to 100 degrees, fans 0 to 7k rpm; the rest (rates, clocks, power) start
 from a generous minimum span and only ever widen. The time axis is fixed (-120 s to now).
 
-Control: Performance (profile cards,
-power limits), Fan curves (8-point curve per fan and profile; drag or arrow keys;
-Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Ultimate via supergfxd;
-pending-restart banner),
-Display (refresh rate, panel overdrive, VRR note), Touchpad & gestures (touchpad
-send-events, tap to click, natural scrolling, speed, click method; swipe and pinch bindings
+Laptop: Performance (3-card firmware profile triad, `"What controls this?"` policy explainer, `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Ultimate via supergfxd;
+pending-restart banner; collapsed sleeping dGPU summary),
+Display (per-monitor selector, refresh rate, AC/Battery automatic refresh-rate rules, panel overdrive, GNOME VRR switch), Touchpad & gestures (touchpad
+send-events, tap to click, natural scrolling, **Pointer speed**, click method; swipe and pinch bindings
 for the Quick Settings extension's gestures, off by default; see [GESTURES.md](GESTURES.md)),
-Battery (charge limit 20–100 with 60/80/100 presets, one-shot full charge, health, UPower
-history chart), Keyboard (brightness, hardware effect, live preview,
-software effects: picker, parameters, simulated preview, service status; see
-[EFFECTS.md](EFFECTS.md)), Automation (asusiusd service, rules with enable switches and an
-"Active" badge, add/edit dialog with a dry-run Test, suggestions, recent activity; see
-[AUTOMATION.md](AUTOMATION.md)), Agent access (access levels, standing approval for
-permitted lower-risk changes, pending one-time approvals, high-risk confirmation,
-Revoke all and audit log; see [AGENT_API.md](AGENT_API.md)), Updates (source status,
-software and firmware items, confirmation before installation, live progress,
+Battery (charge limit 20–100 with 60/80/100 presets, one-shot `Charge to 100% once`, health, **Efficiency & wear** profile/preset comparison and wear sparkline, multi-device UPower
+history chart with unit-safe Wh/Ah handling), Keyboard (brightness, hardware & software effects, luminous preview, AC/battery idle timeout and firmware power-zone switches; see
+[EFFECTS.md](EFFECTS.md)). Automation: Rules (`asusiusd` service, rules with enable switches and an
+"Active" badge, add/edit dialog with app picker and dry-run Test, collapsed Interactive rule simulator, recent activity; see
+[AUTOMATION.md](AUTOMATION.md)), Agent access (access levels, standing approval guardrail, pending one-time approvals, high-risk confirmation,
+Revoke all and audit log; see [AGENT_API.md](AGENT_API.md)). System: Updates (package list first, `[All] [Security]` filter, `Skip packages from unreachable sources`, pre-dispatch cancellation, DeviceId/power checks before `fwupd`, live progress,
 installed-version verification, transaction history and a restart banner; see
-[UPDATES.md](UPDATES.md)), About (support table per capability).
+[UPDATES.md](UPDATES.md)), About (`Laptop model`, support table per capability).
 
 ## Controller additions used by the UI
 
