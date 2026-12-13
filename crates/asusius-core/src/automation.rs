@@ -5,10 +5,10 @@
 
 //! Canonical automation rule model matching `f532e93:automation/rules.py`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::{AsusiusError, Result};
 use crate::models::{validate_charge_limit, Profile};
@@ -658,4 +658,182 @@ pub fn parse_rules_from_values(raw: &[Value]) -> Result<Vec<AutomationRule>> {
         out.push(rule);
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorldState {
+    pub now_unix_s: i64,
+    pub local_minutes: u32,
+    pub weekday: usize,
+    pub on_ac: Option<bool>,
+    pub battery: Option<u8>,
+    pub apps: BTreeSet<String>,
+    pub desktop_ids: BTreeSet<String>,
+    pub profile: Option<String>,
+}
+
+fn norm_app(name: &str) -> String {
+    let low = name.trim().to_ascii_lowercase();
+    low.strip_suffix(".desktop").unwrap_or(&low).to_string()
+}
+
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn match_in_set(
+    names: &[String],
+    set: &BTreeSet<String>,
+    allow_tail_and_comm: bool,
+) -> Option<String> {
+    for raw in names {
+        let key = norm_app(raw);
+        if key.is_empty() {
+            continue;
+        }
+        if set.contains(&key) {
+            return Some(key);
+        }
+        if allow_tail_and_comm {
+            if let Some((_, tail)) = key.rsplit_once('.') {
+                if set.contains(tail) {
+                    return Some(tail.to_string());
+                }
+            }
+            if key.len() > 15 {
+                let short = truncate_utf8_bytes(&key, 15);
+                if !short.is_empty() && set.contains(short) {
+                    return Some(short.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `(matched_name, is_resolved_desktop_id)` for an app rule trigger.
+pub fn matched_app(names: &[String], st: &WorldState) -> Option<(String, bool)> {
+    if let Some(id) = match_in_set(names, &st.desktop_ids, false) {
+        return Some((id, true));
+    }
+    match_in_set(names, &st.apps, true).map(|p| (p, false))
+}
+
+pub fn app_matches(names: &[String], apps: &BTreeSet<String>) -> bool {
+    match_in_set(names, apps, true).is_some()
+}
+
+pub fn in_schedule(
+    days: &[String],
+    start: &str,
+    end: &str,
+    weekday: usize,
+    local_minutes: u32,
+) -> bool {
+    let Ok(s_min) = parse_hhmm(start, "start") else {
+        return false;
+    };
+    let Ok(e_min) = parse_hhmm(end, "end") else {
+        return false;
+    };
+    let today = DAYS[weekday % 7];
+    let yesterday = DAYS[(weekday + 6) % 7];
+    let has_day = |d: &str| days.iter().any(|x| x.eq_ignore_ascii_case(d));
+    if s_min < e_min {
+        has_day(today) && local_minutes >= s_min && local_minutes < e_min
+    } else {
+        (has_day(today) && local_minutes >= s_min) || (has_day(yesterday) && local_minutes < e_min)
+    }
+}
+
+pub fn trigger_active(trig: &RuleTrigger, st: &WorldState, prev: bool) -> Option<bool> {
+    match trig {
+        RuleTrigger::Power { source } => st.on_ac.map(|ac| if source == "ac" { ac } else { !ac }),
+        RuleTrigger::Battery {
+            below,
+            above,
+            hysteresis,
+        } => {
+            let bat = st.battery?;
+            if let Some(b) = below {
+                Some(bat <= *b || (prev && bat < b.saturating_add(*hysteresis)))
+            } else if let Some(a) = above {
+                Some(bat >= *a || (prev && bat > a.saturating_sub(*hysteresis)))
+            } else {
+                Some(false)
+            }
+        }
+        RuleTrigger::App { names } => Some(matched_app(names, st).is_some()),
+        RuleTrigger::Schedule { days, start, end } => {
+            Some(in_schedule(days, start, end, st.weekday, st.local_minutes))
+        }
+        RuleTrigger::Profile { value } => {
+            st.profile.as_deref().map(|p| p.eq_ignore_ascii_case(value))
+        }
+    }
+}
+
+pub fn compute_rule_winners(
+    active_rules: &[(usize, &AutomationRule)],
+) -> BTreeMap<String, (AutomationRule, Value, Vec<String>)> {
+    let mut sorted = active_rules.to_vec();
+    sorted.sort_by(|(ia, a), (ib, b)| b.priority.cmp(&a.priority).then(ia.cmp(ib)));
+    let mut win: BTreeMap<String, (AutomationRule, Value, Vec<String>)> = BTreeMap::new();
+    for (_, r) in sorted {
+        for a in &r.actions {
+            let Some(key) = a.conflict_key() else {
+                continue;
+            };
+            if let Some(existing) = win.get_mut(key) {
+                existing.2.push(r.id.clone());
+            } else {
+                win.insert(key.to_string(), (r.clone(), a.target_value(), Vec::new()));
+            }
+        }
+    }
+    win
+}
+
+pub fn evaluate_rules_preview(rules: &[AutomationRule], st: &WorldState) -> Value {
+    let mut matched = Vec::new();
+    let mut active_rules: Vec<(usize, &AutomationRule)> = Vec::new();
+    for (idx, r) in rules.iter().enumerate() {
+        if r.enabled && trigger_active(&r.trigger, st, false) == Some(true) {
+            matched.push(r.id.clone());
+            active_rules.push((idx, r));
+        }
+    }
+    let win = compute_rule_winners(&active_rules);
+    let mut winners = Map::new();
+    let mut actions = Vec::new();
+    for (k, (rule, val, overrides)) in win {
+        actions.push(json!({
+            "key": k,
+            "rule": rule.id,
+            "name": rule.name,
+            "value": val,
+            "overrides": overrides,
+        }));
+        winners.insert(
+            k,
+            json!({
+                "rule": rule.id,
+                "name": rule.name,
+                "value": val,
+                "overrides": overrides,
+            }),
+        );
+    }
+    json!({
+        "matched": matched,
+        "winners": winners,
+        "actions": actions,
+    })
 }

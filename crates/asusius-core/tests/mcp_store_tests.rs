@@ -27,6 +27,8 @@ fn mk_approval(id: &str, expires_at: f64) -> ApprovalEntry {
         decided_by: None,
         use_by: None,
         used_at: None,
+        execution_status: None,
+        execution_detail: None,
     }
 }
 

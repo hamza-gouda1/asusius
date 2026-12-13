@@ -385,3 +385,248 @@ proptest! {
         prop_assert!(!text.contains(&serial));
     }
 }
+
+#[test]
+fn d3_run_automation_dry_run_evaluates_real_rules_with_overrides() {
+    let (sys_dir, cfg_dir, st_dir) = setup_fake_env();
+    fs::write(
+        cfg_dir.path().join("agent.json"),
+        r#"{"version":1,"enabled":true,"level":"control-basic","high_risk_tools":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        cfg_dir.path().join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "automation": {
+                "enabled": true,
+                "rules": [
+                    {
+                        "id": "bat-saver",
+                        "name": "Battery saver",
+                        "enabled": true,
+                        "priority": 10,
+                        "trigger": {"type": "battery", "below": 25},
+                        "actions": [{"type": "profile", "value": "quiet"}]
+                    },
+                    {
+                        "id": "ac-perf",
+                        "name": "Plugged performance",
+                        "enabled": true,
+                        "priority": 5,
+                        "trigger": {"type": "power", "source": "ac"},
+                        "actions": [{"type": "profile", "value": "performance"}]
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut srv = McpServer::with_dirs(
+        SysfsBackend::with_root(sys_dir.path()),
+        cfg_dir.path(),
+        st_dir.path(),
+    );
+    init_mcp(&mut srv, "2025-06-18");
+
+    let hit = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "run_automation_dry_run",
+                "arguments": {"on_ac": false, "battery": 20, "profile": "balanced"}
+            }
+        }))
+        .unwrap();
+    assert!(!hit["result"]["isError"].as_bool().unwrap(), "{hit}");
+    let sc = &hit["result"]["structuredContent"];
+    assert_eq!(sc["rules_count"], 2);
+    assert_eq!(sc["matched"], json!(["bat-saver"]));
+    assert_eq!(sc["winners"]["profile"]["rule"], "bat-saver");
+    assert_eq!(sc["winners"]["profile"]["value"], "quiet");
+
+    let miss = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "run_automation_dry_run",
+                "arguments": {"on_ac": false, "battery": 90}
+            }
+        }))
+        .unwrap();
+    assert!(!miss["result"]["isError"].as_bool().unwrap());
+    assert_eq!(miss["result"]["structuredContent"]["matched"], json!([]));
+}
+
+#[test]
+fn d3_unavailable_write_tools_preview_truthfully_and_decline_before_approval() {
+    let (sys_dir, cfg_dir, st_dir) = setup_fake_env();
+    fs::write(
+        cfg_dir.path().join("agent.json"),
+        r#"{"version":1,"enabled":true,"level":"control-all","high_risk_tools":true}"#,
+    )
+    .unwrap();
+
+    let mut srv = McpServer::with_dirs(
+        SysfsBackend::with_root(sys_dir.path()),
+        cfg_dir.path(),
+        st_dir.path(),
+    );
+    init_mcp(&mut srv, "2025-06-18");
+
+    // Capabilities publish per-tool execution_supported vs preview_supported.
+    let caps = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {"name": "get_capabilities", "arguments": {}}
+        }))
+        .unwrap();
+    let tools = &caps["result"]["structuredContent"]["tools"];
+    assert_eq!(tools["set_charge_limit"]["execution_supported"], true);
+    assert_eq!(tools["set_gpu_mode"]["preview_supported"], true);
+    assert_eq!(tools["set_gpu_mode"]["execution_supported"], false);
+
+    // Dry-run succeeds truthfully and marks execution_supported == false.
+    for (idx, (tool, args)) in [
+        ("set_gpu_mode", json!({"mode": "hybrid", "dry_run": true})),
+        (
+            "set_keyboard_effect",
+            json!({"mode": "static", "dry_run": true}),
+        ),
+        ("restore_defaults", json!({"scope": "all", "dry_run": true})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let preview = srv
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 210 + idx,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            }))
+            .unwrap();
+        assert!(!preview["result"]["isError"].as_bool().unwrap());
+        assert_eq!(preview["result"]["structuredContent"]["dry_run"], true);
+        assert_eq!(
+            preview["result"]["structuredContent"]["execution_supported"],
+            false
+        );
+    }
+
+    // Live attempt declines immediately as unavailable WITHOUT creating an approval entry.
+    let declined = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 220,
+            "method": "tools/call",
+            "params": {
+                "name": "set_gpu_mode",
+                "arguments": {"mode": "hybrid", "dry_run": false, "reason": "switch gpu"}
+            }
+        }))
+        .unwrap();
+    assert!(declined["result"]["isError"].as_bool().unwrap());
+    assert_eq!(
+        declined["result"]["structuredContent"]["error"],
+        "unavailable"
+    );
+    assert!(!st_dir.path().join("agent-approvals.json").exists());
+}
+
+#[test]
+fn d3_read_errors_set_is_error_true_and_approved_write_records_execution_status() {
+    let empty_sys = tempdir().unwrap();
+    let cfg_dir = tempdir().unwrap();
+    let st_dir = tempdir().unwrap();
+    let mut empty_srv = McpServer::with_dirs(
+        SysfsBackend::with_root(empty_sys.path()),
+        cfg_dir.path(),
+        st_dir.path(),
+    );
+    init_mcp(&mut empty_srv, "2025-06-18");
+
+    for (idx, tool) in ["get_battery_health", "get_keyboard_state"]
+        .into_iter()
+        .enumerate()
+    {
+        let resp = empty_srv
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 300 + idx,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": {}}
+            }))
+            .unwrap();
+        assert!(
+            resp["result"]["isError"].as_bool().unwrap(),
+            "{tool} must set isError: true on read failure: {resp}"
+        );
+    }
+
+    // Approved write records execution_status on the approval entry.
+    let (sys_dir, cfg2, st2) = setup_fake_env();
+    fs::write(
+        cfg2.path().join("agent.json"),
+        r#"{"version":1,"enabled":true,"level":"control-basic","high_risk_tools":false}"#,
+    )
+    .unwrap();
+    let mut srv = McpServer::with_dirs(
+        SysfsBackend::with_root(sys_dir.path()),
+        cfg2.path(),
+        st2.path(),
+    );
+    init_mcp(&mut srv, "2025-06-18");
+    let pending = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 310,
+            "method": "tools/call",
+            "params": {"name": "set_charge_limit", "arguments": {"percent": 70, "dry_run": false}}
+        }))
+        .unwrap();
+    let aid = pending["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let ap_path = st2.path().join("agent-approvals.json");
+    let mut q: Value = serde_json::from_str(&fs::read_to_string(&ap_path).unwrap()).unwrap();
+    q["requests"][0]["status"] = json!("approved");
+    q["requests"][0]["use_by"] = json!(now + 300.0);
+    fs::write(&ap_path, q.to_string()).unwrap();
+
+    let exec = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 311,
+            "method": "tools/call",
+            "params": {"name": "set_charge_limit", "arguments": {"percent": 70, "dry_run": false, "approval_id": aid}}
+        }))
+        .unwrap();
+    assert!(!exec["result"]["isError"].as_bool().unwrap(), "{exec}");
+
+    let status = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 312,
+            "method": "tools/call",
+            "params": {"name": "get_approval_status", "arguments": {"approval_id": aid}}
+        }))
+        .unwrap();
+    assert_eq!(
+        status["result"]["structuredContent"]["execution_status"],
+        "executed"
+    );
+}

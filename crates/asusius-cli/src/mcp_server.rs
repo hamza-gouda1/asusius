@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Write};
@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::{summarize_samples, AnalyticsStore};
+use asusius_core::automation::{
+    evaluate_rules_preview, parse_hhmm, parse_rules_from_values, WorldState, DAYS,
+};
 use asusius_core::config::{config_dir, state_dir, write_json_atomic, AppConfig};
 use asusius_core::mcp::{
     params_hash, AgentAccess, ApprovalEntry, ApprovalQueueFile, RateLimiter, ToolTier,
@@ -20,7 +23,7 @@ use asusius_core::mcp::{
     MAX_PENDING_APPROVALS, MCP_LATEST_PROTOCOL, MCP_MAX_LINE_BYTES, MCP_SERVER_NAME,
     MCP_SUPPORTED_PROTOCOLS, PENDING_TTL_S,
 };
-use asusius_core::models::{FanCurve, KbdEffect, Profile};
+use asusius_core::models::{Capability, FanCurve, KbdEffect, Profile};
 use asusius_core::sanitize::{clean, untrusted};
 use asusius_sys::culprits::detect_dgpu_culprits;
 use asusius_sys::procs::ProcessWalker;
@@ -320,13 +323,24 @@ pub fn build_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "run_automation_dry_run",
             title: "Automation dry run",
-            description: "Evaluate automation rules without changing hardware.",
+            description: "Evaluate automation rules against current or overridden inputs without changing hardware.",
             tier: ToolTier::Basic,
             rate_per_min: 10,
             writes: false,
             read_only: true,
             destructive: false,
-            schema: obj(json!({"rule_id": {"type": "string"}}), &[]),
+            schema: obj(
+                json!({
+                    "rule_id": {"type": "string"},
+                    "on_ac": {"type": "boolean"},
+                    "battery": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "apps": {"type": "array", "items": {"type": "string"}},
+                    "time": {"type": "string", "description": "HH:MM local time override"},
+                    "weekday": {"type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]},
+                    "profile": {"type": "string", "enum": ["quiet", "balanced", "performance"]}
+                }),
+                &[],
+            ),
         },
         ToolSpec {
             name: "set_fan_curve",
@@ -403,6 +417,7 @@ pub fn build_tool_specs() -> Vec<ToolSpec> {
 pub struct McpServer {
     pub sysfs: SysfsBackend,
     pub access_path: PathBuf,
+    pub config_path: PathBuf,
     pub approvals_path: PathBuf,
     pub audit_path: PathBuf,
     pub session_id: String,
@@ -423,6 +438,7 @@ impl McpServer {
         Self {
             sysfs,
             access_path: cfg_dir.join("agent.json"),
+            config_path: cfg_dir.join("config.json"),
             approvals_path: st_dir.join("agent-approvals.json"),
             audit_path: st_dir.join("agent-audit.log"),
             session_id: format!("rust-{}", std::process::id()),
@@ -438,6 +454,7 @@ impl McpServer {
     pub fn with_dirs(sysfs: SysfsBackend, cfg_dir: &Path, st_dir: &Path) -> Self {
         let mut s = Self::new(sysfs);
         s.access_path = cfg_dir.join("agent.json");
+        s.config_path = cfg_dir.join("config.json");
         s.approvals_path = st_dir.join("agent-approvals.json");
         s.audit_path = st_dir.join("agent-audit.log");
         s
@@ -752,14 +769,33 @@ impl McpServer {
                     )
                 }
             };
+            let (exec_ok, exec_reason) = self.tool_execution_capability(spec.name, args);
             if dry_run {
                 return (
-                    json!({"dry_run": true, "would_apply": plan}),
+                    json!({
+                        "dry_run": true,
+                        "would_apply": plan,
+                        "execution_supported": exec_ok,
+                        "execution_status": if exec_ok { "available" } else { "unavailable" },
+                        "unavailable_reason": exec_reason,
+                    }),
                     false,
                     "dry_run",
                 );
             }
-            if let Some(approval_id) = args.get("approval_id").and_then(|v| v.as_str()) {
+            if !exec_ok {
+                return (
+                    json!({
+                        "error": "unavailable",
+                        "message": exec_reason.unwrap_or_else(|| "operation unavailable on current backend".into()),
+                        "would_apply": plan,
+                    }),
+                    true,
+                    "unavailable",
+                );
+            }
+            let used_approval = args.get("approval_id").and_then(|v| v.as_str());
+            if let Some(approval_id) = used_approval {
                 match self.consume_approval(approval_id, spec.name, &plan, now) {
                     Ok(()) => {}
                     Err(e) => {
@@ -794,55 +830,110 @@ impl McpServer {
                 }
             }
             return match self.apply_write(spec.name, args) {
-                Ok(res) => (res, false, "executed"),
-                Err(e) => (json!({"error": "backend", "message": e}), true, "failed"),
+                Ok(res) => {
+                    if let Some(rid) = used_approval {
+                        self.record_approval_outcome(rid, "executed", None);
+                    }
+                    (res, false, "executed")
+                }
+                Err(e) => {
+                    if let Some(rid) = used_approval {
+                        self.record_approval_outcome(rid, "failed", Some(&e));
+                    }
+                    (json!({"error": "backend", "message": e}), true, "failed")
+                }
             };
         }
 
-        let res = match spec.name {
-            "get_status" => self.tool_status(),
-            "get_capabilities" => self.tool_capabilities(),
-            "get_telemetry" => self.tool_telemetry(),
-            "list_processes" => self.tool_processes(args),
-            "get_fan_curves" => json!({"curves": self.sysfs.get_fan_curves().unwrap_or_default()}),
-            "get_battery_health" => match self.sysfs.get_battery_health() {
-                Ok(bh) => json!({
-                    "energy_full_uwh": bh.energy_full_uwh,
-                    "energy_full_design_uwh": bh.energy_full_design_uwh,
-                    "capacity_unit": bh.capacity_unit.as_str(),
-                    "full_capacity": bh.full_value(),
-                    "design_capacity": bh.design_value(),
-                    "wear_percent": bh.wear_percent().ok(),
-                    "health_percent": bh.health_percent().ok(),
-                    "cycle_count": bh.cycle_count,
-                }),
-                Err(e) => json!({"error": e.to_string()}),
+        match spec.name {
+            "get_status" => (self.tool_status(), false, "allowed"),
+            "get_capabilities" => (self.tool_capabilities(), false, "allowed"),
+            "get_telemetry" => (self.tool_telemetry(), false, "allowed"),
+            "list_processes" => (self.tool_processes(args), false, "allowed"),
+            "get_fan_curves" => match self.sysfs.get_fan_curves() {
+                Ok(curves) => (
+                    json!({"curves": curves, "available": true}),
+                    false,
+                    "allowed",
+                ),
+                Err(asusius_core::AsusiusError::BackendUnavailable(msg)) => (
+                    json!({"curves": [], "available": false, "reason": msg}),
+                    false,
+                    "allowed",
+                ),
+                Err(e) => (
+                    json!({"error": "backend_error", "message": e.to_string()}),
+                    true,
+                    "failed",
+                ),
             },
-            "get_automation_rules" => {
-                let cfg = AppConfig::load(None).unwrap_or_default();
-                json!({"enabled": cfg.automation.enabled, "rules": cfg.automation.rules})
-            }
+            "get_battery_health" => match self.sysfs.get_battery_health() {
+                Ok(bh) => (
+                    json!({
+                        "energy_full_uwh": bh.energy_full_uwh,
+                        "energy_full_design_uwh": bh.energy_full_design_uwh,
+                        "capacity_unit": bh.capacity_unit.as_str(),
+                        "full_capacity": bh.full_value(),
+                        "design_capacity": bh.design_value(),
+                        "wear_percent": bh.wear_percent().ok(),
+                        "health_percent": bh.health_percent().ok(),
+                        "cycle_count": bh.cycle_count,
+                    }),
+                    false,
+                    "allowed",
+                ),
+                Err(e) => (
+                    json!({"error": "backend_error", "message": e.to_string()}),
+                    true,
+                    "failed",
+                ),
+            },
+            "get_automation_rules" => match AppConfig::load(Some(&self.config_path)) {
+                Ok(cfg) => (
+                    json!({"enabled": cfg.automation.enabled, "rules": cfg.automation.rules}),
+                    false,
+                    "allowed",
+                ),
+                Err(e) => (
+                    json!({"error": "config_error", "message": e.to_string()}),
+                    true,
+                    "failed",
+                ),
+            },
             "get_keyboard_state" => match self.sysfs.get_kbd_brightness() {
-                Ok((level, max)) => json!({"brightness": level, "max_brightness": max}),
-                Err(e) => json!({"error": e.to_string()}),
+                Ok((level, max)) => (
+                    json!({"brightness": level, "max_brightness": max}),
+                    false,
+                    "allowed",
+                ),
+                Err(e) => (
+                    json!({"error": "backend_error", "message": e.to_string()}),
+                    true,
+                    "failed",
+                ),
             },
             "explain_unavailable" => {
                 let feat = args.get("feature").and_then(|v| v.as_str()).unwrap_or("");
-                json!({"feature": clean(feat, 64), "capabilities": self.tool_capabilities()})
+                (
+                    json!({"feature": clean(feat, 64), "capabilities": self.tool_capabilities()}),
+                    false,
+                    "allowed",
+                )
             }
             "get_approval_status" => {
                 let rid = args
                     .get("approval_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                self.lookup_approval(rid, now)
+                (self.lookup_approval(rid, now), false, "allowed")
             }
             "get_updates" => {
                 let path = asusius_core::config::cache_dir().join("updates.json");
-                fs::read_to_string(path)
+                let res = fs::read_to_string(path)
                     .ok()
                     .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                    .unwrap_or_else(|| json!({"report": null}))
+                    .unwrap_or_else(|| json!({"report": null}));
+                (res, false, "allowed")
             }
             "get_update_history" => {
                 let path = state_dir().join("updates-history.jsonl");
@@ -853,29 +944,37 @@ impl McpServer {
                     .rev()
                     .take(50)
                     .collect();
-                json!({"runs": runs})
+                (json!({"runs": runs}), false, "allowed")
             }
             "get_dgpu_culprits" => {
                 let rep = detect_dgpu_culprits(&self.sysfs);
-                serde_json::to_value(rep).unwrap_or_else(|_| json!({}))
+                (
+                    serde_json::to_value(rep).unwrap_or_else(|_| json!({})),
+                    false,
+                    "allowed",
+                )
             }
             "get_power_analytics" => {
                 let store = AnalyticsStore::new(state_dir().join("power_analytics.jsonl"));
                 let samples = store.read_since(None, 2000).unwrap_or_default();
                 let summary = summarize_samples(&samples, None, None);
-                serde_json::to_value(summary).unwrap_or_else(|_| json!({}))
+                (
+                    serde_json::to_value(summary).unwrap_or_else(|_| json!({})),
+                    false,
+                    "allowed",
+                )
             }
-            "list_scenarios" => {
-                let cfg = AppConfig::load(None).unwrap_or_default();
-                json!({"scenarios": cfg.all_scenarios()})
-            }
-            "run_automation_dry_run" => {
-                let cfg = AppConfig::load(None).unwrap_or_default();
-                json!({"dry_run": true, "rules_count": cfg.automation.rules.len()})
-            }
-            _ => json!({"error": "unsupported"}),
-        };
-        (res, false, "allowed")
+            "list_scenarios" => match AppConfig::load(Some(&self.config_path)) {
+                Ok(cfg) => (json!({"scenarios": cfg.all_scenarios()}), false, "allowed"),
+                Err(e) => (
+                    json!({"error": "config_error", "message": e.to_string()}),
+                    true,
+                    "failed",
+                ),
+            },
+            "run_automation_dry_run" => self.tool_automation_dry_run(args),
+            _ => (json!({"error": "unsupported"}), true, "unsupported"),
+        }
     }
 
     fn validate_write_plan(&self, tool: &str, args: &Value) -> Result<Value, String> {
@@ -1068,6 +1167,8 @@ impl McpServer {
             decided_by: None,
             use_by: None,
             used_at: None,
+            execution_status: None,
+            execution_detail: None,
         });
         self.save_approvals(&q)?;
         Ok(id)
@@ -1101,6 +1202,230 @@ impl McpServer {
         entry.status = "used".into();
         entry.used_at = Some(now);
         self.save_approvals(&q)
+    }
+
+    fn record_approval_outcome(&self, rid: &str, status: &str, detail: Option<&str>) {
+        let mut q = self.load_approvals();
+        if let Some(entry) = q.requests.iter_mut().find(|r| r.id == rid) {
+            entry.execution_status = Some(status.into());
+            entry.execution_detail = detail.map(|d| clean(d, 200));
+            let _ = self.save_approvals(&q);
+        }
+    }
+
+    fn tool_execution_capability(&self, tool: &str, args: &Value) -> (bool, Option<String>) {
+        let caps = self.sysfs.probe();
+        let cap_check = |cap: Capability| match caps.get(&cap) {
+            Some(c) if c.available => (true, None),
+            Some(c) => (false, Some(c.reason.clone())),
+            None => (false, Some("capability unavailable".into())),
+        };
+        match tool {
+            "set_platform_profile" => cap_check(Capability::Profile),
+            "set_charge_limit" => cap_check(Capability::BatteryThreshold),
+            "set_keyboard_brightness" => cap_check(Capability::KbdBrightness),
+            "set_power_limit" => {
+                let (ok, reason) = cap_check(Capability::PowerLimits);
+                if !ok {
+                    return (false, reason);
+                }
+                if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
+                    let exists = self
+                        .sysfs
+                        .get_limits()
+                        .map(|ls| ls.iter().any(|l| l.name == name))
+                        .unwrap_or(false);
+                    if !exists {
+                        return (
+                            false,
+                            Some(format!("power limit '{name}' not exposed on this hardware")),
+                        );
+                    }
+                }
+                (true, None)
+            }
+            "set_keyboard_effect" | "set_fan_curve" | "set_gpu_mode" | "restore_defaults" => (
+                false,
+                Some(
+                    "requires live D-Bus daemon or interactive helper; preview-only in standalone MCP server"
+                        .into(),
+                ),
+            ),
+            _ => (true, None),
+        }
+    }
+
+    fn tool_automation_dry_run(&self, args: &Value) -> (Value, bool, &'static str) {
+        let cfg = match AppConfig::load(Some(&self.config_path)) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    json!({"error": "config_error", "message": e.to_string()}),
+                    true,
+                    "failed",
+                )
+            }
+        };
+        let mut rules = match parse_rules_from_values(&cfg.automation.rules) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    json!({"error": "config_error", "message": e.to_string()}),
+                    true,
+                    "failed",
+                )
+            }
+        };
+        if let Some(rid) = args.get("rule_id").and_then(|v| v.as_str()) {
+            rules.retain(|r| r.id == rid);
+            if rules.is_empty() {
+                return (
+                    json!({"error": "invalid_arguments", "message": format!("unknown rule_id '{}'", clean(rid, 64))}),
+                    true,
+                    "rejected",
+                );
+            }
+        }
+
+        let (bat_pct, _, _) = self.sysfs.read_battery_snapshot();
+        let on_ac = match args.get("on_ac") {
+            Some(v) => match v.as_bool() {
+                Some(b) => Some(b),
+                None => {
+                    return (
+                        json!({"error": "invalid_arguments", "path": "on_ac", "message": "expected boolean"}),
+                        true,
+                        "rejected",
+                    )
+                }
+            },
+            None => self.sysfs.on_ac(),
+        };
+        let battery = match args.get("battery") {
+            Some(v) => match v.as_u64().filter(|&n| n <= 100) {
+                Some(b) => Some(b as u8),
+                None => {
+                    return (
+                        json!({"error": "invalid_arguments", "path": "battery", "message": "expected 0..=100"}),
+                        true,
+                        "rejected",
+                    )
+                }
+            },
+            None => bat_pct,
+        };
+        let profile = match args.get("profile") {
+            Some(v) => match v.as_str().and_then(|s| Profile::parse(s).ok()) {
+                Some(p) => Some(p.as_str().to_string()),
+                None => {
+                    return (
+                        json!({"error": "invalid_arguments", "path": "profile", "message": "expected quiet|balanced|performance"}),
+                        true,
+                        "rejected",
+                    )
+                }
+            },
+            None => self
+                .sysfs
+                .get_profile()
+                .ok()
+                .map(|p| p.as_str().to_string()),
+        };
+        let local_minutes = match args.get("time") {
+            Some(v) => match v.as_str().and_then(|s| parse_hhmm(s, "time").ok()) {
+                Some(m) => m,
+                None => {
+                    return (
+                        json!({"error": "invalid_arguments", "path": "time", "message": "expected HH:MM"}),
+                        true,
+                        "rejected",
+                    )
+                }
+            },
+            None => ((Self::now_s() as u64 / 60) % 1440) as u32,
+        };
+        let weekday = match args.get("weekday") {
+            Some(v) => {
+                if let Some(idx) = v.as_u64().filter(|&d| d < 7) {
+                    idx as usize
+                } else if let Some(s) = v.as_str() {
+                    let low = s.trim().to_ascii_lowercase();
+                    let Some(pos) = DAYS.iter().position(|&d| d == low) else {
+                        return (
+                            json!({"error": "invalid_arguments", "path": "weekday", "message": "expected mon..sun"}),
+                            true,
+                            "rejected",
+                        );
+                    };
+                    pos
+                } else {
+                    return (
+                        json!({"error": "invalid_arguments", "path": "weekday", "message": "expected mon..sun or 0..=6"}),
+                        true,
+                        "rejected",
+                    );
+                }
+            }
+            None => (((Self::now_s() as i64).div_euclid(86400) + 3).rem_euclid(7)) as usize,
+        };
+        let mut apps = BTreeSet::new();
+        if let Some(arr) = args.get("apps") {
+            let Some(items) = arr.as_array() else {
+                return (
+                    json!({"error": "invalid_arguments", "path": "apps", "message": "expected array of strings"}),
+                    true,
+                    "rejected",
+                );
+            };
+            for item in items {
+                let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return (
+                        json!({"error": "invalid_arguments", "path": "apps", "message": "expected non-empty app names"}),
+                        true,
+                        "rejected",
+                    );
+                };
+                apps.insert(name.to_ascii_lowercase());
+            }
+        } else {
+            let mut walker = ProcessWalker::new();
+            for p in walker.walk(self.sysfs.root(), Self::now_s()) {
+                if !p.kthread {
+                    apps.insert(p.name.to_ascii_lowercase());
+                }
+            }
+        }
+
+        let world = WorldState {
+            now_unix_s: Self::now_s() as i64,
+            local_minutes,
+            weekday,
+            on_ac,
+            battery,
+            apps,
+            desktop_ids: BTreeSet::new(),
+            profile,
+        };
+        let eval = evaluate_rules_preview(&rules, &world);
+        (
+            json!({
+                "dry_run": true,
+                "enabled": cfg.automation.enabled,
+                "rules_count": rules.len(),
+                "inputs": {
+                    "on_ac": world.on_ac,
+                    "battery": world.battery,
+                    "profile": world.profile,
+                    "local_minutes": world.local_minutes,
+                    "weekday": DAYS[world.weekday % 7],
+                },
+                "matched": eval["matched"],
+                "winners": eval["winners"],
+                "actions": eval["actions"],
+            }),
+            false,
+            "allowed",
+        )
     }
 
     fn lookup_approval(&self, rid: &str, now: f64) -> Value {
@@ -1161,6 +1486,24 @@ impl McpServer {
                 serde_json::to_value(v).unwrap_or(Value::Null),
             );
         }
+        let mut tool_map = serde_json::Map::new();
+        for (name, spec) in &self.tools {
+            let (exec_ok, reason) = if spec.writes {
+                self.tool_execution_capability(name, &json!({}))
+            } else {
+                (true, None)
+            };
+            tool_map.insert(
+                name.clone(),
+                json!({
+                    "preview_supported": true,
+                    "execution_supported": exec_ok,
+                    "status": if exec_ok { "available" } else { "unavailable" },
+                    "reason": reason,
+                }),
+            );
+        }
+        map.insert("tools".into(), Value::Object(tool_map));
         Value::Object(map)
     }
 

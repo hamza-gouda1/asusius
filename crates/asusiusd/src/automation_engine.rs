@@ -16,7 +16,11 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use asusius_core::automation::{parse_hhmm, AutomationRule, RuleTrigger, DAYS, PPD_NAMES};
+pub use asusius_core::automation::{
+    app_matches, compute_rule_winners, evaluate_rules_preview, in_schedule, matched_app,
+    trigger_active, truncate_utf8_bytes, WorldState,
+};
+use asusius_core::automation::{AutomationRule, RuleTrigger, PPD_NAMES};
 use asusius_core::config::prepare_private_dir;
 use asusius_core::models::{KbdEffect, Profile};
 use asusius_core::{AsusiusError, Result};
@@ -27,126 +31,6 @@ use serde_json::{json, Value};
 
 pub const RESTORE_CONFIG_MARKER: &str = "__config__";
 const MAX_DAEMON_LOG_BYTES: u64 = 512 * 1024;
-
-#[derive(Debug, Clone, Default)]
-pub struct WorldState {
-    pub now_unix_s: i64,
-    pub local_minutes: u32,
-    pub weekday: usize,
-    pub on_ac: Option<bool>,
-    pub battery: Option<u8>,
-    pub apps: BTreeSet<String>,
-    pub desktop_ids: BTreeSet<String>,
-    pub profile: Option<String>,
-}
-
-fn norm_app(name: &str) -> String {
-    let low = name.trim().to_ascii_lowercase();
-    low.strip_suffix(".desktop").unwrap_or(&low).to_string()
-}
-
-pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn match_in_set(
-    names: &[String],
-    set: &BTreeSet<String>,
-    allow_tail_and_comm: bool,
-) -> Option<String> {
-    for raw in names {
-        let key = norm_app(raw);
-        if key.is_empty() {
-            continue;
-        }
-        if set.contains(&key) {
-            return Some(key);
-        }
-        if allow_tail_and_comm {
-            if let Some((_, tail)) = key.rsplit_once('.') {
-                if set.contains(tail) {
-                    return Some(tail.to_string());
-                }
-            }
-            if key.len() > 15 {
-                let short = truncate_utf8_bytes(&key, 15);
-                if !short.is_empty() && set.contains(short) {
-                    return Some(short.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Returns `(matched_name, is_resolved_desktop_id)` for an app rule trigger.
-pub fn matched_app(names: &[String], st: &WorldState) -> Option<(String, bool)> {
-    if let Some(id) = match_in_set(names, &st.desktop_ids, false) {
-        return Some((id, true));
-    }
-    match_in_set(names, &st.apps, true).map(|p| (p, false))
-}
-
-pub fn app_matches(names: &[String], apps: &BTreeSet<String>) -> bool {
-    match_in_set(names, apps, true).is_some()
-}
-
-pub fn in_schedule(
-    days: &[String],
-    start: &str,
-    end: &str,
-    weekday: usize,
-    local_minutes: u32,
-) -> bool {
-    let Ok(s_min) = parse_hhmm(start, "start") else {
-        return false;
-    };
-    let Ok(e_min) = parse_hhmm(end, "end") else {
-        return false;
-    };
-    let today = DAYS[weekday % 7];
-    let yesterday = DAYS[(weekday + 6) % 7];
-    let has_day = |d: &str| days.iter().any(|x| x.eq_ignore_ascii_case(d));
-    if s_min < e_min {
-        has_day(today) && local_minutes >= s_min && local_minutes < e_min
-    } else {
-        (has_day(today) && local_minutes >= s_min) || (has_day(yesterday) && local_minutes < e_min)
-    }
-}
-
-pub fn trigger_active(trig: &RuleTrigger, st: &WorldState, prev: bool) -> Option<bool> {
-    match trig {
-        RuleTrigger::Power { source } => st.on_ac.map(|ac| if source == "ac" { ac } else { !ac }),
-        RuleTrigger::Battery {
-            below,
-            above,
-            hysteresis,
-        } => {
-            let bat = st.battery?;
-            if let Some(b) = below {
-                Some(bat <= *b || (prev && bat < b.saturating_add(*hysteresis)))
-            } else if let Some(a) = above {
-                Some(bat >= *a || (prev && bat > a.saturating_sub(*hysteresis)))
-            } else {
-                Some(false)
-            }
-        }
-        RuleTrigger::App { names } => Some(matched_app(names, st).is_some()),
-        RuleTrigger::Schedule { days, start, end } => {
-            Some(in_schedule(days, start, end, st.weekday, st.local_minutes))
-        }
-        RuleTrigger::Profile { value } => {
-            st.profile.as_deref().map(|p| p.eq_ignore_ascii_case(value))
-        }
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 struct RuleRuntime {
@@ -629,27 +513,13 @@ impl AutomationEngine {
     }
 
     pub fn compute_winners(&self) -> BTreeMap<String, (AutomationRule, Value, Vec<String>)> {
-        let mut active_rules: Vec<(usize, &AutomationRule)> = self
+        let active_rules: Vec<(usize, &AutomationRule)> = self
             .rules
             .iter()
             .enumerate()
             .filter(|(_, r)| r.enabled && self.rt.get(&r.id).is_some_and(|rt| rt.active))
             .collect();
-        active_rules.sort_by(|(ia, a), (ib, b)| b.priority.cmp(&a.priority).then(ia.cmp(ib)));
-        let mut win: BTreeMap<String, (AutomationRule, Value, Vec<String>)> = BTreeMap::new();
-        for (_, r) in active_rules {
-            for a in &r.actions {
-                let Some(key) = a.conflict_key() else {
-                    continue;
-                };
-                if let Some(existing) = win.get_mut(key) {
-                    existing.2.push(r.id.clone());
-                } else {
-                    win.insert(key.to_string(), (r.clone(), a.target_value(), Vec::new()));
-                }
-            }
-        }
-        win
+        compute_rule_winners(&active_rules)
     }
 
     async fn resolve(&mut self, now_unix_s: i64, sink: &dyn AutomationSink, out: &mut StepResult) {
@@ -880,40 +750,7 @@ impl AutomationEngine {
 }
 
 pub fn evaluate_rules(rules: &[AutomationRule], st: &WorldState) -> Value {
-    let mut eng = AutomationEngine::new(true, false);
-    eng.set_rules(rules.to_vec());
-    let mut matched = Vec::new();
-    for r in rules {
-        if r.enabled && trigger_active(&r.trigger, st, false) == Some(true) {
-            eng.rt.insert(
-                r.id.clone(),
-                RuleRuntime {
-                    pending: true,
-                    pending_since: 0.0,
-                    active: true,
-                    seen: true,
-                },
-            );
-            matched.push(r.id.clone());
-        }
-    }
-    let win = eng.compute_winners();
-    let mut winners = serde_json::Map::new();
-    for (k, (rule, val, overrides)) in win {
-        winners.insert(
-            k,
-            json!({
-                "rule": rule.id,
-                "name": rule.name,
-                "value": val,
-                "overrides": overrides,
-            }),
-        );
-    }
-    json!({
-        "matched": matched,
-        "winners": winners,
-    })
+    evaluate_rules_preview(rules, st)
 }
 
 pub async fn dry_run_rule(rule: &AutomationRule, sink: &dyn AutomationSink) -> Vec<Value> {

@@ -473,6 +473,10 @@ pub struct ApprovalEntry {
     pub decided_by: Option<String>,
     pub use_by: Option<f64>,
     pub used_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
