@@ -384,7 +384,7 @@ fn speed_text(v: f64) -> String {
     } else if pct < 0 {
         format!("{pct}%")
     } else {
-        "0%".into()
+        "Default".into()
     }
 }
 
@@ -425,6 +425,13 @@ fn first_existing_key<'a>(schema: &gio::SettingsSchema, candidates: &[&'a str]) 
     candidates.iter().copied().find(|k| schema.has_key(k))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GestErrAction {
+    None,
+    Enable,
+    CopyInstall,
+}
+
 struct ShellStatusState {
     installed: bool,
     enabled: bool,
@@ -451,10 +458,13 @@ struct UiRefs {
     ext_pill: gtk4::Label,
     enable_btn: gtk4::Button,
     enabled_row: adw::SwitchRow,
+    bindings_exp: adw::ExpanderRow,
     gesture_rows: RefCell<Vec<(String, adw::ComboRow, Vec<String>)>>,
     app_row: adw::ComboRow,
     app_ids: RefCell<Vec<(String, String)>>,
     gest_err: adw::ActionRow,
+    gest_err_btn: gtk4::Button,
+    gest_err_action: Cell<GestErrAction>,
     gest_gs: RefCell<Option<(gio::Settings, gio::SettingsSchema)>>,
 
     qs_group: adw::PreferencesGroup,
@@ -491,7 +501,6 @@ impl GesturesPage {
             .set_subtitle("The built-in touchpad sleeps while an external mouse is plugged in");
         let tap_row = adw::SwitchRow::new();
         tap_row.set_title("Tap to click");
-        tap_row.set_subtitle("Tapping the touchpad acts as a button press");
         let natural_row = adw::SwitchRow::new();
         natural_row.set_title("Natural scrolling");
         natural_row.set_subtitle("Content moves the way a finger does, like on a phone");
@@ -513,22 +522,41 @@ impl GesturesPage {
         for c in to_remove {
             speed_scale.remove_controller(&c);
         }
-        a11y_name(&speed_scale, "Touchpad speed");
+        a11y_name(&speed_scale, "Pointer speed");
 
-        let speed_val = gtk4::Label::new(Some("0%"));
+        let speed_val = gtk4::Label::new(Some("Default"));
         speed_val.add_css_class("numeric");
         speed_val.add_css_class("dim-label");
         speed_val.set_xalign(1.0);
         speed_val.set_valign(gtk4::Align::Center);
+
+        let slider_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        slider_col.set_hexpand(true);
+        slider_col.append(&speed_scale);
+        let scale_marks = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        for (lbl_txt, align) in [
+            ("Slower", gtk4::Align::Start),
+            ("Default", gtk4::Align::Center),
+            ("Faster", gtk4::Align::End),
+        ] {
+            let l = gtk4::Label::new(Some(lbl_txt));
+            l.add_css_class("caption");
+            l.add_css_class("dim-label");
+            l.set_hexpand(true);
+            l.set_halign(align);
+            scale_marks.append(&l);
+        }
+        slider_col.append(&scale_marks);
+
         let speed_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         speed_box.set_valign(gtk4::Align::Center);
-        speed_box.set_size_request(186, -1);
+        speed_box.set_size_request(210, -1);
         speed_box.append(&speed_val);
-        speed_box.append(&speed_scale);
+        speed_box.append(&slider_col);
 
         let speed_row = adw::ActionRow::new();
-        speed_row.set_title("Speed");
-        speed_row.set_subtitle("How far the cursor moves for a finger");
+        speed_row.set_title("Pointer speed");
+        speed_row.set_subtitle("Adjust pointer speed.");
         speed_row.add_suffix(&speed_box);
 
         let click_row = adw::ComboRow::new();
@@ -553,9 +581,7 @@ impl GesturesPage {
         // 2. Gestures group
         let gest_panel = adw::PreferencesGroup::new();
         gest_panel.set_title("Gestures");
-        gest_panel.set_description(Some(
-            "Bind swipes, pinches, and a four-finger tap. Configured swipes may take ownership of touchpad input.",
-        ));
+        gest_panel.set_description(Some("Custom swipes can override desktop gestures."));
 
         let ext_row = adw::ActionRow::new();
         ext_row.set_title("Shell extension");
@@ -572,6 +598,12 @@ impl GesturesPage {
         enabled_row.set_subtitle("Run the selected action after each configured gesture");
         gest_panel.add(&enabled_row);
 
+        let bindings_exp = adw::ExpanderRow::new();
+        bindings_exp.set_title("Gesture bindings");
+        bindings_exp.set_subtitle("Swipes, pinches, and four-finger tap");
+        bindings_exp.set_expanded(false);
+        gest_panel.add(&bindings_exp);
+
         let app_row = adw::ComboRow::new();
         app_row.set_title("App to launch");
         app_row.set_subtitle("Used by gestures set to “Launch an app”");
@@ -579,6 +611,9 @@ impl GesturesPage {
 
         let gest_err = info_row("Gestures unavailable", "", "dialog-warning-symbolic");
         gest_err.set_visible(false);
+        let gest_err_btn = action_button("Enable extension", "suggested-action", None);
+        gest_err_btn.set_visible(false);
+        gest_err.add_suffix(&gest_err_btn);
 
         // 3. Quick Settings group
         let qs_group = adw::PreferencesGroup::new();
@@ -622,10 +657,13 @@ impl GesturesPage {
             ext_pill,
             enable_btn: enable_btn.clone(),
             enabled_row: enabled_row.clone(),
+            bindings_exp: bindings_exp.clone(),
             gesture_rows: RefCell::new(Vec::new()),
             app_row: app_row.clone(),
             app_ids: RefCell::new(vec![(String::new(), "None".into())]),
             gest_err,
+            gest_err_btn: gest_err_btn.clone(),
+            gest_err_action: Cell::new(GestErrAction::None),
             gest_gs: RefCell::new(gest_pair),
             qs_group: qs_group.clone(),
             hide_pm_row: hide_pm_row.clone(),
@@ -639,8 +677,27 @@ impl GesturesPage {
         });
 
         ensure_gesture_rows(&ui);
-        ui.gest_panel.add(&ui.app_row);
+        ui.bindings_exp.add_row(&ui.app_row);
         ui.gest_panel.add(&ui.gest_err);
+
+        let ui_err_btn = Rc::downgrade(&ui);
+        gest_err_btn.connect_clicked(move |btn| {
+            let Some(u) = ui_err_btn.upgrade() else {
+                return;
+            };
+            match u.gest_err_action.get() {
+                GestErrAction::Enable => {
+                    btn.set_sensitive(false);
+                    u.enable_btn.set_sensitive(false);
+                    u.ctx.hub.send(GuiCommand::EnableExtension);
+                }
+                GestErrAction::CopyInstall => {
+                    btn.clipboard().set_text("./install.sh");
+                    (u.ctx.toast)("Copied install command (./install.sh)");
+                }
+                GestErrAction::None => {}
+            }
+        });
 
         // Wire touchpad signals
         let ui_se1 = Rc::downgrade(&ui);
@@ -934,7 +991,7 @@ fn ensure_gesture_rows(ui: &Rc<UiRefs>) {
                 }
             }
         });
-        ui.gest_panel.add(&row);
+        ui.bindings_exp.add_row(&row);
         rows.push((g_key.to_string(), row, choices));
     }
     *ui.gesture_rows.borrow_mut() = rows;
@@ -1010,6 +1067,7 @@ fn update_gesture_sensitivity(ui: &Rc<UiRefs>) {
     let allowed = schema_ok && ui.gest_interactive.get();
     let live = allowed && ui.enabled_row.is_active();
     ui.enabled_row.set_sensitive(allowed);
+    ui.bindings_exp.set_sensitive(live);
     for (_, row, _) in ui.gesture_rows.borrow().iter() {
         row.set_sensitive(live);
     }
@@ -1026,10 +1084,8 @@ fn refresh_all(ui: &Rc<UiRefs>) {
         *ui.gest_gs.borrow_mut() = open_extension_settings();
         if ui.gest_gs.borrow().is_some() {
             ensure_gesture_rows(ui);
-            ui.gest_panel.remove(&ui.app_row);
-            ui.gest_panel.remove(&ui.gest_err);
-            ui.gest_panel.add(&ui.app_row);
-            ui.gest_panel.add(&ui.gest_err);
+            ui.bindings_exp.remove(&ui.app_row);
+            ui.bindings_exp.add_row(&ui.app_row);
         }
     }
 
@@ -1223,6 +1279,20 @@ fn refresh_all(ui: &Rc<UiRefs>) {
         ui.gest_err.set_title(&esc(&err_title));
         ui.gest_err.set_subtitle(&esc(&err_sub));
     }
+    let err_action = if show_enable {
+        ui.gest_err_btn.set_label("Enable extension");
+        ui.gest_err_btn.set_sensitive(true);
+        GestErrAction::Enable
+    } else if err_vis && !info.is_other_desktop && (!info.installed || !schema_available) {
+        ui.gest_err_btn.set_label("Copy install steps");
+        ui.gest_err_btn.set_sensitive(true);
+        GestErrAction::CopyInstall
+    } else {
+        GestErrAction::None
+    };
+    ui.gest_err_action.set(err_action);
+    ui.gest_err_btn
+        .set_visible(err_action != GestErrAction::None);
     ui.gest_interactive.set(gest_interactive);
 
     if let Some((ref gs, ref schema)) = *ui.gest_gs.borrow() {
