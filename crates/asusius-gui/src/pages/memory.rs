@@ -302,6 +302,7 @@ struct MemPageInner {
     card_swap: (gtk4::Label, gtk4::Label),
 
     duo_box: gtk4::Box,
+    ram_controls: gtk4::Box,
     view_btns: HashMap<&'static str, gtk4::ToggleButton>,
     range_btns: HashMap<u32, gtk4::ToggleButton>,
     ram_chart: Chart,
@@ -379,29 +380,24 @@ impl MemoryPage {
 
         // Left: RAM History panel
         let (ram_panel, _) = monitor_panel("RAM history", None, None);
-        let ram_controls = gtk4::FlowBox::new();
-        ram_controls.set_selection_mode(gtk4::SelectionMode::None);
-        ram_controls.set_homogeneous(false);
-        ram_controls.set_min_children_per_line(1);
-        ram_controls.set_max_children_per_line(2);
-        ram_controls.set_column_spacing(10);
-        ram_controls.set_row_spacing(6);
+        let ram_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         ram_controls.set_valign(gtk4::Align::Center);
-        ram_controls.set_halign(gtk4::Align::Start);
+        ram_controls.set_hexpand(true);
 
         let view_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         view_group.add_css_class("linked");
         let mut view_btns = HashMap::new();
-        for (k, lbl) in [("breakdown", "Breakdown"), ("usage", "Usage")] {
+        for (k, lbl) in [("usage", "Usage"), ("breakdown", "Breakdown")] {
             let b = gtk4::ToggleButton::with_label(lbl);
-            b.set_active(k == "breakdown");
+            b.set_active(k == "usage");
             view_group.append(&b);
             view_btns.insert(k, b);
         }
-        ram_controls.insert(&view_group, -1);
-        if let Some(child) = view_group.parent() {
-            child.set_focusable(false);
-        }
+        ram_controls.append(&view_group);
+
+        let ctrl_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        ctrl_spacer.set_hexpand(true);
+        ram_controls.append(&ctrl_spacer);
 
         let range_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         range_group.add_css_class("linked");
@@ -412,10 +408,7 @@ impl MemoryPage {
             range_group.append(&b);
             range_btns.insert(secs, b);
         }
-        ram_controls.insert(&range_group, -1);
-        if let Some(child) = range_group.parent() {
-            child.set_focusable(false);
-        }
+        ram_controls.append(&range_group);
         ram_panel.append(&ram_controls);
 
         let ram_chart = Chart::new(
@@ -461,6 +454,20 @@ impl MemoryPage {
         sample_label.set_wrap(true);
         sample_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         sample_head.append(&sample_label);
+        let chart_note =
+            monitor_note("Available is the kernel's estimate of RAM usable without swapping.");
+        chart_note.set_max_width_chars(38);
+        let note_pop = gtk4::Popover::new();
+        note_pop.set_child(Some(&chart_note));
+        let note_btn = gtk4::MenuButton::builder()
+            .icon_name("dialog-information-symbolic")
+            .popover(&note_pop)
+            .valign(gtk4::Align::Center)
+            .build();
+        note_btn.add_css_class("flat");
+        note_btn.set_tooltip_text(Some("About memory measurements"));
+        crate::pages::a11y_name(&note_btn, "About memory measurements");
+        sample_head.append(&note_btn);
         let latest_btn = gtk4::Button::with_label("Latest");
         latest_btn.add_css_class("flat");
         latest_btn.set_valign(gtk4::Align::Center);
@@ -473,11 +480,6 @@ impl MemoryPage {
         legend_box.set_column_spacing(8);
         legend_box.set_row_spacing(6);
         ram_panel.append(&legend_box);
-
-        let chart_note =
-            monitor_note("File cache covers the file-backed LRU. These counters can overlap.");
-        chart_note.set_max_width_chars(52);
-        ram_panel.append(&chart_note);
         duo_box.append(&ram_panel);
 
         // Right: Pressure & swap panel
@@ -668,7 +670,7 @@ impl MemoryPage {
         let inner = Rc::new(RefCell::new(MemPageInner {
             ctx,
             temp_unit,
-            view: RamView::Breakdown,
+            view: RamView::Usage,
             range_s: 120,
             pin_ts: None,
             hover_ts: None,
@@ -691,6 +693,7 @@ impl MemoryPage {
             card_psi: (p_val, p_sub),
             card_swap: (s_val, s_sub),
             duo_box,
+            ram_controls,
             view_btns: view_btns.clone(),
             range_btns: range_btns.clone(),
             ram_chart: ram_chart.clone(),
@@ -928,9 +931,7 @@ impl MemoryPage {
             ram_chart.widget().add_controller(keys);
         }
 
-        rebuild_legend(&inner);
-        sync_charts(&inner);
-        refresh_readout(&inner);
+        apply_ram_view(&inner);
 
         Self {
             root: monitor_scroll_page(&root_box),
@@ -1186,6 +1187,9 @@ fn rebuild_legend(rc: &Rc<RefCell<MemPageInner>>) {
             let (row, val) = readout_row(key.color(), key.pattern(), key.label());
             new_readout.insert(key, val);
             let btn = gtk4::ToggleButton::new();
+            btn.add_css_class("legend-row");
+            btn.add_css_class("flat");
+            btn.set_tooltip_text(Some("Click to show or hide this trace"));
             btn.set_active(sel.contains(&key));
             btn.set_child(Some(&row));
             let w = Rc::downgrade(rc);
@@ -1565,11 +1569,8 @@ fn render_snapshot(rc: &Rc<RefCell<MemPageInner>>, snap: &TelemetrySnapshot) {
         let pct_used = m.used_pct();
 
         if total > 0 {
-            st.hero_sub.set_text(&format!(
-                "{} usable · {} in use ({pct_used:.0}%)",
-                fmt_bytes(total),
-                fmt_bytes(in_use),
-            ));
+            st.hero_sub
+                .set_text(&format!("{} total usable memory", fmt_bytes(total)));
         } else {
             st.hero_sub.set_text("No data yet");
         }
@@ -1759,10 +1760,11 @@ impl PageWidget for MemoryPage {
     }
 
     fn on_breakpoint(&mut self, level: u8) {
-        let (duo_box, summary_grid, summary_cells, old_cols, old_lcols) = {
+        let (duo_box, ram_controls, summary_grid, summary_cells, old_cols, old_lcols) = {
             let st = self.inner.borrow();
             (
                 st.duo_box.clone(),
+                st.ram_controls.clone(),
                 st.summary_grid.clone(),
                 st.summary_cells.clone(),
                 st.summary_cols,
@@ -1770,6 +1772,11 @@ impl PageWidget for MemoryPage {
             )
         };
         duo_box.set_orientation(if level >= 1 {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        ram_controls.set_orientation(if level >= 2 {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal
