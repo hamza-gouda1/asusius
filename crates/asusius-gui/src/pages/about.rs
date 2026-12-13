@@ -52,7 +52,7 @@ pub fn cap_title(c: Capability) -> &'static str {
 
 fn cap_backends(c: Capability, fake_world: bool) -> (&'static str, &'static str) {
     if fake_world {
-        return ("fake world", "");
+        return ("Simulated hardware", "");
     }
     match c {
         Capability::Profile => ("asusd / platform_profile", "power-profiles-daemon, sysfs"),
@@ -71,6 +71,45 @@ fn cap_backends(c: Capability, fake_world: bool) -> (&'static str, &'static str)
 fn is_fake_mode() -> bool {
     std::env::var_os("ASUSIUS_FAKE_WORLD").is_some()
         || std::env::var_os("ASUSIUS_FAKE_ROOT").is_some()
+}
+
+pub fn clean_laptop_model(dmi: &DmiInfo) -> String {
+    let raw_vendor = dmi.sys_vendor.trim();
+    let vendor = if raw_vendor.to_ascii_lowercase().starts_with("asustek") {
+        "ASUS"
+    } else {
+        raw_vendor
+    };
+    let mut prod = dmi.product_name.trim().to_string();
+    let board = dmi.board_name.trim();
+    if !board.is_empty() {
+        let under_board = format!("_{board}");
+        if prod.ends_with(&under_board) {
+            prod = prod[..prod.len() - under_board.len()].trim().to_string();
+        }
+        let space_board = format!(" {board}");
+        if prod.ends_with(&space_board) && prod.len() > space_board.len() {
+            prod = prod[..prod.len() - space_board.len()].trim().to_string();
+        }
+    }
+    let model = if prod.is_empty() {
+        vendor.to_string()
+    } else if vendor.is_empty()
+        || prod
+            .to_ascii_lowercase()
+            .starts_with(&vendor.to_ascii_lowercase())
+    {
+        prod
+    } else {
+        format!("{vendor} {prod}")
+    };
+    match (model.trim(), board) {
+        ("", "") => "Unknown laptop".into(),
+        ("", b) => b.to_string(),
+        (m, "") => m.to_string(),
+        (m, b) if m.eq_ignore_ascii_case(b) => m.to_string(),
+        (m, b) => format!("{m} · {b}"),
+    }
 }
 
 pub fn resolve_hostname(static_hostname: Option<&str>) -> Option<String> {
@@ -334,6 +373,10 @@ pub struct AboutPage {
     root: adw::PreferencesPage,
     ctx: PageContext,
     quirk_row: adw::ActionRow,
+    tech_quirk_row: adw::ActionRow,
+    tech_board_row: adw::ActionRow,
+    tech_renderer_row: adw::ActionRow,
+    tech_mode_row: adw::ActionRow,
     daemon_row: adw::ActionRow,
     support_grp: adw::PreferencesGroup,
     support_rows: Vec<gtk4::Widget>,
@@ -382,8 +425,8 @@ impl AboutPage {
 
         let g_ident = adw::PreferencesGroup::new();
         let quirk_row = adw::ActionRow::new();
-        quirk_row.set_title(&esc("Hardware identity & quirk match"));
-        quirk_row.set_subtitle(&esc("Probing DMI & renderer…"));
+        quirk_row.set_title(&esc("Laptop model"));
+        quirk_row.set_subtitle(&esc("Detecting laptop model…"));
         quirk_row.set_subtitle_lines(0);
         g_ident.add(&quirk_row);
 
@@ -392,6 +435,32 @@ impl AboutPage {
         daemon_row.set_subtitle(&esc("Checking background service…"));
         daemon_row.set_subtitle_lines(0);
         g_ident.add(&daemon_row);
+
+        let tech_exp = adw::ExpanderRow::new();
+        tech_exp.set_title("Technical details");
+        tech_exp.set_subtitle("Quirk match, board BIOS, renderer, and runtime mode");
+        tech_exp.set_expanded(false);
+
+        let make_tech_row = |title: &str, init: &str| {
+            let row = adw::ActionRow::new();
+            row.set_title(&esc(title));
+            row.set_subtitle(&esc(init));
+            row.set_subtitle_lines(0);
+            tech_exp.add_row(&row);
+            row
+        };
+        let tech_quirk_row = make_tech_row("Matched quirk", "Pending…");
+        let tech_board_row = make_tech_row("Board & BIOS", "Pending…");
+        let tech_renderer_row = make_tech_row("Graphics renderer", &renderer_summary());
+        let tech_mode_row = make_tech_row(
+            "Runtime mode",
+            if is_fake_mode() {
+                "Demo mode · Simulated hardware"
+            } else {
+                "Hardware"
+            },
+        );
+        g_ident.add(&tech_exp);
 
         let support_grp = adw::PreferencesGroup::new();
         support_grp.set_title("Hardware support");
@@ -613,6 +682,10 @@ impl AboutPage {
             root,
             ctx,
             quirk_row,
+            tech_quirk_row,
+            tech_board_row,
+            tech_renderer_row,
+            tech_mode_row,
             daemon_row,
             support_grp,
             support_rows: Vec::new(),
@@ -747,14 +820,30 @@ impl PageWidget for AboutPage {
                 .ok()
                 .map(|r| r.match_dmi(dmi).id.clone())
                 .unwrap_or_else(|| "generic".into());
-            self.quirk_row.set_subtitle(&esc(&format!(
-                "{} {} · Quirk: {q_id} · Renderer: {}",
-                dmi.sys_vendor,
-                dmi.product_name,
-                renderer_summary()
-            )));
+            self.quirk_row.set_subtitle(&esc(&clean_laptop_model(dmi)));
+            self.tech_quirk_row.set_subtitle(&esc(&q_id));
+            let board_bios = match (dmi.board_name.trim(), dmi.bios_version.trim()) {
+                ("", "") => "–".to_string(),
+                (b, "") => b.to_string(),
+                ("", bios) => format!("BIOS {bios}"),
+                (b, bios) => format!("{b} · BIOS {bios}"),
+            };
+            self.tech_board_row.set_subtitle(&esc(&board_bios));
+            self.tech_renderer_row
+                .set_subtitle(&esc(&renderer_summary()));
+            self.tech_mode_row.set_subtitle(&esc(if fake_mode {
+                "Demo mode · Simulated hardware"
+            } else {
+                "Hardware"
+            }));
 
             clear_pref_group_rows(&self.support_grp, &mut self.support_rows);
+
+            let total_count = effective_caps.len();
+            let avail_count = effective_caps.values().filter(|s| s.available).count();
+            self.support_grp.set_description(Some(&format!(
+                "{avail_count} of {total_count} hardware capabilities available on this laptop."
+            )));
 
             let mut ordered: Vec<Capability> = effective_caps.keys().copied().collect();
             ordered.sort_by_key(|c| {
@@ -769,12 +858,9 @@ impl PageWidget for AboutPage {
                 let title = cap_title(c);
                 let (sub, badge, tooltip) = if st.available {
                     let (backend, fallbacks) = cap_backends(c, fake_mode);
-                    let sub = if fallbacks.is_empty() {
-                        format!("Handled by {backend}")
-                    } else {
-                        format!("Handled by {backend} · fallback {fallbacks}")
-                    };
-                    (sub, pill_label("Available", "accent"), None)
+                    let sub = format!("Managed by {backend}");
+                    let tip = (!fallbacks.is_empty()).then(|| format!("Fallback: {fallbacks}"));
+                    (sub, pill_label("Available", "accent"), tip)
                 } else {
                     let reason = st.reason.trim();
                     let sub = if reason.is_empty() {
@@ -803,5 +889,36 @@ impl PageWidget for AboutPage {
                 self.support_rows.push(w);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_laptop_model;
+    use asusius_core::quirks::DmiInfo;
+
+    #[test]
+    fn clean_laptop_model_normalizes_vendor_and_board() {
+        let fx = DmiInfo {
+            sys_vendor: "ASUSTeK COMPUTER INC.".into(),
+            product_name: "ASUS TUF Gaming F16 FX608JHR_FX608JHR".into(),
+            board_name: "FX608JHR".into(),
+            ..DmiInfo::default()
+        };
+        assert_eq!(clean_laptop_model(&fx), "ASUS TUF Gaming F16 · FX608JHR");
+
+        let clean = DmiInfo {
+            sys_vendor: "ASUSTeK COMPUTER INC.".into(),
+            product_name: "ROG Zephyrus G14".into(),
+            board_name: "GA403UI".into(),
+            ..DmiInfo::default()
+        };
+        assert_eq!(
+            clean_laptop_model(&clean),
+            "ASUS ROG Zephyrus G14 · GA403UI"
+        );
+
+        let empty = DmiInfo::default();
+        assert_eq!(clean_laptop_model(&empty), "Unknown laptop");
     }
 }
