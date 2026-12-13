@@ -8,7 +8,7 @@
 //! desktop icon/name resolution, live column totals, safe SIGTERM/SIGKILL with
 //! 3 s Force-Stop follow-up, and live 2 s `ProcessInspector` dialog.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -640,7 +640,7 @@ struct ProcPageInner {
     shown: bool,
     paused: bool,
     pending_procs: Option<Vec<ProcEntry>>,
-    rebuilding: bool,
+    rebuilding: Rc<Cell<bool>>,
     aligned: bool,
     include_kthreads: bool,
     search_text: String,
@@ -986,7 +986,7 @@ impl ProcessesPage {
             shown: false,
             paused: false,
             pending_procs: None,
-            rebuilding: false,
+            rebuilding: Rc::new(Cell::new(false)),
             aligned: false,
             include_kthreads: false,
             search_text: String::new(),
@@ -1213,6 +1213,8 @@ fn proc_row_from_cache(p: &ProcEntry, cache: &mut HashMap<(u32, u64), SharedRow>
     row
 }
 
+type PendingSplice = (gio::ListStore, Vec<glib::BoxedAnyObject>);
+
 fn fill_group(
     group_rc: &SharedRow,
     members: &[&ProcEntry],
@@ -1220,7 +1222,7 @@ fn fill_group(
     live_kids: &mut HashSet<(u32, u64)>,
     sort_col: ColKey,
     desc: bool,
-) {
+) -> Option<PendingSplice> {
     let mut kids: Vec<SharedRow> = members
         .iter()
         .map(|p| proc_row_from_cache(p, cache))
@@ -1275,14 +1277,18 @@ fn fill_group(
     gr.mixed_uids = !same_uid;
     gr.procs = raw_procs;
 
-    if gr.child_ids != new_ids {
+    let pending_splice = if gr.child_ids != new_ids {
         gr.child_ids = new_ids;
-        if let Some(ref store) = gr.children {
+        gr.children.as_ref().map(|store| {
             let objs: Vec<glib::BoxedAnyObject> =
                 kids.into_iter().map(glib::BoxedAnyObject::new).collect();
-            store.splice(0, store.n_items(), &objs);
-        }
-    }
+            (store.clone(), objs)
+        })
+    } else {
+        None
+    };
+    drop(gr);
+    pending_splice
 }
 
 fn update_bound_cells_for(row_rc: &SharedRow) {
@@ -1372,6 +1378,7 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
     let mut app_rows: Vec<SharedRow> = Vec::new();
 
     // Split mutable caches cleanly out of st via std::mem::take so borrow checker stays happy
+    let mut pending_splices: Vec<PendingSplice> = Vec::new();
     let mut app_rows_map = std::mem::take(&mut st.app_rows);
     let mut app_proc_map = std::mem::take(&mut st.app_proc_rows);
     let mut flat_map = std::mem::take(&mut st.flat_rows);
@@ -1450,14 +1457,16 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
             r.icon = resolved.icon;
         }
         live_app_ids.insert(bucket_key);
-        fill_group(
+        if let Some(sp) = fill_group(
             &row_rc,
             &members,
             &mut app_proc_map,
             &mut live_app_kids,
             sort_col,
             desc,
-        );
+        ) {
+            pending_splices.push(sp);
+        }
         app_rows.push(row_rc);
     }
 
@@ -1489,14 +1498,16 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
             })
             .clone();
         live_app_ids.insert(SYSTEM_KEY.to_string());
-        fill_group(
+        if let Some(sp) = fill_group(
             &sys_rc,
             &others,
             &mut app_proc_map,
             &mut live_app_kids,
             sort_col,
             desc,
-        );
+        ) {
+            pending_splices.push(sp);
+        }
         app_rows.push(sys_rc);
     }
 
@@ -1533,81 +1544,43 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
     };
     st.summary.set_text(&sum_text);
 
-    // Splice root and section stores
+    // Queue root and section splices to execute after releasing all RefCell borrows
     let new_app_keys: Vec<RowKey> = app_rows.iter().map(|r| r.borrow().key.clone()).collect();
     let new_flat_keys: Vec<RowKey> = flat_rows.iter().map(|r| r.borrow().key.clone()).collect();
 
-    st.rebuilding = true;
-    let _freeze = st.sel.freeze_notify();
-
     if !st.order_set {
-        let items = [
+        let items = vec![
             glib::BoxedAnyObject::new(Rc::clone(&sec_apps_rc)),
             glib::BoxedAnyObject::new(Rc::clone(&sec_procs_rc)),
         ];
-        st.root_store.splice(0, st.root_store.n_items(), &items);
+        pending_splices.push((st.root_store.clone(), items));
         st.order_set = true;
     }
 
     if force || new_app_keys != st.sec_app_keys {
         st.sec_app_keys = new_app_keys;
-        if let Some(ref store) = sec_apps_rc.borrow().children {
+        let child_store = sec_apps_rc.borrow().children.clone();
+        if let Some(store) = child_store {
             let objs: Vec<glib::BoxedAnyObject> = app_rows
                 .iter()
                 .cloned()
                 .map(glib::BoxedAnyObject::new)
                 .collect();
-            store.splice(0, store.n_items(), &objs);
+            pending_splices.push((store, objs));
         }
     }
     if force || new_flat_keys != st.sec_flat_keys {
         st.sec_flat_keys = new_flat_keys;
-        if let Some(ref store) = sec_procs_rc.borrow().children {
+        let child_store = sec_procs_rc.borrow().children.clone();
+        if let Some(store) = child_store {
             let objs: Vec<glib::BoxedAnyObject> = flat_rows
                 .iter()
                 .cloned()
                 .map(glib::BoxedAnyObject::new)
                 .collect();
-            store.splice(0, store.n_items(), &objs);
+            pending_splices.push((store, objs));
         }
     }
-
-    // Restore expansion state iteratively
-    let mut i = 0u32;
-    while i < st.tree.n_items() {
-        if let Some(tr) = st.tree.row(i) {
-            if let Some(row_rc) = row_from_tree_row(&tr) {
-                let r = row_rc.borrow();
-                if r.kind != RowKind::Proc {
-                    if let Some(&want) = st.expanded.get(&r.expand_key) {
-                        if tr.is_expanded() != want {
-                            tr.set_expanded(want);
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    // Restore selection by RowKey
-    if let Some(ref sk) = sel_key_before {
-        let mut hit = None;
-        for idx in 0..st.tree.n_items() {
-            if let Some(tr) = st.tree.row(idx) {
-                if let Some(row_rc) = row_from_tree_row(&tr) {
-                    if &row_rc.borrow().key == sk {
-                        hit = Some(idx);
-                        break;
-                    }
-                }
-            }
-        }
-        st.sel
-            .set_selected(hit.unwrap_or(gtk4::INVALID_LIST_POSITION));
-    }
-    drop(_freeze);
-    st.rebuilding = false;
 
     // Collect rows to refresh bound cell labels outside borrow
     let mut to_refresh: Vec<SharedRow> = vec![sec_apps_rc, sec_procs_rc];
@@ -1639,7 +1612,59 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
         });
         st.align_id = Some(id);
     }
+    let rebuilding = Rc::clone(&st.rebuilding);
+    let sel = st.sel.clone();
+    let tree = st.tree.clone();
+    let expanded_snap = st.expanded.clone();
     drop(st);
+
+    // Mutate GTK ListStores and selection outside any RefCell borrow so synchronous
+    // SingleSelection notify signals never collide with rebuild().
+    rebuilding.set(true);
+    let freeze = sel.freeze_notify();
+    for (store, objs) in pending_splices {
+        store.splice(0, store.n_items(), &objs);
+    }
+
+    // Restore expansion state iteratively
+    let mut i = 0u32;
+    while i < tree.n_items() {
+        if let Some(tr) = tree.row(i) {
+            let want = row_from_tree_row(&tr).and_then(|row_rc| {
+                let r = row_rc.borrow();
+                if r.kind != RowKind::Proc {
+                    expanded_snap.get(&r.expand_key).copied()
+                } else {
+                    None
+                }
+            });
+            if let Some(w) = want {
+                if tr.is_expanded() != w {
+                    tr.set_expanded(w);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Restore selection by RowKey
+    if let Some(ref sk) = sel_key_before {
+        let mut hit = None;
+        for idx in 0..tree.n_items() {
+            if let Some(tr) = tree.row(idx) {
+                let matched =
+                    row_from_tree_row(&tr).is_some_and(|row_rc| &row_rc.borrow().key == sk);
+                if matched {
+                    hit = Some(idx);
+                    break;
+                }
+            }
+        }
+        sel.set_selected(hit.unwrap_or(gtk4::INVALID_LIST_POSITION));
+    }
+    drop(freeze);
+    rebuilding.set(false);
+    sync_selection_bar(rc);
 
     for row_rc in to_refresh {
         update_bound_cells_for(&row_rc);
@@ -1703,9 +1728,25 @@ fn refusal_for_row(r: &ProcRowData, own_pid: u32) -> Option<String> {
 }
 
 fn on_selection_changed(rc: &Rc<RefCell<ProcPageInner>>) {
+    let (rebuilding, close_dlg) = {
+        let st = rc.borrow();
+        (
+            st.rebuilding.get(),
+            st.inspector.as_ref().map(|i| i.dialog.clone()),
+        )
+    };
+
+    if !rebuilding {
+        if let Some(dlg) = close_dlg {
+            close_inspector(rc);
+            dlg.close();
+        }
+    }
+    sync_selection_bar(rc);
+}
+
+fn sync_selection_bar(rc: &Rc<RefCell<ProcPageInner>>) {
     let (
-        rebuilding,
-        close_dlg,
         sel_row,
         own_pid,
         own_uid,
@@ -1718,8 +1759,6 @@ fn on_selection_changed(rc: &Rc<RefCell<ProcPageInner>>) {
     ) = {
         let st = rc.borrow();
         (
-            st.rebuilding,
-            st.inspector.as_ref().map(|i| i.dialog.clone()),
             selected_row(&st),
             st.own_pid,
             st.own_uid,
@@ -1731,13 +1770,6 @@ fn on_selection_changed(rc: &Rc<RefCell<ProcPageInner>>) {
             st.more_act_btn.clone(),
         )
     };
-
-    if !rebuilding {
-        if let Some(dlg) = close_dlg {
-            close_inspector(rc);
-            dlg.close();
-        }
-    }
 
     let (show_bar, is_proc, mine, sel_text, refusal_tip) = if let Some(ref row_rc) = sel_row {
         let r = row_rc.borrow();
@@ -1822,10 +1854,11 @@ fn collapse_all(rc: &Rc<RefCell<ProcPageInner>>) {
     let mut i = 0u32;
     while i < tree.n_items() {
         if let Some(tr) = tree.row(i) {
-            if let Some(row_rc) = row_from_tree_row(&tr) {
-                if row_rc.borrow().kind != RowKind::Proc && tr.is_expanded() {
-                    tr.set_expanded(false);
-                }
+            let should_collapse = row_from_tree_row(&tr)
+                .is_some_and(|row_rc| row_rc.borrow().kind != RowKind::Proc)
+                && tr.is_expanded();
+            if should_collapse {
+                tr.set_expanded(false);
             }
         }
         i += 1;
@@ -2314,7 +2347,7 @@ impl PageWidget for ProcessesPage {
     }
 
     fn on_hidden(&mut self) {
-        {
+        let (rebuilding, sel, root_store, apps_store, procs_store) = {
             let mut st = self.inner.borrow_mut();
             st.shown = false;
             st.aligned = false;
@@ -2327,13 +2360,6 @@ impl PageWidget for ProcessesPage {
             if let Some(id) = st.insp_timer.take() {
                 id.remove();
             }
-            st.root_store.remove_all();
-            if let Some(ref s) = st.sec_apps.borrow().children {
-                s.remove_all();
-            }
-            if let Some(ref s) = st.sec_procs.borrow().children {
-                s.remove_all();
-            }
             st.order_set = false;
             st.sec_app_keys.clear();
             st.sec_flat_keys.clear();
@@ -2345,7 +2371,28 @@ impl PageWidget for ProcessesPage {
             st.flat_rows.shrink_to_fit();
             st.last_procs.clear();
             st.last_procs.shrink_to_fit();
+            let apps_store = st.sec_apps.borrow().children.clone();
+            let procs_store = st.sec_procs.borrow().children.clone();
+            (
+                Rc::clone(&st.rebuilding),
+                st.sel.clone(),
+                st.root_store.clone(),
+                apps_store,
+                procs_store,
+            )
+        };
+        rebuilding.set(true);
+        let freeze = sel.freeze_notify();
+        sel.set_selected(gtk4::INVALID_LIST_POSITION);
+        root_store.remove_all();
+        if let Some(s) = apps_store {
+            s.remove_all();
         }
+        if let Some(s) = procs_store {
+            s.remove_all();
+        }
+        drop(freeze);
+        rebuilding.set(false);
     }
 
     fn on_processes(&mut self, procs: &[ProcEntry], _apps: &[AppMemoryRow]) {
@@ -2485,29 +2532,45 @@ impl Drop for ProcessesPage {
 
 impl ProcessesPage {
     fn cleanup_inner(inner: &Rc<RefCell<ProcPageInner>>) {
-        let mut st = inner.borrow_mut();
-        st.shown = false;
-        if let Some(id) = st.align_id.take() {
-            id.remove();
-        }
-        if let Some(id) = st.quit_timer.take() {
-            id.remove();
-        }
-        if let Some(id) = st.insp_timer.take() {
-            id.remove();
-        }
-        st.cv.set_model(None::<&gtk4::SelectionModel>);
-        st.root_store.remove_all();
-        if let Some(ref s) = st.sec_apps.borrow().children {
+        let (rebuilding, sel, cv, root_store, apps_store, procs_store) = {
+            let mut st = inner.borrow_mut();
+            st.shown = false;
+            if let Some(id) = st.align_id.take() {
+                id.remove();
+            }
+            if let Some(id) = st.quit_timer.take() {
+                id.remove();
+            }
+            if let Some(id) = st.insp_timer.take() {
+                id.remove();
+            }
+            st.app_rows.clear();
+            st.app_proc_rows.clear();
+            st.flat_rows.clear();
+            st.last_procs.clear();
+            let apps_store = st.sec_apps.borrow().children.clone();
+            let procs_store = st.sec_procs.borrow().children.clone();
+            (
+                Rc::clone(&st.rebuilding),
+                st.sel.clone(),
+                st.cv.clone(),
+                st.root_store.clone(),
+                apps_store,
+                procs_store,
+            )
+        };
+        rebuilding.set(true);
+        let freeze = sel.freeze_notify();
+        cv.set_model(None::<&gtk4::SelectionModel>);
+        root_store.remove_all();
+        if let Some(s) = apps_store {
             s.remove_all();
         }
-        if let Some(ref s) = st.sec_procs.borrow().children {
+        if let Some(s) = procs_store {
             s.remove_all();
         }
-        st.app_rows.clear();
-        st.app_proc_rows.clear();
-        st.flat_rows.clear();
-        st.last_procs.clear();
+        drop(freeze);
+        rebuilding.set(false);
     }
 }
 

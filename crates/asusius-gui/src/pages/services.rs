@@ -9,7 +9,7 @@
 //! Unit type & State dropdowns, zero row cap, all 5 actions with confirmations,
 //! persistent inline `.svc-details` card, and 3-tick auto-refresh.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -270,6 +270,7 @@ struct SvcPageInner {
     extra_meta: Vec<String>,
     shown: bool,
     busy: bool,
+    rebuilding: Rc<Cell<bool>>,
     ticks: u32,
     store: gio::ListStore,
     sel: gtk4::SingleSelection,
@@ -584,6 +585,7 @@ impl ServicesPage {
             extra_meta: Vec::new(),
             shown: false,
             busy: false,
+            rebuilding: Rc::new(Cell::new(false)),
             ticks: 0,
             store,
             sel: sel.clone(),
@@ -796,16 +798,23 @@ fn trigger_fetch(rc: &Rc<RefCell<SvcPageInner>>) {
 }
 
 fn switch_scope(rc: &Rc<RefCell<SvcPageInner>>, new_scope: ServiceScope) {
-    let (changed, details_box) = {
+    let (
+        changed,
+        rebuilding,
+        store,
+        sel,
+        load_spinner,
+        content_stack,
+        details_box,
+        logs_exp,
+        logs_buf,
+    ) = {
         let mut st = rc.borrow_mut();
         if st.scope == new_scope && !st.units.is_empty() {
             return;
         }
         st.scope = new_scope;
         st.busy = false;
-        st.load_spinner.set_spinning(false);
-        st.content_stack.set_visible_child_name("list");
-        st.store.remove_all();
         st.rows.clear();
         st.rows.shrink_to_fit();
         st.units.clear();
@@ -813,8 +822,28 @@ fn switch_scope(rc: &Rc<RefCell<SvcPageInner>>, new_scope: ServiceScope) {
         st.selected = None;
         st.extra_meta.clear();
         st.extra_meta.shrink_to_fit();
-        (true, st.details_box.clone())
+        (
+            true,
+            Rc::clone(&st.rebuilding),
+            st.store.clone(),
+            st.sel.clone(),
+            st.load_spinner.clone(),
+            st.content_stack.clone(),
+            st.details_box.clone(),
+            st.logs_exp.clone(),
+            st.logs_buf.clone(),
+        )
     };
+    load_spinner.set_spinning(false);
+    content_stack.set_visible_child_name("list");
+    rebuilding.set(true);
+    let freeze = sel.freeze_notify();
+    sel.set_selected(gtk4::INVALID_LIST_POSITION);
+    store.remove_all();
+    drop(freeze);
+    rebuilding.set(false);
+    logs_exp.set_expanded(false);
+    logs_buf.set_text("");
     details_box.set_visible(false);
     if changed {
         trigger_fetch(rc);
@@ -877,6 +906,7 @@ fn rebuild_services(rc: &Rc<RefCell<SvcPageInner>>) {
         .collect();
 
     let mut cells_to_update: Vec<(gtk4::Label, SharedSvcRow, SvcCol)> = Vec::new();
+    let mut pending_splice: Option<(Vec<glib::BoxedAnyObject>, u32)> = None;
     if new_names == old_names {
         for u in &visible {
             if let Some(row_rc) = st.rows.get(&u.name).cloned() {
@@ -906,16 +936,12 @@ fn rebuild_services(rc: &Rc<RefCell<SvcPageInner>>) {
             objs.push(glib::BoxedAnyObject::new(row_rc));
         }
         st.rows = new_rows;
-        st.store.splice(0, st.store.n_items(), &objs);
-        if let Some(ref sn) = sel_name_before {
-            if let Some(pos) = new_names.iter().position(|n| n == sn) {
-                st.sel.set_selected(pos as u32);
-            } else {
-                st.sel.set_selected(gtk4::INVALID_LIST_POSITION);
-            }
-        } else {
-            st.sel.set_selected(gtk4::INVALID_LIST_POSITION);
-        }
+        let target_pos = sel_name_before
+            .as_ref()
+            .and_then(|sn| new_names.iter().position(|n| n == sn))
+            .map(|p| p as u32)
+            .unwrap_or(gtk4::INVALID_LIST_POSITION);
+        pending_splice = Some((objs, target_pos));
     }
 
     let shown_txt = if shown_count != all_total {
@@ -945,7 +971,20 @@ fn rebuild_services(rc: &Rc<RefCell<SvcPageInner>>) {
     let refreshed_sel =
         sel_name_before.and_then(|sn| st.rows.get(&sn).map(|r| r.borrow().unit.clone()));
     st.selected = refreshed_sel.clone();
+    let rebuilding = Rc::clone(&st.rebuilding);
+    let store = st.store.clone();
+    let sel = st.sel.clone();
+    let details_box = st.details_box.clone();
     drop(st);
+
+    if let Some((objs, target_pos)) = pending_splice {
+        rebuilding.set(true);
+        let freeze = sel.freeze_notify();
+        store.splice(0, store.n_items(), &objs);
+        sel.set_selected(target_pos);
+        drop(freeze);
+        rebuilding.set(false);
+    }
 
     for (lbl, row_rc, col) in cells_to_update {
         fill_cell(&lbl, &row_rc.borrow(), col);
@@ -954,7 +993,7 @@ fn rebuild_services(rc: &Rc<RefCell<SvcPageInner>>) {
     if let Some(ref u) = refreshed_sel {
         render_details(rc, u, false);
     } else {
-        rc.borrow().details_box.set_visible(false);
+        details_box.set_visible(false);
     }
 }
 
@@ -975,6 +1014,9 @@ fn fetch_selected_logs(rc: &Rc<RefCell<SvcPageInner>>) {
 }
 
 fn on_selection_changed(rc: &Rc<RefCell<SvcPageInner>>) {
+    if rc.borrow().rebuilding.get() {
+        return;
+    }
     let (item_unit, prev_name, details_box, logs_exp, logs_buf) = {
         let st = rc.borrow();
         let unit = st
@@ -1194,22 +1236,39 @@ impl PageWidget for ServicesPage {
     }
 
     fn on_hidden(&mut self) {
-        let mut st = self.inner.borrow_mut();
-        st.shown = false;
-        st.busy = false;
-        st.load_spinner.set_spinning(false);
-        st.content_stack.set_visible_child_name("list");
-        st.store.remove_all();
-        st.rows.clear();
-        st.rows.shrink_to_fit();
-        st.units.clear();
-        st.units.shrink_to_fit();
-        st.selected = None;
-        st.extra_meta.clear();
-        st.extra_meta.shrink_to_fit();
-        st.logs_exp.set_expanded(false);
-        st.logs_buf.set_text("");
-        st.details_box.set_visible(false);
+        let (rebuilding, store, sel, load_spinner, content_stack, logs_exp, logs_buf, details_box) = {
+            let mut st = self.inner.borrow_mut();
+            st.shown = false;
+            st.busy = false;
+            st.rows.clear();
+            st.rows.shrink_to_fit();
+            st.units.clear();
+            st.units.shrink_to_fit();
+            st.selected = None;
+            st.extra_meta.clear();
+            st.extra_meta.shrink_to_fit();
+            (
+                Rc::clone(&st.rebuilding),
+                st.store.clone(),
+                st.sel.clone(),
+                st.load_spinner.clone(),
+                st.content_stack.clone(),
+                st.logs_exp.clone(),
+                st.logs_buf.clone(),
+                st.details_box.clone(),
+            )
+        };
+        load_spinner.set_spinning(false);
+        content_stack.set_visible_child_name("list");
+        rebuilding.set(true);
+        let freeze = sel.freeze_notify();
+        sel.set_selected(gtk4::INVALID_LIST_POSITION);
+        store.remove_all();
+        drop(freeze);
+        rebuilding.set(false);
+        logs_exp.set_expanded(false);
+        logs_buf.set_text("");
+        details_box.set_visible(false);
     }
 
     fn on_telemetry(&mut self, _snap: &asusius_sys::sampler::TelemetrySnapshot, _temp_unit: &str) {
@@ -1326,13 +1385,25 @@ impl PageWidget for ServicesPage {
 
 impl Drop for ServicesPage {
     fn drop(&mut self) {
-        let mut st = self.inner.borrow_mut();
-        st.shown = false;
-        st.busy = false;
-        st.cv.set_model(None::<&gtk4::SelectionModel>);
-        st.store.remove_all();
-        st.rows.clear();
-        st.units.clear();
-        st.extra_meta.clear();
+        let (rebuilding, sel, cv, store) = {
+            let mut st = self.inner.borrow_mut();
+            st.shown = false;
+            st.busy = false;
+            st.rows.clear();
+            st.units.clear();
+            st.extra_meta.clear();
+            (
+                Rc::clone(&st.rebuilding),
+                st.sel.clone(),
+                st.cv.clone(),
+                st.store.clone(),
+            )
+        };
+        rebuilding.set(true);
+        let freeze = sel.freeze_notify();
+        cv.set_model(None::<&gtk4::SelectionModel>);
+        store.remove_all();
+        drop(freeze);
+        rebuilding.set(false);
     }
 }
