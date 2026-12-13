@@ -22,9 +22,9 @@ flowboxchild.card-child:active > .metric-card { background-color: mix(@card_bg_c
 .metric-card { padding: 20px 18px 14px 18px; }
 .metric-card .stat-value { font-size: 2.2em; font-weight: 600; font-feature-settings: "tnum"; }
 .metric-card .stat-value.stat-status { font-size: 1.25em; font-weight: 600; }
-.card-go { opacity: 0.0; -gtk-icon-size: 14px; }
+.card-go { opacity: 0.45; -gtk-icon-size: 14px; }
 flowboxchild.card-child:hover .card-go,
-flowboxchild.card-child:focus-visible .card-go { opacity: 0.55; }
+flowboxchild.card-child:focus-visible .card-go { opacity: 0.85; }
 
 /* detail pages */
 .monitor-panel { padding: 18px 20px; }
@@ -109,8 +109,8 @@ columnview.proc-table > header > button > box { color: alpha(currentColor, 0.78)
 columnview.proc-table > header > button:hover > box { color: currentColor; }
 columnview.proc-table label { font-feature-settings: "tnum"; font-size: 0.95em; }
 
-/* a standalone check button is a touch target: at least 32 px high */
-checkbutton.tall-check { min-height: 32px; }
+/* a standalone check button is an accessible target: at least 36 px high */
+checkbutton.tall-check { min-height: 36px; }
 
 button.destructive-action:disabled {
   opacity: 0.36;

@@ -153,7 +153,7 @@ pub const LIGHT_PALETTE: ChartPalette = ChartPalette {
     line: rgba_from_hex(LIGHT_HEX.accent_text, 1.0),
     fill: rgba_from_hex(LIGHT_HEX.accent, 1.0),
     grid: rgba_from_hex(LIGHT_HEX.fg_0, 0.08),
-    dim: rgba_from_hex(LIGHT_HEX.fg_1, 0.75),
+    dim: rgba_from_hex(LIGHT_HEX.fg_1, 0.90),
     gold: rgba_from_hex(LIGHT_HEX.gold, 1.0),
     point: rgba_from_hex(LIGHT_HEX.bg_2, 1.0),
     bg_card: rgba_from_hex(LIGHT_HEX.bg_2, 1.0),
@@ -162,7 +162,7 @@ pub const LIGHT_PALETTE: ChartPalette = ChartPalette {
     sage: Rgba::rgb(0.20, 0.47, 0.32),
     mauve: Rgba::rgb(0.50, 0.30, 0.58),
     rose: Rgba::rgb(0.78, 0.33, 0.25),
-    muted: Rgba::rgb(0.52, 0.46, 0.48),
+    muted: Rgba::rgb(0.42, 0.35, 0.38),
 };
 
 impl ChartPalette {

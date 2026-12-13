@@ -465,6 +465,45 @@ fn stylesheet_dark_secondary_text_and_checkmarks_meet_wcag_contrast() {
 }
 
 #[test]
+fn merlot_day_chart_dim_focus_and_dark_card_border_meet_wcag() {
+    use asusius_gui::palette::LIGHT_PALETTE;
+
+    let light_bg2 = hex_to_rgb(LIGHT_HEX.bg_2).unwrap();
+    let light_bg3 = hex_to_rgb(LIGHT_HEX.bg_3).unwrap();
+    let light_accent = hex_to_rgb(LIGHT_HEX.accent).unwrap();
+    let dim_rgb = (
+        LIGHT_PALETTE.dim.r * LIGHT_PALETTE.dim.a + light_bg2.0 * (1.0 - LIGHT_PALETTE.dim.a),
+        LIGHT_PALETTE.dim.g * LIGHT_PALETTE.dim.a + light_bg2.1 * (1.0 - LIGHT_PALETTE.dim.a),
+        LIGHT_PALETTE.dim.b * LIGHT_PALETTE.dim.a + light_bg2.2 * (1.0 - LIGHT_PALETTE.dim.a),
+    );
+    let dim_ratio = wcag_contrast_ratio(dim_rgb, light_bg2);
+    assert!(
+        dim_ratio >= 4.5,
+        "Merlot-Day chart dim label contrast {dim_ratio:.2} < 4.5"
+    );
+
+    let focus_ratio = wcag_contrast_ratio(light_accent, light_bg3);
+    assert!(
+        focus_ratio >= 3.0,
+        "Merlot-Day focus ring on raised surface contrast {focus_ratio:.2} < 3.0"
+    );
+
+    let tick_ratio = wcag_contrast_ratio(light_accent, light_bg2);
+    assert!(
+        tick_ratio >= 4.5,
+        "Merlot-Day active tick contrast {tick_ratio:.2} < 4.5"
+    );
+
+    let dark_bg2 = hex_to_rgb(DARK_HEX.bg_2).unwrap();
+    let dark_accent_border = mix_rgb(hex_to_rgb(DARK_HEX.accent_text).unwrap(), dark_bg2, 0.72);
+    let dark_border_ratio = wcag_contrast_ratio(dark_accent_border, dark_bg2);
+    assert!(
+        dark_border_ratio >= 3.0,
+        "Dark active card border contrast {dark_border_ratio:.2} < 3.0"
+    );
+}
+
+#[test]
 fn sync_tuf_palette_and_release_archive_tools_work_without_src_asusius() {
     let root = repo_root();
     let td = tempdir().unwrap();

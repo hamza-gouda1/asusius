@@ -29,7 +29,27 @@
 @define-color tile_border alpha(#F3ECEE, 0.06);
 /* END GENERATED BORDEAUX PALETTE */
 
+*:focus-visible {
+  outline-color: alpha(@gold_color, 0.90);
+  outline-width: 2px;
+  outline-style: solid;
+  outline-offset: 2px;
+}
+scale:focus-visible > trough {
+  outline: 2px solid alpha(@gold_color, 0.90);
+  outline-offset: 2px;
+}
 checkbutton check:checked, checkbutton radio:checked { color: @gold_color; }
+.profile-card:checked .card-tick { color: @gold_color; }
+.profile-card.profile-card-active,
+.profile-card:checked,
+button.scenario-active {
+  border-color: alpha(@accent_color, 0.72);
+}
+flowboxchild.card-child:hover > .metric-card,
+flowboxchild.card-child:focus-visible > .metric-card {
+  border-color: alpha(@accent_color, 0.55);
+}
 .tile, .curve-frame {
   box-shadow: inset 0 1px 0 alpha(@gold_color, 0.07);
 }

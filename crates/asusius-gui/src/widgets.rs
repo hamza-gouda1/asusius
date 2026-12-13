@@ -632,6 +632,7 @@ struct KbdPreviewState {
     brightness: u32,
     breathe: String,
     is_swatch: bool,
+    force_preview: bool,
     gate: FrameGate,
     t0: Instant,
     timer: Option<glib::SourceId>,
@@ -653,8 +654,11 @@ impl KbdPreviewState {
 
     fn want_timer(&self, area: &gtk4::DrawingArea) -> bool {
         let lit = self.brightness > 0 || self.is_swatch;
+        let anim_allowed = self.force_preview
+            || gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
         self.shown(area)
             && lit
+            && anim_allowed
             && is_animated(&self.effect)
             && !adw::StyleManager::default().is_high_contrast()
     }
@@ -750,6 +754,7 @@ impl KeyboardPreview {
             brightness: 3,
             breathe: "alternate".to_string(),
             is_swatch,
+            force_preview: false,
             gate: FrameGate::default(),
             t0: Instant::now(),
             timer: None,
@@ -842,6 +847,19 @@ impl KeyboardPreview {
         };
         let breathe = self.state.borrow().breathe.clone();
         self.set_effect(&eff, brightness, &breathe);
+    }
+
+    /// Override system reduced-motion setting when the user explicitly requests a live preview.
+    pub fn set_force_preview(&self, force: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.force_preview == force {
+                return;
+            }
+            st.force_preview = force;
+        }
+        self.area.queue_draw();
+        sync_kbd_timer(&self.area, &self.state);
     }
 
     pub fn set_effect(&self, effect: &KbdEffect, brightness: u32, breathe: &str) {

@@ -29,11 +29,16 @@
 @define-color tile_border alpha(#2B1A1E, 0.07);
 /* END GENERATED BORDEAUX PALETTE */
 
-/* gold, sparingly: focus ring and active ticks */
-*:focus-visible { outline-color: alpha(@gold_color, 0.85); }
+/* Accessible 2px focus ring with 2px offset; Merlot-Day uses high-contrast wine outline. */
+*:focus-visible {
+  outline-color: @accent_bg_color;
+  outline-width: 2px;
+  outline-style: solid;
+  outline-offset: 2px;
+}
 /* GTK 4.14 draws no visible ring on a focused scale; draw one on the trough */
 scale:focus-visible > trough {
-  outline: 2px solid alpha(@gold_color, 0.85);
+  outline: 2px solid @accent_bg_color;
   outline-offset: 2px;
 }
 /* Light gold is too dark for a tick on the accent fill; style-dark.css keeps it gold. */
@@ -128,7 +133,7 @@ switch:checked > slider { background-color: @accent_fg_color; }
 }
 .profile-card .card-title { font-weight: 700; font-size: 1.05em; }
 .profile-card .card-sub { font-size: 0.85em; opacity: 0.72; }
-.profile-card:checked .card-tick { color: @gold_color; }
+.profile-card:checked .card-tick { color: @accent_color; }
 
 /* value next to sliders */
 .scale-value { font-size: 1.0em; font-weight: 600; min-width: 60px; }
@@ -250,8 +255,10 @@ entry > text > placeholder, searchentry > text > placeholder { opacity: 0.72; }
 /* Bars: the sidebar's and the content's header are the same height, so the lines meet. */
 headerbar.main-headerbar { min-height: 50px; }
 
-/* Comfortable control row heights and interactive button sizing. */
+/* Comfortable control row heights and interactive button sizing (>= 36px desktop, 44px touch). */
 .content-area list.boxed-list > row { min-height: 52px; }
-.content-area button, .content-area dropdown > button { min-height: 36px; }
+headerbar button, .content-area button, .content-area dropdown > button { min-height: 36px; }
+button.image-button { min-width: 36px; min-height: 36px; }
+.touch-target { min-height: 44px; min-width: 44px; }
 .content-area switch { min-height: 28px; }
 .bri-toggle > button { padding: 4px 10px; min-width: 0; }
