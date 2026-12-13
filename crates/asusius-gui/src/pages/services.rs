@@ -281,6 +281,7 @@ struct SvcPageInner {
     state_dd: gtk4::DropDown,
     content_stack: gtk4::Stack,
     load_spinner: gtk4::Spinner,
+    summary_row: gtk4::Box,
     summary: gtk4::Label,
     failed_btn: gtk4::Button,
     details_box: gtk4::Box,
@@ -594,6 +595,7 @@ impl ServicesPage {
             state_dd: state_dd.clone(),
             content_stack,
             load_spinner,
+            summary_row,
             summary,
             failed_btn: failed_btn.clone(),
             details_box,
@@ -1290,10 +1292,26 @@ impl PageWidget for ServicesPage {
     }
 
     fn on_breakpoint(&mut self, level: u8) {
-        let (cols, kind_dd) = {
+        let (cols, kind_dd, summary_row, failed_btn) = {
             let st = self.inner.borrow();
-            (st.cols.clone(), st.kind_dd.clone())
+            (
+                st.cols.clone(),
+                st.kind_dd.clone(),
+                st.summary_row.clone(),
+                st.failed_btn.clone(),
+            )
         };
+        summary_row.set_orientation(if level >= 2 {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        summary_row.set_spacing(if level >= 2 { 4 } else { 8 });
+        failed_btn.set_halign(if level >= 2 {
+            gtk4::Align::Start
+        } else {
+            gtk4::Align::End
+        });
         if let Some(c) = cols.get(&SvcCol::Enabled) {
             c.set_visible(level < 2);
         }

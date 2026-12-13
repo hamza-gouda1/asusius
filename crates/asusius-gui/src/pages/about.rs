@@ -509,7 +509,7 @@ impl AboutPage {
         let export_btn = adw::SplitButton::new();
         let export_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         export_inner.append(&gtk4::Image::from_icon_name("document-save-symbolic"));
-        export_inner.append(&gtk4::Label::new(Some("Export Report…")));
+        export_inner.append(&gtk4::Label::new(Some("Export")));
         export_btn.set_child(Some(&export_inner));
         export_btn.set_menu_model(Some(&export_menu));
         export_btn.set_valign(gtk4::Align::Center);

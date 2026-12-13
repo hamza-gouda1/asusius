@@ -401,7 +401,9 @@ struct UiRefs {
     live_pills: RefCell<BTreeMap<String, gtk4::Label>>,
     mode_pill: gtk4::Label,
     safety_pill: gtk4::Label,
+    presets_bar: gtk4::Box,
     point_controls: gtk4::Box,
+    spin_box: gtk4::Box,
     point_lbl: gtk4::Label,
     avg_lbl: gtk4::Label,
     temp_spin: gtk4::SpinButton,
@@ -611,8 +613,9 @@ impl FansPage {
         pt_info.append(&avg_lbl);
         point_controls.append(&pt_info);
 
-        let spin_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let spin_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         spin_box.set_valign(gtk4::Align::Center);
+        let temp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let t_lbl = gtk4::Label::new(Some("Temperature"));
         t_lbl.add_css_class("section-caption");
         let temp_spin = gtk4::SpinButton::with_range(20.0, 110.0, 1.0);
@@ -623,10 +626,13 @@ impl FansPage {
         let t_unit_lbl = gtk4::Label::new(Some("°C"));
         t_unit_lbl.add_css_class("dim-label");
         t_unit_lbl.add_css_class("numeric");
+        temp_row.append(&t_lbl);
+        temp_row.append(&temp_spin);
+        temp_row.append(&t_unit_lbl);
 
+        let speed_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let s_lbl = gtk4::Label::new(Some("Speed"));
         s_lbl.add_css_class("section-caption");
-        s_lbl.set_margin_start(6);
         let speed_spin = gtk4::SpinButton::with_range(0.0, 100.0, 1.0);
         speed_spin.set_increments(1.0, 5.0);
         speed_spin.set_numeric(true);
@@ -636,13 +642,12 @@ impl FansPage {
         let s_unit_lbl = gtk4::Label::new(Some("%"));
         s_unit_lbl.add_css_class("dim-label");
         s_unit_lbl.add_css_class("numeric");
+        speed_row.append(&s_lbl);
+        speed_row.append(&speed_spin);
+        speed_row.append(&s_unit_lbl);
 
-        spin_box.append(&t_lbl);
-        spin_box.append(&temp_spin);
-        spin_box.append(&t_unit_lbl);
-        spin_box.append(&s_lbl);
-        spin_box.append(&speed_spin);
-        spin_box.append(&s_unit_lbl);
+        spin_box.append(&temp_row);
+        spin_box.append(&speed_row);
         point_controls.append(&spin_box);
         frame.append(&point_controls);
 
@@ -661,7 +666,7 @@ impl FansPage {
         // Persistent bottom action bar
         let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         foot.add_css_class("updates-action-bar");
-        let reset_btn = action_button("Restore both fans…", "flat", None);
+        let reset_btn = action_button("Reset fans…", "flat", None);
         reset_btn.set_tooltip_text(Some(
             "Restore both CPU and GPU curves in this profile to firmware defaults",
         ));
@@ -670,14 +675,16 @@ impl FansPage {
         foot_status.set_xalign(0.0);
         foot_status.set_hexpand(true);
         foot_status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let foot_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let revert_btn = action_button("Revert", "flat", None);
         revert_btn.set_sensitive(false);
         let apply_btn = action_button("Apply…", "suggested-action", None);
         apply_btn.set_sensitive(false);
-        foot.append(&reset_btn);
+        foot_btns.append(&reset_btn);
+        foot_btns.append(&revert_btn);
+        foot_btns.append(&apply_btn);
         foot.append(&foot_status);
-        foot.append(&revert_btn);
-        foot.append(&apply_btn);
+        foot.append(&foot_btns);
 
         let ui = Rc::new(UiRefs {
             ctx,
@@ -694,7 +701,9 @@ impl FansPage {
             live_pills: RefCell::new(BTreeMap::new()),
             mode_pill,
             safety_pill,
+            presets_bar,
             point_controls,
+            spin_box,
             point_lbl,
             avg_lbl,
             temp_spin: temp_spin.clone(),
@@ -1029,6 +1038,8 @@ impl PageWidget for FansPage {
     }
 
     fn on_breakpoint(&mut self, level: u8) {
+        let tablet_or_narrow = level >= 1;
+        let compact = level >= 2;
         let narrow = level >= 3;
         self.ui.toolbar_box.set_orientation(if narrow {
             gtk4::Orientation::Vertical
@@ -1040,12 +1051,22 @@ impl PageWidget for FansPage {
         } else {
             gtk4::Align::End
         });
-        self.ui.point_controls.set_orientation(if narrow {
+        self.ui.presets_bar.set_orientation(if compact {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal
         });
-        self.ui.foot.set_orientation(if narrow {
+        self.ui.point_controls.set_orientation(if tablet_or_narrow {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.ui.spin_box.set_orientation(if compact {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.ui.foot.set_orientation(if compact {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal

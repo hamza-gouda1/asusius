@@ -547,6 +547,7 @@ pub struct DashboardPage {
     ctx: PageContext,
     title_lbl: gtk4::Label,
     caption_lbl: gtk4::Label,
+    pills_flow: gtk4::FlowBox,
     pill_prof: QuickPill,
     pill_gpu: QuickPill,
     pill_bat: QuickMenuPill,
@@ -565,6 +566,7 @@ pub struct DashboardPage {
     readiness_btn2: gtk4::Button,
     readiness_target1: Rc<Cell<ReadinessTarget>>,
     readiness_target2: Rc<Cell<Option<ReadinessTarget>>>,
+    hero_therm_win: gtk4::Label,
     hero_therm_cols: gtk4::Box,
     hero_cpu_temp: gtk4::Label,
     hero_cpu_chart: Chart,
@@ -574,6 +576,7 @@ pub struct DashboardPage {
     hero_dgpu_chart: Chart,
     hero_dgpu_sub: gtk4::Label,
     preset_bar: gtk4::Box,
+    presets_flow: gtk4::FlowBox,
     dgpu_culprit_count: Option<usize>,
     dgpu_culprits_requested: bool,
     updates_count: Option<usize>,
@@ -1105,6 +1108,7 @@ impl DashboardPage {
             ctx,
             title_lbl,
             caption_lbl,
+            pills_flow,
             pill_prof,
             pill_gpu,
             pill_bat,
@@ -1123,6 +1127,7 @@ impl DashboardPage {
             readiness_btn2,
             readiness_target1,
             readiness_target2,
+            hero_therm_win,
             hero_therm_cols,
             hero_cpu_temp,
             hero_cpu_chart,
@@ -1132,6 +1137,7 @@ impl DashboardPage {
             hero_dgpu_chart,
             hero_dgpu_sub,
             preset_bar,
+            presets_flow,
             dgpu_culprit_count: None,
             dgpu_culprits_requested: false,
             updates_count: None,
@@ -1417,8 +1423,7 @@ impl DashboardPage {
             } else {
                 "–"
             });
-            self.hero_dgpu_chart
-                .set_empty_state(ChartEmptyState::Unavailable("Unavailable".into()));
+            self.hero_dgpu_chart.widget().set_visible(false);
             self.hero_dgpu_sub.set_text(if snap.dgpu.present {
                 "Driver lost GPU"
             } else {
@@ -1430,10 +1435,9 @@ impl DashboardPage {
             self.hero_dgpu_temp.set_text(if sl == "idle-released" {
                 "Idle"
             } else {
-                "☾ Sleeping"
+                "Sleeping"
             });
-            self.hero_dgpu_chart
-                .set_empty_state(ChartEmptyState::Sleeping("Sleeping".into()));
+            self.hero_dgpu_chart.widget().set_visible(false);
             self.hero_dgpu_sub.set_text(if sl == "idle-released" {
                 "Polling paused so GPU can sleep"
             } else {
@@ -1446,6 +1450,7 @@ impl DashboardPage {
                 .set_text(&self.fmt_temp_full(snap.dgpu.temp_c.or(snap.fans.dgpu_temp_c)));
             self.hero_dgpu_chart
                 .set_empty_state(ChartEmptyState::ReadingSensors);
+            self.hero_dgpu_chart.widget().set_visible(true);
             self.hero_dgpu_sub.set_text(&format!(
                 "{} · {}",
                 fmt_rpm(gpu_rpm),
@@ -1815,6 +1820,21 @@ impl PageWidget for DashboardPage {
             gtk4::Orientation::Vertical
         } else {
             gtk4::Orientation::Horizontal
+        });
+        self.hero_therm_win.set_visible(!narrow);
+        self.pills_flow.set_max_children_per_line(if level >= 3 {
+            1
+        } else if narrow {
+            2
+        } else {
+            6
+        });
+        self.presets_flow.set_max_children_per_line(if level >= 3 {
+            1
+        } else if narrow {
+            2
+        } else {
+            4
         });
     }
 

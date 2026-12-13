@@ -479,6 +479,12 @@ impl PageWidget for NetworkPage {
         } else {
             gtk4::Orientation::Horizontal
         });
+        self.pills_box.set_orientation(if level >= 2 {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.pills_box.set_spacing(if level >= 2 { 6 } else { 10 });
         self.pills_box.set_halign(if level >= 2 {
             gtk4::Align::Start
         } else {
