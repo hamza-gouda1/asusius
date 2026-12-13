@@ -256,6 +256,34 @@ impl Default for UpdatesConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbdIdleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_kbd_ac_s")]
+    pub ac_timeout_s: u32,
+    #[serde(default = "default_kbd_bat_s")]
+    pub battery_timeout_s: u32,
+}
+
+fn default_kbd_ac_s() -> u32 {
+    300
+}
+
+fn default_kbd_bat_s() -> u32 {
+    60
+}
+
+impl Default for KbdIdleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ac_timeout_s: default_kbd_ac_s(),
+            battery_timeout_s: default_kbd_bat_s(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DisplayAutoConfig {
     #[serde(default)]
@@ -310,6 +338,10 @@ pub enum ConfigPatch {
         expected: Option<DisplayAutoConfig>,
         value: DisplayAutoConfig,
     },
+    SetKbdIdle {
+        expected: Option<KbdIdleConfig>,
+        value: KbdIdleConfig,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -328,6 +360,8 @@ pub struct AppConfig {
     pub game_mode: GameModeConfig,
     #[serde(default)]
     pub display: DisplayAutoConfig,
+    #[serde(default)]
+    pub kbd_idle: KbdIdleConfig,
 }
 
 fn default_version() -> u32 {
@@ -344,6 +378,7 @@ impl Default for AppConfig {
             scenarios: Vec::new(),
             game_mode: GameModeConfig::default(),
             display: DisplayAutoConfig::default(),
+            kbd_idle: KbdIdleConfig::default(),
         }
     }
 }
@@ -410,6 +445,19 @@ impl AppConfig {
                         "{label}: {hz} outside 24-500 Hz"
                     )));
                 }
+            }
+        }
+        for (label, secs) in [
+            ("kbd_idle.ac_timeout_s", self.kbd_idle.ac_timeout_s),
+            (
+                "kbd_idle.battery_timeout_s",
+                self.kbd_idle.battery_timeout_s,
+            ),
+        ] {
+            if secs != 0 && !(10..=3600).contains(&secs) {
+                return Err(AsusiusError::Config(format!(
+                    "{label}: {secs} must be 0 (never) or 10-3600 seconds"
+                )));
             }
         }
         Ok(())
@@ -568,6 +616,17 @@ impl AppConfig {
                     }
                 }
                 cfg.display = value.clone();
+            }
+            ConfigPatch::SetKbdIdle { expected, value } => {
+                if let Some(exp) = expected {
+                    if &cfg.kbd_idle != exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on kbd_idle: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.kbd_idle = value.clone();
             }
         }
 

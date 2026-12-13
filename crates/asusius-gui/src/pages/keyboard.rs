@@ -14,9 +14,9 @@ use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 use std::time::Instant;
 
-use asusius_core::config::{config_path, AppConfig, ConfigPatch};
+use asusius_core::config::{config_path, AppConfig, ConfigPatch, KbdIdleConfig};
 use asusius_core::models::{
-    aura_mode_name, AuraMoodSpec, KbdEffect, KbdRgbState, Profile, AURA_MOODS,
+    aura_mode_name, AuraMoodSpec, KbdEffect, KbdPowerZoneState, KbdRgbState, Profile, AURA_MOODS,
 };
 use asusius_sys::sampler::TelemetrySnapshot;
 use asusius_sys::services::ServiceAction;
@@ -744,6 +744,16 @@ struct UiRefs {
     svc_row: adw::ActionRow,
     svc_pill: gtk4::Label,
     svc_btn: gtk4::Button,
+    quiet_power: Cell<bool>,
+    idle_cfg: RefCell<KbdIdleConfig>,
+    idle_sw: adw::SwitchRow,
+    idle_ac_spin: adw::SpinRow,
+    idle_bat_spin: adw::SpinRow,
+    power_states: RefCell<Vec<KbdPowerZoneState>>,
+    ps_boot_sw: adw::SwitchRow,
+    ps_awake_sw: adw::SwitchRow,
+    ps_sleep_sw: adw::SwitchRow,
+    ps_shutdown_sw: adw::SwitchRow,
     quiet_soft: Cell<bool>,
     soft: RefCell<SoftState>,
     timer: RefCell<Option<glib::SourceId>>,
@@ -1084,6 +1094,52 @@ impl KeyboardPage {
         svc_row.add_suffix(&svc_btn);
         effect_grp.add(&svc_row);
 
+        // Power & idle lighting group
+        let g_power = adw::PreferencesGroup::new();
+        g_power.set_title("Power & idle lighting");
+        g_power.set_description(Some(
+            "Automatically dim the backlight when idle and control built-in lighting during boot or sleep.",
+        ));
+
+        let init_idle = initial_cfg.kbd_idle.clone();
+        let idle_sw = adw::SwitchRow::new();
+        idle_sw.set_title("Dim backlight when idle");
+        idle_sw.set_subtitle("Requires the background service");
+        idle_sw.set_active(init_idle.enabled);
+
+        let idle_ac_spin = adw::SpinRow::with_range(0.0, 3600.0, 15.0);
+        idle_ac_spin.set_title("On AC power (seconds)");
+        idle_ac_spin.set_subtitle("0 keeps the backlight on");
+        idle_ac_spin.set_value(f64::from(init_idle.ac_timeout_s));
+        idle_ac_spin.set_sensitive(init_idle.enabled);
+
+        let idle_bat_spin = adw::SpinRow::with_range(0.0, 3600.0, 15.0);
+        idle_bat_spin.set_title("On battery (seconds)");
+        idle_bat_spin.set_subtitle("0 keeps the backlight on");
+        idle_bat_spin.set_value(f64::from(init_idle.battery_timeout_s));
+        idle_bat_spin.set_sensitive(init_idle.enabled);
+
+        let ps_boot_sw = adw::SwitchRow::new();
+        ps_boot_sw.set_title("Light on boot");
+        ps_boot_sw.set_visible(false);
+        let ps_awake_sw = adw::SwitchRow::new();
+        ps_awake_sw.set_title("Light while awake");
+        ps_awake_sw.set_visible(false);
+        let ps_sleep_sw = adw::SwitchRow::new();
+        ps_sleep_sw.set_title("Light during sleep");
+        ps_sleep_sw.set_visible(false);
+        let ps_shutdown_sw = adw::SwitchRow::new();
+        ps_shutdown_sw.set_title("Light on shutdown");
+        ps_shutdown_sw.set_visible(false);
+
+        g_power.add(&idle_sw);
+        g_power.add(&idle_ac_spin);
+        g_power.add(&idle_bat_spin);
+        g_power.add(&ps_boot_sw);
+        g_power.add(&ps_awake_sw);
+        g_power.add(&ps_sleep_sw);
+        g_power.add(&ps_shutdown_sw);
+
         let soft_state = SoftState {
             selected: initial_cfg.effects.active.clone(),
             notif_enabled: initial_cfg.effects.notifications.enabled,
@@ -1152,6 +1208,16 @@ impl KeyboardPage {
             svc_row,
             svc_pill,
             svc_btn: svc_btn.clone(),
+            quiet_power: Cell::new(true),
+            idle_cfg: RefCell::new(init_idle),
+            idle_sw: idle_sw.clone(),
+            idle_ac_spin: idle_ac_spin.clone(),
+            idle_bat_spin: idle_bat_spin.clone(),
+            power_states: RefCell::new(Vec::new()),
+            ps_boot_sw: ps_boot_sw.clone(),
+            ps_awake_sw: ps_awake_sw.clone(),
+            ps_sleep_sw: ps_sleep_sw.clone(),
+            ps_shutdown_sw: ps_shutdown_sw.clone(),
             quiet_soft: Cell::new(true),
             soft: RefCell::new(soft_state),
             timer: RefCell::new(None),
@@ -1407,14 +1473,83 @@ impl KeyboardPage {
             }
         });
 
+        let save_idle = |u: &UiRefs| {
+            let prev = u.idle_cfg.borrow().clone();
+            let norm = |v: f64| -> u32 {
+                let r = v.round().clamp(0.0, 3600.0) as u32;
+                if r > 0 && r < 10 {
+                    10
+                } else {
+                    r
+                }
+            };
+            let next = KbdIdleConfig {
+                enabled: u.idle_sw.is_active(),
+                ac_timeout_s: norm(u.idle_ac_spin.value()),
+                battery_timeout_s: norm(u.idle_bat_spin.value()),
+            };
+            u.idle_ac_spin.set_sensitive(next.enabled);
+            u.idle_bat_spin.set_sensitive(next.enabled);
+            if next != prev {
+                *u.idle_cfg.borrow_mut() = next.clone();
+                u.ctx.hub.send(GuiCommand::PatchAppConfig {
+                    patch: ConfigPatch::SetKbdIdle {
+                        expected: Some(prev),
+                        value: next,
+                    },
+                    reload_daemon: true,
+                });
+            }
+        };
+        let ui_i = Rc::downgrade(&ui);
+        idle_sw.connect_active_notify(move |_| {
+            let Some(u) = ui_i.upgrade() else { return };
+            if !u.quiet_power.get() {
+                save_idle(&u);
+            }
+        });
+        for sp in [&idle_ac_spin, &idle_bat_spin] {
+            let ui_i = Rc::downgrade(&ui);
+            sp.connect_value_notify(move |_| {
+                let Some(u) = ui_i.upgrade() else { return };
+                if !u.quiet_power.get() {
+                    save_idle(&u);
+                }
+            });
+        }
+
+        let save_ps = |u: &UiRefs| {
+            let mut states = u.power_states.borrow().clone();
+            if let Some(z) = states.first_mut() {
+                z.boot = u.ps_boot_sw.is_active();
+                z.awake = u.ps_awake_sw.is_active();
+                z.sleep = u.ps_sleep_sw.is_active();
+                z.shutdown = u.ps_shutdown_sw.is_active();
+            }
+            if !states.is_empty() {
+                *u.power_states.borrow_mut() = states.clone();
+                u.ctx.hub.send(GuiCommand::SetKbdPowerStates(states));
+            }
+        };
+        for sw in [&ps_boot_sw, &ps_awake_sw, &ps_sleep_sw, &ps_shutdown_sw] {
+            let ui_p = Rc::downgrade(&ui);
+            sw.connect_active_notify(move |_| {
+                let Some(u) = ui_p.upgrade() else { return };
+                if !u.quiet_power.get() {
+                    save_ps(&u);
+                }
+            });
+        }
+
         ui.quiet_hw.set(false);
         ui.quiet_soft.set(false);
+        ui.quiet_power.set(false);
         rebuild_soft_param_rows(&ui);
         sync_hw_widgets(&ui, false);
         sync_effect_source_visibility(&ui);
 
         Self {
-            root: prefs_scroll_page(&[&g_prev, &g_bri, &g_moods, &ui.effect_grp]),
+            root: prefs_scroll_page(&[&g_prev, &g_bri, &g_moods, &ui.effect_grp, &g_power]),
             ui,
         }
     }
@@ -1559,9 +1694,43 @@ impl PageWidget for KeyboardPage {
         if let GuiEvent::KbdStateLoaded {
             brightness,
             rgb,
+            power_states,
             config,
         } = ev
         {
+            self.ui.quiet_power.set(true);
+            *self.ui.idle_cfg.borrow_mut() = config.kbd_idle.clone();
+            self.ui.idle_sw.set_active(config.kbd_idle.enabled);
+            self.ui
+                .idle_ac_spin
+                .set_value(f64::from(config.kbd_idle.ac_timeout_s));
+            self.ui
+                .idle_bat_spin
+                .set_value(f64::from(config.kbd_idle.battery_timeout_s));
+            self.ui.idle_ac_spin.set_sensitive(config.kbd_idle.enabled);
+            self.ui.idle_bat_spin.set_sensitive(config.kbd_idle.enabled);
+            match power_states.as_deref() {
+                Some(states) if !states.is_empty() => {
+                    *self.ui.power_states.borrow_mut() = states.to_vec();
+                    let z = &states[0];
+                    self.ui.ps_boot_sw.set_active(z.boot);
+                    self.ui.ps_awake_sw.set_active(z.awake);
+                    self.ui.ps_sleep_sw.set_active(z.sleep);
+                    self.ui.ps_shutdown_sw.set_active(z.shutdown);
+                    self.ui.ps_boot_sw.set_visible(true);
+                    self.ui.ps_awake_sw.set_visible(true);
+                    self.ui.ps_sleep_sw.set_visible(true);
+                    self.ui.ps_shutdown_sw.set_visible(true);
+                }
+                _ => {
+                    self.ui.power_states.borrow_mut().clear();
+                    self.ui.ps_boot_sw.set_visible(false);
+                    self.ui.ps_awake_sw.set_visible(false);
+                    self.ui.ps_sleep_sw.set_visible(false);
+                    self.ui.ps_shutdown_sw.set_visible(false);
+                }
+            }
+            self.ui.quiet_power.set(false);
             // Brightness buttons (hide levels exceeding max_brightness)
             self.ui.quiet_hw.set(true);
             let cur_bri = brightness.0.min(3);

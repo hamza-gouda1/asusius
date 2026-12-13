@@ -22,7 +22,7 @@ pub async fn get_or_connect_system(bus: &SharedBusCell) -> Result<&zbus::Connect
 
 use asusius_core::models::{
     aura_direction_from_name, aura_speed_from_name, FanCurve, GpuAction, GpuMode, GpuStatus,
-    KbdEffect, KbdRgbState, PpdHold, PpdStatus, Profile,
+    KbdEffect, KbdPowerZoneState, KbdRgbState, PpdHold, PpdStatus, Profile,
 };
 use asusius_core::{AsusiusError, Result};
 use zbus::OwnedVariant;
@@ -47,6 +47,8 @@ pub const PPD_HADESS_PATH: &str = "/net/hadess/PowerProfiles";
 
 pub const NM_BUS: &str = "org.freedesktop.NetworkManager";
 pub const NM_PATH: &str = "/org/freedesktop/NetworkManager";
+
+pub type RawPowerStates = (Vec<(u32, bool, bool, bool, bool)>,);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -259,6 +261,25 @@ pub trait DbusTransport: Send + Sync {
         Box::pin(async {
             Err(AsusiusError::BackendUnavailable(
                 "get_ppd_status not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn get_kbd_power_states(&self) -> BoxFuture<'_, Result<Vec<KbdPowerZoneState>>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "get_kbd_power_states not implemented on transport".into(),
+            ))
+        })
+    }
+
+    fn set_kbd_power_states<'a>(
+        &'a self,
+        _states: &'a [KbdPowerZoneState],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(AsusiusError::BackendUnavailable(
+                "set_kbd_power_states not implemented on transport".into(),
             ))
         })
     }
@@ -636,6 +657,23 @@ impl DbusTransport for ReconnectingZbusTransport {
         Box::pin(async move {
             let t = self.get_or_connect().await?;
             let r = t.get_ppd_status().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn get_kbd_power_states(&self) -> BoxFuture<'_, Result<Vec<KbdPowerZoneState>>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.get_kbd_power_states().await;
+            self.drop_if_bus_error(r).await
+        })
+    }
+    fn set_kbd_power_states<'a>(
+        &'a self,
+        states: &'a [KbdPowerZoneState],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let t = self.get_or_connect().await?;
+            let r = t.set_kbd_power_states(states).await;
             self.drop_if_bus_error(r).await
         })
     }
@@ -1175,6 +1213,62 @@ impl DbusTransport for ZbusTransport {
             })
         })
     }
+
+    fn get_kbd_power_states(&self) -> BoxFuture<'_, Result<Vec<KbdPowerZoneState>>> {
+        Box::pin(async move {
+            let aura_path = self.resolve_aura_path().await?;
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, &aura_path, AURA_IFACE)
+                .await?;
+            let zones: Vec<u32> = proxy
+                .get_property("SupportedPowerZones")
+                .await
+                .unwrap_or_default();
+            if zones.is_empty() {
+                return Err(AsusiusError::BackendUnavailable(
+                    "power-state lighting unsupported".into(),
+                ));
+            }
+            let (raw,): RawPowerStates = match proxy.get_property("LedPower").await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.clear_aura_cache().await;
+                    return Err(AsusiusError::BackendUnavailable(e.to_string()));
+                }
+            };
+            Ok(raw
+                .into_iter()
+                .map(|(zone, boot, awake, sleep, shutdown)| KbdPowerZoneState {
+                    zone,
+                    boot,
+                    awake,
+                    sleep,
+                    shutdown,
+                })
+                .collect())
+        })
+    }
+
+    fn set_kbd_power_states<'a>(
+        &'a self,
+        states: &'a [KbdPowerZoneState],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let aura_path = self.resolve_aura_path().await?;
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, &aura_path, AURA_IFACE)
+                .await?;
+            let entries: Vec<(u32, bool, bool, bool, bool)> = states
+                .iter()
+                .map(|s| (s.zone, s.boot, s.awake, s.sleep, s.shutdown))
+                .collect();
+            if let Err(e) = proxy.set_property("LedPower", (entries,)).await {
+                self.clear_aura_cache().await;
+                return Err(AsusiusError::Backend(e.to_string()));
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Deterministic in-memory mock transport for unit and contract tests.
@@ -1194,6 +1288,7 @@ pub struct MockDbusTransport {
     pub one_shot_count: Mutex<u32>,
     pub ppd_profile: Mutex<String>,
     pub ppd_holds: Mutex<Vec<PpdHold>>,
+    pub kbd_power_states: Mutex<Vec<KbdPowerZoneState>>,
 }
 
 fn default_mock_curves() -> BTreeMap<Profile, Vec<FanCurve>> {
@@ -1262,6 +1357,13 @@ impl Default for MockDbusTransport {
             one_shot_count: Mutex::new(0),
             ppd_profile: Mutex::new("balanced".into()),
             ppd_holds: Mutex::new(Vec::new()),
+            kbd_power_states: Mutex::new(vec![KbdPowerZoneState {
+                zone: 1,
+                boot: true,
+                awake: true,
+                sleep: true,
+                shutdown: false,
+            }]),
         }
     }
 }
@@ -1452,6 +1554,29 @@ impl DbusTransport for MockDbusTransport {
                 inhibited: None,
                 holds,
             })
+        })
+    }
+
+    fn get_kbd_power_states(&self) -> BoxFuture<'_, Result<Vec<KbdPowerZoneState>>> {
+        Box::pin(async move {
+            Ok(self
+                .kbd_power_states
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
+                .clone())
+        })
+    }
+
+    fn set_kbd_power_states<'a>(
+        &'a self,
+        states: &'a [KbdPowerZoneState],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            *self
+                .kbd_power_states
+                .lock()
+                .map_err(|_| AsusiusError::Backend("lock poisoned".into()))? = states.to_vec();
+            Ok(())
         })
     }
 

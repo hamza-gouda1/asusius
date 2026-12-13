@@ -19,7 +19,8 @@ use asusius_core::config::{config_path, runtime_dir, state_dir, AppConfig, Confi
 use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
     CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuMode, GpuStatus,
-    KbdEffect, KbdRgbState, PowerLimit, PpdStatus, Profile, RepoProbeResult, UpdateItem,
+    KbdEffect, KbdPowerZoneState, KbdRgbState, PowerLimit, PpdStatus, Profile, RepoProbeResult,
+    UpdateItem,
 };
 use asusius_core::quirks::DmiInfo;
 use asusius_sys::apt_preflight::{
@@ -122,6 +123,7 @@ pub enum GuiCommand {
     OneShotFullCharge,
     SetKbdBrightness(u32),
     SetKbdEffect(KbdEffect),
+    SetKbdPowerStates(Vec<KbdPowerZoneState>),
     FetchKbdState,
     RefreshProcesses,
     ReloadDaemon,
@@ -276,6 +278,7 @@ pub enum GuiEvent {
     KbdStateLoaded {
         brightness: (u32, u32),
         rgb: Option<KbdRgbState>,
+        power_states: Option<Vec<KbdPowerZoneState>>,
         config: Box<AppConfig>,
     },
     DaemonActivityLoaded(Vec<String>),
@@ -1573,12 +1576,26 @@ async fn handle_command(
             )
             .await;
         }
+        GuiCommand::SetKbdPowerStates(states) => {
+            let res = if let Some(d) = ctx.dbus_transport().await {
+                d.set_kbd_power_states(&states)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("asusd Aura interface unavailable".to_string())
+            };
+            notify_res(
+                ev_tx,
+                res.map(|()| "Keyboard power-state lighting updated".to_string()),
+            )
+            .await;
+        }
         GuiCommand::FetchKbdState => {
             let Some(_g) = try_enter(&ctx.in_flight_kbd) else {
                 return;
             };
             let bri = ctx.sysfs.get_kbd_brightness().unwrap_or((3, 3));
-            let rgb = if ctx.is_simulated() {
+            let (rgb, power_states) = if ctx.is_simulated() {
                 let fx = KbdEffect::default();
                 let supported_modes = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12];
                 let mut builtins = BTreeMap::new();
@@ -1591,7 +1608,7 @@ async fn handle_command(
                         },
                     );
                 }
-                Some(KbdRgbState {
+                let rgb = Some(KbdRgbState {
                     mode: fx.mode,
                     mode_data: fx,
                     supported_modes,
@@ -1599,11 +1616,19 @@ async fn handle_command(
                     brightness: bri.0,
                     supported_brightness: vec![0, 1, 2, 3],
                     builtins,
-                })
+                });
+                let ps = match ctx.dbus_transport().await {
+                    Some(d) => d.get_kbd_power_states().await.ok(),
+                    None => None,
+                };
+                (rgb, ps)
             } else {
                 match ctx.dbus().await {
-                    Some(d) => d.get_kbd_rgb().await.ok(),
-                    None => None,
+                    Some(d) => (
+                        d.get_kbd_rgb().await.ok(),
+                        d.get_kbd_power_states().await.ok(),
+                    ),
+                    None => (None, None),
                 }
             };
             let cfg = AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default();
@@ -1611,6 +1636,7 @@ async fn handle_command(
                 .send(GuiEvent::KbdStateLoaded {
                     brightness: bri,
                     rgb,
+                    power_states,
                     config: Box::new(cfg),
                 })
                 .await;

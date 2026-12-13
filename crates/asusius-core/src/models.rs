@@ -938,3 +938,12 @@ pub struct PpdStatus {
     #[serde(default)]
     pub holds: Vec<PpdHold>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KbdPowerZoneState {
+    pub zone: u32,
+    pub boot: bool,
+    pub awake: bool,
+    pub sleep: bool,
+    pub shutdown: bool,
+}
