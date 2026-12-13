@@ -17,7 +17,7 @@ use crate::chartmath::SeriesRing;
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
     action_button, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell,
-    PageContext,
+    stat_strip, PageContext,
 };
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_rpm, fmt_temp, gpu_vendor_title, temp_value};
@@ -108,15 +108,21 @@ impl StatCells {
 
 struct FanCard {
     val_lbl: gtk4::Label,
+    temp_lbl: gtk4::Label,
     chart: Chart,
-    stats: StatCells,
+    peak_2m_val: gtk4::Label,
+    peak_sess_val: gtk4::Label,
 }
 
 impl FanCard {
-    fn new(title: &str, color: &'static str, temp_caption: &str) -> (gtk4::Box, Self) {
+    fn new(title: &str, color: &'static str) -> (gtk4::Box, Self) {
         let (panel, _) = monitor_panel(title, None, None);
 
+        let pair_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        pair_row.set_hexpand(true);
+
         let big = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        big.set_hexpand(true);
         let val_lbl = gtk4::Label::new(Some("–"));
         val_lbl.add_css_class("stat-value");
         val_lbl.add_css_class("numeric");
@@ -126,7 +132,15 @@ impl FanCard {
         unit_lbl.set_valign(gtk4::Align::End);
         big.append(&val_lbl);
         big.append(&unit_lbl);
-        panel.append(&big);
+        pair_row.append(&big);
+
+        let temp_lbl = gtk4::Label::new(Some("–"));
+        temp_lbl.add_css_class("stat-value");
+        temp_lbl.add_css_class("numeric");
+        temp_lbl.set_xalign(1.0);
+        temp_lbl.set_valign(gtk4::Align::Center);
+        pair_row.append(&temp_lbl);
+        panel.append(&pair_row);
 
         let chart = Chart::new(
             ChartConfig {
@@ -135,7 +149,7 @@ impl FanCard {
                 y_fixed: Some((0.0, 7000.0)),
                 y_floor: Some(0.0),
                 min_span: 1000.0,
-                unit_suffix: " RPM".into(),
+                unit_suffix: " rpm".into(),
                 monitor: true,
                 ..ChartConfig::default()
             },
@@ -146,22 +160,20 @@ impl FanCard {
         chart.set_formatter(fmt_rpm_axis);
         panel.append(chart.widget());
 
-        let mut stats = StatCells::new(2, 3);
-        stats.add("peak", "Peak (2 min)", None);
-        stats.add(
-            "share",
-            "Of session peak",
-            Some("The firmware does not report a maximum speed, so this is relative to the highest speed seen since the app started"),
-        );
-        stats.add("temp", temp_caption, None);
-        panel.append(&stats.flow);
+        let (strip, vals) = stat_strip(&[("2-min peak", "–"), ("Session peak", "–")], 2, 2);
+        panel.append(&strip);
+        let mut iter = vals.into_iter();
+        let peak_2m_val = iter.next().unwrap();
+        let peak_sess_val = iter.next().unwrap();
 
         (
             panel,
             Self {
                 val_lbl,
+                temp_lbl,
                 chart,
-                stats,
+                peak_2m_val,
+                peak_sess_val,
             },
         )
     }
@@ -212,8 +224,8 @@ impl FanMonPage {
         fans_flow.set_column_spacing(14);
         fans_flow.set_row_spacing(14);
 
-        let (cpu_panel, cpu_fan) = FanCard::new("CPU fan", "primary", "CPU package");
-        let (gpu_panel, gpu_fan) = FanCard::new("GPU fan", "gold", "GPU");
+        let (cpu_panel, cpu_fan) = FanCard::new("CPU fan", "primary");
+        let (gpu_panel, gpu_fan) = FanCard::new("GPU fan", "gold");
         fans_flow.insert(&cpu_panel, -1);
         if let Some(c) = cpu_panel.parent() {
             c.set_focusable(false);
@@ -358,39 +370,49 @@ impl FanMonPage {
         self.cpu_fan
             .val_lbl
             .set_text(&cpu_rpm.map(|r| r.to_string()).unwrap_or_else(|| "–".into()));
-        let cpu_peak_2m = cpu_win_peak.map(|v| v.round().max(0.0) as u32);
-        self.cpu_fan
-            .stats
-            .set("peak", &fmt_rpm(cpu_peak_2m.or(cpu_rpm)));
-        let cpu_share = match (cpu_rpm, self.session_peak_cpu > 0.0) {
-            (Some(r), true) => format!("{:.0}%", (f64::from(r) / self.session_peak_cpu) * 100.0),
-            _ => "–".into(),
-        };
-        self.cpu_fan.stats.set("share", &cpu_share);
         let cpu_t = snap.fans.cpu_temp_c.or(snap.cpu.temp_c);
         self.cpu_fan
-            .stats
-            .set("temp", &fmt_temp(cpu_t, &self.temp_unit));
+            .temp_lbl
+            .set_text(&fmt_temp(cpu_t, &self.temp_unit));
+        let cpu_peak_2m = cpu_win_peak.map(|v| v.round().max(0.0) as u32);
+        self.cpu_fan
+            .peak_2m_val
+            .set_text(&fmt_rpm(cpu_peak_2m.or(cpu_rpm)));
+        let cpu_sess =
+            (self.session_peak_cpu > 0.0).then_some(self.session_peak_cpu.round().max(0.0) as u32);
+        self.cpu_fan
+            .peak_sess_val
+            .set_text(&fmt_rpm(cpu_sess.or(cpu_rpm)));
 
         // Update GPU fan card
         self.gpu_fan
             .val_lbl
             .set_text(&gpu_rpm.map(|r| r.to_string()).unwrap_or_else(|| "–".into()));
-        let gpu_peak_2m = gpu_win_peak.map(|v| v.round().max(0.0) as u32);
-        self.gpu_fan
-            .stats
-            .set("peak", &fmt_rpm(gpu_peak_2m.or(gpu_rpm)));
-        let gpu_share = match (gpu_rpm, self.session_peak_gpu > 0.0) {
-            (Some(r), true) => format!("{:.0}%", (f64::from(r) / self.session_peak_gpu) * 100.0),
-            _ => "–".into(),
-        };
-        self.gpu_fan.stats.set("share", &gpu_share);
         let dgpu_t = snap.fans.dgpu_temp_c.or(snap.dgpu.temp_c);
+        if let Some(t) = dgpu_t {
+            self.gpu_fan.temp_lbl.remove_css_class("hero-temp-status");
+            self.gpu_fan.temp_lbl.add_css_class("stat-value");
+            self.gpu_fan
+                .temp_lbl
+                .set_text(&fmt_temp(Some(t), &self.temp_unit));
+        } else {
+            self.gpu_fan.temp_lbl.remove_css_class("stat-value");
+            self.gpu_fan.temp_lbl.add_css_class("hero-temp-status");
+            self.gpu_fan.temp_lbl.set_text("☾ Sleeping");
+        }
         let dgpu_t_txt = match dgpu_t {
             Some(t) => fmt_temp(Some(t), &self.temp_unit),
-            None => "asleep".into(),
+            None => "☾ Sleeping".into(),
         };
-        self.gpu_fan.stats.set("temp", &dgpu_t_txt);
+        let gpu_peak_2m = gpu_win_peak.map(|v| v.round().max(0.0) as u32);
+        self.gpu_fan
+            .peak_2m_val
+            .set_text(&fmt_rpm(gpu_peak_2m.or(gpu_rpm)));
+        let gpu_sess =
+            (self.session_peak_gpu > 0.0).then_some(self.session_peak_gpu.round().max(0.0) as u32);
+        self.gpu_fan
+            .peak_sess_val
+            .set_text(&fmt_rpm(gpu_sess.or(gpu_rpm)));
 
         // Missing-fan explanatory note
         let mut missing = Vec::new();
@@ -423,9 +445,14 @@ impl FanMonPage {
             "dGPU",
         );
         entries.push(("__dgpu".into(), dgpu_title, dgpu_t_txt));
+        let mut label_counts: HashMap<&str, usize> = HashMap::new();
+        for tr in &snap.fans.readings {
+            *label_counts.entry(tr.label.as_str()).or_insert(0) += 1;
+        }
         for tr in &snap.fans.readings {
             let key = format!("{}::{}", tr.source, tr.label);
-            let cap = if tr.source.is_empty() {
+            let dup = label_counts.get(tr.label.as_str()).copied().unwrap_or(0) > 1;
+            let cap = if !dup || tr.source.is_empty() {
                 tr.label.clone()
             } else {
                 format!("{} ({})", tr.label, tr.source)
@@ -455,7 +482,7 @@ impl FanMonPage {
             .max(usize::from(cpu_rpm.is_some()) + usize::from(gpu_rpm.is_some()));
         let n_sensors = entries.len();
         self.sub_lbl.set_text(&format!(
-            "{n_fans} fan{} · {n_sensors} temperature sensor{} · hwmon",
+            "{n_fans} fan{} · {n_sensors} temperature sensor{}",
             if n_fans == 1 { "" } else { "s" },
             if n_sensors == 1 { "" } else { "s" }
         ));
