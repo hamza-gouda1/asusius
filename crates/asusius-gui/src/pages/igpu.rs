@@ -11,15 +11,74 @@ use std::collections::{BTreeSet, HashMap};
 
 use asusius_sys::sampler::{DrmClientEntry, StaticSystemInfo, TelemetrySnapshot};
 use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
 
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
-    hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell, PageContext,
+    esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell, PageContext,
 };
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_percent, fmt_temp, gpu_vendor_title};
 
 const LINK_TIP: &str = "Negotiated PCIe link (read from sysfs)";
+
+pub fn clean_igpu_title(raw: Option<&str>) -> String {
+    let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return gpu_vendor_title(None, "Intel graphics");
+    };
+    let clean = r
+        .replace("(R)", "")
+        .replace("(r)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace("Corporation", "")
+        .trim()
+        .to_string();
+    if let (Some(open), Some(close)) = (clean.find('['), clean.rfind(']')) {
+        if close > open + 1 {
+            let inner = clean[open + 1..close]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !inner.is_empty() {
+                if inner.starts_with("Intel")
+                    || inner.starts_with("AMD")
+                    || inner.starts_with("Arc")
+                {
+                    return inner;
+                }
+                let lower = r.to_ascii_lowercase();
+                if lower.contains("intel")
+                    || lower.contains("lake")
+                    || lower.contains("uhd")
+                    || lower.contains("iris")
+                    || lower.contains("hd graphics")
+                {
+                    return format!("Intel {inner}");
+                }
+                return inner;
+            }
+        }
+    }
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn make_detail_row(title: &str, tooltip: Option<&str>) -> (adw::ActionRow, gtk4::Label) {
+    let row = adw::ActionRow::new();
+    row.set_title(&esc(title));
+    if let Some(t) = tooltip {
+        row.set_tooltip_text(Some(t));
+    }
+    let val = gtk4::Label::new(Some("–"));
+    val.add_css_class("numeric");
+    val.add_css_class("dim-label");
+    val.set_xalign(1.0);
+    val.set_valign(gtk4::Align::Center);
+    val.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    row.add_suffix(&val);
+    (row, val)
+}
 
 struct StatCells {
     flow: gtk4::FlowBox,
@@ -242,6 +301,12 @@ pub struct IgpuPage {
     engines_grid: StatCells,
     engines_known: BTreeSet<String>,
     clients_table: ClientTable,
+    det_driver: gtk4::Label,
+    det_pci: gtk4::Label,
+    det_link_row: adw::ActionRow,
+    det_link: gtk4::Label,
+    det_range: gtk4::Label,
+    det_throttle: gtk4::Label,
     temp_unit: String,
     last_snap: Option<TelemetrySnapshot>,
     static_name: Option<String>,
@@ -253,8 +318,10 @@ impl IgpuPage {
     pub fn new(ctx: PageContext) -> Self {
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
 
-        let (header_box, title_lbl, sub_lbl, _pills) =
-            hero_header(&gpu_vendor_title(None, "Intel graphics"), "");
+        let (header_box, title_lbl, sub_lbl, _pills) = hero_header(
+            &gpu_vendor_title(None, "Intel graphics"),
+            "Integrated graphics · Shares system memory",
+        );
         body.append(&header_box);
 
         // Utilisation % panel
@@ -280,9 +347,12 @@ impl IgpuPage {
         let mut stats = StatCells::new(2, 4);
         for (key, cap, tip) in [
             ("util", "Render busy", None),
-            ("act_mhz", "Actual clock", Some("gt_act_freq_mhz")),
-            ("req_mhz", "Requested clock", Some("gt_cur_freq_mhz")),
-            ("range", "Range", Some("min – max MHz")),
+            ("act_mhz", "Actual clock", Some("Current GPU frequency")),
+            (
+                "req_mhz",
+                "Requested clock",
+                Some("Requested GPU frequency"),
+            ),
             (
                 "awake_rc6",
                 "Active / Deep sleep",
@@ -293,13 +363,12 @@ impl IgpuPage {
                 "Active apps",
                 Some("Processes with active GPU render/video handles"),
             ),
-            ("throttle", "Throttling", Some("throttle_reason_status")),
-            ("link", "PCIe link", Some(LINK_TIP)),
-            ("driver", "Driver", None),
             ("temp", "Temperature", None),
         ] {
             stats.add(key, cap, tip);
         }
+        stats.show("req_mhz", false);
+        stats.show("temp", false);
         util_panel.append(&stats.flow);
         util_panel.append(&monitor_note(
             "Utilisation reflects graphics work across apps in your user session. Integrated graphics shares system RAM.",
@@ -341,6 +410,26 @@ impl IgpuPage {
         clients_panel.append(&clients_table.root);
         body.append(&clients_panel);
 
+        // Collapsed Technical details
+        let det_list = gtk4::ListBox::new();
+        det_list.set_selection_mode(gtk4::SelectionMode::None);
+        det_list.add_css_class("boxed-list");
+        let det_exp = adw::ExpanderRow::new();
+        det_exp.set_title(&esc("Technical details"));
+        det_exp.set_subtitle(&esc("Driver, bus address, clock range & throttling"));
+        det_exp.set_expanded(false);
+        let (drv_row, det_driver) = make_detail_row("Driver", None);
+        let (pci_row, det_pci) = make_detail_row("PCI address", None);
+        let (det_link_row, det_link) = make_detail_row("PCIe link", Some(LINK_TIP));
+        det_link_row.set_visible(false);
+        let (range_row, det_range) = make_detail_row("Clock range", Some("min – max MHz"));
+        let (thr_row, det_throttle) = make_detail_row("Throttling", None);
+        for r in [&drv_row, &pci_row, &det_link_row, &range_row, &thr_row] {
+            det_exp.add_row(r);
+        }
+        det_list.append(&det_exp);
+        body.append(&det_list);
+
         let page = Self {
             root: monitor_scroll_page(&body),
             ctx,
@@ -354,6 +443,12 @@ impl IgpuPage {
             engines_grid,
             engines_known: BTreeSet::new(),
             clients_table,
+            det_driver,
+            det_pci,
+            det_link_row,
+            det_link,
+            det_range,
+            det_throttle,
             temp_unit: "C".into(),
             last_snap: None,
             static_name: None,
@@ -375,44 +470,31 @@ impl IgpuPage {
 
     fn apply_snapshot(&mut self, snap: &TelemetrySnapshot) {
         let ig = &snap.igpu;
-        let display_name = ig
-            .name
-            .as_deref()
-            .or(self.static_name.as_deref())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                gpu_vendor_title(
-                    ig.name.as_deref().or(self.static_name.as_deref()),
-                    "Intel graphics",
-                )
-            });
+        let display_name = clean_igpu_title(ig.name.as_deref().or(self.static_name.as_deref()));
         if self.title_lbl.text() != display_name {
             self.title_lbl.set_text(&display_name);
         }
 
         if !ig.present {
-            self.sub_lbl.set_text(
-                "No integrated graphics device is reported by the kernel, so this page has nothing to show.",
-            );
-            for k in [
-                "util",
-                "act_mhz",
-                "req_mhz",
-                "range",
-                "awake_rc6",
-                "clients",
-                "throttle",
-                "link",
-                "driver",
-                "temp",
-            ] {
+            self.sub_lbl
+                .set_text("No integrated graphics device is reported by the kernel.");
+            for k in ["util", "act_mhz", "awake_rc6", "clients"] {
                 self.stats.set(k, "–");
             }
+            self.stats.show("req_mhz", false);
+            self.stats.show("temp", false);
+            self.det_driver.set_text("–");
+            self.det_pci.set_text("–");
+            self.det_link_row.set_visible(false);
+            self.det_range.set_text("–");
+            self.det_throttle.set_text("–");
             self.engines_panel.set_visible(false);
             self.clients_table.update_clients(&[]);
             return;
         }
+
+        self.sub_lbl
+            .set_text("Integrated graphics · Shares system memory");
 
         let drv = ig
             .driver
@@ -424,8 +506,6 @@ impl IgpuPage {
             .as_deref()
             .or(self.static_pci.as_deref())
             .unwrap_or("–");
-        self.sub_lbl
-            .set_text(&format!("{drv} · {pci} · shares system memory"));
 
         self.stats.set("util", &fmt_percent(ig.render_busy_pct));
         let act_txt = match ig.act_mhz {
@@ -434,21 +514,11 @@ impl IgpuPage {
             None => "–".to_string(),
         };
         self.stats.set("act_mhz", &act_txt);
-        self.stats.set(
-            "req_mhz",
-            &ig.req_mhz
-                .map(|m| format!("{m} MHz"))
-                .unwrap_or_else(|| "–".into()),
-        );
-        let min_s = ig
-            .min_mhz
-            .map(|m| m.to_string())
-            .unwrap_or_else(|| "–".into());
-        let max_s = ig
-            .max_mhz
-            .map(|m| m.to_string())
-            .unwrap_or_else(|| "–".into());
-        self.stats.set("range", &format!("{min_s} – {max_s} MHz"));
+
+        self.stats.show("req_mhz", ig.req_mhz.is_some());
+        if let Some(req) = ig.req_mhz {
+            self.stats.set("req_mhz", &format!("{req} MHz"));
+        }
 
         let awake_s = fmt_percent(ig.awake_pct);
         let rc6_s = fmt_percent(ig.rc6_pct);
@@ -461,12 +531,27 @@ impl IgpuPage {
         };
         self.stats.set("clients", &n_clients.to_string());
 
+        self.stats.show("temp", ig.temp_c.is_some());
+        if let Some(t) = ig.temp_c {
+            self.stats.set("temp", &fmt_temp(Some(t), &self.temp_unit));
+        }
+
+        let min_s = ig
+            .min_mhz
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "–".into());
+        let max_s = ig
+            .max_mhz
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "–".into());
+        self.det_range.set_text(&format!("{min_s} – {max_s} MHz"));
+
         let thr_txt = if ig.throttling.is_empty() {
             "None".to_string()
         } else {
             ig.throttling.join(", ")
         };
-        self.stats.set("throttle", &thr_txt);
+        self.det_throttle.set_text(&thr_txt);
         let show_link = ig.pcie_link.as_deref().is_some_and(|l| {
             let t = l.trim();
             !t.is_empty()
@@ -475,14 +560,13 @@ impl IgpuPage {
                 && !t.ends_with("x0")
                 && !t.ends_with("×0")
         });
-        self.stats.show("link", show_link);
+        self.det_link_row.set_visible(show_link);
         if show_link {
-            self.stats
-                .set("link", ig.pcie_link.as_deref().unwrap_or("–"));
+            self.det_link
+                .set_text(ig.pcie_link.as_deref().unwrap_or("–"));
         }
-        self.stats.set("driver", drv);
-        self.stats
-            .set("temp", &fmt_temp(ig.temp_c, &self.temp_unit));
+        self.det_driver.set_text(drv);
+        self.det_pci.set_text(pci);
 
         // Per-engine utilizations in-place without widget churn
         if ig.engines.is_empty() {
@@ -532,7 +616,7 @@ impl PageWidget for IgpuPage {
         self.static_driver = info.igpu_driver.clone();
         self.static_pci = info.igpu_pci_addr.clone();
         if let Some(ref name) = info.igpu_name {
-            self.title_lbl.set_text(name);
+            self.title_lbl.set_text(&clean_igpu_title(Some(name)));
         }
     }
 
@@ -560,5 +644,27 @@ impl PageWidget for IgpuPage {
         self.engines_grid
             .set_max_columns(if level >= 2 { 2 } else { 5 });
         self.clients_table.set_show_pid(level < 3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_igpu_title_strips_codenames_and_trademarks() {
+        assert_eq!(
+            clean_igpu_title(Some("Intel Corporation Raptor Lake-S GT1 [UHD Graphics]")),
+            "Intel UHD Graphics"
+        );
+        assert_eq!(
+            clean_igpu_title(Some("Alder Lake-P GT2 [Iris Xe Graphics] (rev 02)")),
+            "Intel Iris Xe Graphics"
+        );
+        assert_eq!(
+            clean_igpu_title(Some("Intel(R) UHD Graphics")),
+            "Intel UHD Graphics"
+        );
+        assert_eq!(clean_igpu_title(None), "Intel graphics");
     }
 }
