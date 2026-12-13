@@ -17,7 +17,7 @@ firmware bounds and backend checks apply unchanged.
 The unit is `data/systemd/asusiusd.service` (`WantedBy=graphical-session.target`, restarts
 on failure, `SIGHUP` reloads). Copy it to `~/.config/systemd/user/` and
 `systemctl --user enable --now asusiusd` to start at login. Without the unit (or with
-`ASUSIUS_FAKE_ROOT` set) `daemon start` spawns `python -m asusius.daemon` detached
+`ASUSIUS_FAKE_ROOT` set) `daemon start` spawns `asusiusd` detached
 and `stop` sends `SIGTERM` to its pid.
 
 One instance per user (`flock` on `$XDG_RUNTIME_DIR/asusius/daemon.lock`). Status for
@@ -82,6 +82,7 @@ flipping it.
 | `panel_overdrive` | `value` true/false | `Controller.set_attribute("panel_overdrive")`, checked against `possible_values` |
 | `ppd` | `value` power-saver / balanced / performance | power-profiles-daemon `ActiveProfile` (see below) |
 | `effect` | `name` (or `null`/`off`), `params` | the daemon's effects engine ([EFFECTS.md](EFFECTS.md)) |
+| `refresh_rate` | `value` Hz (or Display AC/Battery automatic switcher) | compositor display output mode |
 
 `automation.sync_ppd: true` mirrors every profile action into power-profiles-daemon, for
 setups where GNOME's power mode and the platform profile drift apart. power-profiles-daemon
@@ -114,8 +115,9 @@ directly, limited to the three names above (under `ASUSIUS_FAKE_ROOT` it writes
   `dry_run=True` and the log says `dry run: would set profile performance via dbus`.
 - One-off: `asusius automation test [ID] [--state ac=0,battery=15,apps=steam,time=23:30]`
   evaluates the rules against the current (or overridden) inputs, shows which match and who
-  wins each setting, and dry-runs every action. The rule dialog's **Test** button does the
-  same for the rule being edited.
+  wins each setting, and dry-runs every action. The rule dialog's **Test** button and the
+  collapsed **Interactive rule simulator** inspect matching rules, priority conflicts, and
+  restoration plans without touching hardware.
 
 ## CLI
 

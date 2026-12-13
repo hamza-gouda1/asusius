@@ -11,8 +11,10 @@ stops, or a rule turns effects off.
 
 ## Using them
 
-Keyboard page, **Effects (software)**: pick an effect, adjust its parameters, watch the
-preview, **Apply** (writes the config and starts the service if needed). From the CLI:
+Keyboard page, **Lighting presets** / **Software effects**: pick an effect, adjust its parameters,
+toggle live preview, and **Apply effect** (saves via config patch and starts `asusiusd` if needed).
+Where supported by firmware/asusd, **Power & idle lighting** also exposes per-zone power switches
+and AC/battery keyboard idle timeouts. From the CLI:
 
     asusius kbd effect list
     asusius kbd effect temperature --param source=cpu --param high=85
@@ -45,11 +47,9 @@ Oxblood-Noir `#A82A3E`, Merlot-Day `#7A1C34`; anything else falls back to `colou
 
 ## Engine
 
-- **Plugin interface** (`effects/base.py`): a class with `name`, `title`, `params` (typed
-  `Param` schema: colour, int, float, bool, choice, list, with bounds) and
-  `tick(dt) -> (r, g, b) | None`. Effects see the world only through `Inputs`
-  (telemetry, profile, audio levels, screen frames, notification queue, theme accent), so
-  each is tested with synthetic inputs. `None` means "nothing to show".
+- **Engine (`crates/asusiusd/src/rgb.rs`)**: each effect evaluates a `tick(dt) -> [u8; 3]`
+  colour against shared `Inputs` (telemetry, profile, audio levels, screen samples, notification queue,
+  theme accent), with bounded parameter schemas and deterministic unit tests.
 - **Stack**: layers by priority; the highest layer with a colour wins (the notification
   flash at 100 over the chosen effect at 0). All layers tick every frame.
 - **Smoothing**: exponential approach towards the target (`effects.smoothing_s`, 0.25 s),

@@ -17,7 +17,7 @@ Touchpad settings are plain GSettings under `org.gnome.desktop.peripherals.touch
 | Turn off when a mouse is connected | `send-events` | sets `disabled-on-external-mouse` |
 | Tap to click | `tap-to-click` | boolean |
 | Natural scrolling | `natural-scroll` | boolean |
-| Speed | `speed` | −1.0 to 1.0 slider, written 700 ms after the slider settles |
+| Pointer speed | `speed` | −1.0 to 1.0 slider (`Slower` / `Default` / `Faster`), written 700 ms after settling |
 | Click method | `click-method` | the schema's own enum (default, none, areas, fingers on GNOME 46) |
 
 The choices are read from the installed schema rather than hardcoded, so the click-method
