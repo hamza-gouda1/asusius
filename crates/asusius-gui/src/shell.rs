@@ -454,6 +454,10 @@ impl QaWindowController {
         child.map(|w| (w.width(), w.height())).unwrap_or((0, 0))
     }
 
+    pub fn active_widget(&self) -> Option<gtk4::Widget> {
+        self.state.borrow().stack.visible_child()
+    }
+
     pub fn window_size(&self) -> (i32, i32) {
         (self.window.width(), self.window.height())
     }
@@ -480,7 +484,7 @@ impl QaWindowController {
                 if let Some(saved) = page.save_state() {
                     st.parked_states.insert(key.clone(), saved);
                 }
-                page.on_hidden();
+                page.on_disposed();
                 st.stack.remove(&page.widget());
                 trimmed = true;
             }

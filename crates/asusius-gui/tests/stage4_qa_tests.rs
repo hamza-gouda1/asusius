@@ -10,9 +10,11 @@
 use std::fs;
 
 use asusius_gui::qa::{
-    evaluate_soak, find_nvidia_gl_mappings, format_qa_markdown, parse_proc_status_fallback,
-    parse_smaps_rollup, read_dgpu_power_states_under, AuditPageResult, ProcMemSnapshot,
-    QaAuditReport, SoakSample, SoakThresholds,
+    check_icon_button_a11y, detect_sibling_collisions, evaluate_soak, find_nvidia_gl_mappings,
+    format_qa_markdown, parse_proc_status_fallback, parse_smaps_rollup,
+    read_dgpu_power_states_under, AuditPageResult, ProcMemSnapshot, QaAuditReport, SoakSample,
+    SoakThresholds, WidgetRect, BUDGET_MAX_DRIFT_MIB, BUDGET_MAX_PSS_ANON_MIB, BUDGET_MAX_PSS_MIB,
+    BUDGET_MAX_RSS_MIB, BUDGET_MAX_SWAP_PSS_MIB,
 };
 use proptest::prelude::*;
 use tempfile::tempdir;
@@ -122,13 +124,13 @@ soak_eval_matrix! {
     se_pass_flat => (&[mk_sample(1, 38.0, 18.0, 0.0), mk_sample(2, 39.0, 19.0, 0.0), mk_sample(3, 39.2, 19.1, 0.0)], &[], true),
     se_pass_within_5mib_drift => (&[mk_sample(1, 38.0, 18.0, 0.0), mk_sample(2, 40.0, 20.0, 0.0), mk_sample(3, 44.5, 22.0, 0.0)], &[], true),
     se_fail_empty => (&[], &[], false),
-    se_fail_rss_high => (&[mk_sample(1, 78.1, 30.0, 0.0)], &[], false),
+    se_fail_rss_high => (&[mk_sample(1, 75.1, 30.0, 0.0)], &[], false),
     se_fail_pss_high => (&[mk_sample(1, 55.0, 48.1, 0.0)], &[], false),
-    se_fail_pss_anon_high => (&[mk_sample_full(1, 55.0, 38.0, 24.1, 0.0)], &[], false),
+    se_fail_pss_anon_high => (&[mk_sample_full(1, 55.0, 38.0, 22.1, 0.0)], &[], false),
     se_fail_swap_high => (&[mk_sample(1, 45.0, 22.0, 0.6)], &[], false),
     se_fail_drift_leak => (&[mk_sample(1, 35.0, 18.0, 0.0), mk_sample(2, 36.0, 19.0, 0.0), mk_sample(3, 42.0, 25.0, 0.0)], &[], false),
     se_fail_nvidia_map => (&[mk_sample(1, 38.0, 18.0, 0.0)], &["/usr/lib/libEGL_nvidia.so.0".into()], false),
-    se_boundary_exact => (&[mk_sample(1, 78.0, 48.0, 0.5), mk_sample(2, 78.0, 48.0, 0.5), mk_sample(3, 78.0, 48.0, 0.5)], &[], true),
+    se_boundary_exact => (&[mk_sample(1, 75.0, 48.0, 0.5), mk_sample(2, 75.0, 48.0, 0.5), mk_sample(3, 75.0, 48.0, 0.5)], &[], true),
     se_fail_combined_swap_drift => (&[mk_sample(1, 38.0, 18.0, 0.0), mk_sample(2, 39.0, 19.0, 0.0), mk_sample(3, 41.0, 20.0, 3.5)], &[], false),
 }
 
@@ -154,6 +156,7 @@ fn markdown_report_formats_audit_and_soak_sections() {
         passed: false,
         renderer: "cairo".into(),
         pages_checked: 21,
+        scenario: "populated".into(),
         results: vec![AuditPageResult {
             key: "storage".into(),
             width: 420,
@@ -163,6 +166,11 @@ fn markdown_report_formats_audit_and_soak_sections() {
             overflow_x: true,
             ok: false,
             note: "overflow".into(),
+            text_scale: 1.0,
+            scenario: "populated".into(),
+            collisions: vec!["btnA overlaps btnB by 12x8px".into()],
+            hscroll_overflows: Vec::new(),
+            missing_a11y: Vec::new(),
         }],
         memory: ProcMemSnapshot {
             rss_kib: 40960,
@@ -186,6 +194,64 @@ fn markdown_report_formats_audit_and_soak_sections() {
     assert!(md.contains("Memory Soak Gate (PASSED)"));
     assert!(md.contains("storage"));
     assert!(md.contains("D3cold"));
+    assert!(md.contains("collisions=1"));
+}
+
+#[test]
+fn qa1_unified_budgets_and_collision_and_a11y_helpers() {
+    let d = SoakThresholds::default();
+    assert_eq!(d.max_rss_mib, BUDGET_MAX_RSS_MIB);
+    assert_eq!(d.max_pss_mib, BUDGET_MAX_PSS_MIB);
+    assert_eq!(d.max_pss_anon_mib, BUDGET_MAX_PSS_ANON_MIB);
+    assert_eq!(d.max_swap_pss_mib, BUDGET_MAX_SWAP_PSS_MIB);
+    assert_eq!(d.max_drift_mib, BUDGET_MAX_DRIFT_MIB);
+
+    let non_overlapping = vec![
+        WidgetRect {
+            name: "a".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 32.0,
+            interactive: true,
+        },
+        WidgetRect {
+            name: "b".into(),
+            x: 108.0,
+            y: 0.0,
+            w: 100.0,
+            h: 32.0,
+            interactive: true,
+        },
+    ];
+    assert!(detect_sibling_collisions(&non_overlapping, 2.0).is_empty());
+
+    let overlapping = vec![
+        WidgetRect {
+            name: "toolbar".into(),
+            x: 10.0,
+            y: 10.0,
+            w: 120.0,
+            h: 36.0,
+            interactive: true,
+        },
+        WidgetRect {
+            name: "chart".into(),
+            x: 40.0,
+            y: 20.0,
+            w: 200.0,
+            h: 120.0,
+            interactive: false,
+        },
+    ];
+    let hits = detect_sibling_collisions(&overlapping, 2.0);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].contains("toolbar overlaps chart by 90x26px"));
+
+    assert!(check_icon_button_a11y("btn", true, None, None).is_none());
+    assert!(check_icon_button_a11y("btn", false, Some("Refresh"), None).is_none());
+    assert!(check_icon_button_a11y("btn", false, None, Some("Refresh")).is_none());
+    assert!(check_icon_button_a11y("btn", false, Some("  "), None).is_some());
 }
 
 macro_rules! mib_conversion_matrix {

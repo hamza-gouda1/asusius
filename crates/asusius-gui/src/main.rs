@@ -59,6 +59,16 @@ struct Args {
     #[cfg(feature = "qa")]
     #[arg(long)]
     qa_screenshots: Option<PathBuf>,
+
+    /// Optional text scale factor (e.g. 1.25) for `--qa-audit` (`--features qa`).
+    #[cfg(feature = "qa")]
+    #[arg(long)]
+    qa_text_scale: Option<f64>,
+
+    /// Audit fixture state ("populated" or "startup") for `--qa-audit` (`--features qa`).
+    #[cfg(feature = "qa")]
+    #[arg(long, default_value = "populated")]
+    qa_scenario: String,
 }
 
 fn main() -> glib::ExitCode {
@@ -70,7 +80,10 @@ fn main() -> glib::ExitCode {
     {
         if args.qa_audit {
             return asusius_gui::qa::run_qa_app(
-                asusius_gui::qa::QaRunMode::Audit,
+                asusius_gui::qa::QaRunMode::Audit {
+                    text_scale: args.qa_text_scale,
+                    scenario: args.qa_scenario,
+                },
                 renderer,
                 args.qa_report,
             );

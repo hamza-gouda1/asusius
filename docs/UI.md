@@ -147,9 +147,9 @@ cargo build -p asusius-gui --features qa --release --locked
 
 Inside a private headless Wayland session (`dbus-run-session` + `mutter --headless --no-x11 --virtual-monitor 1280x800`), `--features qa` supports three non-destructive gates:
 
-- `--qa-audit --qa-report build/qa_audit.md`: exercises all 21 pages across `1280x800` (desktop), `700x700` (tablet), and `420x640` (narrow) viewports (`63` responsive geometry, `GtkWidget` overflow, horizontal scroll, accessible name, and `/proc/self/maps` NVIDIA isolation checks) with zero stderr warnings.
+- `--qa-audit [--qa-scenario populated|startup] [--qa-text-scale 1.25] --qa-report build/qa_audit.md`: exercises all 21 pages across `1280x800` (desktop), `700x700` (tablet), `420x640`, `390x700`, and `390x700 @ 125% text scale` (narrow) viewports (`105` responsive geometry, sibling/overlay collision, horizontal scroll, accessible icon-button name, and `/proc/self/maps` NVIDIA isolation checks) with zero stderr warnings.
 - `--measure --qa-report build/qa_measure.md`: captures single-sweep RSS, PSS, `Pss_Anon`, `SwapPss`, and `/proc/self/maps` after visiting all 21 pages (both `ASUSIUS_FAKE_WORLD=1` and read-only real FX608JHR telemetry).
-- `--soak --soak-sweeps N [--soak-seconds S] --qa-report build/qa_soak.md`: cycles across all 21 pages continuously and verifies `RSS <= 75 MiB`, `PSS <= 48 MiB`, `Pss_Anon <= 22 MiB`, `SwapPss <= 4 MiB`, sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
+- `--soak --soak-sweeps N [--soak-seconds S] --qa-report build/qa_soak.md`: cycles across all 21 pages continuously and verifies `RSS <= 75 MiB`, `PSS <= 48 MiB`, `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 
 Opt-in `--features qa` code is excluded from default release builds (`asusius-gui --soak` fails with an unknown argument error on packaged/release binaries).
 

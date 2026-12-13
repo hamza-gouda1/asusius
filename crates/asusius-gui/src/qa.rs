@@ -177,6 +177,12 @@ pub fn read_dgpu_power_states() -> Vec<(String, String)> {
     read_dgpu_power_states_under(Path::new("/sys/bus/pci/devices"))
 }
 
+pub const BUDGET_MAX_RSS_MIB: f64 = 75.0;
+pub const BUDGET_MAX_PSS_MIB: f64 = 48.0;
+pub const BUDGET_MAX_PSS_ANON_MIB: f64 = 22.0;
+pub const BUDGET_MAX_SWAP_PSS_MIB: f64 = 0.5;
+pub const BUDGET_MAX_DRIFT_MIB: f64 = 5.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoakThresholds {
     pub max_rss_mib: f64,
@@ -188,18 +194,275 @@ pub struct SoakThresholds {
 }
 
 impl Default for SoakThresholds {
-    /// Strict defaults for a solitary `N=1` headless Mutter session where GTK4,
+    /// Unified defaults for a solitary `N=1` headless Mutter session where GTK4,
     /// Libadwaita, librsvg, and font mappings contribute a ~25 MiB `Pss_File` floor.
     fn default() -> Self {
         Self {
-            max_rss_mib: 78.0,
-            max_pss_mib: 48.0,
-            max_pss_anon_mib: 24.0,
-            max_swap_pss_mib: 0.5,
-            max_drift_mib: 5.0,
+            max_rss_mib: BUDGET_MAX_RSS_MIB,
+            max_pss_mib: BUDGET_MAX_PSS_MIB,
+            max_pss_anon_mib: BUDGET_MAX_PSS_ANON_MIB,
+            max_swap_pss_mib: BUDGET_MAX_SWAP_PSS_MIB,
+            max_drift_mib: BUDGET_MAX_DRIFT_MIB,
             allow_nvidia_maps: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WidgetRect {
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub interactive: bool,
+}
+
+/// Detect bounding-box collisions among sibling widgets exceeding `min_overlap_px` in both axes.
+pub fn detect_sibling_collisions(rects: &[WidgetRect], min_overlap_px: f64) -> Vec<String> {
+    let mut hits = Vec::new();
+    for (i, a) in rects.iter().enumerate() {
+        if a.w <= 0.5 || a.h <= 0.5 {
+            continue;
+        }
+        for b in rects.iter().skip(i + 1) {
+            if b.w <= 0.5 || b.h <= 0.5 {
+                continue;
+            }
+            let ix = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+            let iy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+            if ix > min_overlap_px && iy > min_overlap_px {
+                hits.push(format!(
+                    "{} overlaps {} by {:.0}x{:.0}px",
+                    a.name, b.name, ix, iy
+                ));
+            }
+        }
+    }
+    hits
+}
+
+/// Verify that an icon-only interactive button exposes a tooltip or accessible label.
+pub fn check_icon_button_a11y(
+    widget_name: &str,
+    has_visible_text: bool,
+    tooltip: Option<&str>,
+    accessible_label: Option<&str>,
+) -> Option<String> {
+    if has_visible_text {
+        return None;
+    }
+    let has_tooltip = tooltip.is_some_and(|s| !s.trim().is_empty());
+    let has_a11y = accessible_label.is_some_and(|s| !s.trim().is_empty());
+    if has_tooltip || has_a11y {
+        None
+    } else {
+        Some(format!(
+            "icon-only button {widget_name} has no tooltip or accessible name"
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageLayoutFindings {
+    pub collisions: Vec<String>,
+    pub hscroll_overflows: Vec<String>,
+    pub missing_a11y: Vec<String>,
+}
+
+fn describe_widget(w: &gtk4::Widget) -> String {
+    let ty = w.type_().name();
+    let name = w.widget_name();
+    if !name.is_empty() && name != ty {
+        format!("{ty}#{name}")
+    } else {
+        ty.to_string()
+    }
+}
+
+fn is_interactive_or_text(w: &gtk4::Widget) -> bool {
+    w.is::<gtk4::Button>()
+        || w.is::<gtk4::ToggleButton>()
+        || w.is::<gtk4::MenuButton>()
+        || w.is::<gtk4::DropDown>()
+        || w.is::<gtk4::Switch>()
+        || w.is::<gtk4::Scale>()
+        || w.is::<gtk4::Entry>()
+        || w.is::<gtk4::SpinButton>()
+        || w.is::<gtk4::Label>()
+}
+
+fn has_visible_text_descendant(w: &gtk4::Widget, depth: usize) -> bool {
+    if depth > 16 || !w.is_visible() {
+        return false;
+    }
+    if let Ok(lbl) = w.clone().downcast::<gtk4::Label>() {
+        if !lbl.text().trim().is_empty() {
+            return true;
+        }
+    }
+    if let Ok(btn) = w.clone().downcast::<gtk4::Button>() {
+        if btn.label().is_some_and(|s| !s.trim().is_empty()) {
+            return true;
+        }
+    }
+    if let Ok(mb) = w.clone().downcast::<gtk4::MenuButton>() {
+        if mb.label().is_some_and(|s| !s.trim().is_empty()) {
+            return true;
+        }
+    }
+    let mut cur = w.first_child();
+    while let Some(child) = cur {
+        if has_visible_text_descendant(&child, depth + 1) {
+            return true;
+        }
+        cur = child.next_sibling();
+    }
+    false
+}
+
+fn collect_overlay_targets(
+    w: &gtk4::Widget,
+    overlay: &gtk4::Widget,
+    out: &mut Vec<WidgetRect>,
+    depth: usize,
+) {
+    if depth > 48 || !w.is_visible() || !w.is_mapped() {
+        return;
+    }
+    if is_interactive_or_text(w) {
+        if let Some(b) = w.compute_bounds(overlay) {
+            out.push(WidgetRect {
+                name: describe_widget(w),
+                x: f64::from(b.x()),
+                y: f64::from(b.y()),
+                w: f64::from(b.width()),
+                h: f64::from(b.height()),
+                interactive: true,
+            });
+        }
+    }
+    let mut cur = w.first_child();
+    while let Some(child) = cur {
+        collect_overlay_targets(&child, overlay, out, depth + 1);
+        cur = child.next_sibling();
+    }
+}
+
+fn inspect_widget_recursive(w: &gtk4::Widget, findings: &mut PageLayoutFindings, depth: usize) {
+    if depth > 64 || !w.is_visible() || !w.is_mapped() {
+        return;
+    }
+
+    if w.is::<gtk4::Box>() || w.is::<gtk4::Grid>() {
+        let mut rects = Vec::new();
+        let mut cur = w.first_child();
+        while let Some(child) = cur {
+            if child.is_visible() && child.is_mapped() {
+                if let Some(b) = child.compute_bounds(w) {
+                    rects.push(WidgetRect {
+                        name: describe_widget(&child),
+                        x: f64::from(b.x()),
+                        y: f64::from(b.y()),
+                        w: f64::from(b.width()),
+                        h: f64::from(b.height()),
+                        interactive: is_interactive_or_text(&child),
+                    });
+                }
+            }
+            cur = child.next_sibling();
+        }
+        findings
+            .collisions
+            .extend(detect_sibling_collisions(&rects, 2.0));
+    }
+
+    if let Ok(overlay) = w.clone().downcast::<gtk4::Overlay>() {
+        let main_child = overlay.child();
+        let mut overlay_children = Vec::new();
+        let mut cur = w.first_child();
+        while let Some(child) = cur {
+            if main_child.as_ref() != Some(&child) && child.is_visible() && child.is_mapped() {
+                if let Some(b) = child.compute_bounds(w) {
+                    overlay_children.push(WidgetRect {
+                        name: describe_widget(&child),
+                        x: f64::from(b.x()),
+                        y: f64::from(b.y()),
+                        w: f64::from(b.width()),
+                        h: f64::from(b.height()),
+                        interactive: true,
+                    });
+                }
+            }
+            cur = child.next_sibling();
+        }
+        if !overlay_children.is_empty() {
+            findings
+                .collisions
+                .extend(detect_sibling_collisions(&overlay_children, 2.0));
+            if let Some(main_w) = main_child {
+                let mut targets = Vec::new();
+                collect_overlay_targets(&main_w, w, &mut targets, 0);
+                for oc in &overlay_children {
+                    for target in &targets {
+                        let ix = (oc.x + oc.w).min(target.x + target.w) - oc.x.max(target.x);
+                        let iy = (oc.y + oc.h).min(target.y + target.h) - oc.y.max(target.y);
+                        if ix > 2.0 && iy > 2.0 {
+                            findings.collisions.push(format!(
+                                "overlay {} obscures {} by {:.0}x{:.0}px",
+                                oc.name, target.name, ix, iy
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(sw) = w.clone().downcast::<gtk4::ScrolledWindow>() {
+        if sw.hscrollbar_policy() == gtk4::PolicyType::Never && !sw.has_css_class("allow-hscroll") {
+            let hadj = sw.hadjustment();
+            let upper = hadj.upper();
+            let page = hadj.page_size();
+            if page > 1.0 && upper > page + 2.0 {
+                findings.hscroll_overflows.push(format!(
+                    "{}: content width {:.0}px exceeds viewport {:.0}px",
+                    describe_widget(w),
+                    upper,
+                    page
+                ));
+            }
+        }
+    }
+
+    if w.is::<gtk4::Button>() || w.is::<gtk4::ToggleButton>() || w.is::<gtk4::MenuButton>() {
+        let visible_text = has_visible_text_descendant(w, 0);
+        let tip = w.tooltip_text().map(|s| s.to_string());
+        let wname = w.widget_name();
+        let a11y_marker = wname.strip_prefix("a11y:").filter(|s| !s.trim().is_empty());
+        if let Some(msg) = check_icon_button_a11y(
+            &describe_widget(w),
+            visible_text,
+            tip.as_deref(),
+            a11y_marker,
+        ) {
+            findings.missing_a11y.push(msg);
+        }
+    }
+
+    let mut cur = w.first_child();
+    while let Some(child) = cur {
+        inspect_widget_recursive(&child, findings, depth + 1);
+        cur = child.next_sibling();
+    }
+}
+
+/// Inspect a realized page subtree for widget bounding collisions, horizontal overflow,
+/// and unlabeled icon-only buttons.
+pub fn inspect_page_layout(root: &gtk4::Widget) -> PageLayoutFindings {
+    let mut findings = PageLayoutFindings::default();
+    inspect_widget_recursive(root, &mut findings, 0);
+    findings
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -326,6 +589,16 @@ pub struct AuditPageResult {
     pub overflow_x: bool,
     pub ok: bool,
     pub note: String,
+    #[serde(default)]
+    pub text_scale: f64,
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub collisions: Vec<String>,
+    #[serde(default)]
+    pub hscroll_overflows: Vec<String>,
+    #[serde(default)]
+    pub missing_a11y: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -333,6 +606,8 @@ pub struct QaAuditReport {
     pub passed: bool,
     pub renderer: String,
     pub pages_checked: usize,
+    #[serde(default)]
+    pub scenario: String,
     pub results: Vec<AuditPageResult>,
     pub memory: ProcMemSnapshot,
     pub nvidia_mappings: Vec<String>,
@@ -347,8 +622,9 @@ pub fn format_qa_markdown(audit: Option<&QaAuditReport>, soak: Option<&SoakRepor
             if a.passed { "PASSED" } else { "FAILED" }
         ));
         lines.push(format!(
-            "- Renderer: `{}` | Checks: `{}` | RSS: `{:.2} MiB` | PSS: `{:.2} MiB` | Pss_Anon: `{:.2} MiB` | SwapPss: `{:.2} MiB` | NVIDIA maps: `{}`",
+            "- Renderer: `{}` | Scenario: `{}` | Checks: `{}` | RSS: `{:.2} MiB` | PSS: `{:.2} MiB` | Pss_Anon: `{:.2} MiB` | SwapPss: `{:.2} MiB` | NVIDIA maps: `{}`",
             a.renderer,
+            if a.scenario.is_empty() { "default" } else { &a.scenario },
             a.pages_checked,
             a.memory.rss_mib(),
             a.memory.pss_mib(),
@@ -361,12 +637,24 @@ pub fn format_qa_markdown(audit: Option<&QaAuditReport>, soak: Option<&SoakRepor
         }
         let fails: Vec<&AuditPageResult> = a.results.iter().filter(|r| !r.ok).collect();
         if fails.is_empty() {
-            lines.push("- All 21 pages allocated cleanly across responsive widths.\n".into());
+            lines.push(
+                "- All 21 pages passed responsive geometry, collision, scroll, and accessibility checks.\n"
+                    .into(),
+            );
         } else {
             for f in fails {
                 lines.push(format!(
-                    "- FAIL `{}` ({}x{}): alloc={}x{} note={}",
-                    f.key, f.width, f.height, f.allocated_w, f.allocated_h, f.note
+                    "- FAIL `{}` ({}x{} @ {:.0}%): alloc={}x{} collisions={} hscroll={} a11y={} note={}",
+                    f.key,
+                    f.width,
+                    f.height,
+                    if f.text_scale > 0.0 { f.text_scale * 100.0 } else { 100.0 },
+                    f.allocated_w,
+                    f.allocated_h,
+                    f.collisions.len(),
+                    f.hscroll_overflows.len(),
+                    f.missing_a11y.len(),
+                    f.note
                 ));
             }
             lines.push(String::new());
@@ -400,7 +688,10 @@ pub fn format_qa_markdown(audit: Option<&QaAuditReport>, soak: Option<&SoakRepor
 
 #[derive(Debug, Clone)]
 pub enum QaRunMode {
-    Audit,
+    Audit {
+        text_scale: Option<f64>,
+        scenario: String,
+    },
     Measure,
     Soak {
         sweeps: usize,
@@ -452,7 +743,10 @@ pub fn run_qa_app(
             let _ = wait_for_allocation(&ctrl, Duration::from_millis(120), Duration::from_secs(4))
                 .await;
             let ok = match mode_c {
-                QaRunMode::Audit => run_audit(&ctrl, &rend_c, rep_c.as_deref()).await,
+                QaRunMode::Audit {
+                    text_scale,
+                    scenario,
+                } => run_audit(&ctrl, &rend_c, text_scale, &scenario, rep_c.as_deref()).await,
                 QaRunMode::Measure => run_measure(&ctrl, &rend_c, rep_c.as_deref()).await,
                 QaRunMode::Soak {
                     sweeps,
@@ -494,10 +788,39 @@ async fn wait_for_allocation(
 async fn run_audit(
     ctrl: &crate::shell::QaWindowController,
     renderer: &str,
+    text_scale: Option<f64>,
+    scenario: &str,
     report_path: Option<&Path>,
 ) -> bool {
+    if scenario == "populated" {
+        glib::timeout_future(Duration::from_millis(900)).await;
+    }
+    let settings = gtk4::Settings::default();
+    let orig_dpi = settings.as_ref().map(|s| s.gtk_xft_dpi());
+    let viewports: Vec<(i32, i32, f64)> = match text_scale {
+        Some(s) => {
+            let clamped = s.clamp(0.75, 2.0);
+            vec![
+                (1280, 800, clamped),
+                (700, 700, clamped),
+                (420, 640, clamped),
+                (390, 700, clamped),
+            ]
+        }
+        None => vec![
+            (1280, 800, 1.0),
+            (700, 700, 1.0),
+            (420, 640, 1.0),
+            (390, 700, 1.0),
+            (390, 700, 1.25),
+        ],
+    };
+
     let mut results = Vec::new();
-    for (w, h) in [(1280, 800), (700, 700), (420, 640)] {
+    for (w, h, scale) in viewports {
+        if let Some(ref s) = settings {
+            s.set_gtk_xft_dpi((96.0 * 1024.0 * scale).round() as i32);
+        }
         ctrl.resize(w, h);
         let _ =
             wait_for_allocation(ctrl, Duration::from_millis(120), Duration::from_millis(500)).await;
@@ -507,8 +830,33 @@ async fn run_audit(
                 wait_for_allocation(ctrl, Duration::from_millis(45), Duration::from_millis(400))
                     .await;
             let (ww, _) = ctrl.window_size();
-            let overflow_x = aw > ww.max(w) + 8;
-            let ok = aw > 0 && ah > 0 && !overflow_x;
+            let overflow_x = aw > ww.max(w) + 8 || ww > w + 8;
+            let findings = ctrl
+                .active_widget()
+                .map(|widget| inspect_page_layout(&widget))
+                .unwrap_or_default();
+            let ok = aw > 0
+                && ah > 0
+                && !overflow_x
+                && findings.collisions.is_empty()
+                && findings.hscroll_overflows.is_empty()
+                && findings.missing_a11y.is_empty();
+            let mut notes = Vec::new();
+            if aw <= 0 || ah <= 0 || overflow_x {
+                notes.push(format!("alloc=({aw},{ah}) win_w={ww}"));
+            }
+            if !findings.collisions.is_empty() {
+                notes.push(format!("collisions: {}", findings.collisions.join("; ")));
+            }
+            if !findings.hscroll_overflows.is_empty() {
+                notes.push(format!(
+                    "hscroll: {}",
+                    findings.hscroll_overflows.join("; ")
+                ));
+            }
+            if !findings.missing_a11y.is_empty() {
+                notes.push(format!("a11y: {}", findings.missing_a11y.join("; ")));
+            }
             results.push(AuditPageResult {
                 key: entry.key.into(),
                 width: w,
@@ -517,14 +865,19 @@ async fn run_audit(
                 allocated_h: ah,
                 overflow_x,
                 ok,
-                note: if ok {
-                    String::new()
-                } else {
-                    format!("alloc=({aw},{ah}) win_w={ww}")
-                },
+                note: notes.join(" | "),
+                text_scale: scale,
+                scenario: scenario.to_string(),
+                collisions: findings.collisions,
+                hscroll_overflows: findings.hscroll_overflows,
+                missing_a11y: findings.missing_a11y,
             });
         }
         ctrl.force_park_inactive();
+    }
+
+    if let (Some(s), Some(dpi)) = (settings, orig_dpi) {
+        s.set_gtk_xft_dpi(dpi);
     }
 
     let mem = read_self_memory();
@@ -535,6 +888,7 @@ async fn run_audit(
         passed,
         renderer: renderer.to_string(),
         pages_checked: results.len(),
+        scenario: scenario.to_string(),
         results,
         memory: mem,
         nvidia_mappings: nv,
