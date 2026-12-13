@@ -4,6 +4,13 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-13
+
+### Fixed
+- **Immediate Keyboard Colour Transitions (`asusiusd`, `Keyboard`)**: Apply profile-linked and software keyboard colour changes immediately without waiting for the 10 s idle debounce or throttling consecutive transitions, and emit profile-change notifications promptly.
+- **Processes & Services Selection Crash Fix (`Processes`, `Services`)**: Move all GTK `ListStore`/`TreeListModel`/`SingleSelection` splices, clears, and notification thaws outside `RefCell` borrows using a `Cell<bool>` rebuild guard so clicking a row never panics on refresh or page switch, backed by headless QA row-selection regression coverage.
+- **Updates Phasing, Host Matching & UI Hardening (`Updates`, `asusius-sys`)**: Stop marking ready-to-upgrade APT `Inst` packages as blocked by Ubuntu phasing, extract candidate repository URL/host metadata from `apt-cache policy` so unreachable-source filtering and partial retries match real APT repositories, defer History filter rebuilds out of `DropDown` signal handlers, disable the empty `Security 0` filter, sort selectable updates above held items, fix plural repo labels, and remove the 60 s cache short-circuit on manual update checks.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

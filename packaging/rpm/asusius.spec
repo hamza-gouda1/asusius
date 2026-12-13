@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.0
+Version:        1.5.1
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -89,6 +89,8 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Sun Dec 13 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.1-1
+- Apply keyboard colour changes immediately, eliminate re-entrant selection crashes in Processes and Services, and fix APT phasing detection, host matching, and filter handling in Updates
 * Sun Dec 13 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.0-1
 - Redesign all 21 pages with the Bordeaux Precision Instrument Panel layout and dial icon, harden preset/restore ownership, firmware updates, fan drafts, memory rings, and atomic config patches, and add AC/battery auto refresh rate, custom preset editor, per-game overrides, battery efficiency comparison, interactive rule simulator, and service journal logs
 * Fri Dec 11 2026 Hamza Gouda <hraafat357@gmail.com> - 1.1.0-1

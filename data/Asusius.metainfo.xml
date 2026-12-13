@@ -47,6 +47,14 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.1" date="2026-12-13">
+      <description>
+        <p>Applied profile-linked and software keyboard colour changes immediately without
+        debounce delays, eliminated re-entrant RefCell borrow crashes when selecting rows
+        in Processes and Services, and fixed APT phasing detection, candidate repository
+        host matching, History filter updates, and manual check responsiveness in Updates.</p>
+      </description>
+    </release>
     <release version="1.5.0" date="2026-12-13">
       <description>
         <p>Redesigned the 21-page control centre around the Bordeaux Precision Instrument
