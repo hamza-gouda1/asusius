@@ -2376,7 +2376,7 @@ async fn handle_command(
             });
             let res = {
                 let ptx = ptx;
-                if ctx.is_simulated() {
+                if ctx.use_fake_world || ctx.sysfs.is_fake() {
                     let r = ctx.updates_fake.apply(&report, &selection).await;
                     let _ = ptx.send(UpdateProgress {
                         source: "all".into(),
@@ -2419,7 +2419,7 @@ async fn handle_command(
                     let store = UpdatesHistoryStore::new(ctx.effective_updates_history_path());
                     // `SystemUpdatesRunner::apply_with_progress` already appends non-dry-run records;
                     // only append here for FakeUpdatesRunner so real runs are never double-logged.
-                    if ctx.is_simulated() {
+                    if ctx.use_fake_world || ctx.sysfs.is_fake() {
                         let _ = store.append(&rec);
                     }
                     let all_ok = rec
