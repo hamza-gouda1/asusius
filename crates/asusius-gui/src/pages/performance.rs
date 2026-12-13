@@ -9,14 +9,13 @@
 //! and deduplicated firmware attribute switches.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use asusius_core::config::{AppConfig, ConfigPatch};
 use asusius_core::models::{CapStatus, Capability, FirmwareAttribute, PowerLimit, Profile};
 use asusius_core::scenarios::{
-    build_scenario_plan, builtin_scenarios, PowerScenario, ScenarioCapabilities,
-    ScenarioFieldStatus,
+    build_scenario_plan, GameModeConfig, PowerScenario, ScenarioCapabilities, ScenarioFieldStatus,
 };
 use asusius_sys::sampler::TelemetrySnapshot;
 use gtk4::glib;
@@ -31,7 +30,7 @@ use crate::pages::{
 };
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
-use crate::viewmodels::fmt_temp;
+use crate::viewmodels::{fmt_rpm, fmt_temp};
 
 const PROFILE_SPEC: [(Profile, &str, &str, &str); 3] = [
     (
@@ -175,20 +174,25 @@ struct UiRefs {
     ctx: PageContext,
 
     // Profile cards + live strip
-    profile_cards: Vec<(Profile, gtk4::ToggleButton, gtk4::Image, gtk4::Label)>,
+    profile_cards: Vec<(Profile, gtk4::ToggleButton, gtk4::Image)>,
     quiet_profile: Cell<bool>,
     live_strip: gtk4::FlowBox,
     live_temp_pill: gtk4::Label,
     live_power_pill: gtk4::Label,
+    live_fan_pill: gtk4::Label,
     live_gov_pill: gtk4::Label,
 
-    // Scenarios
+    // Presets
     scen_group: adw::PreferencesGroup,
-    scen_btns: Vec<(String, gtk4::Button, gtk4::Label)>,
+    scen_rows: RefCell<Vec<gtk4::Widget>>,
+    scen_badges: RefCell<Vec<(String, gtk4::Label)>>,
     active_scenario_id: RefCell<Option<String>>,
-    custom_scen_rows: RefCell<Vec<gtk4::Widget>>,
+    last_caps: RefCell<Option<BTreeMap<Capability, CapStatus>>>,
+    daemon_running: Cell<bool>,
 
-    // Smart Game Mode
+    // Game mode
+    quiet_gm: Cell<bool>,
+    gm_save_btn: gtk4::Button,
     gm_enabled: adw::SwitchRow,
     gm_scenario: adw::ComboRow,
     gm_scenario_ids: RefCell<Vec<String>>,
@@ -196,15 +200,16 @@ struct UiRefs {
     gm_exit_spin: adw::SpinRow,
     gm_ac: adw::SwitchRow,
     gm_procs: adw::EntryRow,
+    gm_hint: adw::ActionRow,
     cur_cfg: RefCell<AppConfig>,
 
-    // Power limits & firmware attributes
+    // Power limits & Advanced disclosure
     limits_group: adw::PreferencesGroup,
     limit_rows: RefCell<Vec<gtk4::Widget>>,
     limit_controls: RefCell<Vec<LimitControl>>,
     apply_btn: RefCell<Option<gtk4::Button>>,
-    attrs_group: adw::PreferencesGroup,
-    attr_rows: RefCell<Vec<gtk4::Widget>>,
+    adv_exp: adw::ExpanderRow,
+    adv_rows: RefCell<Vec<gtk4::Widget>>,
     last_limits: RefCell<Option<Vec<PowerLimit>>>,
     last_attrs: RefCell<Vec<FirmwareAttribute>>,
     last_limit_cap: RefCell<Option<CapStatus>>,
@@ -224,7 +229,7 @@ impl PerformancePage {
     pub fn new(ctx: PageContext) -> Self {
         // 1. Profile cards + live strip
         let g_prof = adw::PreferencesGroup::new();
-        g_prof.set_title("Profile");
+        g_prof.set_title("Power profile");
         g_prof.set_description(Some("Sets fan behaviour and firmware power targets."));
 
         let cards_flow = gtk4::FlowBox::new();
@@ -248,11 +253,6 @@ impl PerformancePage {
             let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             spacer.set_hexpand(true);
             top.append(&spacer);
-
-            let active_pill = pill_label("Active", "accent");
-            active_pill.add_css_class("card-active-pill");
-            active_pill.set_visible(false);
-            top.append(&active_pill);
 
             let tick = gtk4::Image::from_icon_name("object-select-symbolic");
             tick.add_css_class("card-tick");
@@ -285,7 +285,7 @@ impl PerformancePage {
             if let Some(ch) = btn.parent() {
                 ch.set_focusable(false);
             }
-            profile_cards.push((prof, btn, tick, active_pill));
+            profile_cards.push((prof, btn, tick));
         }
         g_prof.add(&cards_flow);
 
@@ -293,7 +293,7 @@ impl PerformancePage {
         live_strip.set_selection_mode(gtk4::SelectionMode::None);
         live_strip.set_homogeneous(false);
         live_strip.set_min_children_per_line(1);
-        live_strip.set_max_children_per_line(3);
+        live_strip.set_max_children_per_line(4);
         live_strip.set_column_spacing(8);
         live_strip.set_row_spacing(6);
         live_strip.set_margin_top(10);
@@ -318,133 +318,58 @@ impl PerformancePage {
         };
         let live_temp_pill = make_live_pill(false);
         let live_power_pill = make_live_pill(false);
+        let live_fan_pill = make_live_pill(false);
         let live_gov_pill = make_live_pill(true);
         g_prof.add(&live_strip);
 
-        // 2. Power & thermal workflows
+        // 2. Power presets list (compact setting-delta rows)
         let scen_group = adw::PreferencesGroup::new();
-        scen_group.set_title(&esc("Power & thermal workflows"));
-        scen_group.set_description(Some(
-            "Coordinated presets adjusting profile, fan curves, CPU boost, keyboard backlight, and charge cap together — with automatic snapshot and restore.",
-        ));
+        scen_group.set_title(&esc("Power presets"));
+        scen_group.set_description(Some("Coordinated presets with automatic restore."));
         let restore_btn = action_button("Restore previous", "flat", Some("edit-undo-symbolic"));
         restore_btn.set_valign(gtk4::Align::Center);
         restore_btn.set_tooltip_text(Some(
-            "Revert settings captured before the last workflow was applied",
+            "Restore settings saved before the last preset was applied",
         ));
         scen_group.set_header_suffix(Some(&restore_btn));
 
-        let scen_flow = gtk4::FlowBox::new();
-        scen_flow.set_selection_mode(gtk4::SelectionMode::None);
-        scen_flow.set_homogeneous(true);
-        scen_flow.set_min_children_per_line(1);
-        scen_flow.set_max_children_per_line(3);
-        scen_flow.set_column_spacing(10);
-        scen_flow.set_row_spacing(10);
-        scen_flow.set_margin_top(6);
-        scen_flow.set_margin_bottom(6);
-
-        let mut scen_btns = Vec::new();
-        for sc in builtin_scenarios() {
-            let icon = match sc.id.as_str() {
-                "quiet-study" => "weather-clear-night-symbolic",
-                "docked-max" => "power-profile-performance-symbolic",
-                _ => "power-profile-balanced-symbolic",
-            };
-            let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-
-            let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            badge.add_css_class("card-icon-badge");
-            badge.append(&gtk4::Image::from_icon_name(icon));
-            top.append(&badge);
-
-            let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            spacer.set_hexpand(true);
-            top.append(&spacer);
-
-            let active_pill = pill_label("Active", "accent");
-            active_pill.add_css_class("card-active-pill");
-            active_pill.set_visible(false);
-            top.append(&active_pill);
-            bx.append(&top);
-
-            let t_lbl = gtk4::Label::new(Some(&sc.name));
-            t_lbl.add_css_class("card-title");
-            t_lbl.set_xalign(0.0);
-            t_lbl.set_wrap(true);
-            t_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            t_lbl.set_margin_top(6);
-            bx.append(&t_lbl);
-
-            let s_lbl = gtk4::Label::new(Some(&sc.description));
-            s_lbl.add_css_class("card-sub");
-            s_lbl.set_xalign(0.0);
-            s_lbl.set_wrap(true);
-            s_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            s_lbl.set_max_width_chars(28);
-            bx.append(&s_lbl);
-
-            let sum_lbl = gtk4::Label::new(Some(&workflow_card_summary(&sc)));
-            sum_lbl.add_css_class("caption");
-            sum_lbl.add_css_class("dim-label");
-            sum_lbl.set_xalign(0.0);
-            sum_lbl.set_wrap(true);
-            sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            sum_lbl.set_max_width_chars(28);
-            sum_lbl.set_margin_top(4);
-            bx.append(&sum_lbl);
-
-            let btn = gtk4::Button::new();
-            btn.set_child(Some(&bx));
-            btn.add_css_class("profile-card");
-            btn.add_css_class("workflow-card");
-            scen_btns.push((sc.id, btn.clone(), active_pill));
-            scen_flow.append(&btn);
-        }
-
-        let mut ch = scen_flow.first_child();
-        while let Some(c) = ch {
-            ch = c.next_sibling();
-            c.set_focusable(false);
-        }
-        scen_group.add(&scen_flow);
-
-        // 3. Smart Game Mode
+        // 3. Game mode
         let gm_group = adw::PreferencesGroup::new();
-        gm_group.set_title("Smart Game Mode");
+        gm_group.set_title("Game mode");
         gm_group.set_description(Some(
             "Switch presets when a recognized game process starts.",
         ));
         let gm_save_btn = action_button("Save", "suggested-action", None);
+        gm_save_btn.set_visible(false);
+        gm_save_btn.set_sensitive(false);
         gm_group.set_header_suffix(Some(&gm_save_btn));
 
         let gm_enabled = adw::SwitchRow::new();
-        gm_enabled.set_title(&esc("Enable Smart Game Mode"));
+        gm_enabled.set_title(&esc("Enable Game mode"));
 
         let gm_scenario = adw::ComboRow::new();
-        gm_scenario.set_title(&esc("Target scenario"));
-        gm_scenario.set_subtitle(&esc("Scenario activated when a game is detected"));
+        gm_scenario.set_title(&esc("Target preset"));
+        gm_scenario.set_subtitle(&esc("Preset activated when a game is detected"));
         gm_scenario.set_model(Some(&gtk4::StringList::new(&[
             "Quiet Study",
-            "Balanced",
+            "Everyday",
             "Docked Max",
         ])));
         gm_scenario.set_selected(2);
 
         let gm_enter_spin = adw::SpinRow::with_range(0.0, 120.0, 1.0);
-        gm_enter_spin.set_title(&esc("Enter debounce (seconds)"));
+        gm_enter_spin.set_title(&esc("Delay after game starts (s)"));
         gm_enter_spin.set_subtitle(&esc("Wait before switching in after game launch"));
         gm_enter_spin.set_value(4.0);
 
         let gm_exit_spin = adw::SpinRow::with_range(0.0, 120.0, 1.0);
-        gm_exit_spin.set_title(&esc("Exit debounce (seconds)"));
+        gm_exit_spin.set_title(&esc("Delay after game closes (s)"));
         gm_exit_spin.set_subtitle(&esc("Wait before restoring previous settings after exit"));
         gm_exit_spin.set_value(4.0);
 
         let gm_ac = adw::SwitchRow::new();
         gm_ac.set_title(&esc("Require AC power"));
-        gm_ac.set_subtitle(&esc("Only activate Game Mode when charger is connected"));
+        gm_ac.set_subtitle(&esc("Only activate Game mode when charger is connected"));
 
         let gm_procs = adw::EntryRow::new();
         gm_procs.set_title(&esc("Custom game processes (comma-separated)"));
@@ -452,10 +377,10 @@ impl PerformancePage {
         let gm_hint = adw::ActionRow::new();
         gm_hint.set_title(&esc("Automatic detection & rules"));
         gm_hint.set_subtitle(&esc(
-            "Matches running game processes, Steam/Proton/Lutris launchers, and custom process names above. Custom automation triggers live on the Automation page.",
+            "Matches running game processes, Steam/Proton/Lutris launchers, and custom process names above. Custom automation rules live on the Automation page.",
         ));
         gm_hint.set_subtitle_lines(0);
-        let auto_btn = action_button("Automation", "flat", None);
+        let auto_btn = action_button("Rules", "flat", None);
         let nav = Rc::clone(&ctx.navigate);
         auto_btn.connect_clicked(move |_| nav("automation"));
         gm_hint.add_suffix(&auto_btn);
@@ -468,16 +393,20 @@ impl PerformancePage {
         gm_group.add(&gm_procs);
         gm_group.add(&gm_hint);
 
-        // 4. Power limits
+        // 4. Power limits (hidden into Advanced disclosure when firmware leaves bounds absent)
         let limits_group = adw::PreferencesGroup::new();
         limits_group.set_title("Power limits");
+        limits_group.set_visible(false);
 
-        // 5. Deduplicated firmware attribute switches
-        let attrs_group = adw::PreferencesGroup::new();
-        attrs_group.set_title("Firmware Attributes");
+        // 5. Collapsed Advanced disclosure (firmware attributes + unsupported limits)
+        let adv_group = adw::PreferencesGroup::new();
+        adv_group.set_title("Advanced");
+        let adv_exp = adw::ExpanderRow::new();
+        adv_exp.set_title("Power limits & firmware controls");
+        adv_exp.set_expanded(false);
+        adv_group.add(&adv_exp);
 
-        let root =
-            prefs_scroll_page(&[&g_prof, &scen_group, &gm_group, &limits_group, &attrs_group]);
+        let root = prefs_scroll_page(&[&g_prof, &scen_group, &gm_group, &limits_group, &adv_group]);
 
         let ui = Rc::new(UiRefs {
             ctx,
@@ -486,29 +415,35 @@ impl PerformancePage {
             live_strip,
             live_temp_pill,
             live_power_pill,
+            live_fan_pill,
             live_gov_pill,
             scen_group,
-            scen_btns,
+            scen_rows: RefCell::new(Vec::new()),
+            scen_badges: RefCell::new(Vec::new()),
             active_scenario_id: RefCell::new(None),
-            custom_scen_rows: RefCell::new(Vec::new()),
-            gm_enabled,
-            gm_scenario,
+            last_caps: RefCell::new(None),
+            daemon_running: Cell::new(false),
+            quiet_gm: Cell::new(false),
+            gm_save_btn: gm_save_btn.clone(),
+            gm_enabled: gm_enabled.clone(),
+            gm_scenario: gm_scenario.clone(),
             gm_scenario_ids: RefCell::new(vec![
                 "quiet-study".into(),
                 "balanced".into(),
                 "docked-max".into(),
             ]),
-            gm_enter_spin,
-            gm_exit_spin,
-            gm_ac,
-            gm_procs,
+            gm_enter_spin: gm_enter_spin.clone(),
+            gm_exit_spin: gm_exit_spin.clone(),
+            gm_ac: gm_ac.clone(),
+            gm_procs: gm_procs.clone(),
+            gm_hint,
             cur_cfg: RefCell::new(AppConfig::default()),
             limits_group,
             limit_rows: RefCell::new(Vec::new()),
             limit_controls: RefCell::new(Vec::new()),
             apply_btn: RefCell::new(None),
-            attrs_group,
-            attr_rows: RefCell::new(Vec::new()),
+            adv_exp,
+            adv_rows: RefCell::new(Vec::new()),
             last_limits: RefCell::new(None),
             last_attrs: RefCell::new(Vec::new()),
             last_limit_cap: RefCell::new(None),
@@ -520,7 +455,7 @@ impl PerformancePage {
         // Initialize active profile immediately from sysfs so card #1 isn't flat gray
         if let Ok(initial_prof) = asusius_sys::sysfs::SysfsBackend::from_env().get_profile() {
             ui.quiet_profile.set(true);
-            for (prof, btn, _, _) in &ui.profile_cards {
+            for (prof, btn, _) in &ui.profile_cards {
                 if *prof == initial_prof {
                     btn.set_active(true);
                 }
@@ -530,7 +465,7 @@ impl PerformancePage {
         }
 
         // Wire profile cards
-        for (prof, btn, _, _) in &ui.profile_cards {
+        for (prof, btn, _) in &ui.profile_cards {
             let ui_p = Rc::downgrade(&ui);
             let prof_c = *prof;
             btn.connect_toggled(move |b| {
@@ -542,17 +477,6 @@ impl PerformancePage {
             });
         }
 
-        // Wire scenario cards with active badge & border feedback
-        for (sid, btn, _) in &ui.scen_btns {
-            let ui_s = Rc::downgrade(&ui);
-            let sid_str = sid.clone();
-            btn.connect_clicked(move |_| {
-                let Some(u) = ui_s.upgrade() else { return };
-                *u.active_scenario_id.borrow_mut() = Some(sid_str.clone());
-                sync_scenario_buttons(&u);
-                u.ctx.hub.send(GuiCommand::ApplyScenario(sid_str.clone()));
-            });
-        }
         let ui_rst = Rc::downgrade(&ui);
         restore_btn.connect_clicked(move |_| {
             let Some(u) = ui_rst.upgrade() else { return };
@@ -561,30 +485,66 @@ impl PerformancePage {
             u.ctx.hub.send(GuiCommand::RestoreScenario);
         });
 
-        // Wire Smart Game Mode Save button
+        // Wire Game mode collapse + dirty-only Save button
+        {
+            let ui_g = Rc::downgrade(&ui);
+            gm_enabled.connect_active_notify(move |_| {
+                if let Some(u) = ui_g.upgrade() {
+                    sync_game_mode_visibility(&u);
+                    sync_gm_dirty(&u);
+                }
+            });
+        }
+        {
+            let ui_g = Rc::downgrade(&ui);
+            gm_scenario.connect_selected_notify(move |_| {
+                if let Some(u) = ui_g.upgrade() {
+                    sync_gm_dirty(&u);
+                }
+            });
+        }
+        {
+            let ui_g = Rc::downgrade(&ui);
+            gm_enter_spin.connect_value_notify(move |_| {
+                if let Some(u) = ui_g.upgrade() {
+                    sync_gm_dirty(&u);
+                }
+            });
+        }
+        {
+            let ui_g = Rc::downgrade(&ui);
+            gm_exit_spin.connect_value_notify(move |_| {
+                if let Some(u) = ui_g.upgrade() {
+                    sync_gm_dirty(&u);
+                }
+            });
+        }
+        {
+            let ui_g = Rc::downgrade(&ui);
+            gm_ac.connect_active_notify(move |_| {
+                if let Some(u) = ui_g.upgrade() {
+                    sync_gm_dirty(&u);
+                }
+            });
+        }
+        {
+            let ui_g = Rc::downgrade(&ui);
+            gm_procs.connect_changed(move |_| {
+                if let Some(u) = ui_g.upgrade() {
+                    sync_gm_dirty(&u);
+                }
+            });
+        }
+
         let ui_gm = Rc::downgrade(&ui);
         gm_save_btn.connect_clicked(move |_| {
             let Some(u) = ui_gm.upgrade() else { return };
             let mut cfg = u.cur_cfg.borrow().clone();
             let prev_gm = cfg.game_mode.clone();
-            cfg.game_mode.enabled = u.gm_enabled.is_active();
-            let sel_idx = u.gm_scenario.selected() as usize;
-            if let Some(sid) = u.gm_scenario_ids.borrow().get(sel_idx).cloned() {
-                cfg.game_mode.scenario_id = sid;
-            }
-            cfg.game_mode.enter_debounce_s =
-                u.gm_enter_spin.value().round().clamp(0.0, 120.0) as u64;
-            cfg.game_mode.exit_debounce_s = u.gm_exit_spin.value().round().clamp(0.0, 120.0) as u64;
-            cfg.game_mode.require_ac = u.gm_ac.is_active();
-            cfg.game_mode.custom_process_names = u
-                .gm_procs
-                .text()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let next_gm = cfg.game_mode.clone();
+            let next_gm = read_gm_form(&u);
+            cfg.game_mode = next_gm.clone();
             *u.cur_cfg.borrow_mut() = cfg;
+            sync_gm_dirty(&u);
             u.ctx.hub.send(GuiCommand::PatchAppConfig {
                 patch: ConfigPatch::SetGameMode {
                     expected: Some(prev_gm),
@@ -594,15 +554,19 @@ impl PerformancePage {
             });
         });
 
+        rebuild_scenario_rows(&ui);
+        sync_game_mode_visibility(&ui);
+        sync_gm_dirty(&ui);
+        rebuild_limits_and_attrs(&ui);
+
         Self { root, ui }
     }
 }
 
 fn sync_profile_ticks(ui: &UiRefs) {
-    for (_, btn, tick, pill) in &ui.profile_cards {
+    for (_, btn, tick) in &ui.profile_cards {
         let active = btn.is_active();
         tick.set_opacity(if active { 1.0 } else { 0.0 });
-        pill.set_visible(active);
         if active {
             btn.add_css_class("profile-card-active");
         } else {
@@ -611,19 +575,127 @@ fn sync_profile_ticks(ui: &UiRefs) {
     }
 }
 
+fn build_ui_scenario_caps(ui: &UiRefs) -> ScenarioCapabilities {
+    let caps = ui.last_caps.borrow();
+    let avail = |k: Capability| {
+        caps.as_ref()
+            .and_then(|m| m.get(&k))
+            .is_none_or(|s| s.available)
+    };
+    let available_ppt_limits = ui
+        .last_limits
+        .borrow()
+        .as_ref()
+        .map(|lims| {
+            lims.iter()
+                .filter(|l| l.bounded() && l.current.is_some())
+                .map(|l| l.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    ScenarioCapabilities {
+        profile: avail(Capability::Profile),
+        cpu_epp: true,
+        turbo_boost: true,
+        kbd_brightness: avail(Capability::KbdBrightness),
+        charge_limit: avail(Capability::BatteryThreshold),
+        fan_curve_preset: avail(Capability::FanCurves),
+        available_ppt_limits,
+        service_running: ui.daemon_running.get(),
+    }
+}
+
+fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
+    {
+        let mut rows = ui.scen_rows.borrow_mut();
+        clear_pref_group_rows(&ui.scen_group, &mut rows);
+    }
+    ui.scen_badges.borrow_mut().clear();
+
+    let sc_caps = build_ui_scenario_caps(ui);
+    let scenarios = ui.cur_cfg.borrow().all_scenarios();
+    let active_id = ui.active_scenario_id.borrow().clone();
+
+    let mut rows = ui.scen_rows.borrow_mut();
+    let mut badges = ui.scen_badges.borrow_mut();
+    for sc in scenarios {
+        let icon = match sc.id.as_str() {
+            "quiet-study" => "weather-clear-night-symbolic",
+            "docked-max" => "power-profile-performance-symbolic",
+            _ => "power-profile-balanced-symbolic",
+        };
+        let r = adw::ActionRow::new();
+        r.set_title(&esc(&sc.name));
+        r.set_subtitle(&esc(&workflow_card_summary_with_caps(&sc, &sc_caps)));
+        r.set_subtitle_lines(0);
+        r.add_prefix(&gtk4::Image::from_icon_name(icon));
+
+        let active_pill = pill_label("Active", "accent");
+        active_pill.set_visible(active_id.as_deref() == Some(sc.id.as_str()));
+        r.add_suffix(&active_pill);
+
+        let apply_b = action_button("Apply", "pill-button", None);
+        let ui_s = Rc::downgrade(ui);
+        let sid_str = sc.id.clone();
+        apply_b.connect_clicked(move |_| {
+            let Some(u) = ui_s.upgrade() else { return };
+            *u.active_scenario_id.borrow_mut() = Some(sid_str.clone());
+            sync_scenario_buttons(&u);
+            u.ctx.hub.send(GuiCommand::ApplyScenario(sid_str.clone()));
+        });
+        r.add_suffix(&apply_b);
+
+        badges.push((sc.id, active_pill));
+        let w: gtk4::Widget = r.upcast();
+        ui.scen_group.add(&w);
+        rows.push(w);
+    }
+}
+
 fn sync_scenario_buttons(ui: &UiRefs) {
     let active_id = ui.active_scenario_id.borrow().clone();
-    for (sid, btn, pill) in &ui.scen_btns {
-        let active = active_id.as_deref() == Some(sid.as_str());
-        pill.set_visible(active);
-        if active {
-            btn.add_css_class("profile-card-active");
-            btn.add_css_class("scenario-active");
-        } else {
-            btn.remove_css_class("profile-card-active");
-            btn.remove_css_class("scenario-active");
-        }
+    for (sid, pill) in ui.scen_badges.borrow().iter() {
+        pill.set_visible(active_id.as_deref() == Some(sid.as_str()));
     }
+}
+
+fn sync_game_mode_visibility(ui: &UiRefs) {
+    let on = ui.gm_enabled.is_active();
+    ui.gm_scenario.set_visible(on);
+    ui.gm_enter_spin.set_visible(on);
+    ui.gm_exit_spin.set_visible(on);
+    ui.gm_ac.set_visible(on);
+    ui.gm_procs.set_visible(on);
+    ui.gm_hint.set_visible(on);
+}
+
+fn read_gm_form(ui: &UiRefs) -> GameModeConfig {
+    let mut gm = ui.cur_cfg.borrow().game_mode.clone();
+    gm.enabled = ui.gm_enabled.is_active();
+    let sel_idx = ui.gm_scenario.selected() as usize;
+    if let Some(sid) = ui.gm_scenario_ids.borrow().get(sel_idx).cloned() {
+        gm.scenario_id = sid;
+    }
+    gm.enter_debounce_s = ui.gm_enter_spin.value().round().clamp(0.0, 120.0) as u64;
+    gm.exit_debounce_s = ui.gm_exit_spin.value().round().clamp(0.0, 120.0) as u64;
+    gm.require_ac = ui.gm_ac.is_active();
+    gm.custom_process_names = ui
+        .gm_procs
+        .text()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    gm
+}
+
+fn sync_gm_dirty(ui: &UiRefs) {
+    if ui.quiet_gm.get() {
+        return;
+    }
+    let dirty = read_gm_form(ui) != ui.cur_cfg.borrow().game_mode;
+    ui.gm_save_btn.set_visible(dirty);
+    ui.gm_save_btn.set_sensitive(dirty);
 }
 
 /// Format a capability-aware scenario summary using the shared ScenarioPlan builder.
@@ -800,14 +872,24 @@ fn render_live_strip(ui: &UiRefs) {
         .filter(|w| w.is_finite())
         .map(|w| format!("Package {w:.1} W"))
         .unwrap_or_default();
+    let fan_rpm = snap
+        .fans
+        .cpu_fan_rpm
+        .or_else(|| snap.fans.rpms.get("cpu_fan").copied())
+        .or_else(|| snap.fans.rpms.values().next().copied());
+    let fan_txt = fan_rpm
+        .map(|r| format!("Fan {}", fmt_rpm(Some(r))))
+        .unwrap_or_default();
     let (gov, gov_tip) = human_gov_epp(snap.cpu.governor.as_deref(), snap.cpu.epp.as_deref());
     set_live_pill(&ui.live_temp_pill, &temp);
     set_live_pill(&ui.live_power_pill, &power);
+    set_live_pill(&ui.live_fan_pill, &fan_txt);
     set_live_pill(&ui.live_gov_pill, &gov);
     ui.live_gov_pill
         .set_tooltip_text((!gov_tip.is_empty()).then_some(gov_tip.as_str()));
-    ui.live_strip
-        .set_visible(!temp.is_empty() || !power.is_empty() || !gov.is_empty());
+    ui.live_strip.set_visible(
+        !temp.is_empty() || !power.is_empty() || !fan_txt.is_empty() || !gov.is_empty(),
+    );
 }
 
 fn dirty_limit_changes(ui: &UiRefs) -> Vec<(LimitRowSpec, i64)> {
@@ -843,6 +925,13 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
     *ui.apply_btn.borrow_mut() = None;
     ui.limits_group.set_header_suffix(gtk4::Widget::NONE);
 
+    {
+        let mut arows = ui.adv_rows.borrow_mut();
+        for w in arows.drain(..) {
+            ui.adv_exp.remove(&w);
+        }
+    }
+
     let mut limit_rows: Vec<LimitRowSpec> = Vec::new();
     let cap_disallowed = cap_opt.as_ref().is_some_and(|c| !c.available);
     if !cap_disallowed {
@@ -874,18 +963,16 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
     let shown_limit_names: BTreeSet<String> = limit_rows.iter().map(|r| r.name.clone()).collect();
 
     if limit_rows.is_empty() {
-        ui.limits_group.set_description(None);
+        ui.limits_group.set_visible(false);
         let reason = explain_unavailable(
             cap_opt.as_ref(),
             limits_opt.as_ref().is_some_and(|l| !l.is_empty()),
         );
-        let exp = adw::ExpanderRow::new();
-        exp.set_title(&esc("Power limit controls unavailable"));
-        exp.set_subtitle(&esc(
-            "The system did not report readable values and safe bounds.",
-        ));
-        exp.add_prefix(&gtk4::Image::from_icon_name("security-high-symbolic"));
-        exp.set_tooltip_text(Some(&reason));
+        let row = adw::ActionRow::new();
+        row.set_title(&esc("Power limit controls unavailable"));
+        row.set_subtitle(&esc(&reason));
+        row.set_subtitle_lines(0);
+        row.add_prefix(&gtk4::Image::from_icon_name("security-high-symbolic"));
 
         let retry = action_button("Retry", "flat", None);
         retry.set_valign(gtk4::Align::Center);
@@ -894,17 +981,13 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
             hub_r.send(GuiCommand::FetchCapabilities);
             hub_r.send(GuiCommand::FetchPowerAndFirmware);
         });
-        exp.add_suffix(&retry);
+        row.add_suffix(&retry);
 
-        let detail = adw::ActionRow::new();
-        detail.set_subtitle(&esc(&reason));
-        detail.set_subtitle_lines(0);
-        exp.add_row(&detail);
-
-        let w: gtk4::Widget = exp.upcast();
-        ui.limits_group.add(&w);
-        ui.limit_rows.borrow_mut().push(w);
+        let w: gtk4::Widget = row.upcast();
+        ui.adv_exp.add_row(&w);
+        ui.adv_rows.borrow_mut().push(w);
     } else {
+        ui.limits_group.set_visible(true);
         ui.limits_group.set_description(Some(
             "Bounds come from the firmware. Changes apply after you confirm.",
         ));
@@ -1072,14 +1155,15 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
         .take(16)
         .collect();
 
-    let mut attr_rows = ui.attr_rows.borrow_mut();
-    clear_pref_group_rows(&ui.attrs_group, &mut attr_rows);
+    let mut adv_rows = ui.adv_rows.borrow_mut();
     if shown_attrs.is_empty() {
-        let r = adw::ActionRow::new();
-        r.set_title(&esc("No toggleable firmware attributes exposed"));
-        let w: gtk4::Widget = r.upcast();
-        ui.attrs_group.add(&w);
-        attr_rows.push(w);
+        if adv_rows.is_empty() {
+            let r = adw::ActionRow::new();
+            r.set_title(&esc("No toggleable firmware attributes exposed"));
+            let w: gtk4::Widget = r.upcast();
+            ui.adv_exp.add_row(&w);
+            adv_rows.push(w);
+        }
         return;
     }
 
@@ -1117,8 +1201,8 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
                 }
             });
             let w: gtk4::Widget = sw.upcast();
-            ui.attrs_group.add(&w);
-            attr_rows.push(w);
+            ui.adv_exp.add_row(&w);
+            adv_rows.push(w);
         } else {
             let r = adw::ActionRow::new();
             let title = if a.display_name.is_empty() {
@@ -1136,8 +1220,8 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
                     .unwrap_or_else(|| "–".into())
             )));
             let w: gtk4::Widget = r.upcast();
-            ui.attrs_group.add(&w);
-            attr_rows.push(w);
+            ui.adv_exp.add_row(&w);
+            adv_rows.push(w);
         }
     }
 }
@@ -1150,7 +1234,7 @@ impl PageWidget for PerformancePage {
     fn on_shown(&mut self) {
         if let Ok(cur) = asusius_sys::sysfs::SysfsBackend::from_env().get_profile() {
             self.ui.quiet_profile.set(true);
-            for (prof, btn, _, _) in &self.ui.profile_cards {
+            for (prof, btn, _) in &self.ui.profile_cards {
                 if *prof == cur && !btn.is_active() {
                     btn.set_active(true);
                 }
@@ -1178,10 +1262,14 @@ impl PageWidget for PerformancePage {
     }
 
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
+        if self.ui.daemon_running.get() != status.running {
+            self.ui.daemon_running.set(status.running);
+            rebuild_scenario_rows(&self.ui);
+        }
         if let Some(ref p_str) = status.profile {
             if let Ok(parsed) = Profile::parse(p_str) {
                 self.ui.quiet_profile.set(true);
-                for (prof, btn, _, _) in &self.ui.profile_cards {
+                for (prof, btn, _) in &self.ui.profile_cards {
                     if *prof == parsed && !btn.is_active() {
                         btn.set_active(true);
                     }
@@ -1199,7 +1287,9 @@ impl PageWidget for PerformancePage {
     fn on_event(&mut self, ev: &GuiEvent) {
         match ev {
             GuiEvent::CapabilitiesLoaded { caps, .. } => {
+                *self.ui.last_caps.borrow_mut() = Some(caps.clone());
                 *self.ui.last_limit_cap.borrow_mut() = caps.get(&Capability::PowerLimits).cloned();
+                rebuild_scenario_rows(&self.ui);
                 rebuild_limits_and_attrs(&self.ui);
             }
             GuiEvent::PowerAndFirmwareLoaded {
@@ -1208,6 +1298,7 @@ impl PageWidget for PerformancePage {
                 config,
             } => {
                 *self.ui.cur_cfg.borrow_mut() = (**config).clone();
+                self.ui.quiet_gm.set(true);
                 self.ui.gm_enabled.set_active(config.game_mode.enabled);
                 self.ui.gm_ac.set_active(config.game_mode.require_ac);
                 self.ui
@@ -1233,29 +1324,11 @@ impl PageWidget for PerformancePage {
                     .unwrap_or(0);
                 self.ui.gm_scenario.set_selected(sel_idx as u32);
                 *self.ui.gm_scenario_ids.borrow_mut() = ids;
+                self.ui.quiet_gm.set(false);
+                sync_game_mode_visibility(&self.ui);
+                sync_gm_dirty(&self.ui);
 
-                {
-                    let mut crows = self.ui.custom_scen_rows.borrow_mut();
-                    clear_pref_group_rows(&self.ui.scen_group, &mut crows);
-                    for sc in scenarios.into_iter().filter(|s| !s.builtin) {
-                        let r = adw::ActionRow::new();
-                        r.set_title(&esc(&sc.name));
-                        r.set_subtitle(&esc(&sc.description));
-                        r.set_subtitle_lines(0);
-                        let b = action_button("Apply", "suggested-action", None);
-                        let sid = sc.id.clone();
-                        let hub_w = Rc::downgrade(&self.ui.ctx.hub);
-                        b.connect_clicked(move |_| {
-                            if let Some(hub) = hub_w.upgrade() {
-                                hub.send(GuiCommand::ApplyScenario(sid.clone()));
-                            }
-                        });
-                        r.add_suffix(&b);
-                        let w: gtk4::Widget = r.upcast();
-                        self.ui.scen_group.add(&w);
-                        crows.push(w);
-                    }
-                }
+                rebuild_scenario_rows(&self.ui);
 
                 *self.ui.last_limits.borrow_mut() = Some(limits.clone());
                 *self.ui.last_attrs.borrow_mut() = attrs.clone();
