@@ -414,3 +414,60 @@ fn a3_cli_apply_blocked_state_dir_and_corrupt_snapshot_preserved() {
         std::env::remove_var("ASUSIUS_STATE_DIR");
     }
 }
+
+#[test]
+fn vertical_cli_quiet_study_manual_edit_and_conflict_safe_restore() {
+    let (dir, _g) = setup_fake_env();
+    let sysfs = SysfsBackend::with_root(dir.path());
+    sysfs.set_battery_threshold(75).unwrap();
+    sysfs.set_kbd_brightness(3).unwrap();
+
+    let state_dir = dir.path().join("cli_vertical_state");
+    let prev_state = std::env::var_os("ASUSIUS_STATE_DIR");
+    std::env::set_var("ASUSIUS_STATE_DIR", &state_dir);
+
+    let apply_cli =
+        Cli::try_parse_from(["asusius", "--json", "scenarios", "apply", "quiet-study"]).unwrap();
+    let (code, out) = run_with_sysfs(apply_cli, sysfs.clone());
+    assert_eq!(code, 0, "apply failed: {out}");
+    let apply_json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(apply_json["scenario"], "quiet-study");
+
+    assert_eq!(sysfs.get_profile().unwrap(), asusius_core::Profile::Quiet);
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 80);
+    assert_eq!(sysfs.get_kbd_brightness().unwrap().0, 1);
+
+    let snap_path = state_dir.join("active-scenario.json");
+    assert!(snap_path.exists());
+    let snap: asusius_core::ScenarioSnapshot =
+        serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+    assert_eq!(snap.prev_charge_limit, Some(75));
+    assert_eq!(snap.applied_charge_limit, Some(80));
+    assert_eq!(snap.prev_kbd_brightness, Some(3));
+    assert_eq!(snap.applied_kbd_brightness, Some(1));
+
+    // User manually changes charge limit to 90% -> restore preserves 90% and reports conflict.
+    sysfs.set_battery_threshold(90).unwrap();
+    let restore_cli = Cli::try_parse_from(["asusius", "--json", "scenarios", "restore"]).unwrap();
+    let (code, out) = run_with_sysfs(restore_cli, sysfs.clone());
+    assert_eq!(code, 0, "restore failed: {out}");
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["conflicts"][0]["field"], "charge_limit");
+    assert_eq!(rep["conflicts"][0]["previous"], "75");
+    assert_eq!(rep["conflicts"][0]["expected_applied"], "80");
+    assert_eq!(rep["conflicts"][0]["observed_current"], "90");
+
+    assert_eq!(
+        sysfs.get_profile().unwrap(),
+        asusius_core::Profile::Balanced
+    );
+    assert_eq!(sysfs.get_kbd_brightness().unwrap().0, 3);
+    assert_eq!(sysfs.get_battery_threshold().unwrap(), 90);
+    assert!(!snap_path.exists());
+
+    if let Some(prev) = prev_state {
+        std::env::set_var("ASUSIUS_STATE_DIR", prev);
+    } else {
+        std::env::remove_var("ASUSIUS_STATE_DIR");
+    }
+}
