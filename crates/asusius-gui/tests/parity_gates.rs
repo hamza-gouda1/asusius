@@ -420,6 +420,7 @@ fn updates_security_filter_and_manifest_json_export_correctly() {
         reboot_required: true,
         reboot_reasons: vec!["linux-image-generic".into()],
         fake: false,
+        ..Default::default()
     };
     let manifest = format_update_manifest_json(&rep);
     let v: serde_json::Value = serde_json::from_str(&manifest).expect("valid manifest json");

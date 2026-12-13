@@ -133,6 +133,29 @@ pub struct UpdatesReport {
     pub reboot_reasons: Vec<String>,
     pub preflight: Vec<RepoProbeResult>,
     pub fake: bool,
+    #[serde(default)]
+    pub metadata_refreshed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_refresh_note: Option<String>,
+}
+
+/// Unique unreachable repository hosts referenced by pending items in `report`.
+pub fn excluded_unreachable_hosts(report: &UpdatesReport) -> Vec<String> {
+    let bad: Vec<&RepoProbeResult> = report.preflight.iter().filter(|r| !r.reachable).collect();
+    if bad.is_empty() {
+        return Vec::new();
+    }
+    let mut hosts = BTreeSet::new();
+    for item in report.items() {
+        if let Some(repo) = item_repo(item) {
+            for p in &bad {
+                if p.host == repo || p.origin_url == repo || p.origin_url.contains(repo) {
+                    hosts.insert(p.host.clone());
+                }
+            }
+        }
+    }
+    hosts.into_iter().collect()
 }
 
 impl UpdatesReport {
@@ -1452,12 +1475,15 @@ impl SystemUpdatesRunner {
             probe_origins(&origins, &proxy, DEFAULT_PREFLIGHT_TIMEOUT).await
         };
 
+        let mut metadata_refreshed = false;
+        let mut metadata_refresh_note = (!refresh_metadata)
+            .then(|| "Using cached package metadata (metadata refresh not requested).".into());
         let mut sources = Vec::new();
         if !is_fake {
             if refresh_metadata {
-                let _ = self
-                    .refresh_metadata_best_effort(skip_unreachable, &preflight)
-                    .await;
+                let (ok, note) = self.refresh_metadata_best_effort(&preflight).await;
+                metadata_refreshed = ok;
+                metadata_refresh_note = note;
             }
             let (apt_res, snap_res, flatpak_res, fwupd_res) = tokio::join!(
                 self.check_apt_or_distro(&root),
@@ -1510,14 +1536,16 @@ impl SystemUpdatesRunner {
             reboot_reasons,
             preflight,
             fake: is_fake,
+            metadata_refreshed,
+            metadata_refresh_note,
         })
     }
 
     async fn refresh_metadata_best_effort(
         &self,
-        _skip_unreachable: bool,
-        _preflight: &[RepoProbeResult],
-    ) -> Result<()> {
+        preflight: &[RepoProbeResult],
+    ) -> (bool, Option<String>) {
+        let mut refreshed = false;
         if let Ok(conn) = zbus::Connection::system().await {
             if let Ok(pk) = zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS).await {
                 if let Ok(tx_path) = pk
@@ -1531,19 +1559,41 @@ impl SystemUpdatesRunner {
                             .call::<_, _, ()>("SetHints", &(vec!["interactive=true"],))
                             .await;
                         let flags = zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH;
-                        let _ = tx
+                        if tx
                             .call_with_flags::<_, _, ()>("RefreshCache", flags, &(false,))
-                            .await;
+                            .await
+                            .is_ok()
+                        {
+                            refreshed = true;
+                        }
                     }
                 }
             }
         }
-        let _ = Command::new("fwupdmgr")
+        if let Ok(out) = Command::new("fwupdmgr")
             .args(["refresh", "--no-wait"])
             .stdin(std::process::Stdio::null())
             .output()
-            .await;
-        Ok(())
+            .await
+        {
+            if out.status.success() {
+                refreshed = true;
+            }
+        }
+        let unreachable_hosts: Vec<String> = preflight
+            .iter()
+            .filter(|r| !r.reachable)
+            .map(|r| r.host.clone())
+            .collect();
+        let note = if unreachable_hosts.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Metadata refresh queried configured sources; unreachable hosts detected: {}",
+                unreachable_hosts.join(", ")
+            ))
+        };
+        (refreshed, note)
     }
 
     async fn check_apt_or_distro(&self, root: &Path) -> SourceResult {
@@ -2862,6 +2912,8 @@ impl Default for FakeUpdatesRunner {
                     skipped: false,
                 }],
                 fake: true,
+                metadata_refreshed: false,
+                metadata_refresh_note: None,
             }),
             fail_ids: Mutex::new(BTreeSet::new()),
             changelogs: Mutex::new(BTreeMap::from([(

@@ -139,6 +139,7 @@ fn selection_filtering_waiting_and_version_diffs() {
             skipped: false,
         }],
         fake: true,
+        ..Default::default()
     };
 
     assert_eq!(report.update_count(), 3);
@@ -518,6 +519,7 @@ async fn b1_fwupd_launch_blocks_invalid_stale_ids_and_unknown_power_with_zero_sp
         reboot_reasons: Vec::new(),
         preflight: Vec::new(),
         fake: true,
+        ..Default::default()
     };
     assert!(validate_fwupd_launch_target(&dup_a, &bad_report).is_err());
 
@@ -555,6 +557,7 @@ async fn b1_fwupd_launch_blocks_invalid_stale_ids_and_unknown_power_with_zero_sp
         reboot_reasons: Vec::new(),
         preflight: Vec::new(),
         fake: true,
+        ..Default::default()
     };
     let rec_pwr = runner_unknown_pwr
         .apply(&valid_report, &ApplySelection::default())
@@ -683,6 +686,7 @@ async fn b2_cancel_stops_at_dispatch_boundaries_and_lets_committed_fwupd_finish(
         reboot_reasons: Vec::new(),
         preflight: Vec::new(),
         fake: true,
+        ..Default::default()
     };
 
     // 1) Pre-set cancel -> zero stubs launched, all items marked skipped.
@@ -750,6 +754,7 @@ async fn b2_cancel_stops_at_dispatch_boundaries_and_lets_committed_fwupd_finish(
         reboot_reasons: Vec::new(),
         preflight: Vec::new(),
         fake: true,
+        ..Default::default()
     };
     let fw_cancel = Arc::new(AtomicBool::new(false));
     let fw_cancel_cb = Arc::clone(&fw_cancel);
@@ -857,6 +862,7 @@ exit 1
         reboot_reasons: Vec::new(),
         preflight: Vec::new(),
         fake: false,
+        ..Default::default()
     };
 
     let runner = SystemUpdatesRunner::default();
@@ -936,4 +942,84 @@ async fn b4_drains_large_stderr_without_stalling_and_times_out_silent_child() {
         err.contains("Applying payload"),
         "timeout error should preserve last confirmed stage: {err}"
     );
+}
+
+#[tokio::test]
+async fn b5_excluded_unreachable_hosts_and_metadata_refresh_tracking() {
+    use asusius_sys::updates_runner::excluded_unreachable_hosts;
+
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    fs::create_dir_all(&sys_dir).unwrap();
+    let runner = SystemUpdatesRunner::default();
+    let cached_rep = runner
+        .check_with_options(&sys_dir, false, true)
+        .await
+        .unwrap();
+    assert!(!cached_rep.metadata_refreshed);
+    assert!(cached_rep
+        .metadata_refresh_note
+        .as_deref()
+        .is_some_and(|n| n.contains("cached")));
+
+    let mut reach_item = mk_item("apt:ok-pkg:amd64", "apt", Some("1.0"), false, false);
+    reach_item.extra.insert(
+        "origin".into(),
+        serde_json::json!("https://archive.ubuntu.com/ubuntu"),
+    );
+    let mut unreach_item = mk_item("apt:bad-pkg:amd64", "apt", Some("1.0"), false, false);
+    unreach_item.extra.insert(
+        "origin".into(),
+        serde_json::json!("https://offline.mirror.test/deb"),
+    );
+
+    let report = UpdatesReport {
+        checked_ts: 200.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![reach_item, unreach_item],
+            info: BTreeMap::new(),
+            duration_s: 0.1,
+        }],
+        preflight: vec![
+            RepoProbeResult {
+                origin_url: "https://archive.ubuntu.com/ubuntu".into(),
+                host: "archive.ubuntu.com".into(),
+                reachable: true,
+                status_code: Some(200),
+                latency_ms: 20,
+                error: None,
+                skipped: false,
+            },
+            RepoProbeResult {
+                origin_url: "https://offline.mirror.test/deb".into(),
+                host: "offline.mirror.test".into(),
+                reachable: false,
+                status_code: None,
+                latency_ms: 3000,
+                error: Some("connection timed out".into()),
+                skipped: false,
+            },
+        ],
+        metadata_refreshed: true,
+        metadata_refresh_note: Some("queried configured sources".into()),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        excluded_unreachable_hosts(&report),
+        vec!["offline.mirror.test".to_string()]
+    );
+    let kept = filter_selected_items(
+        &report,
+        &ApplySelection {
+            skip_unreachable_repos: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, "apt:ok-pkg:amd64");
 }

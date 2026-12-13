@@ -652,9 +652,9 @@ impl UpdatesPage {
         tools_g.add(&auto_row);
 
         let skip_row = adw::ActionRow::new();
-        skip_row.set_title("Skip unreachable repos");
+        skip_row.set_title("Skip packages from unreachable sources");
         skip_row.set_subtitle(
-            "Probe configured APT repositories (~5 s) before refresh and skip stalled mirrors",
+            "Exclude packages from unreachable origins during selection; metadata refresh still queries configured repositories",
         );
         skip_row.set_subtitle_lines(0);
         skip_row.add_prefix(&gtk4::Image::from_icon_name(
@@ -663,9 +663,9 @@ impl UpdatesPage {
         let skip_switch = gtk4::Switch::new();
         skip_switch.set_valign(gtk4::Align::Center);
         skip_switch.set_tooltip_text(Some(
-            "Run concurrent pre-flight repo probe before APT refresh",
+            "Run concurrent pre-flight repository probe and filter unreachable packages from selection",
         ));
-        a11y_name(&skip_switch, "Skip unreachable repos");
+        a11y_name(&skip_switch, "Skip packages from unreachable sources");
         skip_switch.set_active(cfg.updates.skip_unreachable);
         skip_row.add_suffix(&skip_switch);
         skip_row.set_activatable_widget(Some(&skip_switch));
@@ -1889,7 +1889,21 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
                         if n == 1 { "" } else { "s" },
                         last_failed_repos.join(", ")
                     )));
-                    r2.set_subtitle("Unchecks failing repo packages so the rest can install now.");
+                    let excluded_hosts = if sel_snap.skip_unreachable_repos {
+                        asusius_sys::updates_runner::excluded_unreachable_hosts(rep)
+                    } else {
+                        Vec::new()
+                    };
+                    if !excluded_hosts.is_empty() {
+                        r2.set_subtitle(&esc(&format!(
+                            "Excluded from selection (unreachable): {}. Retry skips them now.",
+                            excluded_hosts.join(", ")
+                        )));
+                    } else {
+                        r2.set_subtitle(
+                            "Unchecks failing repo packages so the rest can install now.",
+                        );
+                    }
                     r2.set_subtitle_lines(0);
                     let retry_btn =
                         action_button(&format!("Retry ({n})"), "suggested-action", None);

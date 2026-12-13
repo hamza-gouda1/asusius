@@ -503,6 +503,7 @@ macro_rules! update_filter_matrix {
                         skipped: false,
                     }],
                     fake: true,
+                    ..Default::default()
                 };
                 let mut ex_ids = BTreeSet::new();
                 if let Some(s) = $ex_id { ex_ids.insert(s.to_string()); }

@@ -470,6 +470,7 @@ fn updates_selection_and_counting_parity() {
         reboot_reasons: vec!["kernel".into()],
         preflight: Vec::new(),
         fake: true,
+        ..Default::default()
     };
 
     let mut sel = ApplySelection::default();
@@ -1216,6 +1217,7 @@ fn updates_items_outside_repos_filters_failing_origin_and_respects_security() {
         reboot_reasons: Vec::new(),
         preflight: Vec::new(),
         fake: true,
+        ..Default::default()
     };
 
     let (retry, excl) = items_outside_repos(&rep, &["repo.protonvpn.com".into()], false);
