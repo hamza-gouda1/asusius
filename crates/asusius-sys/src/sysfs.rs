@@ -887,6 +887,81 @@ impl BatteryHealthSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperBatchOutcome {
+    pub written: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub skipped: Vec<String>,
+}
+
+fn extract_bracket_field<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let pos = text.find(prefix)?;
+    let rest = &text[pos + prefix.len()..];
+    let end = rest.find(']')?;
+    Some(&rest[..end])
+}
+
+pub fn parse_helper_batch_error(stderr: &str) -> Option<HelperBatchOutcome> {
+    let w_raw = extract_bracket_field(stderr, "written=[")?;
+    let f_raw = extract_bracket_field(stderr, "failed=[")?;
+    let s_raw = extract_bracket_field(stderr, "skipped=[")?;
+
+    let split_list = |s: &str| -> Vec<String> {
+        s.split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    let written = split_list(w_raw);
+    let skipped = split_list(s_raw);
+    let failed = split_list(f_raw)
+        .into_iter()
+        .map(|entry| {
+            if let Some((p, err)) = entry.split_once('=') {
+                (p.trim().to_string(), err.trim().to_string())
+            } else {
+                (entry, "write failed".to_string())
+            }
+        })
+        .collect();
+
+    Some(HelperBatchOutcome {
+        written,
+        failed,
+        skipped,
+    })
+}
+
+pub fn format_partial_helper_error(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    let Some(out) = parse_helper_batch_error(trimmed) else {
+        return trimmed.to_string();
+    };
+    let mut parts = Vec::new();
+    if !out.written.is_empty() {
+        parts.push(format!("changed: {}", out.written.join(", ")));
+    }
+    if !out.failed.is_empty() {
+        let f: Vec<String> = out
+            .failed
+            .iter()
+            .map(|(p, e)| format!("{p} ({e})"))
+            .collect();
+        parts.push(format!("failed: {}", f.join(", ")));
+    }
+    if !out.skipped.is_empty() {
+        parts.push(format!("unapplied: {}", out.skipped.join(", ")));
+    }
+    let heading = if out.written.is_empty() {
+        "Hardware update failed"
+    } else {
+        "Partial hardware update"
+    };
+    format!("{heading}: {}", parts.join("; "))
+}
+
 /// Asynchronous pkexec + `asusius-helper` sysfs batch writer (never blocks the UI thread).
 pub async fn write_via_helper_async(
     pairs: &[(String, String)],
@@ -953,7 +1028,7 @@ pub async fn write_via_helper_async(
             Err(AsusiusError::Backend(if msg.is_empty() {
                 format!("helper exited with status {code}")
             } else {
-                msg
+                format_partial_helper_error(&msg)
             }))
         }
     }

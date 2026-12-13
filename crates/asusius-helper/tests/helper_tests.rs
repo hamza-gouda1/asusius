@@ -597,3 +597,71 @@ fn symlinked_class_leds_to_platform_driver_and_canonical_paths_both_work() {
         Err(HelperError::Rejected(_))
     ));
 }
+
+#[test]
+fn d4_partial_batch_write_reports_written_failed_and_skipped_targets() {
+    use asusius_helper::{write_opened_targets, TargetWriteStatus};
+    use std::io::{self, Write};
+
+    enum MockTarget {
+        OkBuf(Vec<u8>),
+        FailEio,
+    }
+
+    impl Write for MockTarget {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::OkBuf(v) => v.write(buf),
+                Self::FailEio => Err(io::Error::other("simulated EIO")),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let targets = vec![
+        (
+            MockTarget::OkBuf(Vec::new()),
+            "80",
+            "/sys/class/power_supply/BAT0/charge_control_end_threshold".to_string(),
+        ),
+        (
+            MockTarget::FailEio,
+            "1",
+            "/sys/class/leds/asus::kbd_backlight/brightness".to_string(),
+        ),
+        (
+            MockTarget::OkBuf(Vec::new()),
+            "balanced",
+            "/sys/firmware/acpi/platform_profile".to_string(),
+        ),
+    ];
+
+    let report = write_opened_targets(targets);
+    assert!(!report.all_ok());
+    assert_eq!(report.results.len(), 3);
+    assert_eq!(report.results[0].status, TargetWriteStatus::Written);
+    assert_eq!(report.results[1].status, TargetWriteStatus::Failed);
+    assert!(report.results[1]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("simulated EIO"));
+    assert_eq!(report.results[2].status, TargetWriteStatus::Skipped);
+
+    let summary = report.format_summary();
+    assert!(
+        summary.contains("written=[/sys/class/power_supply/BAT0/charge_control_end_threshold]"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("failed=[/sys/class/leds/asus::kbd_backlight/brightness=simulated EIO]"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("skipped=[/sys/firmware/acpi/platform_profile]"),
+        "{summary}"
+    );
+    assert!(!summary.to_ascii_lowercase().contains("rolled back"));
+}

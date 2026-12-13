@@ -457,8 +457,113 @@ pub fn validate_at(root: &Path, path: &str, value: &str) -> Result<PathBuf, Help
     validate_target(root, path, value).map(|v| v.real)
 }
 
-/// Validate and write `pairs` atomically (pre-open all descriptors before writing any byte).
-pub fn write_batch_at(root: &Path, pairs: &[(&str, &str)]) -> Result<(), HelperError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetWriteStatus {
+    Written,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetWriteResult {
+    pub path: String,
+    pub status: TargetWriteStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchWriteReport {
+    pub results: Vec<TargetWriteResult>,
+}
+
+impl BatchWriteReport {
+    pub fn all_ok(&self) -> bool {
+        !self.results.is_empty()
+            && self
+                .results
+                .iter()
+                .all(|r| r.status == TargetWriteStatus::Written)
+    }
+
+    pub fn written_paths(&self) -> Vec<&str> {
+        self.results
+            .iter()
+            .filter(|r| r.status == TargetWriteStatus::Written)
+            .map(|r| r.path.as_str())
+            .collect()
+    }
+
+    pub fn failed_entries(&self) -> Vec<(&str, &str)> {
+        self.results
+            .iter()
+            .filter(|r| r.status == TargetWriteStatus::Failed)
+            .map(|r| (r.path.as_str(), r.error.as_deref().unwrap_or("write error")))
+            .collect()
+    }
+
+    pub fn skipped_paths(&self) -> Vec<&str> {
+        self.results
+            .iter()
+            .filter(|r| r.status == TargetWriteStatus::Skipped)
+            .map(|r| r.path.as_str())
+            .collect()
+    }
+
+    pub fn format_summary(&self) -> String {
+        let written = self.written_paths().join(",");
+        let failed: Vec<String> = self
+            .failed_entries()
+            .into_iter()
+            .map(|(p, e)| {
+                let clean_err = e.replace([';', '\n', '\r', '[', ']', ','], " ");
+                format!("{p}={clean_err}")
+            })
+            .collect();
+        let skipped = self.skipped_paths().join(",");
+        format!(
+            "batch write partial/failed: written=[{written}] failed=[{}] skipped=[{skipped}]",
+            failed.join(",")
+        )
+    }
+}
+
+/// Write sequentially to pre-opened targets, stopping on first error and reporting
+/// exact per-target outcomes without claiming hardware rollback.
+pub fn write_opened_targets<W: Write>(targets: Vec<(W, &str, String)>) -> BatchWriteReport {
+    let mut results = Vec::with_capacity(targets.len());
+    let mut iter = targets.into_iter();
+    while let Some((mut file, value, label)) = iter.next() {
+        match file.write_all(value.as_bytes()) {
+            Ok(()) => results.push(TargetWriteResult {
+                path: label,
+                status: TargetWriteStatus::Written,
+                error: None,
+            }),
+            Err(e) => {
+                results.push(TargetWriteResult {
+                    path: label,
+                    status: TargetWriteStatus::Failed,
+                    error: Some(e.to_string()),
+                });
+                for (_, _, rem_label) in iter {
+                    results.push(TargetWriteResult {
+                        path: rem_label,
+                        status: TargetWriteStatus::Skipped,
+                        error: None,
+                    });
+                }
+                break;
+            }
+        }
+    }
+    BatchWriteReport { results }
+}
+
+/// Validate and open every target before writing any byte, then return per-target write outcomes.
+pub fn write_batch_detailed_at(
+    root: &Path,
+    pairs: &[(&str, &str)],
+) -> Result<BatchWriteReport, HelperError> {
     if pairs.is_empty() || pairs.len() > MAX_BATCH {
         return Err(HelperError::Rejected(format!(
             "batch must contain 1-{MAX_BATCH} entries"
@@ -495,11 +600,17 @@ pub fn write_batch_at(root: &Path, pairs: &[(&str, &str)]) -> Result<(), HelperE
         files.push((File::from(fd), value, target.real.display().to_string()));
     }
 
-    for (mut file, value, label) in files {
-        file.write_all(value.as_bytes())
-            .map_err(|e| HelperError::WriteFailed(format!("{label}: {e}")))?;
+    Ok(write_opened_targets(files))
+}
+
+/// Validate and write `pairs` atomically (pre-open all descriptors before writing any byte).
+pub fn write_batch_at(root: &Path, pairs: &[(&str, &str)]) -> Result<(), HelperError> {
+    let report = write_batch_detailed_at(root, pairs)?;
+    if report.all_ok() {
+        Ok(())
+    } else {
+        Err(HelperError::WriteFailed(report.format_summary()))
     }
-    Ok(())
 }
 
 pub fn run_cli(args: &[String], root: &Path) -> i32 {

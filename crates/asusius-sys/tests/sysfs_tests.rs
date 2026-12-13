@@ -380,3 +380,29 @@ fn c9_battery_distinguishes_charge_ah_from_energy_wh_and_rejects_mismatched_pair
     assert_eq!(summary_mix.health_pct, None);
     assert_eq!(summary_mix.wear_pct, None);
 }
+
+#[test]
+fn d4_parse_and_format_partial_helper_batch_error_reports_changed_and_failed_targets() {
+    use asusius_sys::sysfs::{format_partial_helper_error, parse_helper_batch_error};
+
+    let raw = "asusius-helper: write failed: batch write partial/failed: written=[/sys/class/power_supply/BAT0/charge_control_end_threshold] failed=[/sys/class/leds/asus::kbd_backlight/brightness=simulated EIO] skipped=[/sys/firmware/acpi/platform_profile]";
+    let parsed = parse_helper_batch_error(raw).unwrap();
+    assert_eq!(
+        parsed.written,
+        vec!["/sys/class/power_supply/BAT0/charge_control_end_threshold"]
+    );
+    assert_eq!(
+        parsed.failed,
+        vec![(
+            "/sys/class/leds/asus::kbd_backlight/brightness".to_string(),
+            "simulated EIO".to_string()
+        )]
+    );
+    assert_eq!(parsed.skipped, vec!["/sys/firmware/acpi/platform_profile"]);
+
+    let msg = format_partial_helper_error(raw);
+    assert!(msg.starts_with("Partial hardware update:"), "{msg}");
+    assert!(msg.contains("changed: /sys/class/power_supply/BAT0/charge_control_end_threshold"));
+    assert!(msg.contains("failed: /sys/class/leds/asus::kbd_backlight/brightness (simulated EIO)"));
+    assert!(msg.contains("unapplied: /sys/firmware/acpi/platform_profile"));
+}
