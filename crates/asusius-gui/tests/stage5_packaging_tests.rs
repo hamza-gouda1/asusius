@@ -323,19 +323,36 @@ fn metadata_urls_and_mcp_registry_ownership_tag_are_valid() {
 #[test]
 fn icon_assets_and_svg_url_references_are_valid() {
     let icon = read_repo("data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg");
+    let res_icon = read_repo(
+        "crates/asusius-gui/resources/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg",
+    );
+    assert_eq!(
+        icon, res_icon,
+        "app SVG drifted between data/ and resources/"
+    );
     assert!(!icon.contains("\"TC\""));
-    assert!(!icon.contains("A 33 33 0 1 0"));
-    assert!(!icon.contains("M 46 47 H 80"));
-    assert!(!icon.contains("M 63 47 V 80"));
-    assert!(!icon.contains("M 44 88 L 64 42 L 84 88"));
-    assert!(!icon.contains("M 52 70 H 76"));
     assert!(icon.contains("viewBox=\"0 0 128 128\""));
-    assert!(icon.contains("c3-obsidian"));
-    assert!(icon.contains("c3-bordeaux"));
-    assert!(icon.contains("c3-gold-lit"));
+    assert!(icon.contains("<svg") && icon.contains("</svg>"));
+
+    // Check foreground emblem contrast against dial surface midtone
+    let emblem_contrast = wcag_contrast_ratio(
+        hex_to_rgb("#FFF6E8").unwrap(),
+        hex_to_rgb("#912240").unwrap(),
+    );
+    assert!(
+        emblem_contrast >= 4.5,
+        "dial emblem contrast {emblem_contrast:.2} < 4.5"
+    );
 
     let sym =
         read_repo("data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg");
+    let res_sym = read_repo(
+        "crates/asusius-gui/resources/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius-symbolic.svg",
+    );
+    assert_eq!(
+        sym, res_sym,
+        "symbolic SVG drifted between data/ and resources/"
+    );
     assert!(sym.contains("viewBox=\"0 0 16 16\""));
     assert!(sym.contains("fill=\"#241f31\""));
     assert!(!sym.contains("<linearGradient"));
@@ -348,6 +365,11 @@ fn icon_assets_and_svg_url_references_are_valid() {
     ))
     .expect("pre-rendered 128x128 PNG app icon missing");
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png_bytes.len() >= 24);
+    assert_eq!(&png_bytes[12..16], b"IHDR");
+    let png_w = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
+    let png_h = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
+    assert_eq!((png_w, png_h), (128, 128));
 
     for svg_rel in [
         "data/icons/hicolor/scalable/apps/io.github.hamzagouda.Asusius.svg",
