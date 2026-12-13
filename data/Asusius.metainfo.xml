@@ -47,6 +47,17 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.0" date="2026-12-13">
+      <description>
+        <p>Redesigned the 21-page control centre around the Bordeaux Precision Instrument
+        Panel layout and dial emblem, hardened scenario ownership and conflict-safe
+        hardware restoration, firmware update validation and cancellation, fan-curve
+        drafts, memory history, and atomic configuration patches, and added automatic
+        AC/battery display refresh rate switching, a custom preset editor with per-game
+        overrides, profile and preset battery efficiency comparisons, CPU boost/EPP
+        controls, an interactive automation simulator, and systemd journal logs.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-11">
       <description>
         <p>Eliminated persistent NVML file descriptors and idle CPU wakeups in asusiusd

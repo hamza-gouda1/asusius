@@ -4,6 +4,21 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-13
+
+### Added
+- **Bordeaux Precision Instrument Panel Redesign & Dial Brand**: Rebuilt visual hierarchy across all 21 pages with a clean 4-group sidebar (`MONITOR`, `LAPTOP`, `AUTOMATION`, `SYSTEM`), 3-tier Cairo charts (sparkline, overview, detailed), 7 matched `16 px` symbolic hardware icons, refined typography and semantic Merlot-Day contrast, intentional sleeping/collecting empty states, and the Bordeaux dial emblem across app icons and assets.
+- **AC/Battery Automatic Refresh Rate (`Display`, `Automation`)**: Configure separate panel refresh rates on AC and battery with automatic restore and automation rule support.
+- **Custom Power Preset Editor, CPU Tuning & Power Policy Explainer (`Performance`)**: Create, duplicate, edit, and delete custom coordinated presets; adjust capability-gated CPU turbo boost and EPP; inspect active firmware profile, desktop power mode, and holds under `"What controls this?"`.
+- **Profile & Preset Efficiency Comparison + Wear Trend (`Battery`)**: Compare 7-day discharging draw across profiles and presets alongside screen-on estimates and daily health wear trends.
+- **Installed/Running App Picker, Per-Game Preset Overrides & Interactive Rule Simulator (`Performance`, `Automation`)**: Pick running user processes or installed applications directly, bind specific presets per game (taking priority over launcher wrappers), and test automation rules, conflicts, and restoration offline.
+- **Monitor Workflow Enhancements (`Services`, `Processes`, `Network`)**: View latest `journalctl` entries lazily per service, pause/resume live process snapshots without losing updates, and toggle network throughput between `Bytes/s` and `Bits/s`.
+
+### Fixed
+- **Scenario Ownership, Scoped Snapshots & Daemon Reliability**: Separated `Manual`, `GameMode`, and `CLI` preset ownership so manual presets survive idle daemon ticks, restricted restore writes to fields actually touched while preserving subsequent manual hardware edits, enforced recovery snapshots before mutations, and removed silent production `MockDbusTransport` fallbacks.
+- **Updates, Fans & Telemetry Hardening**: Validated non-empty unique firmware device IDs and fresh power state before `fwupd` handoff, added pre-dispatch cancellation checks allowing committed firmware writes to finish cleanly, keyed fan-curve drafts by `(profile, fan)` with per-fan verification readback, preserved full 5-minute 2 Hz memory/PSI/swap history, offloaded GPU fallback probes cleanly, and paired Linux `energy_*` (Wh) vs `charge_*` (Ah) units accurately.
+- **Config Patches, Packaging & Simulation Isolation**: Switched GUI settings pages to atomic field-level `ConfigPatch` updates with daemon reload reporting, isolated `ASUSIUS_FAKE_WORLD` writes completely from host sysfs, staged upgrades atomically in `install.sh` with unmanaged backup protection on uninstall, unified helper paths for Arch/Nix/CI, and expanded `--qa-audit` collision and `390 px @ 125%` layout checks.
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
