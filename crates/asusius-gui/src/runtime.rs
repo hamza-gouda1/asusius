@@ -303,6 +303,8 @@ pub enum GuiEvent {
 
 const TELEMETRY_RING_CAP: usize = 240;
 pub const MEM_HISTORY_RING_CAP: usize = 610;
+const TRANSIENT_SERIES_TTL_S: f64 = 300.0;
+const MAX_INACTIVE_SERIES_ENTRIES: usize = 16;
 
 fn push_opt_ring(ring: &mut SeriesRing, t: f64, val: Option<f64>) {
     if let Some(v) = val.filter(|x| x.is_finite()) {
@@ -365,11 +367,13 @@ pub struct SharedTelemetryStore {
     pub disk_busy: BTreeMap<String, SeriesRing>,
     pub disk_read_total: SeriesRing,
     pub disk_write_total: SeriesRing,
+    disk_last_seen: BTreeMap<String, f64>,
 
     pub net_rx: BTreeMap<String, SeriesRing>,
     pub net_tx: BTreeMap<String, SeriesRing>,
     pub net_rx_total: SeriesRing,
     pub net_tx_total: SeriesRing,
+    net_last_seen: BTreeMap<String, f64>,
 
     pub battery_watts: SeriesRing,
 
@@ -426,10 +430,12 @@ impl Default for SharedTelemetryStore {
             disk_busy: BTreeMap::new(),
             disk_read_total: SeriesRing::new(TELEMETRY_RING_CAP),
             disk_write_total: SeriesRing::new(TELEMETRY_RING_CAP),
+            disk_last_seen: BTreeMap::new(),
             net_rx: BTreeMap::new(),
             net_tx: BTreeMap::new(),
             net_rx_total: SeriesRing::new(TELEMETRY_RING_CAP),
             net_tx_total: SeriesRing::new(TELEMETRY_RING_CAP),
+            net_last_seen: BTreeMap::new(),
             battery_watts: SeriesRing::new(TELEMETRY_RING_CAP),
             latest: None,
             latest_mono_t: 0.0,
@@ -549,6 +555,7 @@ impl SharedTelemetryStore {
         for d in &snap.disks {
             total_disk_r += d.read_bps;
             total_disk_w += d.write_bps;
+            self.disk_last_seen.insert(d.name.clone(), t);
             self.disk_read
                 .entry(d.name.clone())
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
@@ -570,6 +577,14 @@ impl SharedTelemetryStore {
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
                 .push(t, d.busy_pct);
         }
+        for stale in collect_stale_series_keys(&self.disk_last_seen, t) {
+            self.disk_last_seen.remove(&stale);
+            self.disk_read.remove(&stale);
+            self.disk_write.remove(&stale);
+            self.disk_read_bps.remove(&stale);
+            self.disk_write_bps.remove(&stale);
+            self.disk_busy.remove(&stale);
+        }
         self.disk_read_total.push(t, total_disk_r);
         self.disk_write_total.push(t, total_disk_w);
 
@@ -580,6 +595,7 @@ impl SharedTelemetryStore {
                 total_net_rx += n.rx_bps;
                 total_net_tx += n.tx_bps;
             }
+            self.net_last_seen.insert(n.iface.clone(), t);
             self.net_rx
                 .entry(n.iface.clone())
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
@@ -589,11 +605,40 @@ impl SharedTelemetryStore {
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
                 .push(t, n.tx_bps);
         }
+        for stale in collect_stale_series_keys(&self.net_last_seen, t) {
+            self.net_last_seen.remove(&stale);
+            self.net_rx.remove(&stale);
+            self.net_tx.remove(&stale);
+        }
         self.net_rx_total.push(t, total_net_rx);
         self.net_tx_total.push(t, total_net_tx);
 
         push_opt_ring(&mut self.battery_watts, t, snap.battery.power_w);
     }
+}
+
+fn collect_stale_series_keys(last_seen: &BTreeMap<String, f64>, now_t: f64) -> Vec<String> {
+    let mut stale = Vec::new();
+    let mut inactive: Vec<(f64, String)> = Vec::new();
+    for (k, &seen_t) in last_seen {
+        if now_t - seen_t > TRANSIENT_SERIES_TTL_S {
+            stale.push(k.clone());
+        } else if seen_t < now_t {
+            inactive.push((seen_t, k.clone()));
+        }
+    }
+    if inactive.len() > MAX_INACTIVE_SERIES_ENTRIES {
+        inactive.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let excess = inactive.len() - MAX_INACTIVE_SERIES_ENTRIES;
+        for (_, k) in inactive.into_iter().take(excess) {
+            stale.push(k);
+        }
+    }
+    stale
 }
 
 pub struct GuiBackendHub {
@@ -3013,5 +3058,85 @@ mod tests {
         assert_eq!(times.len(), 481);
         assert_eq!(times.first().copied(), Some(0.0));
         assert_eq!(times.last().copied(), Some(300.0));
+    }
+
+    #[test]
+    fn c7_prunes_transient_disk_and_network_interface_rings_beyond_ttl_and_cap() {
+        use asusius_sys::sampler::{DiskSample, NetSample};
+
+        let mut store = SharedTelemetryStore::default();
+        // Phase 1: churn 1,000 transient veth NICs and transient disks alongside wlan0 + nvme0n1.
+        for i in 0..1000usize {
+            let t = i as f64 * 0.1;
+            let mut snap = TelemetrySnapshot::default();
+            snap.disks.push(DiskSample {
+                name: "nvme0n1".into(),
+                read_bps: 1024.0,
+                write_bps: 512.0,
+                busy_pct: 5.0,
+                ..Default::default()
+            });
+            snap.disks.push(DiskSample {
+                name: format!("sd_{i}"),
+                read_bps: 10.0,
+                write_bps: 20.0,
+                busy_pct: 1.0,
+                ..Default::default()
+            });
+            snap.net.push(NetSample {
+                iface: "wlan0".into(),
+                rx_bps: 10_000.0,
+                tx_bps: 2_000.0,
+                is_virtual: false,
+                ..Default::default()
+            });
+            snap.net.push(NetSample {
+                iface: format!("veth{i:04}"),
+                rx_bps: 100.0,
+                tx_bps: 50.0,
+                is_virtual: true,
+                ..Default::default()
+            });
+            store.record(t, &snap);
+            assert!(
+                store.net_rx.len() <= 1 + MAX_INACTIVE_SERIES_ENTRIES + 1,
+                "net_rx grew unbounded at step {i}: {}",
+                store.net_rx.len()
+            );
+            assert!(
+                store.disk_read.len() <= 1 + MAX_INACTIVE_SERIES_ENTRIES + 1,
+                "disk_read grew unbounded at step {i}: {}",
+                store.disk_read.len()
+            );
+        }
+
+        // Note: on the active tick, active transient entry + wlan0 + up to MAX_INACTIVE_SERIES_ENTRIES inactive = <= 18.
+        assert!(store.net_rx.contains_key("wlan0"));
+        assert!(store.disk_read.contains_key("nvme0n1"));
+
+        // Phase 2: advance past 300s TTL with only persistent interfaces present.
+        let mut quiet = TelemetrySnapshot::default();
+        quiet.disks.push(DiskSample {
+            name: "nvme0n1".into(),
+            read_bps: 2048.0,
+            write_bps: 1024.0,
+            busy_pct: 4.0,
+            ..Default::default()
+        });
+        quiet.net.push(NetSample {
+            iface: "wlan0".into(),
+            rx_bps: 15_000.0,
+            tx_bps: 3_000.0,
+            is_virtual: false,
+            ..Default::default()
+        });
+        store.record(450.0, &quiet);
+
+        assert_eq!(store.net_rx.len(), 1);
+        assert_eq!(store.net_tx.len(), 1);
+        assert!(store.net_rx.contains_key("wlan0"));
+        assert_eq!(store.disk_read.len(), 1);
+        assert_eq!(store.disk_busy.len(), 1);
+        assert!(store.disk_read.contains_key("nvme0n1"));
     }
 }
