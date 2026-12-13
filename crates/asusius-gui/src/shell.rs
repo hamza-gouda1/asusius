@@ -459,6 +459,9 @@ impl QaWindowController {
     }
 
     pub fn resize(&self, width: i32, height: i32) {
+        if self.window.is_maximized() {
+            self.window.unmaximize();
+        }
         self.window.set_default_size(width, height);
     }
 
@@ -570,8 +573,8 @@ fn build_main_window_internal(
     let win = adw::ApplicationWindow::builder()
         .application(app)
         .title("Asusius")
-        .default_width(1180)
-        .default_height(800)
+        .default_width(1080)
+        .default_height(720)
         .width_request(360)
         .height_request(480)
         .build();
@@ -1205,6 +1208,11 @@ fn evict_one_lru(st: &mut WindowState, keep_key: &str) -> bool {
         }
         page.on_disposed();
         st.stack.remove(&page.widget());
+    }
+    if vkey == "services" {
+        st.last_services_sys = None;
+    } else if vkey == "updates" {
+        st.last_updates = None;
     }
     st.lru_order.retain(|k| k != &vkey);
     true

@@ -847,20 +847,9 @@ async fn run_audit(
             let (mut aw, mut ah) =
                 wait_for_allocation(ctrl, Duration::from_millis(45), Duration::from_millis(400))
                     .await;
-            let ctx_main = glib::MainContext::default();
-            for _ in 0..4 {
-                if !ctx_main.iteration(false) {
-                    break;
-                }
-            }
             let active_w = ctrl.active_widget();
             if active_w.as_ref().is_some_and(gtk4::Widget::should_layout) {
                 glib::timeout_future(Duration::from_millis(25)).await;
-                for _ in 0..4 {
-                    if !ctx_main.iteration(false) {
-                        break;
-                    }
-                }
                 (aw, ah) = ctrl.active_allocation();
             }
             let (ww, _) = ctrl.window_size();
