@@ -27,12 +27,17 @@ flowboxchild.card-child:hover .card-go,
 flowboxchild.card-child:focus-visible .card-go { opacity: 0.55; }
 
 /* detail pages */
-.monitor-panel { padding: 20px 16px 20px 16px; }
+.monitor-panel { padding: 18px 20px; }
 .panel-title { font-weight: 600; font-size: 1.05em; }
 .chart-legend { font-size: 0.85em; font-weight: 400; opacity: 0.78; }
 .stat-cell {
-  padding: 8px 10px; border-radius: 10px;
-  background-color: alpha(@window_fg_color, 0.035);
+  padding: 4px 6px; border-radius: 0;
+  background-color: transparent;
+}
+.stat-strip {
+  border-top: 1px solid @tile_border;
+  padding-top: 12px;
+  margin-top: 4px;
 }
 .stat-caption { font-size: 0.85em; font-weight: 400; opacity: 0.72; }
 .stat-cell-value {
@@ -51,8 +56,8 @@ flowboxchild.card-child:focus-visible .card-go { opacity: 0.55; }
   background-color: mix(@card_bg_color, @window_fg_color, 0.02);
 }
 .readiness-card.tone-ok {
-  border-color: alpha(@success_color, 0.36);
-  background-color: mix(@card_bg_color, @success_color, 0.06);
+  border-color: @tile_border;
+  background-color: @card_bg_color;
 }
 .readiness-card.tone-warn {
   border-color: alpha(@warning_color, 0.44);

@@ -86,8 +86,8 @@ pub fn monitor_scroll_page(inner: &impl IsA<gtk4::Widget>) -> gtk4::ScrolledWind
     clamp.set_tightening_threshold(1000);
     clamp.set_margin_top(20);
     clamp.set_margin_bottom(28);
-    clamp.set_margin_start(16);
-    clamp.set_margin_end(16);
+    clamp.set_margin_start(20);
+    clamp.set_margin_end(20);
     clamp.set_child(Some(inner));
 
     let sc = gtk4::ScrolledWindow::new();
@@ -139,7 +139,7 @@ pub fn prefs_scroll_page(groups: &[&adw::PreferencesGroup]) -> adw::PreferencesP
     for g in groups {
         page.add(*g);
     }
-    widen_clamp(&page, 1100, 900);
+    widen_clamp(&page, 860, 700);
     page
 }
 
@@ -223,6 +223,27 @@ pub fn stat_grid(
         vals.push(val);
     }
     (fb, vals)
+}
+
+pub fn stat_strip(
+    cells: &[(&str, &str)],
+    min_per_line: u32,
+    max_per_line: u32,
+) -> (gtk4::Box, Vec<gtk4::Label>) {
+    let wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    wrap.add_css_class("stat-strip");
+    let (grid, vals) = stat_grid(cells, min_per_line, max_per_line);
+    wrap.append(&grid);
+    (wrap, vals)
+}
+
+pub fn attention_banner(title: &str, button_label: Option<&str>) -> adw::Banner {
+    let banner = adw::Banner::new(&esc(title));
+    if let Some(lbl) = button_label {
+        banner.set_button_label(Some(lbl));
+    }
+    banner.set_revealed(false);
+    banner
 }
 
 pub fn monitor_note(text: &str) -> gtk4::Label {
