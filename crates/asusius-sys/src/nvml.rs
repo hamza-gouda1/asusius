@@ -91,6 +91,8 @@ pub struct NvmlSnapshot {
     pub throttling_reasons: Option<u64>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub sample_age_s: Option<f64>,
     pub pstate: Option<u32>,
     pub enc_util_pct: Option<f64>,
     pub dec_util_pct: Option<f64>,
@@ -680,8 +682,93 @@ impl DgpuStateMachine {
     }
 }
 
+fn run_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    let pgid = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let kill_and_reap = |child: &mut std::process::Child| {
+        if let Some(pg) = pgid {
+            let _ = rustix::process::kill_process_group(pg, rustix::process::Signal::KILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    kill_and_reap(&mut child);
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                kill_and_reap(&mut child);
+                break None;
+            }
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    status.map(|st| std::process::Output {
+        status: st,
+        stdout,
+        stderr,
+    })
+}
+
+fn pci_runtime_is_active(sysfs_root: &Path, pci_addr: &str) -> Option<bool> {
+    let dev_dir = sysfs_root.join("sys/bus/pci/devices").join(pci_addr);
+    let rt_path = dev_dir.join("power/runtime_status");
+    match std::fs::read_to_string(&rt_path) {
+        Ok(s) => Some(s.trim() == "active"),
+        Err(_) if dev_dir.exists() => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Rate-limited `nvidia-smi` fallback provider (never `dlopen`s `libnvidia-ml.so.1`).
 pub struct NvidiaSmiFallbackProvider {
+    smi_bin: String,
+    sysfs_root: std::path::PathBuf,
+    timeout: std::time::Duration,
     min_interval_s: f64,
     last_call: Mutex<Option<(std::time::Instant, Option<NvmlSnapshot>)>>,
 }
@@ -689,7 +776,27 @@ pub struct NvidiaSmiFallbackProvider {
 impl Default for NvidiaSmiFallbackProvider {
     fn default() -> Self {
         Self {
+            smi_bin: "nvidia-smi".into(),
+            sysfs_root: std::path::PathBuf::from("/"),
+            timeout: std::time::Duration::from_millis(1500),
             min_interval_s: 2.0,
+            last_call: Mutex::new(None),
+        }
+    }
+}
+
+impl NvidiaSmiFallbackProvider {
+    pub fn with_config(
+        smi_bin: impl Into<String>,
+        sysfs_root: impl Into<std::path::PathBuf>,
+        timeout: std::time::Duration,
+        min_interval_s: f64,
+    ) -> Self {
+        Self {
+            smi_bin: smi_bin.into(),
+            sysfs_root: sysfs_root.into(),
+            timeout,
+            min_interval_s,
             last_call: Mutex::new(None),
         }
     }
@@ -748,52 +855,64 @@ impl NvmlProvider for NvidiaSmiFallbackProvider {
         let now = std::time::Instant::now();
         if let Ok(guard) = self.last_call.lock() {
             if let Some((prev_t, ref cached)) = *guard {
-                if now.duration_since(prev_t).as_secs_f64() < self.min_interval_s {
-                    return cached.clone();
+                let age = now.duration_since(prev_t).as_secs_f64();
+                if age < self.min_interval_s {
+                    let mut c = cached.clone();
+                    if let Some(ref mut s) = c {
+                        s.sample_age_s = Some(age);
+                    }
+                    return c;
                 }
             }
         }
-        let out = std::process::Command::new("nvidia-smi")
-            .args([
+        if pci_runtime_is_active(&self.sysfs_root, pci_addr) == Some(false) {
+            return None;
+        }
+        let out = run_cmd_with_timeout(
+            &self.smi_bin,
+            &[
                 "-i",
                 pci_addr,
                 "--query-gpu=name,driver_version,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics,pstate,clocks.current.memory,clocks.max.graphics,fan.speed,pcie.link.gen.current,pcie.link.width.current",
                 "--format=csv,noheader,nounits",
-            ])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok();
+            ],
+            self.timeout,
+        );
         let mut snap = out
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.lines().next().and_then(parse_nvidia_smi_csv));
         if let Some(ref mut s) = snap {
-            if let Ok(po) = std::process::Command::new("nvidia-smi")
-                .args([
-                    "-i",
-                    pci_addr,
-                    "--query-compute-apps=pid,process_name,used_gpu_memory",
-                    "--format=csv,noheader,nounits",
-                ])
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
-                if po.status.success() {
-                    if let Ok(txt) = String::from_utf8(po.stdout) {
-                        for line in txt.lines() {
-                            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-                            if cols.len() >= 3 {
-                                if let Ok(pid) = cols[0].parse::<u32>() {
-                                    let vram = cols[2]
-                                        .parse::<f64>()
-                                        .ok()
-                                        .map(|m| (m * 1024.0 * 1024.0).round() as u64);
-                                    s.processes.push(NvmlProcessEntry {
-                                        pid,
-                                        kind: "C".into(),
-                                        vram_bytes: vram,
-                                        name: Some(cols[1].to_string()).filter(|n| !n.is_empty()),
-                                    });
+            s.sample_age_s = Some(0.0);
+            if pci_runtime_is_active(&self.sysfs_root, pci_addr) != Some(false) {
+                if let Some(po) = run_cmd_with_timeout(
+                    &self.smi_bin,
+                    &[
+                        "-i",
+                        pci_addr,
+                        "--query-compute-apps=pid,process_name,used_gpu_memory",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    self.timeout,
+                ) {
+                    if po.status.success() {
+                        if let Ok(txt) = String::from_utf8(po.stdout) {
+                            for line in txt.lines() {
+                                let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                                if cols.len() >= 3 {
+                                    if let Ok(pid) = cols[0].parse::<u32>() {
+                                        let vram = cols[2]
+                                            .parse::<f64>()
+                                            .ok()
+                                            .map(|m| (m * 1024.0 * 1024.0).round() as u64);
+                                        s.processes.push(NvmlProcessEntry {
+                                            pid,
+                                            kind: "C".into(),
+                                            vram_bytes: vram,
+                                            name: Some(cols[1].to_string())
+                                                .filter(|n| !n.is_empty()),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -802,30 +921,19 @@ impl NvmlProvider for NvidiaSmiFallbackProvider {
             }
         }
         if let Ok(mut guard) = self.last_call.lock() {
-            *guard = Some((now, snap.clone()));
+            *guard = Some((std::time::Instant::now(), snap.clone()));
         }
         snap
     }
 }
 
-/// Safe IPC NVML proxy for `asusius-gui`: queries `asusiusd` (`IpcOp::DgpuSample`) so
-/// `asusius-gui` NEVER loads `libnvidia-ml.so.1`, falling back to rate-limited `nvidia-smi`
-/// only when `asusiusd` is offline and PCI `runtime_status == "active"`.
-pub struct IpcNvmlProvider {
+struct IpcProbeConfig {
     sock_path: std::path::PathBuf,
     allow_smi_fallback: bool,
     smi_fallback: NvidiaSmiFallbackProvider,
 }
 
-impl IpcNvmlProvider {
-    pub fn new(sock_path: std::path::PathBuf, allow_smi_fallback: bool) -> Self {
-        Self {
-            sock_path,
-            allow_smi_fallback,
-            smi_fallback: NvidiaSmiFallbackProvider::default(),
-        }
-    }
-
+impl IpcProbeConfig {
     fn query_daemon_sync(&self) -> std::result::Result<Option<NvmlSnapshot>, ()> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
@@ -855,21 +963,147 @@ impl IpcNvmlProvider {
         }
         let data = resp.data.ok_or(())?;
         let out: DgpuStateOutput = serde_json::from_value(data).map_err(|_| ())?;
-        Ok(out.snapshot)
+        Ok(out.snapshot.map(|mut s| {
+            if s.sample_age_s.is_none() {
+                s.sample_age_s = Some(0.0);
+            }
+            s
+        }))
+    }
+}
+
+#[derive(Default)]
+struct DeviceWorkerState {
+    in_flight: bool,
+    worker_spawns: usize,
+    last_snap: Option<(std::time::Instant, Option<NvmlSnapshot>)>,
+}
+
+/// Safe IPC NVML proxy for `asusius-gui`: queries `asusiusd` (`IpcOp::DgpuSample`) on a bounded
+/// per-device worker thread so `asusius-gui` NEVER loads `libnvidia-ml.so.1` and slow probes or
+/// rate-limited `nvidia-smi` fallbacks never block caller threads.
+pub struct IpcNvmlProvider {
+    cfg: std::sync::Arc<IpcProbeConfig>,
+    workers: std::sync::Arc<(
+        Mutex<std::collections::HashMap<String, DeviceWorkerState>>,
+        std::sync::Condvar,
+    )>,
+}
+
+impl IpcNvmlProvider {
+    pub fn new(sock_path: std::path::PathBuf, allow_smi_fallback: bool) -> Self {
+        Self::with_smi_fallback(
+            sock_path,
+            allow_smi_fallback,
+            NvidiaSmiFallbackProvider::default(),
+        )
+    }
+
+    pub fn with_smi_fallback(
+        sock_path: std::path::PathBuf,
+        allow_smi_fallback: bool,
+        smi_fallback: NvidiaSmiFallbackProvider,
+    ) -> Self {
+        Self {
+            cfg: std::sync::Arc::new(IpcProbeConfig {
+                sock_path,
+                allow_smi_fallback,
+                smi_fallback,
+            }),
+            workers: std::sync::Arc::new((
+                Mutex::new(std::collections::HashMap::new()),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn worker_spawn_count(&self, pci_addr: &str) -> usize {
+        self.workers
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| g.get(pci_addr).map(|w| w.worker_spawns))
+            .unwrap_or(0)
     }
 }
 
 impl NvmlProvider for IpcNvmlProvider {
     fn query_active(&self, pci_addr: &str) -> Option<NvmlSnapshot> {
-        match self.query_daemon_sync() {
-            Ok(snap) => snap,
-            Err(()) => {
-                if self.allow_smi_fallback {
-                    self.smi_fallback.query_active(pci_addr)
-                } else {
-                    None
+        const REFRESH_MIN_INTERVAL_S: f64 = 0.75;
+        const WORKER_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(120);
+
+        let (lock, cvar) = &*self.workers;
+        let mut guard = lock.lock().ok()?;
+        let now = std::time::Instant::now();
+        let need_spawn = {
+            let entry = guard.entry(pci_addr.to_string()).or_default();
+            let cache_stale = match entry.last_snap {
+                Some((ts, _)) => now.duration_since(ts).as_secs_f64() >= REFRESH_MIN_INTERVAL_S,
+                None => true,
+            };
+            if !entry.in_flight && cache_stale {
+                entry.in_flight = true;
+                entry.worker_spawns = entry.worker_spawns.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+
+        if need_spawn {
+            let cfg = std::sync::Arc::clone(&self.cfg);
+            let workers = std::sync::Arc::clone(&self.workers);
+            let addr = pci_addr.to_string();
+            let spawn_res = std::thread::Builder::new()
+                .name("asusius-gpu-probe".into())
+                .spawn(move || {
+                    let res = match cfg.query_daemon_sync() {
+                        Ok(snap) => snap,
+                        Err(()) => {
+                            if cfg.allow_smi_fallback {
+                                cfg.smi_fallback.query_active(&addr)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let (wlock, wcvar) = &*workers;
+                    if let Ok(mut wguard) = wlock.lock() {
+                        let st = wguard.entry(addr).or_default();
+                        st.last_snap = Some((std::time::Instant::now(), res));
+                        st.in_flight = false;
+                        wcvar.notify_all();
+                    }
+                });
+            if spawn_res.is_err() {
+                if let Some(st) = guard.get_mut(pci_addr) {
+                    st.in_flight = false;
                 }
+                cvar.notify_all();
+                return None;
             }
         }
+
+        let deadline = std::time::Instant::now() + WORKER_WAIT_CAP;
+        while guard.get(pci_addr).is_some_and(|st| st.in_flight) {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok((next_guard, res)) = cvar.wait_timeout(guard, rem) else {
+                return None;
+            };
+            guard = next_guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+
+        guard.get(pci_addr).and_then(|st| {
+            let (ts, ref snap) = st.last_snap.as_ref()?;
+            let mut cloned = snap.clone()?;
+            cloned.sample_age_s = Some(std::time::Instant::now().duration_since(*ts).as_secs_f64());
+            Some(cloned)
+        })
     }
 }

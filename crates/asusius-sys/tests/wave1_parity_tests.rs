@@ -11,8 +11,8 @@ use std::time::Duration;
 use asusius_core::ipc::{IpcOp, IpcRequest, IpcResponse};
 use asusius_sys::disk::scan_disk_with_progress;
 use asusius_sys::nvml::{
-    DgpuStateMachine, DgpuStateOutput, IpcNvmlProvider, NvmlProvider, NvmlSnapshot,
-    DGPU_IDLE_BACKOFF_S, DGPU_IDLE_SAMPLES,
+    DgpuStateMachine, DgpuStateOutput, IpcNvmlProvider, NvidiaSmiFallbackProvider, NvmlProvider,
+    NvmlSnapshot, DGPU_IDLE_BACKOFF_S, DGPU_IDLE_SAMPLES,
 };
 use asusius_sys::pci::{format_pci_gpu_name, parse_pci_id_hex, parse_pci_ids_text};
 use asusius_sys::procs::{
@@ -395,4 +395,109 @@ fn proc_statm_name_recovery_uid_starttime_and_disk_scan_safety() {
     );
     let _ = json!({});
     let _ = Duration::from_millis(1);
+}
+
+#[test]
+fn c5_nvidia_smi_fallback_times_out_and_reaps_stalled_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    let pci = r.join("sys/bus/pci/devices/0000:01:00.0/power");
+    fs::create_dir_all(&pci).unwrap();
+    fs::write(pci.join("runtime_status"), "active\n").unwrap();
+
+    let fake_smi = r.join("fake-nvidia-smi");
+    fs::write(&fake_smi, "#!/bin/sh\nsleep 10\n").unwrap();
+    fs::set_permissions(&fake_smi, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prov = NvidiaSmiFallbackProvider::with_config(
+        fake_smi.to_string_lossy().into_owned(),
+        r,
+        Duration::from_millis(150),
+        0.0,
+    );
+    let t0 = std::time::Instant::now();
+    let res = prov.query_active("0000:01:00.0");
+    let elapsed = t0.elapsed();
+    assert!(res.is_none(), "stalled nvidia-smi must return None");
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "timed-out nvidia-smi took {elapsed:?}"
+    );
+}
+
+#[test]
+fn c5_nvidia_smi_fallback_refuses_to_wake_suspended_pci_device() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    let pci = r.join("sys/bus/pci/devices/0000:01:00.0/power");
+    fs::create_dir_all(&pci).unwrap();
+    fs::write(pci.join("runtime_status"), "suspended\n").unwrap();
+
+    let marker = r.join("invoked");
+    let fake_smi = r.join("fake-nvidia-smi");
+    fs::write(
+        &fake_smi,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_smi, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prov = NvidiaSmiFallbackProvider::with_config(
+        fake_smi.to_string_lossy().into_owned(),
+        r,
+        Duration::from_millis(500),
+        0.0,
+    );
+    assert!(prov.query_active("0000:01:00.0").is_none());
+    assert!(
+        !marker.exists(),
+        "suspended PCI device must never invoke nvidia-smi"
+    );
+}
+
+#[test]
+fn c5_ipc_nvml_provider_is_nonblocking_on_stalled_socket_and_avoids_duplicate_workers() {
+    let td = tempdir().unwrap();
+    let sock_path = td.path().join("stalled.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let keep_open = std::sync::Arc::new(AtomicBool::new(true));
+    let keep_srv = std::sync::Arc::clone(&keep_open);
+    let srv = std::thread::spawn(move || {
+        // Hold accepted connection open without writing response to simulate stalled daemon.
+        if let Ok((stream, _)) = listener.accept() {
+            while keep_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(stream);
+        }
+    });
+
+    let prov = IpcNvmlProvider::new(sock_path, false);
+    let t0 = std::time::Instant::now();
+    let first = prov.query_active("0000:01:00.0");
+    let d1 = t0.elapsed();
+    assert!(first.is_none());
+    assert!(
+        d1 < Duration::from_millis(300),
+        "first stalled query_active blocked for {d1:?}"
+    );
+    assert_eq!(prov.worker_spawn_count("0000:01:00.0"), 1);
+
+    // Immediate repeated calls while worker is still waiting on 350ms socket timeout must not spawn duplicates.
+    let t1 = std::time::Instant::now();
+    let second = prov.query_active("0000:01:00.0");
+    let d2 = t1.elapsed();
+    assert!(second.is_none());
+    assert!(
+        d2 < Duration::from_millis(300),
+        "second stalled query_active blocked for {d2:?}"
+    );
+    assert_eq!(prov.worker_spawn_count("0000:01:00.0"), 1);
+
+    keep_open.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
 }
