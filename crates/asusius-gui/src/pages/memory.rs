@@ -402,9 +402,14 @@ impl MemoryPage {
         let range_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         range_group.add_css_class("linked");
         let mut range_btns = HashMap::new();
-        for (secs, lbl) in [(60u32, "1 min"), (120, "2 min"), (300, "5 min")] {
+        for (secs, lbl, tip) in [
+            (60u32, "1m", "Last 1 minute"),
+            (120, "2m", "Last 2 minutes"),
+            (300, "5m", "Last 5 minutes"),
+        ] {
             let b = gtk4::ToggleButton::with_label(lbl);
             b.set_active(secs == 120);
+            b.set_tooltip_text(Some(tip));
             range_group.append(&b);
             range_btns.insert(secs, b);
         }
@@ -528,7 +533,7 @@ impl MemoryPage {
                 ChartSeriesSpec::new("Some", "primary", false, false),
                 ChartSeriesSpec::new("Full", "gold", false, false).with_pattern(vec![3.0, 3.0]),
             ],
-            280,
+            180,
             70,
         );
         psi_chart.set_formatter(|v| {
@@ -567,7 +572,7 @@ impl MemoryPage {
                 ChartSeriesSpec::new("In", "slate", false, false),
                 ChartSeriesSpec::new("Out", "gold", false, false).with_pattern(vec![4.0, 3.0]),
             ],
-            280,
+            180,
             70,
         );
         swap_chart.set_formatter(fmt_rate_bps);
