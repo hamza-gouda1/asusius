@@ -22,7 +22,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::pages::{confirm_dialog, esc, PageContext};
+use crate::pages::{a11y_name, confirm_dialog, esc, PageContext};
 use crate::runtime::{validate_signal_target, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::theme::APP_ID;
@@ -658,11 +658,13 @@ struct ProcPageInner {
     tree: gtk4::TreeListModel,
     sel: gtk4::SingleSelection,
     summary: gtk4::Label,
+    toolbar: gtk4::Box,
+    action_bar: gtk4::Box,
+    sel_lbl: gtk4::Label,
     details_btn: gtk4::Button,
     end_btn: gtk4::Button,
     kill_btn: gtk4::Button,
-    collapse_btn: gtk4::Button,
-    kthread_btn: gtk4::ToggleButton,
+    more_act_btn: gtk4::MenuButton,
     search_entry: gtk4::SearchEntry,
     align_id: Option<glib::SourceId>,
     quit_timer: Option<glib::SourceId>,
@@ -683,33 +685,69 @@ impl ProcessesPage {
         outer.set_margin_start(16);
         outer.set_margin_end(16);
 
+        let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let search_entry = gtk4::SearchEntry::new();
         search_entry.set_placeholder_text(Some("Filter by name, command or PID"));
         search_entry.set_width_chars(8);
         search_entry.set_hexpand(true);
         search_entry.set_tooltip_text(Some("Filter by name, command or PID"));
-        outer.append(&search_entry);
+        toolbar.append(&search_entry);
 
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let collapse_btn = gtk4::Button::with_label("Collapse All");
+        let tool_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        tool_btns.set_valign(gtk4::Align::Center);
+        tool_btns.set_halign(gtk4::Align::End);
+
+        let opts_pop = gtk4::Popover::new();
+        let opts_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        opts_box.set_margin_top(6);
+        opts_box.set_margin_bottom(6);
+        opts_box.set_margin_start(6);
+        opts_box.set_margin_end(6);
+        let kthread_chk = gtk4::CheckButton::with_label("Show kernel threads");
+        kthread_chk.add_css_class("tall-check");
+        kthread_chk.set_tooltip_text(Some("Show kernel threads in the flat Processes list"));
+        let collapse_btn = gtk4::Button::with_label("Collapse all groups");
+        collapse_btn.add_css_class("flat");
+        collapse_btn.set_halign(gtk4::Align::Start);
         collapse_btn.set_tooltip_text(Some("Collapse both sections and every app group"));
-        bar.append(&collapse_btn);
+        opts_box.append(&kthread_chk);
+        opts_box.append(&collapse_btn);
+        opts_pop.set_child(Some(&opts_box));
 
-        let kthread_btn = gtk4::ToggleButton::with_label("Show kernel threads");
-        kthread_btn.set_tooltip_text(Some("Show kernel threads in the flat Processes list"));
-        bar.append(&kthread_btn);
+        let opts_btn = gtk4::MenuButton::new();
+        opts_btn.set_icon_name("view-more-symbolic");
+        opts_btn.add_css_class("flat");
+        opts_btn.set_popover(Some(&opts_pop));
+        opts_btn.set_tooltip_text(Some("View options"));
+        a11y_name(&opts_btn, "Process view options");
+        tool_btns.append(&opts_btn);
 
-        let bar_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        bar_spacer.set_hexpand(true);
-        bar.append(&bar_spacer);
+        let info_pop = gtk4::Popover::new();
+        let note = gtk4::Label::new(Some(
+            "CPU is a share of all logical CPUs. Disk I/O is only readable for your own processes. Network use per process needs root (eBPF) and is not shown.",
+        ));
+        note.add_css_class("monitor-note");
+        note.set_xalign(0.0);
+        note.set_max_width_chars(36);
+        note.set_wrap(true);
+        note.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        note.set_margin_top(8);
+        note.set_margin_bottom(8);
+        note.set_margin_start(10);
+        note.set_margin_end(10);
+        info_pop.set_child(Some(&note));
 
-        let details_btn = gtk4::Button::with_label("Details");
-        details_btn.set_sensitive(false);
-        details_btn.set_tooltip_text(Some("Inspect the selected process"));
-        bar.append(&details_btn);
-        outer.append(&bar);
+        let info_btn = gtk4::MenuButton::new();
+        info_btn.set_icon_name("dialog-information-symbolic");
+        info_btn.add_css_class("flat");
+        info_btn.set_popover(Some(&info_pop));
+        info_btn.set_tooltip_text(Some("Measurement notes"));
+        a11y_name(&info_btn, "About process measurements");
+        tool_btns.append(&info_btn);
 
-        let sum_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        toolbar.append(&tool_btns);
+        outer.append(&toolbar);
+
         let summary = gtk4::Label::new(Some("Reading processes…"));
         summary.add_css_class("section-caption");
         summary.add_css_class("numeric");
@@ -717,21 +755,7 @@ impl ProcessesPage {
         summary.set_hexpand(true);
         summary.set_wrap(true);
         summary.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        sum_row.append(&summary);
-
-        let end_btn = gtk4::Button::with_label("Stop");
-        end_btn.set_sensitive(false);
-        end_btn.set_valign(gtk4::Align::Center);
-        end_btn.set_tooltip_text(Some("Ask the selected app or process to quit (SIGTERM)"));
-        sum_row.append(&end_btn);
-
-        let kill_btn = gtk4::Button::with_label("Force Stop");
-        kill_btn.add_css_class("destructive-action");
-        kill_btn.set_sensitive(false);
-        kill_btn.set_valign(gtk4::Align::Center);
-        kill_btn.set_tooltip_text(Some("Kill the selected app or process (SIGKILL)"));
-        sum_row.append(&kill_btn);
-        outer.append(&sum_row);
+        outer.append(&summary);
 
         let sec_apps = Rc::new(RefCell::new(ProcRowData::new(
             RowKey::Section(SECTION_APPS),
@@ -886,14 +910,52 @@ impl ProcessesPage {
         sw.set_child(Some(&cv));
         outer.append(&sw);
 
-        let note = gtk4::Label::new(Some(
-            "CPU is a share of all logical CPUs. Disk I/O is only readable for your own processes. Network use per process needs root (eBPF) and is not shown.",
-        ));
-        note.add_css_class("monitor-note");
-        note.set_xalign(0.0);
-        note.set_wrap(true);
-        note.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        outer.append(&note);
+        let action_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        action_bar.add_css_class("updates-action-bar");
+        action_bar.set_visible(false);
+
+        let sel_lbl = gtk4::Label::new(None);
+        sel_lbl.add_css_class("section-caption");
+        sel_lbl.set_xalign(0.0);
+        sel_lbl.set_hexpand(true);
+        sel_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        sel_lbl.set_valign(gtk4::Align::Center);
+        action_bar.append(&sel_lbl);
+
+        let details_btn = gtk4::Button::with_label("Details");
+        details_btn.set_sensitive(false);
+        details_btn.set_valign(gtk4::Align::Center);
+        details_btn.set_tooltip_text(Some("Inspect the selected process"));
+        action_bar.append(&details_btn);
+
+        let end_btn = gtk4::Button::with_label("Stop");
+        end_btn.set_sensitive(false);
+        end_btn.set_valign(gtk4::Align::Center);
+        end_btn.set_tooltip_text(Some("Ask the selected app or process to quit (SIGTERM)"));
+        action_bar.append(&end_btn);
+
+        let more_pop = gtk4::Popover::new();
+        let more_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        more_box.set_margin_top(6);
+        more_box.set_margin_bottom(6);
+        more_box.set_margin_start(6);
+        more_box.set_margin_end(6);
+        let kill_btn = gtk4::Button::with_label("Force stop (SIGKILL)");
+        kill_btn.add_css_class("destructive-action");
+        kill_btn.set_sensitive(false);
+        kill_btn.set_tooltip_text(Some("Kill the selected app or process (SIGKILL)"));
+        more_box.append(&kill_btn);
+        more_pop.set_child(Some(&more_box));
+
+        let more_act_btn = gtk4::MenuButton::new();
+        more_act_btn.set_icon_name("view-more-symbolic");
+        more_act_btn.add_css_class("flat");
+        more_act_btn.set_valign(gtk4::Align::Center);
+        more_act_btn.set_popover(Some(&more_pop));
+        more_act_btn.set_tooltip_text(Some("More process actions"));
+        a11y_name(&more_act_btn, "More process actions");
+        action_bar.append(&more_act_btn);
+        outer.append(&action_bar);
 
         let mut expanded = HashMap::new();
         expanded.insert(SECTION_APPS.to_string(), true);
@@ -928,11 +990,13 @@ impl ProcessesPage {
             tree,
             sel: sel.clone(),
             summary,
+            toolbar,
+            action_bar,
+            sel_lbl,
             details_btn: details_btn.clone(),
             end_btn: end_btn.clone(),
             kill_btn: kill_btn.clone(),
-            collapse_btn: collapse_btn.clone(),
-            kthread_btn: kthread_btn.clone(),
+            more_act_btn,
             search_entry: search_entry.clone(),
             align_id: None,
             quit_timer: None,
@@ -944,6 +1008,7 @@ impl ProcessesPage {
         {
             let w = Rc::downgrade(&inner);
             collapse_btn.connect_clicked(move |_| {
+                opts_pop.popdown();
                 if let Some(rc) = w.upgrade() {
                     collapse_all(&rc);
                 }
@@ -960,9 +1025,9 @@ impl ProcessesPage {
         }
         {
             let w = Rc::downgrade(&inner);
-            kthread_btn.connect_toggled(move |tb| {
+            kthread_chk.connect_toggled(move |cb| {
                 if let Some(rc) = w.upgrade() {
-                    rc.borrow_mut().include_kthreads = tb.is_active();
+                    rc.borrow_mut().include_kthreads = cb.is_active();
                     rebuild(&rc, true);
                 }
             });
@@ -1004,6 +1069,7 @@ impl ProcessesPage {
         {
             let w = Rc::downgrade(&inner);
             kill_btn.connect_clicked(move |_| {
+                more_pop.popdown();
                 if let Some(rc) = w.upgrade() {
                     end_selected_task(&rc, true);
                 }
@@ -1583,7 +1649,19 @@ fn refusal_for_row(r: &ProcRowData, own_pid: u32) -> Option<String> {
 }
 
 fn on_selection_changed(rc: &Rc<RefCell<ProcPageInner>>) {
-    let (rebuilding, close_dlg, sel_row, own_pid, own_uid, details_btn, end_btn, kill_btn) = {
+    let (
+        rebuilding,
+        close_dlg,
+        sel_row,
+        own_pid,
+        own_uid,
+        action_bar,
+        sel_lbl,
+        details_btn,
+        end_btn,
+        kill_btn,
+        more_act_btn,
+    ) = {
         let st = rc.borrow();
         (
             st.rebuilding,
@@ -1591,9 +1669,12 @@ fn on_selection_changed(rc: &Rc<RefCell<ProcPageInner>>) {
             selected_row(&st),
             st.own_pid,
             st.own_uid,
+            st.action_bar.clone(),
+            st.sel_lbl.clone(),
             st.details_btn.clone(),
             st.end_btn.clone(),
             st.kill_btn.clone(),
+            st.more_act_btn.clone(),
         )
     };
 
@@ -1604,34 +1685,59 @@ fn on_selection_changed(rc: &Rc<RefCell<ProcPageInner>>) {
         }
     }
 
-    let (is_proc, mine, refusal_tip) = if let Some(ref row_rc) = sel_row {
+    let (show_bar, is_proc, mine, sel_text, refusal_tip) = if let Some(ref row_rc) = sel_row {
         let r = row_rc.borrow();
-        let is_p = r.kind == RowKind::Proc && r.pid.is_some();
-        let ref_msg = refusal_for_row(&r, own_pid);
-        let own_ok = r.kind != RowKind::Section && !r.mixed_uids && r.uid == Some(own_uid);
-        let can_sig = own_ok && ref_msg.is_none();
-        let tip = if r.kind == RowKind::Section {
-            Some("Select an app or a process to stop it".to_string())
-        } else if !can_sig {
-            Some(
-                ref_msg
-                    .unwrap_or_else(|| "Owned by another user: stopping it needs root".to_string()),
+        if r.kind == RowKind::Section {
+            (
+                false,
+                false,
+                false,
+                String::new(),
+                Some("Select an app or a process to stop it".to_string()),
             )
         } else {
-            None
-        };
-        (is_p, can_sig, tip)
+            let is_p = r.kind == RowKind::Proc && r.pid.is_some();
+            let ref_msg = refusal_for_row(&r, own_pid);
+            let own_ok = !r.mixed_uids && r.uid == Some(own_uid);
+            let can_sig = own_ok && ref_msg.is_none();
+            let tip =
+                if !can_sig {
+                    Some(ref_msg.unwrap_or_else(|| {
+                        "Owned by another user: stopping it needs root".to_string()
+                    }))
+                } else {
+                    None
+                };
+            let title = if let Some(pid) = r.pid {
+                format!("{} (PID {pid})", r.name)
+            } else if r.count > 0 {
+                format!("{} ({} processes)", r.name, r.count)
+            } else {
+                r.name.clone()
+            };
+            let label = match tip.as_deref() {
+                Some(why) => format!("{title} · {why}"),
+                None => title,
+            };
+            (true, is_p, can_sig, label, tip)
+        }
     } else {
         (
             false,
             false,
+            false,
+            String::new(),
             Some("Select an app or a process to stop it".to_string()),
         )
     };
 
+    action_bar.set_visible(show_bar);
+    sel_lbl.set_text(&sel_text);
+    details_btn.set_visible(is_proc);
     details_btn.set_sensitive(is_proc);
     end_btn.set_sensitive(mine);
     kill_btn.set_sensitive(mine);
+    more_act_btn.set_sensitive(mine);
     end_btn.set_tooltip_text(Some(
         refusal_tip
             .as_deref()
@@ -2260,36 +2366,33 @@ impl PageWidget for ProcessesPage {
 
     fn on_breakpoint(&mut self, level: u8) {
         let narrow = level >= 3;
-        let (cols, cv, shown, align_id, collapse_btn, kthread_btn, search_entry, details_btn) = {
+        let (cols, cv, shown, align_id, toolbar, action_bar, search_entry) = {
             let st = self.inner.borrow();
             (
                 st.cols.clone(),
                 st.cv.clone(),
                 st.shown,
                 st.align_id.is_some(),
-                st.collapse_btn.clone(),
-                st.kthread_btn.clone(),
+                st.toolbar.clone(),
+                st.action_bar.clone(),
                 st.search_entry.clone(),
-                st.details_btn.clone(),
             )
         };
-        collapse_btn.set_label(if narrow { "Collapse" } else { "Collapse All" });
-        kthread_btn.set_label(if narrow {
-            "Kernel"
+        toolbar.set_orientation(if narrow {
+            gtk4::Orientation::Vertical
         } else {
-            "Show kernel threads"
+            gtk4::Orientation::Horizontal
+        });
+        action_bar.set_orientation(if narrow {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
         });
         search_entry.set_placeholder_text(Some(if narrow {
             "Filter processes"
         } else {
             "Filter by name, command or PID"
         }));
-        if narrow {
-            details_btn.set_icon_name("dialog-information-symbolic");
-            details_btn.set_tooltip_text(Some("Details: inspect the selected process"));
-        } else {
-            details_btn.set_label("Details");
-        }
 
         let mut changed = false;
         for (ckey, col) in cols {
