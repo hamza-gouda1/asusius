@@ -1123,8 +1123,14 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
     }
 
     let mut ok = true;
-    // Allow background telemetry sampler 1.2s so live Monitor pages show non-empty curves
-    glib::timeout_future(Duration::from_millis(1200)).await;
+    // Allow background telemetry sampler to populate curves before capturing pages
+    // (default 1200ms in CI; set ASUSIUS_QA_WARMUP_SECS=1..60 for fuller screenshot trends).
+    let warmup_ms = std::env::var("ASUSIUS_QA_WARMUP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 60) * 1000)
+        .unwrap_or(1200);
+    glib::timeout_future(Duration::from_millis(warmup_ms)).await;
 
     let sm = adw::StyleManager::default();
     sm.set_color_scheme(adw::ColorScheme::ForceDark);
