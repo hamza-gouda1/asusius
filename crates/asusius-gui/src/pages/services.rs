@@ -142,11 +142,22 @@ enum SvcCol {
 impl SvcCol {
     const ALL: [(Self, &'static str, i32); 5] = [
         (Self::Name, "Name", 0),
-        (Self::State, "State", 9),
+        (Self::State, "State", 11),
         (Self::Enabled, "Enabled", 9),
         (Self::Pid, "PID", 7),
         (Self::Memory, "Memory", 9),
     ];
+}
+
+fn format_state_symbol_text(u: &ServiceUnit) -> String {
+    let label = u.state_text();
+    match u.state_tone() {
+        "ok" => format!("● {label}"),
+        "dim" => format!("○ {label}"),
+        "err" => format!("✕ {label}"),
+        "warn" => format!("◐ {label}"),
+        _ => label,
+    }
 }
 
 struct SvcRowData {
@@ -158,7 +169,7 @@ impl SvcRowData {
     fn text(&self, col: SvcCol) -> String {
         match col {
             SvcCol::Name => self.unit.name.clone(),
-            SvcCol::State => self.unit.state_text(),
+            SvcCol::State => format_state_symbol_text(&self.unit),
             SvcCol::Enabled => self.unit.enabled_text().to_string(),
             SvcCol::Pid => self
                 .unit
@@ -267,8 +278,11 @@ struct SvcPageInner {
     cv: gtk4::ColumnView,
     cols: HashMap<SvcCol, gtk4::ColumnViewColumn>,
     kind_dd: gtk4::DropDown,
+    state_dd: gtk4::DropDown,
+    content_stack: gtk4::Stack,
     load_spinner: gtk4::Spinner,
     summary: gtk4::Label,
+    failed_btn: gtk4::Button,
     details_box: gtk4::Box,
     d_title: gtk4::Label,
     d_state: gtk4::Label,
@@ -327,12 +341,6 @@ impl ServicesPage {
         outer.append(&bar);
 
         let summary_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let load_spinner = gtk4::Spinner::new();
-        load_spinner.set_spinning(false);
-        load_spinner.set_visible(false);
-        load_spinner.set_valign(gtk4::Align::Center);
-        summary_row.append(&load_spinner);
-
         let summary = gtk4::Label::new(Some("Loading systemd units…"));
         summary.add_css_class("section-caption");
         summary.add_css_class("numeric");
@@ -341,6 +349,16 @@ impl ServicesPage {
         summary.set_wrap(true);
         summary.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         summary_row.append(&summary);
+
+        let failed_btn = gtk4::Button::with_label("0 failed");
+        failed_btn.add_css_class("pill");
+        failed_btn.add_css_class("err");
+        failed_btn.add_css_class("flat");
+        failed_btn.add_css_class("numeric");
+        failed_btn.set_valign(gtk4::Align::Center);
+        failed_btn.set_visible(false);
+        failed_btn.set_tooltip_text(Some("Filter to failed units"));
+        summary_row.append(&failed_btn);
         outer.append(&summary_row);
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -367,7 +385,7 @@ impl ServicesPage {
                         lab.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                     }
                     SvcCol::State => {
-                        lab.set_xalign(0.5);
+                        lab.set_xalign(0.0);
                         lab.set_width_chars(chars);
                         lab.set_halign(gtk4::Align::Start);
                         lab.add_css_class("svc-state");
@@ -429,7 +447,29 @@ impl ServicesPage {
         sw.set_vexpand(true);
         sw.add_css_class("proc-frame");
         sw.set_child(Some(&cv));
-        outer.append(&sw);
+
+        let loading_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        loading_box.add_css_class("proc-frame");
+        loading_box.set_vexpand(true);
+        loading_box.set_valign(gtk4::Align::Fill);
+        let load_inner = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        load_inner.set_halign(gtk4::Align::Center);
+        load_inner.set_valign(gtk4::Align::Center);
+        load_inner.set_vexpand(true);
+        let load_spinner = gtk4::Spinner::new();
+        load_spinner.set_spinning(false);
+        let load_lbl = gtk4::Label::new(Some("Loading systemd units…"));
+        load_lbl.add_css_class("dim-label");
+        load_inner.append(&load_spinner);
+        load_inner.append(&load_lbl);
+        loading_box.append(&load_inner);
+
+        let content_stack = gtk4::Stack::new();
+        content_stack.set_vexpand(true);
+        content_stack.add_named(&sw, Some("list"));
+        content_stack.add_named(&loading_box, Some("loading"));
+        content_stack.set_visible_child_name("list");
+        outer.append(&content_stack);
 
         // Persistent inline .svc-details card
         let details_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -516,8 +556,11 @@ impl ServicesPage {
             cv: cv.clone(),
             cols,
             kind_dd: kind_dd.clone(),
+            state_dd: state_dd.clone(),
+            content_stack,
             load_spinner,
             summary,
+            failed_btn: failed_btn.clone(),
             details_box,
             d_title,
             d_state,
@@ -576,6 +619,23 @@ impl ServicesPage {
                         rc.borrow_mut().state_filter = s;
                         rebuild_services(&rc);
                     }
+                }
+            });
+        }
+        {
+            let w = Rc::downgrade(&inner);
+            failed_btn.connect_clicked(move |_| {
+                if let Some(rc) = w.upgrade() {
+                    let (cur_filter, state_dd) = {
+                        let st = rc.borrow();
+                        (st.state_filter, st.state_dd.clone())
+                    };
+                    let next_idx = if cur_filter == StateFilterUi::Failed {
+                        0u32 // All
+                    } else {
+                        2u32 // Failed
+                    };
+                    state_dd.set_selected(next_idx);
                 }
             });
         }
@@ -655,13 +715,14 @@ fn active_sort(st: &SvcPageInner) -> (SvcCol, bool) {
 }
 
 fn trigger_fetch(rc: &Rc<RefCell<SvcPageInner>>) {
-    let (busy, shown, scope, empty, spinner, summary, hub) = {
+    let (busy, shown, scope, empty, content_stack, spinner, summary, hub) = {
         let st = rc.borrow();
         (
             st.busy,
             st.shown,
             st.scope,
             st.units.is_empty(),
+            st.content_stack.clone(),
             st.load_spinner.clone(),
             st.summary.clone(),
             Rc::clone(&st.ctx.hub),
@@ -672,9 +733,9 @@ fn trigger_fetch(rc: &Rc<RefCell<SvcPageInner>>) {
     }
     rc.borrow_mut().busy = true;
     if empty {
-        spinner.set_visible(true);
+        content_stack.set_visible_child_name("loading");
         spinner.set_spinning(true);
-        summary.set_text("Loading systemd units…");
+        summary.set_text("Reading systemd units…");
     }
     hub.send(GuiCommand::FetchServices(scope));
 }
@@ -688,7 +749,7 @@ fn switch_scope(rc: &Rc<RefCell<SvcPageInner>>, new_scope: ServiceScope) {
         st.scope = new_scope;
         st.busy = false;
         st.load_spinner.set_spinning(false);
-        st.load_spinner.set_visible(false);
+        st.content_stack.set_visible_child_name("list");
         st.store.remove_all();
         st.rows.clear();
         st.rows.shrink_to_fit();
@@ -808,11 +869,23 @@ fn rebuild_services(rc: &Rc<RefCell<SvcPageInner>>) {
         format!("{all_total} unit{}", if all_total == 1 { "" } else { "s" })
     };
     st.load_spinner.set_spinning(false);
-    st.load_spinner.set_visible(false);
+    st.content_stack.set_visible_child_name("list");
     st.summary.set_text(&format!(
-        "{shown_txt} · {all_running} running · {all_failed} failed · {} units",
+        "{shown_txt} · {all_running} running · {} units",
         scope.as_str()
     ));
+    if all_failed > 0 {
+        st.failed_btn.set_label(&format!("{all_failed} failed"));
+        st.failed_btn
+            .set_tooltip_text(Some(if state_filter == StateFilterUi::Failed {
+                "Show all states"
+            } else {
+                "Filter to failed units"
+            }));
+        st.failed_btn.set_visible(true);
+    } else {
+        st.failed_btn.set_visible(false);
+    }
 
     let refreshed_sel =
         sel_name_before.and_then(|sn| st.rows.get(&sn).map(|r| r.borrow().unit.clone()));
@@ -882,7 +955,7 @@ fn render_details(rc: &Rc<RefCell<SvcPageInner>>, u: &ServiceUnit, fetch: bool) 
     d_title.set_label(&u.name);
     d_title.set_tooltip_text(Some(&u.name));
 
-    d_state.set_label(&u.state_text());
+    d_state.set_label(&format_state_symbol_text(u));
     let tone = u.state_tone();
     for cls in ["ok", "err", "warn", "dim"] {
         if cls == tone {
@@ -892,11 +965,13 @@ fn render_details(rc: &Rc<RefCell<SvcPageInner>>, u: &ServiceUnit, fetch: bool) 
         }
     }
 
-    d_desc.set_label(if u.description.is_empty() {
-        "No description"
+    if u.description.trim().is_empty() {
+        d_desc.set_visible(false);
+        d_desc.set_label("");
     } else {
-        &u.description
-    });
+        d_desc.set_visible(true);
+        d_desc.set_label(&u.description);
+    }
 
     let mut meta = vec![
         format!("{} ({})", u.active_state, u.sub_state),
@@ -1046,7 +1121,7 @@ impl PageWidget for ServicesPage {
         st.shown = false;
         st.busy = false;
         st.load_spinner.set_spinning(false);
-        st.load_spinner.set_visible(false);
+        st.content_stack.set_visible_child_name("list");
         st.store.remove_all();
         st.rows.clear();
         st.rows.shrink_to_fit();
@@ -1096,7 +1171,10 @@ impl PageWidget for ServicesPage {
                     }
                     Err(err) => {
                         spinner.set_spinning(false);
-                        spinner.set_visible(false);
+                        self.inner
+                            .borrow()
+                            .content_stack
+                            .set_visible_child_name("list");
                         summary.set_label(&format!(
                             "The {} unit list could not be read from systemd. Try switching the scope or pressing Ctrl+R.",
                             cur_scope.as_str()
