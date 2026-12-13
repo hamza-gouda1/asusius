@@ -171,6 +171,15 @@ try {
     GLib.rmdir(tmpDir);
 } catch { /* ignore */ }
 
+const extPath = GLib.build_filenamev([
+    GLib.get_current_dir(), 'extension', 'asusius-quick@hamza-gouda', 'extension.js',
+]);
+const [loadedExt, extBytes] = GLib.file_get_contents(extPath);
+ok(loadedExt, 'read extension.js for E3 IPC loop guard');
+const extSource = loadedExt ? new TextDecoder('utf-8').decode(extBytes) : '';
+ok(!extSource.includes('new DaemonIpcSource'),
+    'E3 extension.js must not eagerly construct an unused DaemonIpcSource reconnect loop');
+
 print(`${passed} passed, ${failed} failed`);
 if (failed)
     System.exit(1);

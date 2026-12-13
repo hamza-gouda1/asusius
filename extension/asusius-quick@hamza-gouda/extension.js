@@ -20,7 +20,6 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
 import {AsusdProfileSource, GpuModeSource, PpdProfileSource} from './dbus.js';
-import {DaemonIpcSource} from './ipc.js';
 import {GestureWatcher, shellActions} from './gestures.js';
 import {createGestureInput} from './gesture_input.js';
 import {
@@ -309,7 +308,6 @@ export default class AsusiusQuickExtension extends Extension {
             this._asusd = new AsusdProfileSource();
             this._ppd = new PpdProfileSource();
             this._gpu = new GpuModeSource();
-            this._daemonIpc = new DaemonIpcSource();
             this._model = new ProfileModel([
                 {name: 'asusd', source: this._asusd},
                 {name: 'ppd', source: this._ppd},
@@ -424,7 +422,5 @@ export default class AsusiusQuickExtension extends Extension {
         this._asusd = null;
         this._ppd?.destroy();
         this._ppd = null;
-        this._daemonIpc?.destroy();
-        this._daemonIpc = null;
     }
 }
