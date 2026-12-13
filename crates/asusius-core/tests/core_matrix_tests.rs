@@ -494,6 +494,7 @@ fn scenario_and_game_mode_validation_boundaries() {
         exit_debounce_s: 4,
         require_ac: false,
         custom_process_names: vec![],
+        per_game_scenarios: BTreeMap::new(),
     };
     assert!(gm.validate().is_err());
 }

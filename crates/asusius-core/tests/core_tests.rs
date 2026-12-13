@@ -325,6 +325,9 @@ fn scenarios_and_game_mode_validation() {
     };
     assert!(bad.validate().is_err());
 
+    let mut per_game = BTreeMap::new();
+    per_game.insert("Hades.exe".into(), "balanced".into());
+    per_game.insert("Hades".into(), "quiet-study".into());
     let gm = GameModeConfig {
         enabled: true,
         scenario_id: "docked-max".into(),
@@ -332,8 +335,23 @@ fn scenarios_and_game_mode_validation() {
         exit_debounce_s: 5,
         require_ac: false,
         custom_process_names: vec!["cyberpunk2077".into()],
+        per_game_scenarios: per_game,
     };
     assert!(gm.validate().is_ok());
+    assert_eq!(
+        gm.scenario_for_process("hades.exe", "/games/Hades/Hades.exe"),
+        "balanced"
+    );
+    assert_eq!(gm.scenario_for_process("hades", "hades"), "quiet-study");
+    assert_eq!(
+        gm.scenario_for_process("cyberpunk2077", "/games/cyberpunk2077"),
+        "docked-max"
+    );
+    let mut bad_gm = gm.clone();
+    bad_gm
+        .per_game_scenarios
+        .insert("".into(), "balanced".into());
+    assert!(bad_gm.validate().is_err());
     let snap = ScenarioSnapshot {
         version: ScenarioSnapshot::VERSION,
         scenario_id: "docked-max".into(),

@@ -149,6 +149,8 @@ pub struct GameModeConfig {
     pub require_ac: bool,
     #[serde(default)]
     pub custom_process_names: Vec<String>,
+    #[serde(default)]
+    pub per_game_scenarios: BTreeMap<String, String>,
 }
 
 fn default_game_scenario() -> String {
@@ -168,6 +170,7 @@ impl Default for GameModeConfig {
             exit_debounce_s: default_debounce(),
             require_ac: false,
             custom_process_names: Vec::new(),
+            per_game_scenarios: BTreeMap::new(),
         }
     }
 }
@@ -191,7 +194,46 @@ impl GameModeConfig {
                 )));
             }
         }
+        if self.per_game_scenarios.len() > 64 {
+            return Err(AsusiusError::Validation(
+                "game_mode.per_game_scenarios capped at 64 entries".into(),
+            ));
+        }
+        for (pat, sid) in &self.per_game_scenarios {
+            let p = pat.trim();
+            let s = sid.trim();
+            if p.is_empty() || p.len() > 128 || p.chars().any(char::is_control) {
+                return Err(AsusiusError::Validation(format!(
+                    "invalid game_mode per-game pattern {pat:?}"
+                )));
+            }
+            if s.is_empty() || s.len() > 64 || s.chars().any(char::is_control) {
+                return Err(AsusiusError::Validation(format!(
+                    "invalid game_mode per-game preset id {sid:?}"
+                )));
+            }
+        }
         Ok(self)
+    }
+
+    /// Resolve which preset ID applies to a detected game process.
+    /// Explicit longest matching `per_game_scenarios` entry wins; otherwise falls back to `scenario_id`.
+    pub fn scenario_for_process(&self, proc_name: &str, cmdline: &str) -> &str {
+        let name_l = proc_name.trim().to_ascii_lowercase();
+        let cmd_l = cmdline.to_ascii_lowercase();
+        let mut best: Option<(usize, &str)> = None;
+        for (pat, sid) in &self.per_game_scenarios {
+            let p = pat.trim().to_ascii_lowercase();
+            let target = sid.trim();
+            if !p.is_empty()
+                && !target.is_empty()
+                && (name_l == p || cmd_l.contains(&p))
+                && best.is_none_or(|(blen, _)| p.len() > blen)
+            {
+                best = Some((p.len(), target));
+            }
+        }
+        best.map_or(self.scenario_id.as_str(), |(_, s)| s)
     }
 }
 

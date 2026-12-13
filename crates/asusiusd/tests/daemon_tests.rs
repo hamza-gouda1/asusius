@@ -262,6 +262,7 @@ async fn game_mode_debounce_snapshot_restore_sleep_and_crash_recovery() {
         exit_debounce_s: 4,
         require_ac: false,
         custom_process_names: vec!["cyberpunk2077".into()],
+        per_game_scenarios: BTreeMap::new(),
     };
 
     let game_proc = ProcEntry {
@@ -346,6 +347,65 @@ async fn game_mode_debounce_snapshot_restore_sleep_and_crash_recovery() {
     assert_eq!(rec, GameModeTransition::RecoveredCrash("docked-max".into()));
     assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Quiet);
     assert!(!gm2.snapshot_path().exists());
+}
+
+#[tokio::test]
+async fn game_mode_per_game_override_beats_reaper_wrapper_and_restores() {
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    setup_fake_sys(&sys_dir);
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let dbus = MockDbusTransport::default();
+    let scens = builtin_scenarios();
+    let mut per_game = BTreeMap::new();
+    per_game.insert("balatro.exe".into(), "quiet-study".into());
+    let cfg = GameModeConfig {
+        enabled: true,
+        scenario_id: "docked-max".into(),
+        enter_debounce_s: 0,
+        exit_debounce_s: 0,
+        require_ac: false,
+        custom_process_names: Vec::new(),
+        per_game_scenarios: per_game,
+    };
+
+    // Wrapper `reaper` appears before `Balatro.exe`, yet per-game match must win.
+    let procs = [
+        ProcEntry {
+            pid: 100,
+            ppid: 1,
+            start: 10,
+            name: "reaper".into(),
+            cmdline: "/home/user/.local/share/Steam/ubuntu12_32/reaper SteamLaunch".into(),
+            uid: Some(1000),
+            state: 'S',
+            threads: 1,
+            kthread: false,
+            ..Default::default()
+        },
+        ProcEntry {
+            pid: 101,
+            ppid: 100,
+            start: 11,
+            name: "Balatro.exe".into(),
+            cmdline: "Z:\\steamapps\\common\\Balatro\\Balatro.exe".into(),
+            uid: Some(1000),
+            state: 'S',
+            threads: 2,
+            kthread: false,
+            ..Default::default()
+        },
+    ];
+
+    let mut gm = GameModeController::new(&st_dir);
+    let tr = gm.step(&cfg, &scens, &procs, &sysfs, &dbus, 10.0).await;
+    assert_eq!(tr, GameModeTransition::Activated("quiet-study".into()));
+    assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Quiet);
+
+    let tr_exit = gm.step(&cfg, &scens, &[], &sysfs, &dbus, 12.0).await;
+    assert_eq!(tr_exit, GameModeTransition::Restored("quiet-study".into()));
+    assert_eq!(dbus.get_profile().await.unwrap().0, Profile::Balanced);
 }
 
 struct CountingNvml(AtomicUsize);

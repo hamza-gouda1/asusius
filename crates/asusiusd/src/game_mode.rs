@@ -76,9 +76,36 @@ pub fn current_no_new_privs() -> bool {
 pub struct GameMatch {
     pub pid: u32,
     pub process: String,
+    pub cmdline: String,
 }
 
 pub fn find_running_game(procs: &[ProcEntry], cfg: &GameModeConfig) -> Option<GameMatch> {
+    // 1. Check explicit per-game override keys first so specific titles beat Steam wrappers like `reaper`.
+    let mut best_override: Option<(usize, &ProcEntry)> = None;
+    for p in procs {
+        if p.kthread {
+            continue;
+        }
+        let name_l = p.name.trim().to_ascii_lowercase();
+        let cmd_l = p.cmdline.to_ascii_lowercase();
+        for pat in cfg.per_game_scenarios.keys() {
+            let pl = pat.trim().to_ascii_lowercase();
+            if !pl.is_empty()
+                && (name_l == pl || cmd_l.contains(&pl))
+                && best_override.is_none_or(|(blen, _)| pl.len() > blen)
+            {
+                best_override = Some((pl.len(), p));
+            }
+        }
+    }
+    if let Some((_, p)) = best_override {
+        return Some(GameMatch {
+            pid: p.pid,
+            process: p.name.clone(),
+            cmdline: p.cmdline.clone(),
+        });
+    }
+
     let mut custom: BTreeSet<String> = cfg
         .custom_process_names
         .iter()
@@ -99,12 +126,14 @@ pub fn find_running_game(procs: &[ProcEntry], cfg: &GameModeConfig) -> Option<Ga
             return Some(GameMatch {
                 pid: p.pid,
                 process: p.name.clone(),
+                cmdline: p.cmdline.clone(),
             });
         }
         if cmd_l.contains("steamapps/common/") || cmd_l.contains("/reaper ") {
             return Some(GameMatch {
                 pid: p.pid,
                 process: p.name.clone(),
+                cmdline: p.cmdline.clone(),
             });
         }
         for pat in &cfg.custom_process_names {
@@ -113,6 +142,7 @@ pub fn find_running_game(procs: &[ProcEntry], cfg: &GameModeConfig) -> Option<Ga
                 return Some(GameMatch {
                     pid: p.pid,
                     process: p.name.clone(),
+                    cmdline: p.cmdline.clone(),
                 });
             }
         }
@@ -296,7 +326,12 @@ impl GameModeController {
             self.last_seen_game_ts = Some(now_s);
             let first = *self.first_seen_game_ts.get_or_insert(now_s);
             if self.active.is_none() && (now_s - first) >= cfg.enter_debounce_s as f64 {
-                if let Some(sc) = scenarios.iter().find(|s| s.id == cfg.scenario_id) {
+                let target_id = cfg.scenario_for_process(&m.process, &m.cmdline);
+                if let Some(sc) = scenarios
+                    .iter()
+                    .find(|s| s.id == target_id)
+                    .or_else(|| scenarios.iter().find(|s| s.id == cfg.scenario_id))
+                {
                     let mut snap = self.capture_snapshot(
                         sc,
                         ScenarioOwner::GameMode,
