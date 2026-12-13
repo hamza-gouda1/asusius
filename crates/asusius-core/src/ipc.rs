@@ -141,6 +141,7 @@ pub enum IpcEventKind {
     UpdatesChanged,
     EffectsChanged,
     DaemonStopping,
+    SubscriptionLagged,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

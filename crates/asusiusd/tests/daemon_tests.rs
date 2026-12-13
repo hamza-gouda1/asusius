@@ -1110,3 +1110,147 @@ fn c8_sampler_marks_unknown_ac_and_requires_d3cold_for_sleeping_dgpu() {
     assert!(s3.dgpu_active);
     assert_eq!(s3.dgpu_evidence, DgpuEvidence::Active);
 }
+
+struct DummyIpcHandler;
+
+impl asusiusd::ipc_server::IpcCommandHandler for DummyIpcHandler {
+    fn handle_request<'a>(
+        &'a self,
+        req: asusius_core::ipc::IpcRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = asusius_core::ipc::IpcResponse> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            asusius_core::ipc::IpcResponse::ok(req.id, json!({"op": format!("{:?}", req.op)}))
+        })
+    }
+}
+
+#[tokio::test]
+async fn d2_fragmented_request_interleaved_with_broadcast_preserves_prefix() {
+    use asusius_core::ipc::{IpcEvent, IpcEventKind};
+    use asusiusd::ipc_server::{serve_client, SubscriberHub};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let (srv_stream, cli_stream) = UnixStream::pair().unwrap();
+    let hub = SubscriberHub::new();
+    let hub_srv = hub.clone();
+    let srv_task = tokio::spawn(async move {
+        serve_client(srv_stream, hub_srv, Arc::new(DummyIpcHandler)).await;
+    });
+
+    let (r, mut w) = cli_stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+
+    w.write_all(b"{\"v\":1,\"id\":\"sub1\",\"op\":\"subscribe\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("subscribed"), "{line}");
+
+    // Send fragmented request prefix without newline, wait for server to consume prefix.
+    w.write_all(b"{\"v\":1,\"id\":\"frag1\",").await.unwrap();
+    w.flush().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Broadcast an event while read_bounded_line_into is mid-frame in tokio::select!
+    hub.broadcast(&IpcEvent::new(
+        IpcEventKind::StateUpdated,
+        1.0,
+        json!({"n": 1}),
+    ))
+    .await;
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("state_updated"), "{line}");
+
+    // Now send remaining suffix + newline: prefix must NOT be lost!
+    w.write_all(b"\"op\":\"status\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let resp: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["id"], "frag1");
+    assert_eq!(resp["ok"], true);
+
+    drop(w);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn d2_lagged_subscriber_receives_lag_notice_and_clean_disconnect() {
+    use asusius_core::ipc::{IpcEvent, IpcEventKind, CLIENT_CHANNEL_CAP};
+    use asusiusd::ipc_server::{serve_client, SubscriberHub};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let (srv_stream, cli_stream) = UnixStream::pair().unwrap();
+    let hub = SubscriberHub::new();
+    let hub_srv = hub.clone();
+    let srv_task = tokio::spawn(async move {
+        serve_client(srv_stream, hub_srv, Arc::new(DummyIpcHandler)).await;
+    });
+
+    let (r, mut w) = cli_stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+
+    w.write_all(b"{\"v\":1,\"id\":\"sub1\",\"op\":\"subscribe\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("subscribed"), "{line}");
+
+    // Overflow CLIENT_CHANNEL_CAP in one tight loop so hub evicts this subscriber.
+    for i in 0..(CLIENT_CHANNEL_CAP + 8) {
+        hub.broadcast(&IpcEvent::new(
+            IpcEventKind::StateUpdated,
+            i as f64,
+            json!({"i": i}),
+        ))
+        .await;
+    }
+    assert_eq!(hub.active_count().await, 0);
+
+    // Resume reading: client must receive queued events, subscription_lagged notice, then EOF.
+    let mut saw_lag = false;
+    let mut saw_eof = false;
+    for _ in 0..(CLIENT_CHANNEL_CAP + 16) {
+        line.clear();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("lagged client must not hang after channel closes")
+        .unwrap();
+        if n == 0 {
+            saw_eof = true;
+            break;
+        }
+        if line.contains("subscription_lagged") {
+            let ev: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(ev["data"]["resync_required"], true);
+            saw_lag = true;
+        }
+    }
+    assert!(
+        saw_lag,
+        "lagged subscriber must observe subscription_lagged"
+    );
+    assert!(
+        saw_eof,
+        "lagged subscriber must observe explicit EOF disconnect"
+    );
+
+    drop(w);
+    let _ = srv_task.await;
+}

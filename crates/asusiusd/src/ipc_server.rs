@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use asusius_core::config::{acquire_private_lock, prepare_private_dir};
 use asusius_core::ipc::{
-    IpcEvent, IpcOp, IpcRequest, IpcResponse, CLIENT_CHANNEL_CAP, MAX_CLIENT_LINE,
+    IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse, CLIENT_CHANNEL_CAP, MAX_CLIENT_LINE,
 };
 use asusius_core::{AsusiusError, Result};
 use rustix::net::sockopt::socket_peercred;
@@ -84,24 +84,27 @@ pub fn verify_peer_uid(stream: &UnixStream) -> bool {
     cred.uid == getuid()
 }
 
-/// Read a single NDJSON line bounded strictly by `max_bytes` so clients cannot force OOM.
-pub async fn read_bounded_line<R: AsyncRead + Unpin>(
+/// Read a single NDJSON line bounded strictly by `max_bytes` into a persistent buffer
+/// so partial frames survive `tokio::select!` cancellation across interleaved events.
+pub async fn read_bounded_line_into<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> io::Result<Option<String>> {
-    let mut buf = Vec::with_capacity(256);
     loop {
         let avail = reader.fill_buf().await?;
         if avail.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
             }
-            let s = String::from_utf8(buf)
+            let taken = std::mem::take(buf);
+            let s = String::from_utf8(taken)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 frame"))?;
             return Ok(Some(s));
         }
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             if buf.len() + pos > max_bytes {
+                buf.clear();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "IPC line exceeds limit",
@@ -109,11 +112,13 @@ pub async fn read_bounded_line<R: AsyncRead + Unpin>(
             }
             buf.extend_from_slice(&avail[..pos]);
             reader.consume(pos + 1);
-            let s = String::from_utf8(buf)
+            let taken = std::mem::take(buf);
+            let s = String::from_utf8(taken)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 frame"))?;
             return Ok(Some(s));
         }
         if buf.len() + avail.len() > max_bytes {
+            buf.clear();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "IPC line exceeds limit",
@@ -123,6 +128,15 @@ pub async fn read_bounded_line<R: AsyncRead + Unpin>(
         let n = avail.len();
         reader.consume(n);
     }
+}
+
+/// Read a single NDJSON line bounded strictly by `max_bytes` so clients cannot force OOM.
+pub async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(256);
+    read_bounded_line_into(reader, &mut buf, max_bytes).await
 }
 
 #[derive(Clone, Default)]
@@ -176,11 +190,12 @@ pub async fn serve_client(
     }
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+    let mut line_buf = Vec::with_capacity(256);
     let mut sub_rx: Option<mpsc::Receiver<String>> = None;
 
     loop {
         tokio::select! {
-            line_res = read_bounded_line(&mut reader, MAX_CLIENT_LINE) => {
+            line_res = read_bounded_line_into(&mut reader, &mut line_buf, MAX_CLIENT_LINE) => {
                 let Ok(Some(line)) = line_res else { break };
                 if line.trim().is_empty() {
                     continue;
@@ -202,14 +217,34 @@ pub async fn serve_client(
                     }
                 }
             }
-            Some(ev_line) = async {
+            ev_opt = async {
                 match &mut sub_rx {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending::<Option<String>>().await,
                 }
             } => {
-                if write_half.write_all(ev_line.as_bytes()).await.is_err() {
-                    break;
+                match ev_opt {
+                    Some(ev_line) => {
+                        if write_half.write_all(ev_line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+                        let lag_ev = IpcEvent::new(
+                            IpcEventKind::SubscriptionLagged,
+                            ts,
+                            serde_json::json!({"resync_required": true}),
+                        );
+                        if let Ok(nd) = lag_ev.to_ndjson() {
+                            let _ = write_half.write_all(nd.as_bytes()).await;
+                            let _ = write_half.flush().await;
+                        }
+                        break;
+                    }
                 }
             }
         }

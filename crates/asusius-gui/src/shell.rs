@@ -1426,7 +1426,8 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                 }
                 IpcEventKind::EffectsChanged
                 | IpcEventKind::StateUpdated
-                | IpcEventKind::DaemonStopping => {}
+                | IpcEventKind::DaemonStopping
+                | IpcEventKind::SubscriptionLagged => {}
             }
             for p in st.pages.values_mut() {
                 p.on_event(&ev);
