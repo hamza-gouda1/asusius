@@ -15,7 +15,8 @@ use std::rc::Rc;
 use asusius_core::config::{AppConfig, ConfigPatch};
 use asusius_core::models::{CapStatus, Capability, FirmwareAttribute, PowerLimit, Profile};
 use asusius_core::scenarios::{
-    build_scenario_plan, GameModeConfig, PowerScenario, ScenarioCapabilities, ScenarioFieldStatus,
+    build_scenario_plan, slugify_scenario_id, GameModeConfig, PowerScenario, ScenarioCapabilities,
+    ScenarioFieldStatus,
 };
 use asusius_sys::sampler::TelemetrySnapshot;
 use gtk4::glib;
@@ -326,12 +327,18 @@ impl PerformancePage {
         let scen_group = adw::PreferencesGroup::new();
         scen_group.set_title(&esc("Power presets"));
         scen_group.set_description(Some("Coordinated presets with automatic restore."));
+        let new_preset_btn = action_button("New preset", "flat", Some("list-add-symbolic"));
+        new_preset_btn.set_valign(gtk4::Align::Center);
+        new_preset_btn.set_tooltip_text(Some("Create a custom coordinated power preset"));
         let restore_btn = action_button("Restore previous", "flat", Some("edit-undo-symbolic"));
         restore_btn.set_valign(gtk4::Align::Center);
         restore_btn.set_tooltip_text(Some(
             "Restore settings saved before the last preset was applied",
         ));
-        scen_group.set_header_suffix(Some(&restore_btn));
+        let scen_hdr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        scen_hdr_box.append(&new_preset_btn);
+        scen_hdr_box.append(&restore_btn);
+        scen_group.set_header_suffix(Some(&scen_hdr_box));
 
         // 3. Game mode
         let gm_group = adw::PreferencesGroup::new();
@@ -483,6 +490,24 @@ impl PerformancePage {
             *u.active_scenario_id.borrow_mut() = None;
             sync_scenario_buttons(&u);
             u.ctx.hub.send(GuiCommand::RestoreScenario);
+        });
+        let ui_new_p = Rc::downgrade(&ui);
+        new_preset_btn.connect_clicked(move |_| {
+            let Some(u) = ui_new_p.upgrade() else { return };
+            let seed = PowerScenario {
+                id: String::new(),
+                name: String::new(),
+                description: String::new(),
+                profile: Profile::Balanced,
+                cpu_epp: None,
+                turbo_boost: None,
+                ppt_limits: BTreeMap::new(),
+                fan_curve_preset: None,
+                kbd_brightness: None,
+                charge_limit: None,
+                builtin: false,
+            };
+            open_preset_editor(&u, None, seed);
         });
 
         // Wire Game mode collapse + dirty-only Save button
@@ -645,11 +670,451 @@ fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
         });
         r.add_suffix(&apply_b);
 
+        let pop = gtk4::Popover::new();
+        let pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        pop_box.set_margin_top(4);
+        pop_box.set_margin_bottom(4);
+        pop_box.set_margin_start(4);
+        pop_box.set_margin_end(4);
+
+        let dup_btn = action_button("Duplicate", "flat", Some("edit-copy-symbolic"));
+        let ui_dup = Rc::downgrade(ui);
+        let sc_dup = sc.clone();
+        let pop_dup = pop.clone();
+        dup_btn.connect_clicked(move |_| {
+            pop_dup.popdown();
+            let Some(u) = ui_dup.upgrade() else { return };
+            let mut copy = sc_dup.clone();
+            copy.id.clear();
+            copy.name = format!("{} Copy", sc_dup.name);
+            copy.builtin = false;
+            open_preset_editor(&u, None, copy);
+        });
+        pop_box.append(&dup_btn);
+
+        if !sc.builtin {
+            let edit_btn = action_button("Edit", "flat", Some("document-edit-symbolic"));
+            let ui_ed = Rc::downgrade(ui);
+            let sc_ed = sc.clone();
+            let pop_ed = pop.clone();
+            edit_btn.connect_clicked(move |_| {
+                pop_ed.popdown();
+                let Some(u) = ui_ed.upgrade() else { return };
+                open_preset_editor(&u, Some(sc_ed.id.clone()), sc_ed.clone());
+            });
+            pop_box.append(&edit_btn);
+
+            let del_btn = action_button("Delete", "flat", Some("user-trash-symbolic"));
+            del_btn.add_css_class("destructive-action");
+            let ui_del = Rc::downgrade(ui);
+            let del_id = sc.id.clone();
+            let del_name = sc.name.clone();
+            let pop_del = pop.clone();
+            del_btn.connect_clicked(move |_| {
+                pop_del.popdown();
+                let Some(u) = ui_del.upgrade() else { return };
+                let ui_c = Rc::downgrade(&u);
+                let sid_c = del_id.clone();
+                confirm_dialog(
+                    &u.ctx.window,
+                    &format!("Delete preset “{del_name}”?"),
+                    "Removes this custom preset from your saved configuration.",
+                    "Delete",
+                    true,
+                    move || {
+                        let Some(u2) = ui_c.upgrade() else { return };
+                        let mut cfg = u2.cur_cfg.borrow().clone();
+                        let prev = cfg.scenarios.clone();
+                        cfg.scenarios.retain(|s| s.id != sid_c);
+                        let next = cfg.scenarios.clone();
+                        *u2.cur_cfg.borrow_mut() = cfg;
+                        refresh_preset_consumers(&u2);
+                        u2.ctx.hub.send(GuiCommand::PatchAppConfig {
+                            patch: ConfigPatch::SetScenarios {
+                                expected: Some(prev),
+                                scenarios: next,
+                            },
+                            reload_daemon: true,
+                        });
+                    },
+                );
+            });
+            pop_box.append(&del_btn);
+        }
+
+        pop.set_child(Some(&pop_box));
+        let menu_btn = gtk4::MenuButton::new();
+        menu_btn.set_icon_name("view-more-symbolic");
+        menu_btn.add_css_class("flat");
+        menu_btn.set_valign(gtk4::Align::Center);
+        menu_btn.set_popover(Some(&pop));
+        menu_btn.set_tooltip_text(Some("Preset actions"));
+        a11y_name(&menu_btn, &format!("Preset actions for {}", sc.name));
+        r.add_suffix(&menu_btn);
+
         badges.push((sc.id, active_pill));
         let w: gtk4::Widget = r.upcast();
         ui.scen_group.add(&w);
         rows.push(w);
     }
+}
+
+fn sync_gm_scenario_choices(ui: &UiRefs) {
+    let cfg = ui.cur_cfg.borrow().clone();
+    let scenarios = cfg.all_scenarios();
+    let ids: Vec<String> = scenarios.iter().map(|s| s.id.clone()).collect();
+    let names: Vec<String> = scenarios.iter().map(|s| s.name.clone()).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let cur_selected_id = {
+        let cur_idx = ui.gm_scenario.selected() as usize;
+        ui.gm_scenario_ids
+            .borrow()
+            .get(cur_idx)
+            .cloned()
+            .unwrap_or_else(|| cfg.game_mode.scenario_id.clone())
+    };
+    let sel_idx = ids
+        .iter()
+        .position(|id| id == &cur_selected_id)
+        .or_else(|| ids.iter().position(|id| id == &cfg.game_mode.scenario_id))
+        .unwrap_or(0);
+    ui.quiet_gm.set(true);
+    ui.gm_scenario
+        .set_model(Some(&gtk4::StringList::new(&name_refs)));
+    ui.gm_scenario.set_selected(sel_idx as u32);
+    *ui.gm_scenario_ids.borrow_mut() = ids;
+    ui.quiet_gm.set(false);
+}
+
+fn refresh_preset_consumers(ui: &Rc<UiRefs>) {
+    rebuild_scenario_rows(ui);
+    sync_gm_scenario_choices(ui);
+    sync_gm_dirty(ui);
+}
+
+fn open_preset_editor(ui: &Rc<UiRefs>, editing_id: Option<String>, seed: PowerScenario) {
+    let win = adw::Window::new();
+    win.set_title(Some(if editing_id.is_some() {
+        "Edit power preset"
+    } else {
+        "New power preset"
+    }));
+    win.set_transient_for(Some(&ui.ctx.window));
+    win.set_modal(true);
+    win.set_default_size(480, 620);
+
+    let bar = adw::HeaderBar::new();
+    bar.set_show_end_title_buttons(false);
+    bar.set_show_start_title_buttons(false);
+    let cancel_btn = action_button("Cancel", "", None);
+    let save_btn = action_button("Save preset", "suggested-action", None);
+    bar.pack_start(&cancel_btn);
+    bar.pack_end(&save_btn);
+
+    let g_meta = adw::PreferencesGroup::new();
+    g_meta.set_title("Preset details");
+    let name_row = adw::EntryRow::new();
+    name_row.set_title("Name");
+    name_row.set_text(&seed.name);
+    let desc_row = adw::EntryRow::new();
+    desc_row.set_title("Description");
+    desc_row.set_text(&seed.description);
+    g_meta.add(&name_row);
+    g_meta.add(&desc_row);
+
+    let g_opts = adw::PreferencesGroup::new();
+    g_opts.set_title("Settings to apply");
+    let prof_row = adw::ComboRow::new();
+    prof_row.set_title("Power profile");
+    prof_row.set_model(Some(&gtk4::StringList::new(&[
+        "Quiet",
+        "Balanced",
+        "Performance",
+    ])));
+    prof_row.set_selected(match seed.profile {
+        Profile::Quiet => 0,
+        Profile::Balanced => 1,
+        Profile::Performance => 2,
+    });
+
+    let fan_choices: [Option<&str>; 4] =
+        [None, Some("quiet"), Some("balanced"), Some("performance")];
+    let fan_row = adw::ComboRow::new();
+    fan_row.set_title("Fan curve preset");
+    fan_row.set_model(Some(&gtk4::StringList::new(&[
+        "Unchanged",
+        "Quiet",
+        "Balanced",
+        "Performance",
+    ])));
+    fan_row.set_selected(
+        seed.fan_curve_preset
+            .as_deref()
+            .and_then(|v| fan_choices.iter().position(|c| *c == Some(v)))
+            .unwrap_or(0) as u32,
+    );
+
+    let kbd_choices: [Option<u32>; 5] = [None, Some(0), Some(1), Some(2), Some(3)];
+    let kbd_row = adw::ComboRow::new();
+    kbd_row.set_title("Keyboard backlight");
+    kbd_row.set_model(Some(&gtk4::StringList::new(&[
+        "Unchanged",
+        "Off",
+        "Low",
+        "Medium",
+        "High",
+    ])));
+    kbd_row.set_selected(
+        seed.kbd_brightness
+            .and_then(|v| kbd_choices.iter().position(|c| *c == Some(v)))
+            .unwrap_or(0) as u32,
+    );
+
+    let lim_exp = adw::ExpanderRow::new();
+    lim_exp.set_title("Set battery charge limit");
+    lim_exp.set_show_enable_switch(true);
+    lim_exp.set_enable_expansion(seed.charge_limit.is_some());
+    lim_exp.set_expanded(seed.charge_limit.is_some());
+    let lim_spin = adw::SpinRow::with_range(20.0, 100.0, 5.0);
+    lim_spin.set_title("Stop charging at (%)");
+    lim_spin.set_value(seed.charge_limit.unwrap_or(80) as f64);
+    lim_exp.add_row(&lim_spin);
+
+    let boost_choices: [Option<bool>; 3] = [None, Some(true), Some(false)];
+    let boost_row = adw::ComboRow::new();
+    boost_row.set_title("CPU turbo boost");
+    boost_row.set_model(Some(&gtk4::StringList::new(&[
+        "Unchanged",
+        "Enabled",
+        "Disabled",
+    ])));
+    boost_row.set_selected(
+        seed.turbo_boost
+            .and_then(|v| boost_choices.iter().position(|c| *c == Some(v)))
+            .unwrap_or(0) as u32,
+    );
+
+    let epp_choices: [Option<&str>; 5] = [
+        None,
+        Some("power"),
+        Some("balance_power"),
+        Some("balance_performance"),
+        Some("performance"),
+    ];
+    let epp_row = adw::ComboRow::new();
+    epp_row.set_title("CPU energy preference");
+    epp_row.set_model(Some(&gtk4::StringList::new(&[
+        "Unchanged",
+        "Power saving",
+        "Balanced power",
+        "Balanced performance",
+        "Performance",
+    ])));
+    epp_row.set_selected(
+        seed.cpu_epp
+            .as_deref()
+            .and_then(|v| epp_choices.iter().position(|c| *c == Some(v)))
+            .unwrap_or(0) as u32,
+    );
+
+    g_opts.add(&prof_row);
+    g_opts.add(&fan_row);
+    g_opts.add(&kbd_row);
+    g_opts.add(&lim_exp);
+    g_opts.add(&boost_row);
+    g_opts.add(&epp_row);
+
+    let g_prev = adw::PreferencesGroup::new();
+    g_prev.set_title("Hardware compatibility preview");
+    let prev_row = adw::ActionRow::new();
+    prev_row.set_title("Planned changes on this laptop");
+    prev_row.set_subtitle_lines(0);
+    g_prev.add(&prev_row);
+
+    let prefs = prefs_scroll_page(&[&g_meta, &g_opts, &g_prev]);
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&bar);
+    tv.set_content(Some(&prefs));
+    win.set_content(Some(&tv));
+
+    let ppt_keep = seed.ppt_limits.clone();
+    let editing_c = editing_id.clone();
+    let ui_build = Rc::clone(ui);
+    let build_draft: Rc<dyn Fn() -> Option<PowerScenario>> = Rc::new(glib::clone!(
+        #[weak]
+        name_row,
+        #[weak]
+        desc_row,
+        #[weak]
+        prof_row,
+        #[weak]
+        fan_row,
+        #[weak]
+        kbd_row,
+        #[weak]
+        lim_exp,
+        #[weak]
+        lim_spin,
+        #[weak]
+        boost_row,
+        #[weak]
+        epp_row,
+        #[upgrade_or]
+        None,
+        move || {
+            let name = name_row.text().trim().to_string();
+            let taken: BTreeSet<String> = ui_build
+                .cur_cfg
+                .borrow()
+                .scenarios
+                .iter()
+                .map(|s| s.id.clone())
+                .collect();
+            let id = editing_c
+                .clone()
+                .unwrap_or_else(|| slugify_scenario_id(&name, &taken));
+            let profile = match prof_row.selected() {
+                0 => Profile::Quiet,
+                2 => Profile::Performance,
+                _ => Profile::Balanced,
+            };
+            Some(PowerScenario {
+                id,
+                name,
+                description: desc_row.text().trim().to_string(),
+                profile,
+                cpu_epp: epp_choices
+                    .get(epp_row.selected() as usize)
+                    .copied()
+                    .flatten()
+                    .map(ToString::to_string),
+                turbo_boost: boost_choices
+                    .get(boost_row.selected() as usize)
+                    .copied()
+                    .flatten(),
+                ppt_limits: ppt_keep.clone(),
+                fan_curve_preset: fan_choices
+                    .get(fan_row.selected() as usize)
+                    .copied()
+                    .flatten()
+                    .map(ToString::to_string),
+                kbd_brightness: kbd_choices
+                    .get(kbd_row.selected() as usize)
+                    .copied()
+                    .flatten(),
+                charge_limit: lim_exp
+                    .enables_expansion()
+                    .then(|| lim_spin.value().round() as i64),
+                builtin: false,
+            })
+        }
+    ));
+
+    let ui_prev = Rc::downgrade(ui);
+    let sync_preview = Rc::new(glib::clone!(
+        #[strong]
+        build_draft,
+        #[weak]
+        prev_row,
+        #[weak]
+        save_btn,
+        move || {
+            let Some(u) = ui_prev.upgrade() else { return };
+            let Some(draft) = build_draft() else { return };
+            let valid = draft.validate().is_ok();
+            save_btn.set_sensitive(valid);
+            if !valid {
+                prev_row.set_subtitle("Enter a preset name (1–64 characters) to save.");
+                return;
+            }
+            let plan = build_scenario_plan(&draft, &build_ui_scenario_caps(&u));
+            let skipped: Vec<&str> = plan
+                .steps
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.status,
+                        ScenarioFieldStatus::Unavailable | ScenarioFieldStatus::Skipped
+                    )
+                })
+                .map(|s| s.label.as_str())
+                .collect();
+            if skipped.is_empty() {
+                prev_row.set_subtitle(&esc(&plan.summary_line()));
+            } else {
+                prev_row.set_subtitle(&esc(&format!(
+                    "{} Unavailable here: {}.",
+                    plan.summary_line(),
+                    skipped.join(", ")
+                )));
+            }
+        }
+    ));
+
+    let sp1 = Rc::clone(&sync_preview);
+    name_row.connect_changed(move |_| sp1());
+    let sp2 = Rc::clone(&sync_preview);
+    prof_row.connect_selected_notify(move |_| sp2());
+    let sp3 = Rc::clone(&sync_preview);
+    fan_row.connect_selected_notify(move |_| sp3());
+    let sp4 = Rc::clone(&sync_preview);
+    kbd_row.connect_selected_notify(move |_| sp4());
+    let sp5 = Rc::clone(&sync_preview);
+    lim_exp.connect_enable_expansion_notify(move |_| sp5());
+    let sp6 = Rc::clone(&sync_preview);
+    lim_spin.connect_value_notify(move |_| sp6());
+    let sp7 = Rc::clone(&sync_preview);
+    boost_row.connect_selected_notify(move |_| sp7());
+    let sp8 = Rc::clone(&sync_preview);
+    epp_row.connect_selected_notify(move |_| sp8());
+
+    let win_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(w) = win_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ui_save = Rc::downgrade(ui);
+    let win_save = win.downgrade();
+    let editing_save = editing_id;
+    let build_save = Rc::clone(&build_draft);
+    save_btn.connect_clicked(move |_| {
+        let Some(u) = ui_save.upgrade() else { return };
+        let Some(draft) = build_save() else { return };
+        if let Err(e) = draft.validate() {
+            (u.ctx.toast)(&e.to_string());
+            return;
+        }
+        let mut cfg = u.cur_cfg.borrow().clone();
+        let prev = cfg.scenarios.clone();
+        if let Some(ref old_id) = editing_save {
+            if let Some(slot) = cfg.scenarios.iter_mut().find(|s| &s.id == old_id) {
+                *slot = draft.clone();
+            } else {
+                cfg.scenarios.push(draft.clone());
+            }
+        } else {
+            cfg.scenarios.push(draft.clone());
+        }
+        let next = cfg.scenarios.clone();
+        *u.cur_cfg.borrow_mut() = cfg;
+        refresh_preset_consumers(&u);
+        u.ctx.hub.send(GuiCommand::PatchAppConfig {
+            patch: ConfigPatch::SetScenarios {
+                expected: Some(prev),
+                scenarios: next,
+            },
+            reload_daemon: true,
+        });
+        (u.ctx.toast)(&format!("Saved preset “{}”", draft.name));
+        if let Some(w) = win_save.upgrade() {
+            w.close();
+        }
+    });
+
+    sync_preview();
+    win.present();
 }
 
 fn sync_scenario_buttons(ui: &UiRefs) {

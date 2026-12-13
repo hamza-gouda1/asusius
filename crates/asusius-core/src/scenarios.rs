@@ -580,3 +580,65 @@ impl ScenarioPlan {
         parts.join(" ")
     }
 }
+
+/// Build a collision-free lowercase ASCII preset ID (`<= 48` chars) from a display name.
+pub fn slugify_scenario_id(name: &str, existing: &BTreeSet<String>) -> String {
+    let mut base = String::with_capacity(name.len().min(36));
+    let mut prev_dash = true;
+    for ch in name.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphanumeric() {
+            base.push(low);
+            prev_dash = false;
+        } else if !prev_dash {
+            base.push('-');
+            prev_dash = true;
+        }
+        if base.len() >= 36 {
+            break;
+        }
+    }
+    let trimmed = base.trim_matches('-');
+    let root = if trimmed.is_empty() {
+        "preset"
+    } else {
+        trimmed
+    };
+    let builtin_ids: BTreeSet<String> = builtin_scenarios().into_iter().map(|s| s.id).collect();
+    if !existing.contains(root) && !builtin_ids.contains(root) {
+        return root.to_string();
+    }
+    for n in 2..1000u32 {
+        let cand = format!("{root}-{n}");
+        if !existing.contains(&cand) && !builtin_ids.contains(&cand) {
+            return cand;
+        }
+    }
+    format!("{root}-custom")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_scenario_id_avoids_builtin_and_existing_collisions() {
+        let mut taken = BTreeSet::new();
+        assert_eq!(slugify_scenario_id("Quiet Study", &taken), "quiet-study-2");
+        assert_eq!(
+            slugify_scenario_id("Travel Silent Mode!", &taken),
+            "travel-silent-mode"
+        );
+        taken.insert("travel-silent-mode".into());
+        assert_eq!(
+            slugify_scenario_id("Travel Silent Mode!", &taken),
+            "travel-silent-mode-2"
+        );
+        taken.insert("travel-silent-mode-2".into());
+        assert_eq!(
+            slugify_scenario_id("Travel Silent Mode!", &taken),
+            "travel-silent-mode-3"
+        );
+        assert_eq!(slugify_scenario_id("   ", &taken), "preset");
+    }
+}
