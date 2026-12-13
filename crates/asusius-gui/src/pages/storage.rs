@@ -29,10 +29,10 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec, Meter};
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec, LiveLegend, Meter};
 use crate::pages::{
     a11y_name, action_button, confirm_dialog, esc, hero_header, monitor_note, monitor_panel,
-    monitor_scroll_page, stat_cell, PageContext,
+    monitor_scroll_page, pill_label, set_pill_tone, stat_strip, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
@@ -63,51 +63,28 @@ enum ScanMsg {
     },
 }
 
-struct StatCells {
-    flow: gtk4::FlowBox,
-    cells: BTreeMap<&'static str, gtk4::Label>,
-}
-
-impl StatCells {
-    fn new(specs: &[(&'static str, &'static str)]) -> Self {
-        let flow = gtk4::FlowBox::new();
-        flow.set_selection_mode(gtk4::SelectionMode::None);
-        flow.set_homogeneous(true);
-        flow.set_min_children_per_line(2);
-        flow.set_max_children_per_line(4);
-        flow.set_column_spacing(10);
-        flow.set_row_spacing(10);
-
-        let mut cells = BTreeMap::new();
-        for &(key, cap) in specs {
-            let (bx, val) = stat_cell(cap, "–", None);
-            flow.insert(&bx, -1);
-            if let Some(child) = bx.parent() {
-                child.set_focusable(false);
-            }
-            cells.insert(key, val);
-        }
-        Self { flow, cells }
-    }
-
-    fn set(&self, key: &str, text: &str) {
-        if let Some(lbl) = self.cells.get(key) {
-            if lbl.text() != text {
-                lbl.set_text(text);
-            }
-        }
-    }
-
-    fn set_max_columns(&self, cols: u32) {
-        self.flow.set_max_children_per_line(cols.max(1));
-    }
-}
-
 struct DrivePanel {
     panel: gtk4::Box,
+    health_pill: gtk4::Label,
+    rate_legend: LiveLegend,
+    top_vals: Vec<gtk4::Label>,
     rate_chart: Chart,
     busy_chart: Chart,
-    stats: StatCells,
+    io_vals: Vec<gtk4::Label>,
+    detail_vals: BTreeMap<&'static str, gtk4::Label>,
+}
+
+fn make_drive_detail_row(title: &str) -> (adw::ActionRow, gtk4::Label) {
+    let row = adw::ActionRow::new();
+    row.set_title(&esc(title));
+    let val = gtk4::Label::new(Some("–"));
+    val.add_css_class("numeric");
+    val.add_css_class("dim-label");
+    val.set_xalign(1.0);
+    val.set_valign(gtk4::Align::Center);
+    val.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    row.add_suffix(&val);
+    (row, val)
 }
 
 impl DrivePanel {
@@ -123,8 +100,24 @@ impl DrivePanel {
             d.name,
             d.model.as_deref().unwrap_or(kind_fallback)
         );
-        let legend = legend_widget(&[("Read", "primary", None), ("Write", "gold", None)]);
-        let (panel, _) = monitor_panel(&title, None, Some(legend.upcast_ref()));
+        let rate_legend = LiveLegend::new(&[("Read", "primary", None), ("Write", "gold", None)]);
+        let health_pill = pill_label("Healthy", "ok");
+        let hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        hdr_suffix.append(&rate_legend.flow);
+        hdr_suffix.append(&health_pill);
+        let (panel, _) = monitor_panel(&title, None, Some(hdr_suffix.upcast_ref()));
+
+        let (top_strip, top_vals) = stat_strip(
+            &[
+                ("Read", "–"),
+                ("Write", "–"),
+                ("Temperature", "–"),
+                ("Capacity", "–"),
+            ],
+            2,
+            4,
+        );
+        panel.append(&top_strip);
 
         let rate_chart = Chart::new(
             ChartConfig {
@@ -166,110 +159,118 @@ impl DrivePanel {
         );
         panel.append(busy_chart.widget());
 
-        let stats = StatCells::new(&[
-            ("read", "Read rate"),
-            ("write", "Write rate"),
-            ("busy", "Busy %"),
-            ("riops", "Read IOPS"),
-            ("wiops", "Write IOPS"),
-            ("await", "Avg wait ms"),
-            ("temp", "Temperature"),
-            ("size", "Capacity"),
+        let (io_strip, io_vals) = stat_strip(
+            &[("Busy %", "–"), ("Read IOPS", "–"), ("Write IOPS", "–")],
+            2,
+            3,
+        );
+        panel.append(&io_strip);
+
+        let det_list = gtk4::ListBox::new();
+        det_list.set_selection_mode(gtk4::SelectionMode::None);
+        det_list.add_css_class("boxed-list");
+        let det_exp = adw::ExpanderRow::new();
+        det_exp.set_title(&esc("Device details"));
+        det_exp.set_subtitle(&esc("Controller, scheduler, SMART wear & serial"));
+        det_exp.set_expanded(false);
+
+        let mut detail_vals = BTreeMap::new();
+        for (key, cap) in [
             ("kind", "Type"),
-            ("qdepth", "Queue depth"),
             ("sched", "Scheduler"),
-            ("model", "Model"),
-            ("serial", "Serial/WWN"),
+            ("qdepth", "Queue depth"),
+            ("await", "Avg wait"),
             ("fw", "Firmware"),
-            ("health", "Health / SMART"),
-            ("boot_io", "Read/Written since boot"),
-        ]);
-        panel.append(&stats.flow);
+            ("serial", "Serial / WWN"),
+            ("boot_io", "Read / Written since boot"),
+            ("smart", "SMART details"),
+        ] {
+            let (row, val) = make_drive_detail_row(cap);
+            det_exp.add_row(&row);
+            detail_vals.insert(key, val);
+        }
+        det_list.append(&det_exp);
+        panel.append(&det_list);
 
         Self {
             panel,
+            health_pill,
+            rate_legend,
+            top_vals,
             rate_chart,
             busy_chart,
-            stats,
+            io_vals,
+            detail_vals,
         }
     }
 
     fn update(&self, d: &DiskSample, temp_unit: &str) {
-        self.stats.set("read", &fmt_rate_bps(d.read_bps));
-        self.stats.set("write", &fmt_rate_bps(d.write_bps));
-        self.stats.set("busy", &format!("{:.0}%", d.busy_pct));
-        self.stats.set("riops", &format!("{:.0}/s", d.read_iops));
-        self.stats.set("wiops", &format!("{:.0}/s", d.write_iops));
-        self.stats.set(
-            "await",
-            &d.await_ms
-                .map(|ms| format!("{ms:.2} ms"))
-                .unwrap_or_else(|| "–".into()),
-        );
-        self.stats.set("temp", &fmt_temp(d.temp_c, temp_unit));
-        self.stats.set(
-            "size",
+        let r_s = fmt_rate_bps(d.read_bps);
+        let w_s = fmt_rate_bps(d.write_bps);
+        self.rate_legend.set_values(&[&r_s, &w_s]);
+
+        self.top_vals[0].set_text(&r_s);
+        self.top_vals[1].set_text(&w_s);
+        self.top_vals[2].set_text(&fmt_temp(d.temp_c, temp_unit));
+        self.top_vals[3].set_text(
             &d.capacity_bytes
                 .map(fmt_bytes)
                 .unwrap_or_else(|| "–".into()),
         );
+
+        self.io_vals[0].set_text(&format!("{:.0}%", d.busy_pct));
+        self.io_vals[1].set_text(&format!("{:.0}/s", d.read_iops));
+        self.io_vals[2].set_text(&format!("{:.0}/s", d.write_iops));
+
+        let (health_label, health_tone) = match (d.temp_c, d.temp_max_c, d.temp_crit_c) {
+            (Some(t), _, Some(c)) if t >= c => ("Critical temp", "err"),
+            (Some(t), Some(m), _) if t >= m => ("Warm", "warn"),
+            _ => match d.nvme_state.as_deref() {
+                Some("live") => ("Healthy", "ok"),
+                Some(other) => (other, "dim"),
+                None => ("OK", "ok"),
+            },
+        };
+        set_pill_tone(&self.health_pill, health_label, health_tone);
+
+        let set_det = |k: &str, v: &str| {
+            if let Some(lbl) = self.detail_vals.get(k) {
+                if lbl.text() != v {
+                    lbl.set_text(v);
+                }
+            }
+        };
+
         let kind = match d.rotational {
             Some(true) => "HDD",
             Some(false) if d.name.starts_with("nvme") => "NVMe SSD",
             Some(false) => "SSD",
             None => "–",
         };
-        self.stats.set("kind", kind);
-        self.stats.set("qdepth", &d.queue_depth.to_string());
-        self.stats
-            .set("sched", d.scheduler.as_deref().unwrap_or("–"));
-        self.stats.set("model", d.model.as_deref().unwrap_or("–"));
-        let serial_wwn = match (&d.serial, &d.wwn) {
-            (Some(s), Some(w)) => format!("{s} · {w}"),
-            (Some(s), None) => s.clone(),
-            (None, Some(w)) => w.clone(),
-            (None, None) => "–".into(),
-        };
-        self.stats.set("serial", &serial_wwn);
+        set_det("kind", kind);
+        set_det("sched", d.scheduler.as_deref().unwrap_or("–"));
+        set_det("qdepth", &d.queue_depth.to_string());
+        set_det(
+            "await",
+            &d.await_ms
+                .map(|ms| format!("{ms:.2} ms"))
+                .unwrap_or_else(|| "–".into()),
+        );
         let fw_txt = match (&d.firmware_rev, &d.nvme_transport) {
             (Some(fw), Some(tr)) => format!("{fw} ({tr})"),
             (Some(fw), None) => fw.clone(),
             (None, Some(tr)) => tr.clone(),
             (None, None) => "–".into(),
         };
-        self.stats.set("fw", &fw_txt);
-        let health_txt = {
-            let thermal_tag = match (d.temp_c, d.temp_max_c, d.temp_crit_c) {
-                (Some(t), _, Some(c)) if t >= c => "Critical temp",
-                (Some(t), Some(m), _) if t >= m => "Warm",
-                _ => match d.nvme_state.as_deref() {
-                    Some("live") => "Healthy",
-                    Some(other) => other,
-                    None => "–",
-                },
-            };
-            let mut parts = vec![thermal_tag.to_string()];
-            if let Some(used) = d.smart_percentage_used {
-                parts.push(format!("{used}% wear"));
-            }
-            if let Some(spare) = d.smart_available_spare {
-                parts.push(format!("{spare}% spare"));
-            }
-            if let Some(errs) = d.smart_media_errors.filter(|&e| e > 0) {
-                parts.push(format!("{errs} media errs"));
-            }
-            if parts.len() == 1 && parts[0] == "–" {
-                if let Some(t) = d.temp_c {
-                    format!("OK ({:.0}°)", t)
-                } else {
-                    "–".into()
-                }
-            } else {
-                parts.join(" · ")
-            }
+        set_det("fw", &fw_txt);
+        let serial_wwn = match (&d.serial, &d.wwn) {
+            (Some(s), Some(w)) => format!("{s} · {w}"),
+            (Some(s), None) => s.clone(),
+            (None, Some(w)) => w.clone(),
+            (None, None) => "–".into(),
         };
-        self.stats.set("health", &health_txt);
-        self.stats.set(
+        set_det("serial", &serial_wwn);
+        set_det(
             "boot_io",
             &format!(
                 "{} / {}",
@@ -277,6 +278,23 @@ impl DrivePanel {
                 fmt_bytes(d.total_written_bytes)
             ),
         );
+
+        let mut smart_parts = Vec::new();
+        if let Some(used) = d.smart_percentage_used {
+            smart_parts.push(format!("{used}% wear"));
+        }
+        if let Some(spare) = d.smart_available_spare {
+            smart_parts.push(format!("{spare}% spare"));
+        }
+        if let Some(errs) = d.smart_media_errors {
+            smart_parts.push(format!("{errs} media errors"));
+        }
+        let smart_txt = if smart_parts.is_empty() {
+            health_label.to_string()
+        } else {
+            smart_parts.join(" · ")
+        };
+        set_det("smart", &smart_txt);
     }
 }
 
@@ -409,11 +427,11 @@ impl StorageInner {
     fn set_scanning_ui(&mut self, running: bool) {
         self.scanning = running;
         self.scan_btn
-            .set_label(if running { "Cancel" } else { "Scan" });
+            .set_label(if running { "Cancel" } else { "Analyse" });
         self.scan_btn.set_tooltip_text(Some(if running {
             "Cancel the running scan"
         } else {
-            "Scan the selected folder"
+            "Analyse disk space in the selected folder"
         }));
         self.strip.set_visible(running);
         if !running {
@@ -808,9 +826,6 @@ impl StorageInner {
         });
         self.list_wrap
             .set_size_request(if stacked { -1 } else { LIST_WIDE_MIN_W }, -1);
-        for dp in self.drives.values() {
-            dp.stats.set_max_columns(if narrow { 2 } else { 4 });
-        }
         self.apply_row_levels();
     }
 
@@ -839,8 +854,6 @@ impl StorageInner {
             tot_w += d.write_bps;
             if !self.drives.contains_key(&d.name) {
                 let dp = DrivePanel::new(d);
-                dp.stats
-                    .set_max_columns(if self.level >= 2 { 2 } else { 4 });
                 self.disks_box.append(&dp.panel);
                 self.drives.insert(d.name.clone(), dp);
             }
@@ -935,8 +948,8 @@ impl StorageInner {
                 usage_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
                 let analyze = gtk4::Button::from_icon_name("system-search-symbolic");
-                a11y_name(&analyze, &format!("Analyze space on {}", m.mount_point));
-                analyze.set_tooltip_text(Some(&format!("Analyze space on {}", m.mount_point)));
+                a11y_name(&analyze, &format!("Analyse space on {}", m.mount_point));
+                analyze.set_tooltip_text(Some(&format!("Analyse space on {}", m.mount_point)));
                 analyze.set_valign(gtk4::Align::Center);
                 let mp = m.mount_point.clone();
                 let w_s = weak_self.clone();
@@ -1006,7 +1019,7 @@ fn build_row_menu(
     bx.set_margin_top(4);
     bx.set_margin_bottom(4);
 
-    let analyze_btn = gtk4::Button::with_label("Analyze");
+    let analyze_btn = gtk4::Button::with_label("Analyse");
     analyze_btn.add_css_class("flat");
     let dmap_w = dmap.downgrade();
     let pop_w1 = pop.downgrade();
@@ -1228,7 +1241,7 @@ fn open_browse_dialog(weak_self: &std::rc::Weak<RefCell<StorageInner>>) {
         (st.ctx.window.clone(), st.folder.clone())
     };
     let dlg = gtk4::FileDialog::builder()
-        .title("Choose a folder to analyze")
+        .title("Choose a folder to analyse")
         .build();
     if !cur_folder.is_empty() {
         dlg.set_initial_folder(Some(&gio::File::for_path(&cur_folder)));
@@ -1494,11 +1507,27 @@ impl StoragePage {
         let disks_box = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
         body.append(&disks_box);
 
-        // Disk usage analyzer panel
-        let scan_btn = action_button("Scan", "pill-button", None);
-        scan_btn.set_tooltip_text(Some("Scan the selected folder"));
+        // File systems panel (mounts & capacity overview)
+        let scan_folder_btn = gtk4::Button::with_label("Analyse folder…");
+        scan_folder_btn.set_tooltip_text(Some("Choose a folder and analyse disk usage"));
+        scan_folder_btn.add_css_class("flat");
+        scan_folder_btn.set_valign(gtk4::Align::Center);
+        let (fs_panel, _) = monitor_panel("File systems", None, Some(scan_folder_btn.upcast_ref()));
+        let fs_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        let fs_empty = monitor_note("No block-device file systems mounted.");
+        fs_empty.set_visible(false);
+        fs_panel.append(&fs_rows_box);
+        body.append(&fs_panel);
+
+        // Disk usage analyser panel
+        let scan_btn = action_button(
+            "Analyse",
+            "suggested-action",
+            Some("system-search-symbolic"),
+        );
+        scan_btn.set_tooltip_text(Some("Analyse disk space in the selected folder"));
         let (analyzer_panel, _) =
-            monitor_panel("Disk usage analyzer", None, Some(scan_btn.upcast_ref()));
+            monitor_panel("Disk usage analyser", None, Some(scan_btn.upcast_ref()));
 
         let initial_folder = default_folder(ctx.hub.latest_telemetry().as_ref());
         let folder_list = gtk4::ListBox::new();
@@ -1514,7 +1543,7 @@ impl StoragePage {
         folder_row.add_prefix(&gtk4::Image::from_icon_name("folder-open-symbolic"));
 
         let browse_btn = gtk4::Button::with_label("Browse…");
-        browse_btn.set_tooltip_text(Some("Choose a folder to analyze"));
+        browse_btn.set_tooltip_text(Some("Choose a folder to analyse"));
         browse_btn.add_css_class("flat");
         browse_btn.set_valign(gtk4::Align::Center);
         folder_row.add_suffix(&browse_btn);
@@ -1667,18 +1696,6 @@ impl StoragePage {
         analyzer_panel.append(&buckets_box);
 
         body.append(&analyzer_panel);
-
-        // File systems panel
-        let scan_folder_btn = gtk4::Button::with_label("Scan folder…");
-        scan_folder_btn.set_tooltip_text(Some("Choose a folder and analyze it"));
-        scan_folder_btn.add_css_class("flat");
-        scan_folder_btn.set_valign(gtk4::Align::Center);
-        let (fs_panel, _) = monitor_panel("File systems", None, Some(scan_folder_btn.upcast_ref()));
-        let fs_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        let fs_empty = monitor_note("No block-device file systems mounted.");
-        fs_empty.set_visible(false);
-        fs_panel.append(&fs_rows_box);
-        body.append(&fs_panel);
 
         body.append(&monitor_note(
             "Rates come from /proc/diskstats (512-byte sectors) over the sampling interval; busy is the share of time the device had I/O in flight.",
