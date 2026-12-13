@@ -2152,16 +2152,31 @@ async fn handle_command(
                     serde_json::json!({ "id": id }),
                 )
                 .await;
-                notify_res(ev_tx, res.map(|_| format!("Applied scenario {id}"))).await;
+                let msg = res.map(|v| {
+                    v.get("summary")
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("Applied scenario {id}"))
+                });
+                notify_res(ev_tx, msg).await;
             } else {
                 let cfg = AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default();
                 if let Some(sc) = cfg.all_scenarios().into_iter().find(|s| s.id == id) {
-                    let res = ctx
-                        .sysfs
-                        .set_profile(sc.profile)
-                        .map(|()| format!("Applied scenario {}", sc.name))
-                        .map_err(|e| e.to_string());
-                    notify_res(ev_tx, res).await;
+                    let caps = asusius_core::ScenarioCapabilities {
+                        profile: true,
+                        service_running: false,
+                        ..Default::default()
+                    };
+                    let mut plan = asusius_core::build_scenario_plan(&sc, &caps);
+                    let res = ctx.sysfs.set_profile(sc.profile).map(|()| {
+                        plan.set_field_status(
+                            "profile",
+                            asusius_core::ScenarioFieldStatus::Applied,
+                            None,
+                        );
+                        plan.summary_line()
+                    });
+                    notify_res(ev_tx, res.map_err(|e| e.to_string())).await;
                 } else {
                     let _ = ev_tx
                         .send(GuiEvent::ActionErr(format!("Unknown scenario {id}")))

@@ -603,6 +603,14 @@ fn workflow_card_summary_formats_coordinated_adjustments() {
     assert!(m_sum.contains("Performance profile"), "{m_sum}");
     assert!(m_sum.contains("Performance fans"), "{m_sum}");
     assert!(m_sum.contains("Keyboard high"), "{m_sum}");
+
+    let no_svc = asusius_core::ScenarioCapabilities {
+        profile: true,
+        service_running: false,
+        ..Default::default()
+    };
+    let fb = asusius_gui::pages::performance::workflow_card_summary_with_caps(quiet, &no_svc);
+    assert_eq!(fb, "Set Quiet profile only (background service stopped)");
 }
 
 proptest! {

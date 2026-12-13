@@ -500,6 +500,25 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                 },
                 ScenarioSub::Apply { id, dry_run } => match list.into_iter().find(|s| s.id == id) {
                     Some(s) => {
+                        if !dry_run && !sysfs.is_fake() {
+                            if let Some(res) = try_delegate_scenario_ipc(
+                                &runtime_dir().join("ipc.sock"),
+                                IpcOp::ApplyScenario,
+                                json!({ "id": s.id }),
+                            ) {
+                                match res {
+                                    Ok(data) => {
+                                        return (
+                                            0,
+                                            serde_json::to_string_pretty(&data).unwrap_or_default(),
+                                        );
+                                    }
+                                    Err(e) => return (1, format!("error: {e}")),
+                                }
+                            }
+                        }
+                        let caps = scenario_capabilities_from_sysfs(&sysfs, true);
+                        let mut plan = asusius_core::build_scenario_plan(&s, &caps);
                         let now_u = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_secs())
@@ -550,39 +569,130 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                                 return (1, format!("error: {e}"));
                             }
                             snap.applied_profile = Some(s.profile);
+                            plan.set_field_status(
+                                "profile",
+                                asusius_core::ScenarioFieldStatus::Applied,
+                                None,
+                            );
                             if let Some(ref epp) = s.cpu_epp {
-                                if sysfs.set_cpu_epp(epp).is_ok() {
-                                    snap.applied_cpu_epp = Some(epp.clone());
+                                if caps.cpu_epp {
+                                    match sysfs.set_cpu_epp(epp) {
+                                        Ok(()) => {
+                                            snap.applied_cpu_epp = Some(epp.clone());
+                                            plan.set_field_status(
+                                                "cpu_epp",
+                                                asusius_core::ScenarioFieldStatus::Applied,
+                                                None,
+                                            );
+                                        }
+                                        Err(e) => plan.set_field_status(
+                                            "cpu_epp",
+                                            asusius_core::ScenarioFieldStatus::Failed,
+                                            Some(e.to_string()),
+                                        ),
+                                    }
+                                } else {
+                                    plan.set_field_status(
+                                        "cpu_epp",
+                                        asusius_core::ScenarioFieldStatus::Unchanged,
+                                        None,
+                                    );
                                 }
                             }
                             if let Some(boost) = s.turbo_boost {
-                                if sysfs.set_turbo_boost(boost).is_ok() {
-                                    snap.applied_turbo_boost = Some(boost);
+                                if caps.turbo_boost {
+                                    match sysfs.set_turbo_boost(boost) {
+                                        Ok(()) => {
+                                            snap.applied_turbo_boost = Some(boost);
+                                            plan.set_field_status(
+                                                "turbo_boost",
+                                                asusius_core::ScenarioFieldStatus::Applied,
+                                                None,
+                                            );
+                                        }
+                                        Err(e) => plan.set_field_status(
+                                            "turbo_boost",
+                                            asusius_core::ScenarioFieldStatus::Failed,
+                                            Some(e.to_string()),
+                                        ),
+                                    }
+                                } else {
+                                    plan.set_field_status(
+                                        "turbo_boost",
+                                        asusius_core::ScenarioFieldStatus::Unchanged,
+                                        None,
+                                    );
                                 }
                             }
                             if let Some(lim) = s.charge_limit {
-                                if sysfs.set_battery_threshold(lim).is_ok() {
-                                    snap.applied_charge_limit = Some(lim);
+                                if caps.charge_limit {
+                                    match sysfs.set_battery_threshold(lim) {
+                                        Ok(()) => {
+                                            snap.applied_charge_limit = Some(lim);
+                                            plan.set_field_status(
+                                                "charge_limit",
+                                                asusius_core::ScenarioFieldStatus::Applied,
+                                                None,
+                                            );
+                                        }
+                                        Err(e) => plan.set_field_status(
+                                            "charge_limit",
+                                            asusius_core::ScenarioFieldStatus::Failed,
+                                            Some(e.to_string()),
+                                        ),
+                                    }
                                 }
                             }
                             if let Some(kb) = s.kbd_brightness {
-                                if sysfs.set_kbd_brightness(kb).is_ok() {
-                                    snap.applied_kbd_brightness = Some(kb);
+                                if caps.kbd_brightness {
+                                    match sysfs.set_kbd_brightness(kb) {
+                                        Ok(()) => {
+                                            snap.applied_kbd_brightness = Some(kb);
+                                            plan.set_field_status(
+                                                "kbd_brightness",
+                                                asusius_core::ScenarioFieldStatus::Applied,
+                                                None,
+                                            );
+                                        }
+                                        Err(e) => plan.set_field_status(
+                                            "kbd_brightness",
+                                            asusius_core::ScenarioFieldStatus::Failed,
+                                            Some(e.to_string()),
+                                        ),
+                                    }
                                 }
                             }
                             for (k, &v) in &s.ppt_limits {
-                                if sysfs.set_limit(k, v).is_ok() {
-                                    snap.applied_ppt_limits.insert(k.clone(), v);
+                                let fkey = format!("ppt:{k}");
+                                if caps.available_ppt_limits.contains(k) {
+                                    match sysfs.set_limit(k, v) {
+                                        Ok(()) => {
+                                            snap.applied_ppt_limits.insert(k.clone(), v);
+                                            plan.set_field_status(
+                                                &fkey,
+                                                asusius_core::ScenarioFieldStatus::Applied,
+                                                None,
+                                            );
+                                        }
+                                        Err(e) => plan.set_field_status(
+                                            &fkey,
+                                            asusius_core::ScenarioFieldStatus::Failed,
+                                            Some(e.to_string()),
+                                        ),
+                                    }
                                 }
                             }
                             let _ = asusius_core::config::save_recovery_snapshot(&snap_path, &snap);
                         }
+                        let summary = plan.summary_line();
                         let payload = json!({
                             "ok": true,
                             "dry_run": dry_run,
                             "scenario": s.id,
                             "profile": s.profile.as_str(),
                             "charge_limit": s.charge_limit,
+                            "summary": summary,
+                            "plan": plan,
                         });
                         (
                             0,
@@ -592,6 +702,25 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                     None => (1, format!("error: unknown scenario '{id}'")),
                 },
                 ScenarioSub::Restore { dry_run } => {
+                    if !dry_run && !sysfs.is_fake() {
+                        if let Some(res) = try_delegate_scenario_ipc(
+                            &runtime_dir().join("ipc.sock"),
+                            IpcOp::RestoreScenario,
+                            json!({}),
+                        ) {
+                            match res {
+                                Ok(data) => {
+                                    let out = if as_json {
+                                        serde_json::to_string_pretty(&data).unwrap_or_default()
+                                    } else {
+                                        "Restored previous settings.".into()
+                                    };
+                                    return (0, out);
+                                }
+                                Err(e) => return (1, format!("error: {e}")),
+                            }
+                        }
+                    }
                     let snap_path = state_dir().join("active-scenario.json");
                     if !snap_path.exists() {
                         let out = if as_json {
@@ -1353,4 +1482,41 @@ pub(crate) fn parse_since_window(text: &str) -> Option<f64> {
         return Some(m * 60.0);
     }
     None
+}
+
+pub fn scenario_capabilities_from_sysfs(
+    sysfs: &SysfsBackend,
+    service_running: bool,
+) -> asusius_core::ScenarioCapabilities {
+    let available_ppt_limits = sysfs
+        .get_limits()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    asusius_core::ScenarioCapabilities {
+        profile: sysfs.get_profile().is_ok(),
+        cpu_epp: sysfs.get_cpu_epp().is_some(),
+        turbo_boost: sysfs.get_turbo_boost().is_some(),
+        kbd_brightness: sysfs.get_kbd_brightness().is_ok(),
+        charge_limit: sysfs.get_battery_threshold().is_ok(),
+        fan_curve_preset: false,
+        available_ppt_limits,
+        service_running,
+    }
+}
+
+pub fn try_delegate_scenario_ipc(
+    sock: &Path,
+    op: IpcOp,
+    params: Value,
+) -> Option<Result<Value, String>> {
+    if !sock.exists() {
+        return None;
+    }
+    match commands::send_ipc_sync_to(sock, op, params) {
+        Ok(v) => Some(Ok(v)),
+        Err(e) if e.starts_with("cannot connect to ") => None,
+        Err(e) => Some(Err(e)),
+    }
 }

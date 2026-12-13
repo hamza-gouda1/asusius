@@ -355,3 +355,228 @@ impl ScenarioSnapshot {
         any.then_some(next)
     }
 }
+
+/// Hardware and runtime capabilities consulted when planning or executing a scenario.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioCapabilities {
+    pub profile: bool,
+    pub cpu_epp: bool,
+    pub turbo_boost: bool,
+    pub kbd_brightness: bool,
+    pub charge_limit: bool,
+    pub fan_curve_preset: bool,
+    #[serde(default)]
+    pub available_ppt_limits: BTreeSet<String>,
+    pub service_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioFieldStatus {
+    Planned,
+    Applied,
+    Skipped,
+    Unchanged,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioFieldStep {
+    pub field: String,
+    pub label: String,
+    pub requested: String,
+    pub status: ScenarioFieldStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioPlan {
+    pub scenario_id: String,
+    pub scenario_name: String,
+    pub profile: Profile,
+    pub profile_only_fallback: bool,
+    pub steps: Vec<ScenarioFieldStep>,
+}
+
+fn title_profile(p: Profile) -> &'static str {
+    match p {
+        Profile::Quiet => "Quiet",
+        Profile::Balanced => "Balanced",
+        Profile::Performance => "Performance",
+    }
+}
+
+/// Build one shared capability-aware execution plan from a scenario and detected capabilities.
+pub fn build_scenario_plan(sc: &PowerScenario, caps: &ScenarioCapabilities) -> ScenarioPlan {
+    let profile_only_fallback = !caps.service_running;
+    let mut steps = Vec::new();
+    steps.push(ScenarioFieldStep {
+        field: "profile".into(),
+        label: "Profile".into(),
+        requested: sc.profile.cli_name().into(),
+        status: if caps.profile {
+            ScenarioFieldStatus::Planned
+        } else {
+            ScenarioFieldStatus::Unavailable
+        },
+        detail: (!caps.profile).then(|| "platform profile unavailable".into()),
+    });
+
+    let push_opt = |steps: &mut Vec<ScenarioFieldStep>,
+                    field: &str,
+                    label: &str,
+                    requested: String,
+                    supported: bool,
+                    unavail_reason: &str| {
+        let (status, detail) = if profile_only_fallback {
+            (
+                ScenarioFieldStatus::Skipped,
+                Some("requires background service".into()),
+            )
+        } else if supported {
+            (ScenarioFieldStatus::Planned, None)
+        } else {
+            (
+                ScenarioFieldStatus::Unavailable,
+                Some(unavail_reason.to_string()),
+            )
+        };
+        steps.push(ScenarioFieldStep {
+            field: field.into(),
+            label: label.into(),
+            requested,
+            status,
+            detail,
+        });
+    };
+
+    if let Some(ref preset) = sc.fan_curve_preset {
+        push_opt(
+            &mut steps,
+            "fan_curve_preset",
+            "Fan preset",
+            preset.clone(),
+            caps.fan_curve_preset,
+            "no explicit fan-curve preset handler",
+        );
+    }
+    if let Some(ref epp) = sc.cpu_epp {
+        push_opt(
+            &mut steps,
+            "cpu_epp",
+            "CPU efficiency",
+            epp.clone(),
+            caps.cpu_epp,
+            "CPU EPP unavailable",
+        );
+    }
+    if let Some(boost) = sc.turbo_boost {
+        push_opt(
+            &mut steps,
+            "turbo_boost",
+            "CPU boost",
+            if boost { "on" } else { "off" }.into(),
+            caps.turbo_boost,
+            "CPU boost knob unavailable",
+        );
+    }
+    if let Some(bri) = sc.kbd_brightness {
+        push_opt(
+            &mut steps,
+            "kbd_brightness",
+            "Keyboard brightness",
+            bri.to_string(),
+            caps.kbd_brightness,
+            "keyboard backlight unavailable",
+        );
+    }
+    if let Some(lim) = sc.charge_limit {
+        push_opt(
+            &mut steps,
+            "charge_limit",
+            "Charge limit",
+            format!("{lim}%"),
+            caps.charge_limit,
+            "charge threshold unavailable",
+        );
+    }
+    for (k, &v) in &sc.ppt_limits {
+        push_opt(
+            &mut steps,
+            &format!("ppt:{k}"),
+            k,
+            v.to_string(),
+            caps.available_ppt_limits.contains(k),
+            "firmware power limit unavailable",
+        );
+    }
+
+    ScenarioPlan {
+        scenario_id: sc.id.clone(),
+        scenario_name: sc.name.clone(),
+        profile: sc.profile,
+        profile_only_fallback,
+        steps,
+    }
+}
+
+impl ScenarioPlan {
+    pub fn set_field_status(
+        &mut self,
+        field: &str,
+        status: ScenarioFieldStatus,
+        detail: Option<String>,
+    ) {
+        if let Some(step) = self.steps.iter_mut().find(|s| s.field == field) {
+            step.status = status;
+            step.detail = detail;
+        }
+    }
+
+    /// Concise per-field human summary matching applied/skipped/unchanged/unavailable outcomes.
+    pub fn summary_line(&self) -> String {
+        let prof_name = title_profile(self.profile);
+        if self.profile_only_fallback {
+            let prof_step = self.steps.iter().find(|s| s.field == "profile");
+            return match prof_step.map(|s| s.status) {
+                Some(ScenarioFieldStatus::Failed) => {
+                    format!("{prof_name} profile failed.")
+                }
+                Some(ScenarioFieldStatus::Unavailable) => {
+                    format!("{prof_name} profile unavailable.")
+                }
+                _ => format!("Set {prof_name} profile only."),
+            };
+        }
+
+        let mut parts = Vec::new();
+        for step in &self.steps {
+            let clause = if step.field == "profile" {
+                match step.status {
+                    ScenarioFieldStatus::Applied => format!("{prof_name} profile set."),
+                    ScenarioFieldStatus::Planned => format!("{prof_name} profile."),
+                    ScenarioFieldStatus::Unchanged => format!("{prof_name} profile unchanged."),
+                    ScenarioFieldStatus::Skipped => format!("{prof_name} profile skipped."),
+                    ScenarioFieldStatus::Unavailable => format!("{prof_name} profile unavailable."),
+                    ScenarioFieldStatus::Failed => format!("{prof_name} profile failed."),
+                }
+            } else {
+                let adj = match step.status {
+                    ScenarioFieldStatus::Applied => {
+                        format!("{} {} set.", step.label, step.requested)
+                    }
+                    ScenarioFieldStatus::Planned => format!("{} {}.", step.label, step.requested),
+                    ScenarioFieldStatus::Unchanged => format!("{} unchanged.", step.label),
+                    ScenarioFieldStatus::Skipped => format!("{} skipped.", step.label),
+                    ScenarioFieldStatus::Unavailable => format!("{} unavailable.", step.label),
+                    ScenarioFieldStatus::Failed => format!("{} failed.", step.label),
+                };
+                adj
+            };
+            parts.push(clause);
+        }
+        parts.join(" ")
+    }
+}

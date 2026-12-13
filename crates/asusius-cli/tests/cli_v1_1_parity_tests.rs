@@ -471,3 +471,76 @@ fn vertical_cli_quiet_study_manual_edit_and_conflict_safe_restore() {
         std::env::remove_var("ASUSIUS_STATE_DIR");
     }
 }
+
+#[test]
+fn a5_cli_scenario_plan_and_ipc_delegation_parity() {
+    use asusius_core::ipc::IpcOp;
+    let (dir, _g) = setup_fake_env();
+    let sysfs = SysfsBackend::with_root(dir.path());
+
+    // Dry-run emits unified ScenarioPlan with honest unavailable fields (fan preset, boost).
+    let cli = Cli::try_parse_from([
+        "asusius",
+        "--json",
+        "scenarios",
+        "apply",
+        "quiet-study",
+        "--dry-run",
+    ])
+    .unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs);
+    assert_eq!(code, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["plan"]["scenario_id"], "quiet-study");
+    let steps = v["plan"]["steps"].as_array().unwrap();
+    let fan = steps
+        .iter()
+        .find(|s| s["field"] == "fan_curve_preset")
+        .unwrap();
+    assert_eq!(fan["status"], "unavailable");
+    assert!(
+        v["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Fan preset unavailable."),
+        "{out}"
+    );
+
+    // Delegation returns None when no daemon socket exists and delegates cleanly to a live listener.
+    let missing_sock = dir.path().join("no.sock");
+    assert!(asusius_cli::try_delegate_scenario_ipc(
+        &missing_sock,
+        IpcOp::RestoreScenario,
+        serde_json::json!({})
+    )
+    .is_none());
+    let sock_path = dir.path().join("test-ipc.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let srv = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        let (stream, _) = listener.accept().unwrap();
+        let mut rd = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        rd.read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["op"], "apply_scenario");
+        let resp = serde_json::json!({
+            "v": 1,
+            "id": req["id"],
+            "ok": true,
+            "data": { "scenario": "quiet-study", "summary": "Quiet profile set." },
+            "error": null
+        });
+        let mut wr = stream;
+        writeln!(wr, "{resp}").unwrap();
+    });
+    let delegated = asusius_cli::try_delegate_scenario_ipc(
+        &sock_path,
+        IpcOp::ApplyScenario,
+        serde_json::json!({ "id": "quiet-study" }),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(delegated["scenario"], "quiet-study");
+    srv.join().unwrap();
+}

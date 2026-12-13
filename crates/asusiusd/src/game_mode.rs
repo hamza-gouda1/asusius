@@ -14,7 +14,8 @@ use asusius_core::config::{
 };
 use asusius_core::models::Profile;
 use asusius_core::scenarios::{
-    GameModeConfig, PowerScenario, ScenarioFieldConflict, ScenarioOwner, ScenarioRestoreReport,
+    build_scenario_plan, GameModeConfig, PowerScenario, ScenarioCapabilities,
+    ScenarioFieldConflict, ScenarioFieldStatus, ScenarioOwner, ScenarioPlan, ScenarioRestoreReport,
     ScenarioSnapshot,
 };
 use asusius_sys::dbus::DbusTransport;
@@ -44,6 +45,25 @@ pub fn has_no_new_privs_from_text(proc_status: &str) -> bool {
         }
     }
     false
+}
+
+pub fn detect_scenario_capabilities(sysfs: &SysfsBackend) -> ScenarioCapabilities {
+    let available_ppt_limits = sysfs
+        .get_limits()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    ScenarioCapabilities {
+        profile: sysfs.get_profile().is_ok(),
+        cpu_epp: sysfs.get_cpu_epp().is_some(),
+        turbo_boost: sysfs.get_turbo_boost().is_some(),
+        kbd_brightness: sysfs.get_kbd_brightness().is_ok(),
+        charge_limit: sysfs.get_battery_threshold().is_ok(),
+        fan_curve_preset: false,
+        available_ppt_limits,
+        service_running: true,
+    }
 }
 
 pub fn current_no_new_privs() -> bool {
@@ -118,6 +138,7 @@ pub struct GameModeController {
     pub no_new_privs: bool,
     pub last_degraded_reason: Option<String>,
     pub last_restore_report: Option<ScenarioRestoreReport>,
+    pub last_apply_plan: Option<ScenarioPlan>,
 }
 
 impl GameModeController {
@@ -131,11 +152,16 @@ impl GameModeController {
             no_new_privs: current_no_new_privs(),
             last_degraded_reason: None,
             last_restore_report: None,
+            last_apply_plan: None,
         }
     }
 
     pub fn last_restore_report(&self) -> Option<&ScenarioRestoreReport> {
         self.last_restore_report.as_ref()
+    }
+
+    pub fn last_apply_plan(&self) -> Option<&ScenarioPlan> {
+        self.last_apply_plan.as_ref()
     }
 
     pub fn is_active(&self) -> bool {
@@ -502,34 +528,106 @@ impl GameModeController {
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) {
+        let caps = detect_scenario_capabilities(sysfs);
+        let mut plan = build_scenario_plan(sc, &caps);
+
         if self.write_profile_safe(sc.profile, sysfs, dbus).await {
             snap.applied_profile = Some(sc.profile);
+            plan.set_field_status("profile", ScenarioFieldStatus::Applied, None);
+        } else {
+            plan.set_field_status(
+                "profile",
+                ScenarioFieldStatus::Failed,
+                Some("failed to apply profile".into()),
+            );
         }
         if let Some(ref epp) = sc.cpu_epp {
-            if sysfs.set_cpu_epp(epp).is_ok() {
-                snap.applied_cpu_epp = Some(epp.clone());
+            if caps.cpu_epp {
+                match sysfs.set_cpu_epp(epp) {
+                    Ok(()) => {
+                        snap.applied_cpu_epp = Some(epp.clone());
+                        plan.set_field_status("cpu_epp", ScenarioFieldStatus::Applied, None);
+                    }
+                    Err(e) => {
+                        plan.set_field_status(
+                            "cpu_epp",
+                            ScenarioFieldStatus::Failed,
+                            Some(e.to_string()),
+                        );
+                    }
+                }
+            } else {
+                plan.set_field_status("cpu_epp", ScenarioFieldStatus::Unchanged, None);
             }
         }
         if let Some(boost) = sc.turbo_boost {
-            if sysfs.set_turbo_boost(boost).is_ok() {
-                snap.applied_turbo_boost = Some(boost);
+            if caps.turbo_boost {
+                match sysfs.set_turbo_boost(boost) {
+                    Ok(()) => {
+                        snap.applied_turbo_boost = Some(boost);
+                        plan.set_field_status("turbo_boost", ScenarioFieldStatus::Applied, None);
+                    }
+                    Err(e) => {
+                        plan.set_field_status(
+                            "turbo_boost",
+                            ScenarioFieldStatus::Failed,
+                            Some(e.to_string()),
+                        );
+                    }
+                }
+            } else {
+                plan.set_field_status("turbo_boost", ScenarioFieldStatus::Unchanged, None);
             }
         }
         if let Some(bri) = sc.kbd_brightness {
-            if sysfs.set_kbd_brightness(bri).is_ok() {
-                snap.applied_kbd_brightness = Some(bri);
+            if caps.kbd_brightness {
+                match sysfs.set_kbd_brightness(bri) {
+                    Ok(()) => {
+                        snap.applied_kbd_brightness = Some(bri);
+                        plan.set_field_status("kbd_brightness", ScenarioFieldStatus::Applied, None);
+                    }
+                    Err(e) => {
+                        plan.set_field_status(
+                            "kbd_brightness",
+                            ScenarioFieldStatus::Failed,
+                            Some(e.to_string()),
+                        );
+                    }
+                }
             }
         }
         if let Some(lim) = sc.charge_limit {
-            if self.write_charge_limit_safe(lim, sysfs, dbus).await.is_ok() {
-                snap.applied_charge_limit = Some(lim);
+            if caps.charge_limit {
+                match self.write_charge_limit_safe(lim, sysfs, dbus).await {
+                    Ok(()) => {
+                        snap.applied_charge_limit = Some(lim);
+                        plan.set_field_status("charge_limit", ScenarioFieldStatus::Applied, None);
+                    }
+                    Err(e) => {
+                        plan.set_field_status("charge_limit", ScenarioFieldStatus::Failed, Some(e));
+                    }
+                }
             }
         }
         for (name, &val) in &sc.ppt_limits {
-            if sysfs.set_limit(name, val).is_ok() {
-                snap.applied_ppt_limits.insert(name.clone(), val);
+            let fkey = format!("ppt:{name}");
+            if caps.available_ppt_limits.contains(name) {
+                match sysfs.set_limit(name, val) {
+                    Ok(()) => {
+                        snap.applied_ppt_limits.insert(name.clone(), val);
+                        plan.set_field_status(&fkey, ScenarioFieldStatus::Applied, None);
+                    }
+                    Err(e) => {
+                        plan.set_field_status(
+                            &fkey,
+                            ScenarioFieldStatus::Failed,
+                            Some(e.to_string()),
+                        );
+                    }
+                }
             }
         }
+        self.last_apply_plan = Some(plan);
     }
 
     async fn read_current_profile(

@@ -491,16 +491,17 @@ impl IpcCommandHandler for DaemonRouter {
                         );
                     };
                     let now = now_unix_s();
-                    let (tr, owner) = {
+                    let (tr, owner, plan) = {
                         let mut gm = self.gm.lock().await;
                         let tr = gm
                             .apply_manual_scenario(&sc, &self.sysfs, self.dbus.as_ref(), now)
                             .await;
-                        (tr, gm.active_owner())
+                        (tr, gm.active_owner(), gm.last_apply_plan().cloned())
                     };
                     if let GameModeTransition::Failed(msg) = tr {
                         return IpcResponse::err(req.id, "snapshot_failed", msg);
                     }
+                    let summary = plan.as_ref().map(|p| p.summary_line());
                     self.wake_notify.notify_one();
                     self.hub
                         .broadcast(&IpcEvent::new(
@@ -516,7 +517,9 @@ impl IpcCommandHandler for DaemonRouter {
                             "active": true,
                             "scenario": sc.id,
                             "owner": owner,
-                            "profile": sc.profile.as_str()
+                            "profile": sc.profile.as_str(),
+                            "plan": plan,
+                            "summary": summary
                         }),
                     );
                     self.hub.broadcast(&ev).await;
@@ -526,7 +529,9 @@ impl IpcCommandHandler for DaemonRouter {
                             "ok": true,
                             "scenario": sc.id,
                             "owner": owner,
-                            "profile": sc.profile.as_str()
+                            "profile": sc.profile.as_str(),
+                            "plan": plan,
+                            "summary": summary
                         }),
                     )
                 }

@@ -14,7 +14,10 @@ use std::rc::Rc;
 
 use asusius_core::config::AppConfig;
 use asusius_core::models::{CapStatus, Capability, FirmwareAttribute, PowerLimit, Profile};
-use asusius_core::scenarios::{builtin_scenarios, PowerScenario};
+use asusius_core::scenarios::{
+    build_scenario_plan, builtin_scenarios, PowerScenario, ScenarioCapabilities,
+    ScenarioFieldStatus,
+};
 use asusius_sys::sampler::TelemetrySnapshot;
 use gtk4::glib;
 use gtk4::pango;
@@ -616,6 +619,73 @@ fn sync_scenario_buttons(ui: &UiRefs) {
             btn.remove_css_class("scenario-active");
         }
     }
+}
+
+/// Format a capability-aware scenario summary using the shared ScenarioPlan builder.
+pub fn workflow_card_summary_with_caps(sc: &PowerScenario, caps: &ScenarioCapabilities) -> String {
+    let plan = build_scenario_plan(sc, caps);
+    if plan.profile_only_fallback {
+        let prof_lbl = match sc.profile {
+            Profile::Quiet => "Quiet",
+            Profile::Balanced => "Balanced",
+            Profile::Performance => "Performance",
+        };
+        return format!("Set {prof_lbl} profile only (background service stopped)");
+    }
+    let mut parts = Vec::new();
+    for step in &plan.steps {
+        let s = match step.field.as_str() {
+            "profile" => format!(
+                "{} profile",
+                match sc.profile {
+                    Profile::Quiet => "Quiet",
+                    Profile::Balanced => "Balanced",
+                    Profile::Performance => "Performance",
+                }
+            ),
+            "fan_curve_preset" => match step.status {
+                ScenarioFieldStatus::Unavailable => "Fan preset unavailable".into(),
+                ScenarioFieldStatus::Skipped => "Fan preset skipped".into(),
+                _ => match step.requested.as_str() {
+                    "quiet" => "Quiet fans".into(),
+                    "balanced" => "Balanced fans".into(),
+                    "performance" => "Performance fans".into(),
+                    other => format!("{other} fans"),
+                },
+            },
+            "turbo_boost" => match step.status {
+                ScenarioFieldStatus::Unavailable => "CPU boost unavailable".into(),
+                ScenarioFieldStatus::Unchanged => "CPU boost unchanged".into(),
+                _ => format!("Turbo boost {}", step.requested),
+            },
+            "cpu_epp" => {
+                let lbl = match step.requested.as_str() {
+                    "power" => "Battery priority",
+                    "balance_power" => "Efficiency balance",
+                    "balance_performance" => "Balanced boost",
+                    "performance" => "Max boost",
+                    other => other,
+                };
+                match step.status {
+                    ScenarioFieldStatus::Unavailable => format!("{lbl} unavailable"),
+                    _ => lbl.into(),
+                }
+            }
+            "kbd_brightness" => match sc.kbd_brightness {
+                Some(0) => "Keyboard off".into(),
+                Some(1) => "Keyboard low".into(),
+                Some(2) => "Keyboard med".into(),
+                _ => "Keyboard high".into(),
+            },
+            "charge_limit" => match step.status {
+                ScenarioFieldStatus::Unavailable => "Charge cap unavailable".into(),
+                _ => format!("Charge cap {}", step.requested),
+            },
+            _ => format!("{} {}", step.label, step.requested),
+        };
+        parts.push(s);
+    }
+    parts.join(" · ")
 }
 
 /// Format a coordinated power & thermal scenario's active adjustments in plain language.

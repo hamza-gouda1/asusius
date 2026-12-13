@@ -616,3 +616,52 @@ proptest! {
         prop_assert!(Profile::from_asusd_id(id).is_err());
     }
 }
+
+#[test]
+fn a5_scenario_plan_reports_capability_gaps_and_profile_only_fallback() {
+    use asusius_core::{
+        build_scenario_plan, builtin_scenarios, ScenarioCapabilities, ScenarioFieldStatus,
+    };
+    let quiet = builtin_scenarios()
+        .into_iter()
+        .find(|s| s.id == "quiet-study")
+        .unwrap();
+
+    // Service unavailable -> profile-only fallback skips secondary fields truthfully.
+    let no_svc = ScenarioCapabilities {
+        profile: true,
+        service_running: false,
+        ..Default::default()
+    };
+    let p_fallback = build_scenario_plan(&quiet, &no_svc);
+    assert!(p_fallback.profile_only_fallback);
+    assert_eq!(p_fallback.summary_line(), "Set Quiet profile only.");
+    assert_eq!(
+        p_fallback
+            .steps
+            .iter()
+            .find(|s| s.field == "charge_limit")
+            .unwrap()
+            .status,
+        ScenarioFieldStatus::Skipped
+    );
+
+    // Service running without turbo_boost or explicit fan_curve_preset -> honest summary.
+    let partial = ScenarioCapabilities {
+        profile: true,
+        cpu_epp: true,
+        turbo_boost: false,
+        kbd_brightness: true,
+        charge_limit: true,
+        fan_curve_preset: false,
+        service_running: true,
+        ..Default::default()
+    };
+    let mut p = build_scenario_plan(&quiet, &partial);
+    p.set_field_status("profile", ScenarioFieldStatus::Applied, None);
+    p.set_field_status("turbo_boost", ScenarioFieldStatus::Unchanged, None);
+    let summary = p.summary_line();
+    assert!(summary.contains("Quiet profile set."), "{summary}");
+    assert!(summary.contains("CPU boost unchanged."), "{summary}");
+    assert!(summary.contains("Fan preset unavailable."), "{summary}");
+}

@@ -15,9 +15,8 @@ use std::time::Duration;
 use asusius_core::config::runtime_dir;
 use asusius_core::ipc::{IpcOp, IpcRequest};
 
-pub fn send_ipc_sync(op: IpcOp, params: Value) -> Result<Value, String> {
-    let sock = runtime_dir().join("ipc.sock");
-    let stream = UnixStream::connect(&sock)
+pub fn send_ipc_sync_to(sock: &std::path::Path, op: IpcOp, params: Value) -> Result<Value, String> {
+    let stream = UnixStream::connect(sock)
         .map_err(|e| format!("cannot connect to {}: {e}", sock.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
@@ -51,4 +50,8 @@ pub fn send_ipc_sync(op: IpcOp, params: Value) -> Result<Value, String> {
             .unwrap_or("daemon request failed");
         Err(msg.to_string())
     }
+}
+
+pub fn send_ipc_sync(op: IpcOp, params: Value) -> Result<Value, String> {
+    send_ipc_sync_to(&runtime_dir().join("ipc.sock"), op, params)
 }

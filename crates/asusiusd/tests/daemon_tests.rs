@@ -1019,3 +1019,38 @@ async fn a4_unavailable_bus_keeps_pending_restore_until_backend_reconnects() {
     assert_eq!(reconnected.get_profile().await.unwrap().0, Profile::Quiet);
     assert_eq!(sysfs.get_profile().unwrap(), Profile::Quiet);
 }
+
+#[tokio::test]
+async fn a5_daemon_apply_plan_marks_actual_capabilities_and_unapplied_fan_preset() {
+    use asusius_core::ScenarioFieldStatus;
+
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    setup_fake_sys(&sys_dir);
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let dbus = MockDbusTransport::default();
+    let quiet = builtin_scenarios()
+        .into_iter()
+        .find(|s| s.id == "quiet-study")
+        .unwrap();
+
+    let mut gm = GameModeController::new(&st_dir);
+    assert_eq!(
+        gm.apply_manual_scenario(&quiet, &sysfs, &dbus, 300.0).await,
+        GameModeTransition::Activated("quiet-study".into())
+    );
+    let plan = gm.last_apply_plan().expect("last_apply_plan recorded");
+    assert_eq!(plan.scenario_id, "quiet-study");
+    let prof_step = plan.steps.iter().find(|s| s.field == "profile").unwrap();
+    assert_eq!(prof_step.status, ScenarioFieldStatus::Applied);
+    let fan_step = plan
+        .steps
+        .iter()
+        .find(|s| s.field == "fan_curve_preset")
+        .unwrap();
+    assert_eq!(fan_step.status, ScenarioFieldStatus::Unavailable);
+    let summary = plan.summary_line();
+    assert!(summary.contains("Quiet profile set."), "{summary}");
+    assert!(summary.contains("Fan preset unavailable."), "{summary}");
+}
