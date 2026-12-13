@@ -536,3 +536,73 @@ proptest! {
         prop_assert!(effect_max_fps(&cfg) >= 1.0);
     }
 }
+
+#[tokio::test]
+async fn a8_journal_prereq_blocks_first_write_and_failed_restore_retains_journal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1) Read-only state parent must block creating/saving journal & writing the first effect frame.
+    let td_ro = tempdir().unwrap();
+    let ro_parent = td_ro.path().join("ro_parent");
+    fs::create_dir_all(&ro_parent).unwrap();
+    fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let dbus_ro = MockDbusTransport::default();
+    let mut cfg = EffectsConfig {
+        active: Some("accent".into()),
+        ..Default::default()
+    };
+    cfg.params
+        .insert("accent".into(), json!({"colour": "#112233"}));
+    let mut ro_runner = RgbRunner::new(&ro_parent.join("nested"));
+    let wrote = ro_runner.step(&cfg, &dbus_ro, 10.0).await;
+    // Restore directory permissions before asserts/tempdir drop cleanup.
+    fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(wrote.is_none());
+    assert!(
+        dbus_ro.kbd_effects.lock().unwrap().is_empty(),
+        "must not write Aura frames when recovery journal cannot be saved"
+    );
+    assert!(ro_runner.status().error.is_some());
+
+    // 2) Lost asusd during shutdown_and_restore keeps journal on disk; D-Bus read error on
+    // startup is not mistaken for user takeover; reconnect recovers saved effect and clears journal.
+    let td = tempdir().unwrap();
+    let dbus = MockDbusTransport::default();
+    let original = KbdEffect {
+        mode: 0,
+        zone: 0,
+        colour1: [20, 40, 60],
+        colour2: [0, 0, 0],
+        speed: 1,
+        direction: 0,
+    };
+    {
+        let mut live = dbus.kbd_rgb.lock().unwrap();
+        live.mode = 0;
+        live.mode_data = original.clone();
+        live.builtins.insert(0, original.clone());
+    }
+    let mut runner = RgbRunner::new(td.path());
+    assert!(runner.step(&cfg, &dbus, 10.0).await.is_some());
+    assert!(runner.journal_path().exists());
+
+    // Simulate asusd failure during shutdown_and_restore -> journal MUST stay on disk!
+    *dbus.fail_kbd_writes.lock().unwrap() = true;
+    runner.shutdown_and_restore(&dbus).await;
+    assert!(
+        runner.journal_path().exists(),
+        "journal must survive failed shutdown restore"
+    );
+
+    // Unavailable D-Bus read on recover_if_dirty must NOT treat read error as user takeover.
+    let offline = asusius_sys::dbus::UnavailableDbusTransport::new("asusd offline");
+    let runner_restart = RgbRunner::new(td.path());
+    assert!(!runner_restart.recover_if_dirty(&offline).await);
+    assert!(runner_restart.journal_path().exists());
+
+    // Once asusd returns, recover_if_dirty restores original lighting and deletes journal.
+    *dbus.fail_kbd_writes.lock().unwrap() = false;
+    assert!(runner_restart.recover_if_dirty(&dbus).await);
+    assert!(!runner_restart.journal_path().exists());
+    assert_eq!(dbus.kbd_effects.lock().unwrap().last().unwrap(), &original);
+}

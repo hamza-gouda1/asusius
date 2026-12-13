@@ -692,7 +692,7 @@ impl RgbRunner {
             frames: self.frames.iter().cloned().collect(),
             dirty: true,
         };
-        write_json_atomic(&self.journal_path, &state, false).is_ok()
+        write_json_atomic(&self.journal_path, &state, true).is_ok()
     }
 
     fn write_journal(&self, active_effect: &str) {
@@ -704,7 +704,7 @@ impl RgbRunner {
             frames: self.frames.iter().cloned().collect(),
             dirty: true,
         };
-        let _ = write_json_atomic(&self.journal_path, &state, false);
+        let _ = write_json_atomic(&self.journal_path, &state, true);
     }
 
     pub async fn recover_if_dirty(&self, dbus: &dyn DbusTransport) -> bool {
@@ -724,26 +724,35 @@ impl RgbRunner {
             return false;
         };
         if st.dirty {
-            // If user changed hardware effect manually while daemon was away, respect user choice.
+            // Distinguish verified manual user takeover from D-Bus read unavailability.
             let user_took_over = if !st.frames.is_empty() {
-                dbus.get_kbd_rgb()
-                    .await
-                    .ok()
-                    .map(|live| !st.frames.contains(&live.mode_data))
-                    .unwrap_or(false)
+                match dbus.get_kbd_rgb().await {
+                    Ok(live) => !st.frames.contains(&live.mode_data),
+                    Err(_) => return false,
+                }
             } else {
                 false
             };
+            let mut all_ok = true;
             if !user_took_over {
                 if let Some(s0) = st.saved_static {
-                    let _ = dbus.set_kbd_effect(&s0).await;
+                    if dbus.set_kbd_effect(&s0).await.is_err() {
+                        all_ok = false;
+                    }
                 }
-                if let Some(eff) = st.saved_effect {
-                    let _ = dbus.set_kbd_effect(&eff).await;
+                if all_ok {
+                    if let Some(eff) = st.saved_effect {
+                        if dbus.set_kbd_effect(&eff).await.is_err() {
+                            all_ok = false;
+                        }
+                    }
                 }
             }
-            let _ = fs::remove_file(path_to_read);
-            return true;
+            if all_ok {
+                let _ = fs::remove_file(path_to_read);
+                return true;
+            }
+            return false;
         }
         false
     }
@@ -751,25 +760,39 @@ impl RgbRunner {
     async fn restore_saved(&mut self, dbus: &dyn DbusTransport) {
         self.audio_mon = None;
         self.ambient_mon = None;
+        let mut restore_ok = true;
         if self.writes > 0 {
-            if let Some(s0) = self.saved_static.take() {
-                let _ = dbus.set_kbd_effect(&s0).await;
+            if let Some(ref s0) = self.saved_static {
+                if dbus.set_kbd_effect(s0).await.is_err() {
+                    restore_ok = false;
+                }
             }
-            if let Some(eff) = self.saved_effect.take() {
-                let _ = dbus.set_kbd_effect(&eff).await;
+            if restore_ok {
+                if let Some(ref eff) = self.saved_effect {
+                    if dbus.set_kbd_effect(eff).await.is_err() {
+                        restore_ok = false;
+                    }
+                }
             }
-        } else {
+        }
+        if restore_ok {
             self.saved_static = None;
             self.saved_effect = None;
+            self.frames.clear();
+            self.writes = 0;
+            self.last_written_rgb = None;
+            self.last_written_effect = None;
+            self.smoother.reset();
+            let _ = fs::remove_file(&self.journal_path);
+            self.active_dirty = false;
+            self.status = EffectsStatus::default();
+        } else {
+            let active_name = self.status.effect.as_deref().unwrap_or("off").to_string();
+            self.write_journal(&active_name);
+            self.status.running = false;
+            self.status.error =
+                Some("Couldn't restore previous keyboard lighting; recovery journal kept.".into());
         }
-        self.frames.clear();
-        self.writes = 0;
-        self.last_written_rgb = None;
-        self.last_written_effect = None;
-        self.smoother.reset();
-        let _ = fs::remove_file(&self.journal_path);
-        self.active_dirty = false;
-        self.status = EffectsStatus::default();
     }
 
     fn sync_monitors(&mut self, cfg: &EffectsConfig, allow_spawn: bool) {
@@ -959,14 +982,6 @@ impl RgbRunner {
             }
         }
 
-        if !self.active_dirty {
-            if let Ok(live) = dbus.get_kbd_rgb().await {
-                self.saved_static = live.builtins.get(&0).cloned();
-                self.saved_effect = Some(live.mode_data);
-            }
-            self.active_dirty = self.mark_started(active_name, self.saved_effect.clone());
-        }
-
         let eff = KbdEffect {
             mode: 0,
             zone: 0,
@@ -975,12 +990,60 @@ impl RgbRunner {
             speed: 1,
             direction: 0,
         };
-        if self.frames.len() >= MAX_JOURNAL_FRAMES {
-            self.frames.pop_front();
-        }
-        self.frames.push_back(eff.clone());
-        if (self.writes & 7) == 0 {
-            self.write_journal(active_name);
+        if !self.active_dirty {
+            let live = match dbus.get_kbd_rgb().await {
+                Ok(l) => l,
+                Err(e) => {
+                    self.fail_count = self.fail_count.saturating_add(1);
+                    let pause = (2.0 * self.fail_count as f64).min(30.0);
+                    self.backoff_until = now_s + pause;
+                    self.status = EffectsStatus {
+                        running: true,
+                        effect: Some(active_name.to_string()),
+                        rgb: self.last_written_rgb.map(rgb_to_hex),
+                        error: Some(format!("Couldn't read prior keyboard lighting: {e}")),
+                        waiting: self.status.waiting.clone(),
+                        is_override: false,
+                        backlight_off: false,
+                    };
+                    return None;
+                }
+            };
+            self.saved_static = live.builtins.get(&0).cloned();
+            self.saved_effect = Some(live.mode_data);
+            if self.frames.len() >= MAX_JOURNAL_FRAMES {
+                self.frames.pop_front();
+            }
+            self.frames.push_back(eff.clone());
+            if !self.mark_started(active_name, self.saved_effect.clone()) {
+                self.frames.pop_back();
+                self.saved_static = None;
+                self.saved_effect = None;
+                self.fail_count = self.fail_count.saturating_add(1);
+                let pause = (2.0 * self.fail_count as f64).min(30.0);
+                self.backoff_until = now_s + pause;
+                self.status = EffectsStatus {
+                    running: true,
+                    effect: Some(active_name.to_string()),
+                    rgb: self.last_written_rgb.map(rgb_to_hex),
+                    error: Some(
+                        "Couldn't save keyboard recovery journal. Effect not started.".into(),
+                    ),
+                    waiting: self.status.waiting.clone(),
+                    is_override: false,
+                    backlight_off: false,
+                };
+                return None;
+            }
+            self.active_dirty = true;
+        } else {
+            if self.frames.len() >= MAX_JOURNAL_FRAMES {
+                self.frames.pop_front();
+            }
+            self.frames.push_back(eff.clone());
+            if (self.writes & 7) == 0 {
+                self.write_journal(active_name);
+            }
         }
 
         match dbus.set_kbd_effect(&eff).await {
