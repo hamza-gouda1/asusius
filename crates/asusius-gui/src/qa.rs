@@ -803,6 +803,43 @@ async fn wait_for_allocation(
     }
 }
 
+fn find_column_view_selection(root: &gtk4::Widget) -> Option<gtk4::SingleSelection> {
+    let mut stack = vec![root.clone()];
+    while let Some(w) = stack.pop() {
+        if let Some(cv) = w.downcast_ref::<gtk4::ColumnView>() {
+            if let Some(sel) = cv.model().and_downcast::<gtk4::SingleSelection>() {
+                return Some(sel);
+            }
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
+    }
+    None
+}
+
+async fn exercise_table_selection_and_rebuild(page_widget: &gtk4::Widget, wait_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(800);
+    let sel = loop {
+        if let Some(s) = find_column_view_selection(page_widget) {
+            if s.n_items() > 0 {
+                break Some(s);
+            }
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        glib::timeout_future(Duration::from_millis(50)).await;
+    };
+    if let Some(sel) = sel {
+        let idx = if sel.n_items() > 1 { 1 } else { 0 };
+        sel.set_selected(idx);
+    }
+    glib::timeout_future(Duration::from_millis(wait_ms)).await;
+}
+
 async fn run_audit(
     ctrl: &crate::shell::QaWindowController,
     renderer: &str,
@@ -848,6 +885,17 @@ async fn run_audit(
                 wait_for_allocation(ctrl, Duration::from_millis(45), Duration::from_millis(400))
                     .await;
             let active_w = ctrl.active_widget();
+            if w == 1280 && (scale - 1.0).abs() < 0.01 {
+                if let Some(ref widget) = active_w {
+                    if entry.key == "processes" {
+                        exercise_table_selection_and_rebuild(widget, 1600).await;
+                        (aw, ah) = ctrl.active_allocation();
+                    } else if entry.key == "services" {
+                        exercise_table_selection_and_rebuild(widget, 400).await;
+                        (aw, ah) = ctrl.active_allocation();
+                    }
+                }
+            }
             if active_w.as_ref().is_some_and(gtk4::Widget::should_layout) {
                 glib::timeout_future(Duration::from_millis(25)).await;
                 (aw, ah) = ctrl.active_allocation();
