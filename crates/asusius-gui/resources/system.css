@@ -72,3 +72,8 @@ button.scenario-active {
 .workflow-card .caption {
   font-weight: 400;
 }
+.updates-action-bar {
+  border-top: 1px solid @tile_border;
+  background-color: @card_bg_color;
+  padding: 10px 16px;
+}

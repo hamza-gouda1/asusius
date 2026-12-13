@@ -431,6 +431,12 @@ struct UiRefs {
     btns_box: gtk4::Box,
     spinner: gtk4::Spinner,
     check_btn: adw::SplitButton,
+    filter_g: adw::PreferencesGroup,
+    all_filter_btn: gtk4::ToggleButton,
+    sec_filter_btn: gtk4::ToggleButton,
+    filter_guard: Rc<Cell<bool>>,
+    action_bar: gtk4::Box,
+    sel_summary_lbl: gtk4::Label,
     all_btn: gtk4::Button,
     auto_row: adw::ActionRow,
     auto_switch: gtk4::Switch,
@@ -534,22 +540,25 @@ impl UpdatesPage {
             Some("Force refresh package lists"),
             Some("updates.force-refresh"),
         );
+        let check_extra = gio::Menu::new();
+        check_extra.append(
+            Some("Export available updates"),
+            Some("updates.export-updates"),
+        );
+        check_extra.append(Some("Open in Software"), Some("updates.open-software"));
+        check_menu.append_section(None, &check_extra);
         let check_btn = adw::SplitButton::new();
         let check_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         check_inner.append(&gtk4::Image::from_icon_name("system-search-symbolic"));
-        check_inner.append(&gtk4::Label::new(Some("Check Updates")));
+        check_inner.append(&gtk4::Label::new(Some("Check for updates")));
         check_btn.set_child(Some(&check_inner));
         check_btn.set_menu_model(Some(&check_menu));
         check_btn.set_tooltip_text(Some(
-            "Check for available updates (open menu to force refresh package & firmware lists)",
+            "Check for available updates (open menu to force refresh, export list, or open Software)",
         ));
         check_btn.set_valign(gtk4::Align::Center);
-        let all_btn = action_button("Update all", "suggested-action", None);
-        all_btn.set_halign(gtk4::Align::Start);
-        all_btn.set_visible(false);
         btns_secondary.append(&check_btn);
         btns_box.append(&btns_secondary);
-        btns_box.append(&all_btn);
         hero_box.append(&btns_box);
         hero_g.add(&hero_box);
 
@@ -616,26 +625,7 @@ impl UpdatesPage {
         progress_rev.set_child(Some(&card));
         progress_g.add(&progress_rev);
 
-        // Tools / Settings group
-        let tools_g = adw::PreferencesGroup::new();
-        let sw_row = adw::ActionRow::new();
-        sw_row.set_title("Open in Software");
-        sw_row.set_subtitle(
-            "GNOME Software shows the same updates with its own installer, including offline updates",
-        );
-        sw_row.set_subtitle_lines(0);
-        let sw_icon = "system-software-install-symbolic";
-        sw_row.add_prefix(&gtk4::Image::from_icon_name(sw_icon));
-        let open_sw_btn = action_button("Open", "flat", Some("adw-external-link-symbolic"));
-        let toast_sw = Rc::clone(&ctx.toast);
-        open_sw_btn.connect_clicked(move |_| match launch_gnome_software() {
-            Ok(msg) => toast_sw(&msg),
-            Err(err) => toast_sw(&err),
-        });
-        sw_row.add_suffix(&open_sw_btn);
-        sw_row.set_sensitive(software_available());
-        tools_g.add(&sw_row);
-
+        // Update settings popover button placed in header controls
         let quiet_cfg = Rc::new(Cell::new(true));
 
         let auto_row = adw::ActionRow::new();
@@ -649,7 +639,6 @@ impl UpdatesPage {
         auto_switch.set_active(cfg.updates.enabled);
         auto_row.add_suffix(&auto_switch);
         auto_row.set_activatable_widget(Some(&auto_switch));
-        tools_g.add(&auto_row);
 
         let skip_row = adw::ActionRow::new();
         skip_row.set_title("Skip packages from unreachable sources");
@@ -669,43 +658,72 @@ impl UpdatesPage {
         skip_switch.set_active(cfg.updates.skip_unreachable);
         skip_row.add_suffix(&skip_switch);
         skip_row.set_activatable_widget(Some(&skip_switch));
-        tools_g.add(&skip_row);
 
-        let sec_row = adw::ActionRow::new();
-        sec_row.set_title("Security updates only");
-        sec_row.set_subtitle(
-            "Filter visible packages and Update all selection to security advisories",
-        );
-        sec_row.set_subtitle_lines(0);
-        sec_row.add_prefix(&gtk4::Image::from_icon_name("security-high-symbolic"));
-        let sec_switch = gtk4::Switch::new();
-        sec_switch.set_valign(gtk4::Align::Center);
-        a11y_name(&sec_switch, "Security updates only");
-        sec_row.add_suffix(&sec_switch);
-        sec_row.set_activatable_widget(Some(&sec_switch));
-        tools_g.add(&sec_row);
+        let settings_list = gtk4::ListBox::new();
+        settings_list.set_selection_mode(gtk4::SelectionMode::None);
+        settings_list.add_css_class("boxed-list");
+        settings_list.append(&auto_row);
+        settings_list.append(&skip_row);
+        let settings_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        settings_pop_box.set_margin_top(10);
+        settings_pop_box.set_margin_bottom(10);
+        settings_pop_box.set_margin_start(10);
+        settings_pop_box.set_margin_end(10);
+        settings_pop_box.set_size_request(320, -1);
+        settings_pop_box.append(&settings_list);
+        let settings_pop = gtk4::Popover::new();
+        settings_pop.set_child(Some(&settings_pop_box));
+        let settings_btn = gtk4::MenuButton::builder()
+            .icon_name("emblem-system-symbolic")
+            .popover(&settings_pop)
+            .valign(gtk4::Align::Center)
+            .build();
+        settings_btn.add_css_class("flat");
+        settings_btn.set_tooltip_text(Some("Update settings"));
+        a11y_name(&settings_btn, "Update settings");
+        btns_secondary.append(&settings_btn);
 
-        let manifest_row = adw::ActionRow::new();
-        manifest_row.set_title("Pre-update manifest");
-        manifest_row
-            .set_subtitle("Save a JSON snapshot of pending versions and CVEs before applying");
-        manifest_row.set_subtitle_lines(0);
-        manifest_row.add_prefix(&gtk4::Image::from_icon_name("document-save-symbolic"));
-        let manifest_btn = action_button("Export…", "flat", Some("document-save-symbolic"));
-        manifest_btn.set_valign(gtk4::Align::Center);
-        manifest_row.add_suffix(&manifest_btn);
-        tools_g.add(&manifest_row);
+        // Quick filter bar directly above package groups
+        let filter_g = adw::PreferencesGroup::new();
+        filter_g.set_visible(false);
+        let filter_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        filter_bar.add_css_class("linked");
+        filter_bar.set_halign(gtk4::Align::Start);
+        let all_filter_btn = gtk4::ToggleButton::with_label("All");
+        all_filter_btn.set_active(true);
+        let sec_filter_btn = gtk4::ToggleButton::with_label("Security");
+        sec_filter_btn.set_group(Some(&all_filter_btn));
+        filter_bar.append(&all_filter_btn);
+        filter_bar.append(&sec_filter_btn);
+        filter_g.add(&filter_bar);
+        let filter_guard = Rc::new(Cell::new(false));
 
         let prefs = adw::PreferencesPage::new();
         prefs.add(&hero_g);
         prefs.add(&progress_g);
-        prefs.add(&tools_g);
+        prefs.add(&filter_g);
         widen_clamp(&prefs, 1100, 900);
         prefs.set_vexpand(true);
+
+        // Persistent bottom install bar
+        let action_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        action_bar.add_css_class("updates-action-bar");
+        action_bar.set_visible(false);
+        let sel_summary_lbl = gtk4::Label::new(Some("None selected"));
+        sel_summary_lbl.add_css_class("numeric");
+        sel_summary_lbl.set_xalign(0.0);
+        sel_summary_lbl.set_hexpand(true);
+        sel_summary_lbl.set_wrap(true);
+        sel_summary_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        let all_btn = action_button("Install updates", "suggested-action", None);
+        all_btn.set_valign(gtk4::Align::Center);
+        action_bar.append(&sel_summary_lbl);
+        action_bar.append(&all_btn);
 
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         root.append(&banner);
         root.append(&prefs);
+        root.append(&action_bar);
 
         let ui = Rc::new(RefCell::new(UiRefs {
             ctx,
@@ -718,6 +736,12 @@ impl UpdatesPage {
             btns_box,
             spinner,
             check_btn: check_btn.clone(),
+            filter_g,
+            all_filter_btn: all_filter_btn.clone(),
+            sec_filter_btn: sec_filter_btn.clone(),
+            filter_guard: Rc::clone(&filter_guard),
+            action_bar,
+            sel_summary_lbl,
             all_btn: all_btn.clone(),
             auto_row,
             auto_switch: auto_switch.clone(),
@@ -764,7 +788,63 @@ impl UpdatesPage {
             }
         });
         updates_actions.add_action(&force_act);
-        prefs.insert_action_group("updates", Some(&updates_actions));
+
+        let open_sw_act = gio::SimpleAction::new("open-software", None);
+        open_sw_act.set_enabled(software_available());
+        let ui_sw = Rc::downgrade(&ui);
+        open_sw_act.connect_activate(move |_, _| {
+            if let Some(u) = ui_sw.upgrade() {
+                let toast_fn = Rc::clone(&u.borrow().ctx.toast);
+                match launch_gnome_software() {
+                    Ok(msg) => toast_fn(&msg),
+                    Err(err) => toast_fn(&err),
+                }
+            }
+        });
+        updates_actions.add_action(&open_sw_act);
+
+        let export_act = gio::SimpleAction::new("export-updates", None);
+        let ui_man = Rc::downgrade(&ui);
+        export_act.connect_activate(move |_, _| {
+            let Some(u) = ui_man.upgrade() else { return };
+            let (rep_opt, win, toast_fn) = {
+                let u_ref = u.borrow();
+                let rep = u_ref.state.borrow().report.clone();
+                (rep, u_ref.ctx.window.clone(), Rc::clone(&u_ref.ctx.toast))
+            };
+            let Some(rep) = rep_opt else {
+                toast_fn("Check for updates first to export available updates");
+                return;
+            };
+            let payload = format_update_manifest_json(&rep);
+            let ts = now_unix() as u64;
+            let fd = gtk4::FileDialog::builder()
+                .title("Export Available Updates")
+                .initial_name(format!("asusius-updates-{ts}.json"))
+                .build();
+            let p_c = payload.clone();
+            let t_c = Rc::clone(&toast_fn);
+            fd.save(Some(&win), gio::Cancellable::NONE, move |res| match res {
+                Ok(file) => {
+                    if let Some(path) = file.path() {
+                        match std::fs::write(&path, &p_c) {
+                            Ok(()) => t_c(&format!("Updates list saved to {}", path.display())),
+                            Err(e) => t_c(&format!("Could not save updates list: {e}")),
+                        }
+                    }
+                }
+                Err(_) => {
+                    let dir = asusius_core::config::state_dir().join("manifests");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let fallback = dir.join(format!("available-updates-{ts}.json"));
+                    if std::fs::write(&fallback, &p_c).is_ok() {
+                        t_c(&format!("Saved updates list to {}", fallback.display()));
+                    }
+                }
+            });
+        });
+        updates_actions.add_action(&export_act);
+        root.insert_action_group("updates", Some(&updates_actions));
 
         let ui_all = Rc::downgrade(&ui);
         all_btn.connect_clicked(move |_| {
@@ -833,56 +913,29 @@ impl UpdatesPage {
             });
         });
 
-        let ui_sec = Rc::downgrade(&ui);
-        sec_switch.connect_active_notify(move |sw| {
-            let Some(u) = ui_sec.upgrade() else { return };
-            {
-                let u_ref = u.borrow();
-                let mut st = u_ref.state.borrow_mut();
-                st.security_only = sw.is_active();
+        let ui_all_filt = Rc::downgrade(&ui);
+        all_filter_btn.connect_toggled(move |btn| {
+            let Some(u) = ui_all_filt.upgrade() else {
+                return;
+            };
+            if u.borrow().filter_guard.get() || !btn.is_active() {
+                return;
             }
+            u.borrow().state.borrow_mut().security_only = false;
             render_page(&u);
             sync_selection_controls(&u);
         });
-
-        let ui_man = Rc::downgrade(&ui);
-        manifest_btn.connect_clicked(move |_| {
-            let Some(u) = ui_man.upgrade() else { return };
-            let (rep_opt, win, toast_fn) = {
-                let u_ref = u.borrow();
-                let rep = u_ref.state.borrow().report.clone();
-                (rep, u_ref.ctx.window.clone(), Rc::clone(&u_ref.ctx.toast))
-            };
-            let Some(rep) = rep_opt else {
-                toast_fn("Check for updates first to export a manifest");
+        let ui_sec_filt = Rc::downgrade(&ui);
+        sec_filter_btn.connect_toggled(move |btn| {
+            let Some(u) = ui_sec_filt.upgrade() else {
                 return;
             };
-            let payload = format_update_manifest_json(&rep);
-            let ts = now_unix() as u64;
-            let fd = gtk4::FileDialog::builder()
-                .title("Export Pre-Update Manifest")
-                .initial_name(format!("asusius-updates-{ts}.json"))
-                .build();
-            let p_c = payload.clone();
-            let t_c = Rc::clone(&toast_fn);
-            fd.save(Some(&win), gio::Cancellable::NONE, move |res| match res {
-                Ok(file) => {
-                    if let Some(path) = file.path() {
-                        match std::fs::write(&path, &p_c) {
-                            Ok(()) => t_c(&format!("Manifest saved to {}", path.display())),
-                            Err(e) => t_c(&format!("Could not save manifest: {e}")),
-                        }
-                    }
-                }
-                Err(_) => {
-                    let dir = asusius_core::config::state_dir().join("manifests");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let fallback = dir.join(format!("pre-update-{ts}.json"));
-                    if std::fs::write(&fallback, &p_c).is_ok() {
-                        t_c(&format!("Saved manifest to {}", fallback.display()));
-                    }
-                }
-            });
+            if u.borrow().filter_guard.get() || !btn.is_active() {
+                return;
+            }
+            u.borrow().state.borrow_mut().security_only = true;
+            render_page(&u);
+            sync_selection_controls(&u);
         });
 
         quiet_cfg.set(false);
@@ -1168,7 +1221,11 @@ fn set_busy(ui: &Rc<RefCell<UiRefs>>, busy: bool, msg: Option<&str>) {
         hg.set_sensitive(!busy);
     }
     if busy {
-        if let Some(txt) = msg {
+        if u.state.borrow().report.is_none() {
+            u.hero_title.set_label("Checking for updates…");
+            u.hero_sub
+                .set_label(msg.unwrap_or("Querying package and firmware sources"));
+        } else if let Some(txt) = msg {
             u.hero_sub.set_label(txt);
         }
     }
@@ -1188,11 +1245,22 @@ fn sync_selection_controls(ui: &Rc<RefCell<UiRefs>>) {
         }
         let sel_items = asusius_sys::updates_runner::filter_selected_items(rep, &eff_sel);
         let n = sel_items.len();
+        let sum_bytes: u64 = sel_items.iter().filter_map(|i| i.size).sum();
         u.all_btn.set_sensitive(!st.busy && n > 0);
         if n > 0 {
-            u.all_btn.set_label(&format!("Update ({n})"));
+            u.all_btn.set_label(&format!(
+                "Install {n} update{}",
+                if n == 1 { "" } else { "s" }
+            ));
+            if sum_bytes > 0 {
+                u.sel_summary_lbl
+                    .set_label(&format!("{n} selected · {}", human_size(sum_bytes)));
+            } else {
+                u.sel_summary_lbl.set_label(&format!("{n} selected"));
+            }
         } else {
-            u.all_btn.set_label("Update all");
+            u.all_btn.set_label("Install updates");
+            u.sel_summary_lbl.set_label("None selected");
         }
     }
 }
@@ -1806,14 +1874,41 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             u.hero_sub.set_label(&sub_parts.join(" · "));
         }
 
+        if total > 0 {
+            u.filter_guard.set(true);
+            u.all_filter_btn.set_label(&format!("All {total}"));
+            u.sec_filter_btn.set_label(&format!("Security {sec}"));
+            u.all_filter_btn.set_active(!security_only);
+            u.sec_filter_btn.set_active(security_only);
+            u.filter_guard.set(false);
+            u.filter_g.set_visible(true);
+        } else {
+            u.filter_g.set_visible(false);
+        }
+
         let any_selectable = rep.items().into_iter().any(item_selectable);
-        u.all_btn.set_visible(any_selectable);
-        let selected_n = asusius_sys::updates_runner::filter_selected_items(rep, &sel_snap).len();
+        u.action_bar.set_visible(any_selectable);
+        let sel_items = asusius_sys::updates_runner::filter_selected_items(rep, &sel_snap);
+        let selected_n = sel_items.len();
+        let sum_bytes: u64 = sel_items.iter().filter_map(|i| i.size).sum();
         u.all_btn.set_sensitive(!busy && selected_n > 0);
         if selected_n > 0 {
-            u.all_btn.set_label(&format!("Update ({selected_n})"));
+            u.all_btn.set_label(&format!(
+                "Install {selected_n} update{}",
+                if selected_n == 1 { "" } else { "s" }
+            ));
+            if sum_bytes > 0 {
+                u.sel_summary_lbl.set_label(&format!(
+                    "{selected_n} selected · {}",
+                    human_size(sum_bytes)
+                ));
+            } else {
+                u.sel_summary_lbl
+                    .set_label(&format!("{selected_n} selected"));
+            }
         } else {
-            u.all_btn.set_label("Update all");
+            u.all_btn.set_label("Install updates");
+            u.sel_summary_lbl.set_label("None selected");
         }
 
         let pending_restart = rep.reboot_required
@@ -1838,15 +1933,20 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         }
         u.banner.set_revealed(pending_restart);
     } else {
-        u.hero_title.set_label("Not checked yet");
-        if !busy {
+        u.filter_g.set_visible(false);
+        if busy {
+            u.hero_title.set_label("Checking for updates…");
+            u.hero_sub
+                .set_label("Querying package and firmware sources");
+        } else {
+            u.hero_title.set_label("Not checked yet");
             u.hero_sub
                 .set_label("Checking needs no password and changes nothing.");
         }
         u.hero_icon
             .set_icon_name(Some("software-update-available-symbolic"));
         u.hero_icon.remove_css_class("ok");
-        u.all_btn.set_visible(false);
+        u.action_bar.set_visible(false);
         u.banner.set_revealed(false);
     }
 
@@ -1935,10 +2035,17 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         add_dynamic_group(ui, g_fail);
     }
 
-    // Post-apply VersionDiffs group (if any from this session)
+    // Post-apply verified result summary
     if !last_diffs.is_empty() {
         let g_diff = adw::PreferencesGroup::new();
-        g_diff.set_title("Last Apply Version Diffs");
+        let n = last_diffs.len();
+        let pending = rep_opt.as_ref().map_or(0, |r| r.update_count());
+        let diff_title = if pending > 0 {
+            format!("{n} installed · {pending} still pending")
+        } else {
+            format!("{n} installed · all up to date")
+        };
+        g_diff.set_title(&esc(&diff_title));
         for d in last_diffs.iter().take(40) {
             let r = adw::ActionRow::new();
             r.set_title(&esc(&d.name));
@@ -2274,35 +2381,7 @@ fn build_item_row(
         row.add_suffix(&pill_label("Security", "err"));
     }
     if item.needs_reboot && !compact {
-        row.add_suffix(&pill_label("Restart", "warn"));
-    }
-    if !narrow {
-        let kind_badge = if item.kind == "kernel" {
-            Some("Kernel")
-        } else if item.kind == "driver" {
-            Some("Driver")
-        } else if item
-            .extra
-            .get("bios")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || item.kind == "bios"
-        {
-            Some("BIOS")
-        } else if item
-            .extra
-            .get("ec")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || item.kind == "ec"
-        {
-            Some("EC")
-        } else {
-            None
-        };
-        if let Some(kb) = kind_badge {
-            row.add_suffix(&pill_label(kb, "gold"));
-        }
+        row.add_suffix(&pill_label("Restart required", "warn"));
     }
 
     // Lightweight placeholder keeps the expander arrow visible while deferring
@@ -2332,6 +2411,32 @@ fn populate_item_details(ui: &Rc<RefCell<UiRefs>>, row: &adw::ExpanderRow, item:
     let bl = item.blocker();
     let compact = ui.borrow().state.borrow().breakpoint_level >= 3;
     let mut details = Vec::new();
+    let kind_label = if item.kind == "kernel" {
+        Some("Kernel package")
+    } else if item.kind == "driver" {
+        Some("Driver package")
+    } else if item
+        .extra
+        .get("bios")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || item.kind == "bios"
+    {
+        Some("BIOS firmware")
+    } else if item
+        .extra
+        .get("ec")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || item.kind == "ec"
+    {
+        Some("EC firmware")
+    } else {
+        None
+    };
+    if let Some(kl) = kind_label {
+        details.push(kl.to_string());
+    }
     if compact {
         if item.security {
             details.push("Security update.".to_string());
