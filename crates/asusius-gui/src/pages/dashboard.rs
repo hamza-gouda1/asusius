@@ -223,6 +223,7 @@ struct MiniMetric {
 
 struct MetricCard {
     box_: gtk4::Box,
+    row: gtk4::Box,
     title: gtk4::Label,
     badge: gtk4::Label,
     value: gtk4::Label,
@@ -268,19 +269,22 @@ impl MetricCard {
 
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         row.set_margin_top(4);
+        let val_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let value = gtk4::Label::new(Some("–"));
         value.add_css_class("stat-value");
         value.set_xalign(0.0);
         let unit = gtk4::Label::new(None);
         unit.add_css_class("stat-unit");
         unit.set_valign(gtk4::Align::End);
+        unit.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         unit.set_visible(false);
+        val_row.append(&value);
+        val_row.append(&unit);
         let extra = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         extra.set_halign(gtk4::Align::End);
         extra.set_hexpand(true);
         extra.set_valign(gtk4::Align::End);
-        row.append(&value);
-        row.append(&unit);
+        row.append(&val_row);
         row.append(&extra);
         box_.append(&row);
 
@@ -300,6 +304,7 @@ impl MetricCard {
 
         Self {
             box_,
+            row,
             title,
             badge,
             value,
@@ -311,12 +316,27 @@ impl MetricCard {
         }
     }
 
+    fn set_compact(&self, compact: bool) {
+        if compact {
+            self.row.set_orientation(gtk4::Orientation::Vertical);
+            self.extra.set_halign(gtk4::Align::Start);
+            self.extra.set_hexpand(false);
+            self.extra.set_spacing(10);
+        } else {
+            self.row.set_orientation(gtk4::Orientation::Horizontal);
+            self.extra.set_halign(gtk4::Align::End);
+            self.extra.set_hexpand(true);
+            self.extra.set_spacing(12);
+        }
+    }
+
     fn add_mini(&mut self, caption: &str, tooltip: &str) -> usize {
         let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let val = gtk4::Label::new(Some("–"));
         val.add_css_class("mini-value");
         val.add_css_class("numeric");
         val.set_xalign(1.0);
+        val.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let cap = gtk4::Label::new(Some(caption));
         cap.add_css_class("mini-label");
         cap.set_xalign(1.0);
@@ -795,6 +815,8 @@ impl DashboardPage {
         hero_cpu_sub.add_css_class("stat-sub");
         hero_cpu_sub.add_css_class("numeric");
         hero_cpu_sub.set_xalign(0.0);
+        hero_cpu_sub.set_wrap(true);
+        hero_cpu_sub.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         cpu_col.append(&cpu_col_lbl);
         cpu_col.append(&hero_cpu_temp);
         cpu_col.append(hero_cpu_chart.widget());
@@ -804,6 +826,7 @@ impl DashboardPage {
         let hero_dgpu_name = gtk4::Label::new(Some("NVIDIA graphics"));
         hero_dgpu_name.add_css_class("tile-title");
         hero_dgpu_name.set_xalign(0.0);
+        hero_dgpu_name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let hero_dgpu_temp = gtk4::Label::new(Some("–"));
         hero_dgpu_temp.add_css_class("hero-temp-val");
         hero_dgpu_temp.set_xalign(0.0);
@@ -816,6 +839,8 @@ impl DashboardPage {
         hero_dgpu_sub.add_css_class("stat-sub");
         hero_dgpu_sub.add_css_class("numeric");
         hero_dgpu_sub.set_xalign(0.0);
+        hero_dgpu_sub.set_wrap(true);
+        hero_dgpu_sub.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         dgpu_col.append(&hero_dgpu_name);
         dgpu_col.append(&hero_dgpu_temp);
         dgpu_col.append(hero_dgpu_chart.widget());
@@ -1836,6 +1861,17 @@ impl PageWidget for DashboardPage {
         } else {
             4
         });
+        let compact = level >= 3;
+        for card in [
+            &self.cpu_card,
+            &self.mem_card,
+            &self.igpu_card,
+            &self.disk_card,
+            &self.net_card,
+            &self.bat_card,
+        ] {
+            card.set_compact(compact);
+        }
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
