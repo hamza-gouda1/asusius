@@ -444,13 +444,66 @@ fn collect_world_state(
     }
 }
 
+fn build_display_auto_rules(cfg: &AppConfig) -> Vec<asusius_core::automation::AutomationRule> {
+    use asusius_core::automation::{AutomationRule, RuleAction, RuleTrigger};
+    use serde_json::{json, Map};
+
+    if !cfg.display.enabled {
+        return Vec::new();
+    }
+    let mk = |id: &str, name: &str, src: &str, hz: f64| {
+        let mut params = Map::new();
+        params.insert("value".into(), json!(hz));
+        if let Some(ref conn) = cfg.display.connector {
+            if !conn.trim().is_empty() {
+                params.insert("connector".into(), json!(conn.trim()));
+            }
+        }
+        AutomationRule {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            trigger: RuleTrigger::Power { source: src.into() },
+            actions: vec![RuleAction {
+                action_type: "refresh_rate".into(),
+                params,
+            }],
+            priority: -50,
+            debounce_s: 2,
+            restore: true,
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(ac_hz) = cfg.display.ac_hz {
+        out.push(mk("__display-ac", "Auto refresh rate (AC)", "ac", ac_hz));
+    }
+    if let Some(bat_hz) = cfg.display.battery_hz {
+        out.push(mk(
+            "__display-battery",
+            "Auto refresh rate (Battery)",
+            "battery",
+            bat_hz,
+        ));
+    }
+    out
+}
+
 fn sync_automation_from_cfg(eng: &mut AutomationEngine, cfg: &AppConfig) {
     eng.set_dry_run(cfg.automation.dry_run);
     eng.sync_ppd = cfg.automation.sync_ppd;
-    match parse_rules_from_values(&cfg.automation.rules) {
-        Ok(rules) => eng.set_rules(rules),
-        Err(e) => eprintln!("asusiusd: ignoring invalid automation rules: {e}"),
-    }
+    let mut rules = if cfg.automation.enabled {
+        match parse_rules_from_values(&cfg.automation.rules) {
+            Ok(rules) => rules,
+            Err(e) => {
+                eprintln!("asusiusd: ignoring invalid automation rules: {e}");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    rules.extend(build_display_auto_rules(cfg));
+    eng.set_rules(rules);
 }
 
 fn effective_effects(
@@ -686,6 +739,7 @@ impl IpcCommandHandler for DaemonRouter {
                                     saved_kbd_under_fx: None,
                                     updated_kbd,
                                     wake_notify: None,
+                                    fake_display: None,
                                 };
                                 let actions = dry_run_rule(&single, &sink).await;
                                 if let Some(obj) = eval.as_object_mut() {
@@ -736,7 +790,8 @@ pub fn rgb_timer_interval(eff_cfg: &EffectsConfig, flash_active: bool) -> Option
 }
 
 pub fn idle_house_interval(cfg: &AppConfig, eng: &AutomationEngine) -> Duration {
-    let has_enabled_rules = cfg.automation.enabled && eng.rules().iter().any(|r| r.enabled);
+    let has_enabled_rules =
+        (cfg.automation.enabled || cfg.display.enabled) && eng.rules().iter().any(|r| r.enabled);
     if cfg.game_mode.enabled || has_enabled_rules {
         Duration::from_secs(1)
     } else {
@@ -807,6 +862,9 @@ pub async fn run_daemon(
     let mut walker = ProcessWalker::new();
     let mut cpu_sampler = CpuTotalSampler::new();
     let allow_subproc = !sysfs.is_fake();
+    let fake_display = sysfs
+        .is_fake()
+        .then(asusius_sys::display::FakeDisplayConfig::default);
     let updates_busy = Arc::new(AtomicBool::new(false));
     let mut last_auto_poll_mono = -1000.0_f64;
     let mut last_volt_ts = -1000.0_f64;
@@ -1048,7 +1106,7 @@ pub async fn run_daemon(
                 let scens = cur_cfg.all_scenarios();
                 let need_auto_procs = {
                     let eng = auto_eng.lock().await;
-                    cur_cfg.automation.enabled
+                    (cur_cfg.automation.enabled || cur_cfg.display.enabled)
                         && eng.rules().iter().any(|r| r.enabled && matches!(r.trigger, asusius_core::automation::RuleTrigger::App { .. }))
                 };
                 let procs = if cur_cfg.game_mode.enabled || need_auto_procs {
@@ -1085,7 +1143,9 @@ pub async fn run_daemon(
                 )
                 .with_scenario_owner(gm_owner);
 
-                if cur_cfg.automation.enabled && (now_mono - last_auto_poll_mono) >= cur_cfg.automation.poll_s.clamp(0.5, 60.0) {
+                if (cur_cfg.automation.enabled || cur_cfg.display.enabled)
+                    && (now_mono - last_auto_poll_mono) >= cur_cfg.automation.poll_s.clamp(0.5, 60.0)
+                {
                     last_auto_poll_mono = now_mono;
                     let world = collect_world_state(&sysfs, cur_st.profile.clone(), &procs, now);
                     let updated_kbd = Arc::new(std::sync::Mutex::new(None));
@@ -1096,17 +1156,23 @@ pub async fn run_daemon(
                         saved_kbd_under_fx: rgb.saved_effect().cloned(),
                         updated_kbd: updated_kbd.clone(),
                         wake_notify: Some(&wake_notify),
+                        fake_display: fake_display.as_ref(),
                     };
                     let step_out = auto_eng.lock().await.step(&world, now_mono, &sink).await;
                     if let Ok(Some(eff)) = updated_kbd.lock().map(|g| g.clone()) {
                         rgb.set_saved_effect(eff);
                     }
                     let _ = append_automation_log(st_dir, &step_out.log);
-                    cur_st.active_rules = step_out.active;
+                    cur_st.active_rules = step_out
+                        .active
+                        .into_iter()
+                        .filter(|id| !id.starts_with("__display-"))
+                        .collect();
                     cur_st.automation_holders = step_out.holders;
                 } else {
                     let has_holders = !auto_eng.lock().await.holders().is_empty();
                     if !cur_cfg.automation.enabled
+                        && !cur_cfg.display.enabled
                         && has_holders
                         && (now_mono - last_auto_poll_mono) >= cur_cfg.automation.poll_s.clamp(0.5, 60.0)
                     {
@@ -1119,17 +1185,26 @@ pub async fn run_daemon(
                             saved_kbd_under_fx: rgb.saved_effect().cloned(),
                             updated_kbd: updated_kbd.clone(),
                             wake_notify: Some(&wake_notify),
+                            fake_display: fake_display.as_ref(),
                         };
                         let rec = auto_eng.lock().await.reconcile_disabled(now as i64, &sink).await;
                         if let Ok(Some(eff)) = updated_kbd.lock().map(|g| g.clone()) {
                             rgb.set_saved_effect(eff);
                         }
                         let _ = append_automation_log(st_dir, &rec.log);
-                        cur_st.active_rules = rec.active;
+                        cur_st.active_rules = rec
+                            .active
+                            .into_iter()
+                            .filter(|id| !id.starts_with("__display-"))
+                            .collect();
                         cur_st.automation_holders = rec.holders;
                     } else {
                         let eng = auto_eng.lock().await;
-                        cur_st.active_rules = eng.active_ids();
+                        cur_st.active_rules = eng
+                            .active_ids()
+                            .into_iter()
+                            .filter(|id| !id.starts_with("__display-"))
+                            .collect();
                         cur_st.automation_holders = eng.holders();
                     }
                 }
@@ -1273,6 +1348,7 @@ pub async fn run_daemon(
             saved_kbd_under_fx: None,
             updated_kbd,
             wake_notify: None,
+            fake_display: fake_display.as_ref(),
         };
         let shut_log = auto_eng
             .lock()
@@ -1444,4 +1520,81 @@ async fn collect_rgb_inputs(
 
 pub fn default_paths() -> (PathBuf, PathBuf, PathBuf) {
     (config_dir().join("config.json"), runtime_dir(), state_dir())
+}
+
+#[cfg(test)]
+mod display_auto_tests {
+    use super::*;
+    use asusius_core::config::DisplayAutoConfig;
+    use asusius_sys::dbus::MockDbusTransport;
+    use asusius_sys::display::{DisplayConfigBackend, FakeDisplayConfig};
+
+    #[tokio::test]
+    async fn display_auto_rules_switch_ac_battery_and_restore_baseline() {
+        let mut cfg = AppConfig {
+            display: DisplayAutoConfig {
+                enabled: true,
+                connector: None,
+                ac_hz: Some(165.0),
+                battery_hz: Some(60.0),
+            },
+            ..Default::default()
+        };
+        let mut eng = AutomationEngine::new(false, false);
+        sync_automation_from_cfg(&mut eng, &cfg);
+        assert_eq!(eng.rules().len(), 2);
+
+        let sysfs = SysfsBackend::with_simulated_root(
+            std::env::temp_dir().join(format!("asusius-display-auto-{}", std::process::id())),
+        )
+        .unwrap();
+        let dbus = MockDbusTransport::default();
+        let effect_ov = std::sync::Mutex::new(None);
+        let fake_disp = FakeDisplayConfig::default();
+        // FakeDisplayConfig starts at 165 Hz on eDP-1.
+        let sink = LiveAutomationSink {
+            sysfs: &sysfs,
+            dbus: &dbus,
+            effect_override: &effect_ov,
+            saved_kbd_under_fx: None,
+            updated_kbd: Arc::new(std::sync::Mutex::new(None)),
+            wake_notify: None,
+            fake_display: Some(&fake_disp),
+        };
+
+        let mut st = asusius_core::automation::WorldState {
+            on_ac: Some(false),
+            ..Default::default()
+        };
+        let _ = eng.step(&st, 0.0, &sink).await;
+        let _ = eng.step(&st, 3.0, &sink).await;
+        let after_bat = fake_disp.get_state().await.unwrap();
+        assert!(
+            (after_bat.monitors[0].current_mode().unwrap().refresh_hz - 60.0).abs() < 0.1,
+            "expected battery rule to switch display to 60 Hz"
+        );
+
+        // Switching to AC picks AC 165 Hz rule.
+        st.on_ac = Some(true);
+        let _ = eng.step(&st, 4.0, &sink).await;
+        let _ = eng.step(&st, 7.0, &sink).await;
+        let after_ac = fake_disp.get_state().await.unwrap();
+        assert!(
+            (after_ac.monitors[0].current_mode().unwrap().refresh_hz - 165.0).abs() < 0.1,
+            "expected AC rule to switch display to 165 Hz"
+        );
+
+        // Put back on battery (60 Hz), then disable display automation -> restores 165 Hz baseline.
+        st.on_ac = Some(false);
+        let _ = eng.step(&st, 8.0, &sink).await;
+        let _ = eng.step(&st, 11.0, &sink).await;
+        cfg.display.enabled = false;
+        sync_automation_from_cfg(&mut eng, &cfg);
+        let _ = eng.step(&st, 12.0, &sink).await;
+        let restored = fake_disp.get_state().await.unwrap();
+        assert!(
+            (restored.monitors[0].current_mode().unwrap().refresh_hz - 165.0).abs() < 0.1,
+            "expected disabling display auto to restore 165 Hz baseline"
+        );
+    }
 }

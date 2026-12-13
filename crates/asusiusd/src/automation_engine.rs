@@ -25,6 +25,9 @@ use asusius_core::config::prepare_private_dir;
 use asusius_core::models::{KbdEffect, Profile};
 use asusius_core::{AsusiusError, Result};
 use asusius_sys::dbus::DbusTransport;
+use asusius_sys::display::{
+    select_refresh_mode, DisplayConfigBackend, FakeDisplayConfig, MutterDisplayConfig,
+};
 use asusius_sys::sysfs::SysfsBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -85,6 +88,7 @@ pub struct LiveAutomationSink<'a> {
     pub saved_kbd_under_fx: Option<KbdEffect>,
     pub updated_kbd: Arc<Mutex<Option<KbdEffect>>>,
     pub wake_notify: Option<&'a tokio::sync::Notify>,
+    pub fake_display: Option<&'a FakeDisplayConfig>,
 }
 
 fn parse_kbd_value(v: &Value) -> Result<KbdEffect> {
@@ -206,6 +210,36 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                         Some(name) => json!({ "name": name }),
                         None => Value::String(RESTORE_CONFIG_MARKER.into()),
                     })
+                }
+                "refresh_rate" => {
+                    let muter;
+                    let backend: &dyn DisplayConfigBackend = if let Some(fd) = self.fake_display {
+                        fd
+                    } else if self.sysfs.is_fake() {
+                        return Err(AsusiusError::BackendUnavailable(
+                            "fake display backend not wired".into(),
+                        ));
+                    } else {
+                        muter = MutterDisplayConfig::default();
+                        &muter
+                    };
+                    let state = backend.get_state().await?;
+                    let mon = state
+                        .monitors
+                        .iter()
+                        .find(|m| m.is_builtin)
+                        .or_else(|| state.monitors.iter().find(|m| m.is_primary))
+                        .or_else(|| state.monitors.first())
+                        .ok_or_else(|| {
+                            AsusiusError::BackendUnavailable("no active displays found".into())
+                        })?;
+                    let cur = mon.current_mode().ok_or_else(|| {
+                        AsusiusError::BackendUnavailable("display has no current mode".into())
+                    })?;
+                    Ok(json!({
+                        "hz": cur.refresh_hz,
+                        "connector": mon.connector,
+                    }))
                 }
                 _ => Err(AsusiusError::Validation(format!("unknown setting {key:?}"))),
             }
@@ -340,6 +374,57 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                         Some(n) => format!("keyboard effect -> {n}"),
                         None => "keyboard effect -> restored config".into(),
                     })
+                }
+                "refresh_rate" => {
+                    let hz = value
+                        .get("hz")
+                        .or_else(|| value.get("value"))
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| value.as_f64())
+                        .ok_or_else(|| {
+                            AsusiusError::Validation("refresh_rate requires numeric Hz".into())
+                        })?;
+                    if !hz.is_finite() || !(24.0..=500.0).contains(&hz) {
+                        return Err(AsusiusError::Validation(format!(
+                            "refresh_rate {hz} outside 24..=500 Hz"
+                        )));
+                    }
+                    if dry_run {
+                        return Ok(format!("dry run: would set refresh rate to {hz:.0} Hz"));
+                    }
+                    let req_conn = value.get("connector").and_then(|v| v.as_str());
+                    let muter;
+                    let backend: &dyn DisplayConfigBackend = if let Some(fd) = self.fake_display {
+                        fd
+                    } else if self.sysfs.is_fake() {
+                        return Err(AsusiusError::BackendUnavailable(
+                            "fake display backend not wired".into(),
+                        ));
+                    } else {
+                        muter = MutterDisplayConfig::default();
+                        &muter
+                    };
+                    let state = backend.get_state().await?;
+                    let mon = req_conn
+                        .and_then(|c| state.monitors.iter().find(|m| m.connector == c))
+                        .or_else(|| state.monitors.iter().find(|m| m.is_builtin))
+                        .or_else(|| state.monitors.iter().find(|m| m.is_primary))
+                        .or_else(|| state.monitors.first())
+                        .ok_or_else(|| {
+                            AsusiusError::BackendUnavailable("no matching display found".into())
+                        })?;
+                    let mode = select_refresh_mode(mon, hz).ok_or_else(|| {
+                        AsusiusError::BackendUnavailable(format!(
+                            "no mode matching {hz:.0} Hz on {}",
+                            mon.connector
+                        ))
+                    })?;
+                    backend.set_mode(&state, &mon.connector, &mode.id).await?;
+                    Ok(format!(
+                        "refresh rate -> {} on {}",
+                        mode.label(),
+                        mon.connector
+                    ))
                 }
                 _ => Err(AsusiusError::Validation(format!("unknown setting {key:?}"))),
             }

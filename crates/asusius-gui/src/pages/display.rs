@@ -10,6 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use asusius_core::config::{config_path, AppConfig, ConfigPatch, DisplayAutoConfig};
 use asusius_sys::display::{DisplayState, MonitorInfo};
 use gtk4::gio;
 use gtk4::pango;
@@ -126,10 +127,15 @@ struct UiRefs {
     msg_row: adw::ActionRow,
     vrr_row: adw::ActionRow,
     vrr_switch: adw::SwitchRow,
+    auto_sw: adw::SwitchRow,
+    ac_rate_row: adw::ComboRow,
+    bat_rate_row: adw::ComboRow,
 
     last_state: RefCell<Option<DisplayState>>,
     selected_connector: RefCell<Option<String>>,
     monitor_connectors: RefCell<Vec<String>>,
+    rate_options: RefCell<Vec<Option<f64>>>,
+    auto_cfg: RefCell<DisplayAutoConfig>,
     quiet: Cell<bool>,
     last_od: Cell<Option<bool>>,
     od_write_pending: Cell<Option<bool>>,
@@ -218,6 +224,36 @@ impl DisplayPage {
         panel_grp.add(&overdrive_row);
         panel_grp.add(&msg_row);
 
+        let auto_grp = adw::PreferencesGroup::new();
+        auto_grp.set_title("Automatic refresh rate");
+        auto_grp.set_description(Some(
+            "Automatically change your built-in display refresh rate when switching between charger and battery.",
+        ));
+        let auto_cfg = AppConfig::load(Some(&config_path()))
+            .map(|c| c.display)
+            .unwrap_or_default();
+
+        let auto_sw = adw::SwitchRow::new();
+        auto_sw.set_title("Switch refresh rate on power change");
+        auto_sw.set_subtitle(
+            "Lets lower-priority power rules follow your AC and battery preferences.",
+        );
+        auto_sw.set_active(auto_cfg.enabled);
+
+        let ac_rate_row = adw::ComboRow::new();
+        ac_rate_row.set_title("On AC power");
+        ac_rate_row.set_model(Some(&gtk4::StringList::new(&["Unchanged"])));
+        ac_rate_row.set_sensitive(auto_cfg.enabled);
+
+        let bat_rate_row = adw::ComboRow::new();
+        bat_rate_row.set_title("On battery");
+        bat_rate_row.set_model(Some(&gtk4::StringList::new(&["Unchanged"])));
+        bat_rate_row.set_sensitive(auto_cfg.enabled);
+
+        auto_grp.add(&auto_sw);
+        auto_grp.add(&ac_rate_row);
+        auto_grp.add(&bat_rate_row);
+
         let vrr_grp = adw::PreferencesGroup::new();
         vrr_grp.set_title("Variable refresh rate");
         let vrr_switch = adw::SwitchRow::new();
@@ -232,7 +268,7 @@ impl DisplayPage {
         vrr_grp.add(&vrr_switch);
         vrr_grp.add(&vrr_row);
 
-        let root = prefs_scroll_page(&[&panel_grp, &vrr_grp]);
+        let root = prefs_scroll_page(&[&panel_grp, &auto_grp, &vrr_grp]);
 
         let ui = Rc::new(UiRefs {
             ctx,
@@ -246,13 +282,61 @@ impl DisplayPage {
             msg_row,
             vrr_row,
             vrr_switch: vrr_switch.clone(),
+            auto_sw: auto_sw.clone(),
+            ac_rate_row: ac_rate_row.clone(),
+            bat_rate_row: bat_rate_row.clone(),
             last_state: RefCell::new(None),
             selected_connector: RefCell::new(None),
             monitor_connectors: RefCell::new(Vec::new()),
+            rate_options: RefCell::new(vec![None]),
+            auto_cfg: RefCell::new(auto_cfg),
             quiet: Cell::new(false),
             last_od: Cell::new(None),
             od_write_pending: Cell::new(None),
             pending_rate_undo: RefCell::new(None),
+        });
+
+        let ui_auto_sw = Rc::downgrade(&ui);
+        auto_sw.connect_active_notify(move |sw| {
+            let Some(u) = ui_auto_sw.upgrade() else {
+                return;
+            };
+            if u.quiet.get() {
+                return;
+            }
+            let enabled = sw.is_active();
+            u.ac_rate_row.set_sensitive(enabled);
+            u.bat_rate_row.set_sensitive(enabled);
+            if enabled {
+                let opts = u.rate_options.borrow().clone();
+                let (ac_none, bat_none) = {
+                    let cur = u.auto_cfg.borrow();
+                    (cur.ac_hz.is_none(), cur.battery_hz.is_none())
+                };
+                if ac_none && bat_none && opts.len() >= 3 {
+                    let high_idx = 1u32;
+                    let low_idx = (opts.len() - 1) as u32;
+                    u.quiet.set(true);
+                    u.ac_rate_row.set_selected(high_idx);
+                    u.bat_rate_row.set_selected(low_idx);
+                    u.quiet.set(false);
+                }
+            }
+            save_display_auto_cfg(&u);
+        });
+        let ui_ac = Rc::downgrade(&ui);
+        ac_rate_row.connect_selected_notify(move |_| {
+            let Some(u) = ui_ac.upgrade() else { return };
+            if !u.quiet.get() {
+                save_display_auto_cfg(&u);
+            }
+        });
+        let ui_bat = Rc::downgrade(&ui);
+        bat_rate_row.connect_selected_notify(move |_| {
+            let Some(u) = ui_bat.upgrade() else { return };
+            if !u.quiet.get() {
+                save_display_auto_cfg(&u);
+            }
         });
 
         let ui_mon = Rc::downgrade(&ui);
@@ -330,6 +414,74 @@ fn clear_rate_box(rate_box: &gtk4::Box) {
     }
 }
 
+fn selected_auto_hz(row: &adw::ComboRow, opts: &[Option<f64>]) -> Option<f64> {
+    opts.get(row.selected() as usize).copied().flatten()
+}
+
+fn save_display_auto_cfg(ui: &UiRefs) {
+    let opts = ui.rate_options.borrow();
+    let prev = ui.auto_cfg.borrow().clone();
+    let target_conn = ui
+        .last_state
+        .borrow()
+        .as_ref()
+        .and_then(pick_primary_monitor)
+        .map(|m| m.connector.clone())
+        .or_else(|| prev.connector.clone());
+    let next = DisplayAutoConfig {
+        enabled: ui.auto_sw.is_active(),
+        connector: target_conn,
+        ac_hz: selected_auto_hz(&ui.ac_rate_row, &opts),
+        battery_hz: selected_auto_hz(&ui.bat_rate_row, &opts),
+    };
+    *ui.auto_cfg.borrow_mut() = next.clone();
+    ui.ctx.hub.send(GuiCommand::PatchAppConfig {
+        patch: ConfigPatch::SetDisplayAuto {
+            expected: Some(prev),
+            value: next,
+        },
+        reload_daemon: true,
+    });
+}
+
+fn sync_display_auto_controls(ui: &UiRefs, state: &DisplayState) {
+    if let Ok(cfg) = AppConfig::load(Some(&config_path())) {
+        *ui.auto_cfg.borrow_mut() = cfg.display;
+    }
+    let cfg = ui.auto_cfg.borrow().clone();
+    let mon = pick_primary_monitor(state);
+    let mut labels: Vec<String> = vec!["Unchanged".into()];
+    let mut opts: Vec<Option<f64>> = vec![None];
+    if let Some(m) = mon {
+        for mode in m.refresh_options() {
+            labels.push(mode.label());
+            opts.push(Some(mode.refresh_hz));
+        }
+    }
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let find_idx = |want: Option<f64>| -> u32 {
+        want.and_then(|hz| {
+            opts.iter()
+                .position(|o| o.is_some_and(|v| (v - hz).abs() < 0.25))
+        })
+        .unwrap_or(0) as u32
+    };
+    let ac_idx = find_idx(cfg.ac_hz);
+    let bat_idx = find_idx(cfg.battery_hz);
+    *ui.rate_options.borrow_mut() = opts;
+    ui.quiet.set(true);
+    ui.auto_sw.set_active(cfg.enabled);
+    ui.ac_rate_row
+        .set_model(Some(&gtk4::StringList::new(&label_refs)));
+    ui.bat_rate_row
+        .set_model(Some(&gtk4::StringList::new(&label_refs)));
+    ui.ac_rate_row.set_selected(ac_idx);
+    ui.bat_rate_row.set_selected(bat_idx);
+    ui.ac_rate_row.set_sensitive(cfg.enabled);
+    ui.bat_rate_row.set_sensitive(cfg.enabled);
+    ui.quiet.set(false);
+}
+
 fn sync_vrr_controls(ui: &UiRefs, mon_vrr_supported: Option<bool>) {
     if let Some(gs) = mutter_vrr_settings() {
         let enabled = gs
@@ -357,6 +509,7 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
     ui.msg_row.set_visible(false);
     ui.msg_row.set_tooltip_text(None);
     *ui.last_state.borrow_mut() = Some(state.clone());
+    sync_display_auto_controls(ui, state);
 
     clear_rate_box(&ui.rate_box);
 

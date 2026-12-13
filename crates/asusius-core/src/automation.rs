@@ -15,7 +15,7 @@ use crate::models::{validate_charge_limit, Profile};
 
 pub const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 pub const TRIGGER_TYPES: [&str; 5] = ["power", "battery", "app", "schedule", "profile"];
-pub const ACTION_TYPES: [&str; 8] = [
+pub const ACTION_TYPES: [&str; 9] = [
     "profile",
     "kbd_colour",
     "kbd_effect",
@@ -24,6 +24,7 @@ pub const ACTION_TYPES: [&str; 8] = [
     "panel_overdrive",
     "ppd",
     "effect",
+    "refresh_rate",
 ];
 pub const PPD_NAMES: [&str; 3] = ["power-saver", "balanced", "performance"];
 
@@ -318,6 +319,7 @@ impl RuleAction {
             "panel_overdrive" => Some("panel_overdrive"),
             "ppd" => Some("ppd"),
             "effect" => Some("effect"),
+            "refresh_rate" => Some("refresh_rate"),
             _ => None,
         }
     }
@@ -344,6 +346,21 @@ impl RuleAction {
                 let mut m = self.params.clone();
                 if m.get("stop").and_then(|v| v.as_bool()) == Some(true) {
                     m.insert("name".into(), Value::String("off".into()));
+                }
+                Value::Object(m)
+            }
+            "refresh_rate" => {
+                let mut m = Map::new();
+                if let Some(hz) = self
+                    .params
+                    .get("value")
+                    .or_else(|| self.params.get("hz"))
+                    .and_then(|v| v.as_f64())
+                {
+                    m.insert("hz".into(), Value::from(hz));
+                }
+                if let Some(conn) = self.params.get("connector").and_then(|v| v.as_str()) {
+                    m.insert("connector".into(), Value::String(conn.to_string()));
                 }
                 Value::Object(m)
             }
@@ -436,6 +453,32 @@ impl RuleAction {
                     params.insert("name".into(), Value::String("off".into()));
                 }
             }
+            "refresh_rate" => {
+                let hz = params
+                    .get("value")
+                    .or_else(|| params.get("hz"))
+                    .and_then(|x| x.as_f64())
+                    .ok_or_else(|| {
+                        AsusiusError::Validation(format!(
+                            "{where_field}: refresh_rate value must be a number in 24..=500 Hz"
+                        ))
+                    })?;
+                if !hz.is_finite() || !(24.0..=500.0).contains(&hz) {
+                    return Err(AsusiusError::Validation(format!(
+                        "{where_field}: refresh_rate {hz} outside 24..=500 Hz"
+                    )));
+                }
+                params.insert("value".into(), Value::from(hz));
+                if let Some(raw_conn) = params.get("connector").and_then(|x| x.as_str()) {
+                    let conn = raw_conn.trim();
+                    if conn.is_empty() || conn.len() > 64 {
+                        return Err(AsusiusError::Validation(format!(
+                            "{where_field}: invalid display connector {raw_conn:?}"
+                        )));
+                    }
+                    params.insert("connector".into(), Value::String(conn.to_string()));
+                }
+            }
             _ => {}
         }
         Ok(Self {
@@ -502,6 +545,19 @@ impl RuleAction {
                 }
             }
             "kbd_effect" => "Keyboard hardware effect".into(),
+            "refresh_rate" => {
+                let hz = self
+                    .params
+                    .get("value")
+                    .or_else(|| self.params.get("hz"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(60.0);
+                if (hz - hz.round()).abs() < 0.05 {
+                    format!("Refresh rate: {:.0} Hz", hz)
+                } else {
+                    format!("Refresh rate: {:.2} Hz", hz)
+                }
+            }
             other => other.to_string(),
         }
     }

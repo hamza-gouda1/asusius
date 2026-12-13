@@ -187,7 +187,7 @@ const TRIGGERS: [(&str, &str, &str); 6] = [
 const PROFILES: [&str; 3] = ["quiet", "balanced", "performance"];
 const BACKLIGHT_LABELS: [&str; 4] = ["Off", "Low", "Medium", "High"];
 
-const ACTION_SPECS: [(&str, &str, &str); 7] = [
+const ACTION_SPECS: [(&str, &str, &str); 8] = [
     (
         "profile",
         "Power profile",
@@ -201,6 +201,7 @@ const ACTION_SPECS: [(&str, &str, &str); 7] = [
         "Panel overdrive",
         "Faster pixel response",
     ),
+    ("refresh_rate", "Refresh rate", "Built-in display rate (Hz)"),
     ("ppd", "power-profiles-daemon", "GNOME's power mode"),
     ("effect", "Software effect", "Runs in asusiusd"),
 ];
@@ -1342,6 +1343,7 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
         KbdBrightness(adw::ComboRow),
         ChargeLimit(adw::SpinRow),
         PanelOverdrive(adw::SwitchRow),
+        RefreshRate(adw::SpinRow),
         Ppd(adw::ComboRow),
         Effect(adw::ComboRow),
     }
@@ -1425,6 +1427,22 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
                 r.set_active(cur);
                 exp.add_row(&r);
                 ActionEditor::PanelOverdrive(r)
+            }
+            "refresh_rate" => {
+                let cur = existing_act
+                    .and_then(|a| {
+                        a.params
+                            .get("value")
+                            .or_else(|| a.params.get("hz"))
+                            .and_then(|v| v.as_f64())
+                    })
+                    .unwrap_or(60.0)
+                    .clamp(24.0, 500.0);
+                let r = adw::SpinRow::with_range(24.0, 500.0, 1.0);
+                r.set_title("Refresh rate (Hz)");
+                r.set_value(cur);
+                exp.add_row(&r);
+                ActionEditor::RefreshRate(r)
             }
             "ppd" => {
                 let cur = existing_act
@@ -1646,6 +1664,10 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
                     ActionEditor::PanelOverdrive(r) => json!({
                         "type": kind,
                         "value": r.is_active()
+                    }),
+                    ActionEditor::RefreshRate(r) => json!({
+                        "type": kind,
+                        "value": r.value().round()
                     }),
                     ActionEditor::Ppd(r) => json!({
                         "type": kind,

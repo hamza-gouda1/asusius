@@ -256,6 +256,18 @@ impl Default for UpdatesConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DisplayAutoConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub connector: Option<String>,
+    #[serde(default)]
+    pub ac_hz: Option<f64>,
+    #[serde(default)]
+    pub battery_hz: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ConfigPatch {
     SetAutomationEnabled {
@@ -294,6 +306,10 @@ pub enum ConfigPatch {
         expected: Option<Vec<PowerScenario>>,
         scenarios: Vec<PowerScenario>,
     },
+    SetDisplayAuto {
+        expected: Option<DisplayAutoConfig>,
+        value: DisplayAutoConfig,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -310,6 +326,8 @@ pub struct AppConfig {
     pub scenarios: Vec<PowerScenario>,
     #[serde(default)]
     pub game_mode: GameModeConfig,
+    #[serde(default)]
+    pub display: DisplayAutoConfig,
 }
 
 fn default_version() -> u32 {
@@ -325,6 +343,7 @@ impl Default for AppConfig {
             updates: UpdatesConfig::default(),
             scenarios: Vec::new(),
             game_mode: GameModeConfig::default(),
+            display: DisplayAutoConfig::default(),
         }
     }
 }
@@ -381,6 +400,18 @@ impl AppConfig {
             }
         }
         self.game_mode.validate()?;
+        for (label, hz_opt) in [
+            ("display.ac_hz", self.display.ac_hz),
+            ("display.battery_hz", self.display.battery_hz),
+        ] {
+            if let Some(hz) = hz_opt {
+                if !hz.is_finite() || !(24.0..=500.0).contains(&hz) {
+                    return Err(AsusiusError::Config(format!(
+                        "{label}: {hz} outside 24-500 Hz"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -527,6 +558,17 @@ impl AppConfig {
                 }
                 cfg.scenarios = scenarios.clone();
             }
+            ConfigPatch::SetDisplayAuto { expected, value } => {
+                if let Some(exp) = expected {
+                    if &cfg.display != exp {
+                        return Err(AsusiusError::Config(
+                            "conflicting edit on display: changed externally; refresh and retry"
+                                .into(),
+                        ));
+                    }
+                }
+                cfg.display = value.clone();
+            }
         }
 
         cfg.validate()?;
@@ -645,4 +687,42 @@ pub fn acquire_private_lock_blocking(path: &Path) -> Result<File> {
     flock(&f, FlockOperation::LockExclusive)
         .map_err(|err| AsusiusError::Io(format!("flock failed: {err}")))?;
     Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_auto_patch_validates_and_roundtrips() {
+        let dir =
+            std::env::temp_dir().join(format!("asusius-core-disp-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let patch = ConfigPatch::SetDisplayAuto {
+            expected: Some(DisplayAutoConfig::default()),
+            value: DisplayAutoConfig {
+                enabled: true,
+                connector: Some("eDP-1".into()),
+                ac_hz: Some(165.0),
+                battery_hz: Some(60.0),
+            },
+        };
+        let saved = AppConfig::apply_patch(Some(&path), &patch).unwrap();
+        assert!(saved.display.enabled);
+        assert_eq!(saved.display.ac_hz, Some(165.0));
+        assert_eq!(saved.display.battery_hz, Some(60.0));
+
+        let bad_patch = ConfigPatch::SetDisplayAuto {
+            expected: None,
+            value: DisplayAutoConfig {
+                enabled: true,
+                connector: None,
+                ac_hz: Some(999.0),
+                battery_hz: Some(60.0),
+            },
+        };
+        assert!(AppConfig::apply_patch(Some(&path), &bad_patch).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
