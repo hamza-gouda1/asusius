@@ -40,6 +40,21 @@ jobs:
           cargo test --workspace --locked
           cargo test -p asusius-gui --features qa --test stage4_qa_tests --locked
 
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install GTK 4 and Libadwaita development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev pkg-config gsettings-desktop-schemas
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV (Rust 1.89)
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo check --workspace --locked
+
   packaging:
     runs-on: ubuntu-24.04
     steps:

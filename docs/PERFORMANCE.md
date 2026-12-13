@@ -1,11 +1,20 @@
 # Performance and accuracy of the monitor
 
-Measured on the owner's laptop: ASUS TUF F16 (FX608JHR), i7-14650HX (24 threads, 8 P + 8 E
+## Current pure-Rust footprint and QA budgets
+
+The control centre (`asusius-gui`) and background service (`asusiusd`) are compiled natively in Rust with GTK 4, Libadwaita, and Cairo software rendering by default (avoiding Mesa/LLVM/NVIDIA GLVND library mappings). Headless Wayland Mutter QA enforces the following budgets across 21-page sweeps (`cargo run --release -p asusius-gui --features qa -- --measure` and `--soak --soak-sweeps 15`):
+
+- **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
+- **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
+
+## Historical Python baseline (2026-10-23, retired)
+
+Measured on the owner's laptop for the retired 17-page Python implementation: ASUS TUF F16 (FX608JHR), i7-14650HX (24 threads, 8 P + 8 E
 cores), Intel Raptor Lake-S UHD iGPU + NVIDIA RTX 5050 Laptop dGPU (driver 580.178.04), one
 NVMe SSD, Ubuntu 24.04 (GTK 4.14, libadwaita 1.5, Python 3.12), kernel 7.0 liquorix,
 1920×1200 panel at scale 1. Date: 2026-10-23.
 
-## Memory and CPU
+### Historical Python memory and CPU (retired)
 
 `python3 tests/ui/measure.py --idle 60` runs the GUI in its default **real** mode (reads
 /proc, /sys, NVML and the system D-Bus daemons, writes nothing) inside a private
