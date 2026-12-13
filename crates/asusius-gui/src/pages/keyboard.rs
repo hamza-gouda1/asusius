@@ -698,12 +698,20 @@ struct UiRefs {
     preview: KeyboardPreview,
     hud_pill: gtk4::Label,
     swatch: EffectSwatch,
+    mood_flow_btns: Vec<gtk4::Button>,
+    mood_more_btn: gtk4::MenuButton,
     bri_row: adw::ActionRow,
     bri_btns: Vec<gtk4::ToggleButton>,
     brightness: Cell<u32>,
     quiet_hw: Cell<bool>,
-    fx_grp: adw::PreferencesGroup,
-    apply_btn: gtk4::Button,
+
+    // Unified effect editor
+    effect_grp: adw::PreferencesGroup,
+    apply_effect_btn: gtk4::Button,
+    source_hw_btn: gtk4::ToggleButton,
+    source_soft_btn: gtk4::ToggleButton,
+    hw_online: Cell<bool>,
+    hw_err_active: Cell<bool>,
     mode_dd: adw::ComboRow,
     blend_row: adw::SwitchRow,
     palette_row: adw::ActionRow,
@@ -716,12 +724,12 @@ struct UiRefs {
     fx_err: adw::ActionRow,
     form: RefCell<KbdFormState>,
 
-    // Software section
-    soft_grp: adw::PreferencesGroup,
-    soft_apply: gtk4::Button,
+    // Software section inside unified editor
+    soft_desc_row: adw::ActionRow,
     soft_pick: adw::ComboRow,
     soft_param_rows: RefCell<Vec<gtk4::Widget>>,
     soft_note: adw::ActionRow,
+    soft_adv_exp: adw::ExpanderRow,
     soft_smooth_row: adw::SpinRow,
     soft_fps_row: adw::SpinRow,
     soft_flash_sw: adw::SwitchRow,
@@ -732,6 +740,7 @@ struct UiRefs {
     soft_test_flash: gtk4::Button,
     soft_hex: gtk4::Label,
     soft_swatch: ColorSwatch,
+    soft_dirty: Cell<bool>,
     svc_row: adw::ActionRow,
     svc_pill: gtk4::Label,
     svc_btn: gtk4::Button,
@@ -768,48 +777,21 @@ impl KeyboardPage {
         let init_notif_col = parse_hex_color_rgb(&initial_cfg.effects.notifications.colour)
             .unwrap_or([255, 255, 255]);
 
-        // 1. Live Keyboard Preview
+        // 1. Live Deck Preview (proportional physical geometry)
         let g_prev = adw::PreferencesGroup::new();
-        g_prev.set_title("Live deck preview");
+        g_prev.set_title("Keyboard lighting");
+        let prev_badges = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        prev_badges.set_valign(gtk4::Align::Center);
+        let zone_pill = pill_label("Single zone", "dim");
         let hud_pill = pill_label("High · #9E2A47", "accent");
-        g_prev.set_header_suffix(Some(&hud_pill));
-        let preview = KeyboardPreview::new(480, 146);
+        prev_badges.append(&zone_pill);
+        prev_badges.append(&hud_pill);
+        g_prev.set_header_suffix(Some(&prev_badges));
+        let preview = KeyboardPreview::new(480, 184);
         preview.set_rgb([158, 42, 71], 3);
         g_prev.add(preview.widget());
 
-        // 1b. Curated Aura Moods
-        let g_moods = adw::PreferencesGroup::new();
-        g_moods.set_title("Aura moods");
-        g_moods.set_description(Some(
-            "One-click keyboard lighting themes paired cleanly with the Bordeaux Atelier palette.",
-        ));
-        let moods_flow = gtk4::FlowBox::new();
-        moods_flow.set_selection_mode(gtk4::SelectionMode::None);
-        moods_flow.set_homogeneous(false);
-        moods_flow.set_min_children_per_line(1);
-        moods_flow.set_max_children_per_line(5);
-        moods_flow.set_column_spacing(8);
-        moods_flow.set_row_spacing(6);
-        let mut mood_btns: Vec<(AuraMoodSpec, gtk4::Button)> = Vec::with_capacity(AURA_MOODS.len());
-        for &m in AURA_MOODS {
-            let btn = gtk4::Button::new();
-            btn.add_css_class("preset-chip");
-            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            let rgb = parse_hex_color_rgb(m.colour).unwrap_or([158, 42, 71]);
-            let dot = ColorSwatch::new(rgb, 12);
-            inner.append(dot.widget());
-            inner.append(&gtk4::Label::new(Some(m.title)));
-            btn.set_child(Some(&inner));
-            btn.set_tooltip_text(Some(m.subtitle));
-            moods_flow.insert(&btn, -1);
-            if let Some(ch) = btn.parent() {
-                ch.set_focusable(false);
-            }
-            mood_btns.push((m, btn));
-        }
-        g_moods.add(&moods_flow);
-
-        // 2. Backlight Brightness
+        // 2. Backlight Brightness directly below preview
         let g_bri = adw::PreferencesGroup::new();
         g_bri.set_title("Backlight");
         let bri_row = adw::ActionRow::new();
@@ -836,13 +818,108 @@ impl KeyboardPage {
         bri_row.add_suffix(&bri_box);
         g_bri.add(&bri_row);
 
-        // 3. Hardware Aura Effect
-        let fx_grp = adw::PreferencesGroup::new();
-        fx_grp.set_title("Hardware effect");
-        fx_grp.set_description(Some(HW_NOTE));
-        let apply_btn = action_button("Apply", "suggested-action", None);
-        apply_btn.set_sensitive(false);
-        fx_grp.set_header_suffix(Some(&apply_btn));
+        // 3. Lighting presets (compact chips + overflow More menu on narrow widths)
+        let g_moods = adw::PreferencesGroup::new();
+        g_moods.set_title("Lighting presets");
+        let moods_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let moods_flow = gtk4::FlowBox::new();
+        moods_flow.set_selection_mode(gtk4::SelectionMode::None);
+        moods_flow.set_homogeneous(false);
+        moods_flow.set_min_children_per_line(1);
+        moods_flow.set_max_children_per_line(5);
+        moods_flow.set_column_spacing(8);
+        moods_flow.set_row_spacing(6);
+        moods_flow.set_hexpand(true);
+        let mut mood_btns: Vec<(AuraMoodSpec, gtk4::Button)> = Vec::with_capacity(AURA_MOODS.len());
+        let mut mood_flow_btns: Vec<gtk4::Button> = Vec::with_capacity(AURA_MOODS.len());
+        for &m in AURA_MOODS {
+            let btn = gtk4::Button::new();
+            btn.add_css_class("preset-chip");
+            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            match m.id {
+                "profile-linked" => {
+                    inner.append(&gtk4::Image::from_icon_name(
+                        "power-profile-balanced-symbolic",
+                    ));
+                }
+                "stealth-off" => {
+                    inner.append(&gtk4::Image::from_icon_name(
+                        "display-brightness-off-symbolic",
+                    ));
+                }
+                _ => {
+                    let rgb = parse_hex_color_rgb(m.colour).unwrap_or([158, 42, 71]);
+                    let dot = ColorSwatch::new(rgb, 12);
+                    inner.append(dot.widget());
+                }
+            }
+            inner.append(&gtk4::Label::new(Some(m.title)));
+            btn.set_child(Some(&inner));
+            btn.set_tooltip_text(Some(m.subtitle));
+            moods_flow.insert(&btn, -1);
+            if let Some(ch) = btn.parent() {
+                ch.set_focusable(false);
+            }
+            mood_flow_btns.push(btn.clone());
+            mood_btns.push((m, btn));
+        }
+
+        let mood_pop = gtk4::Popover::new();
+        let mood_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        mood_pop_box.set_margin_top(6);
+        mood_pop_box.set_margin_bottom(6);
+        mood_pop_box.set_margin_start(6);
+        mood_pop_box.set_margin_end(6);
+        let mut mood_pop_btns: Vec<(AuraMoodSpec, gtk4::Button)> = Vec::new();
+        for &m in AURA_MOODS.iter().skip(2) {
+            let b = gtk4::Button::with_label(m.title);
+            b.add_css_class("flat");
+            if let Some(lbl) = b.child().and_then(|c| c.downcast::<gtk4::Label>().ok()) {
+                lbl.set_xalign(0.0);
+            }
+            mood_pop_box.append(&b);
+            mood_pop_btns.push((m, b));
+        }
+        mood_pop.set_child(Some(&mood_pop_box));
+        let mood_more_btn = gtk4::MenuButton::new();
+        mood_more_btn.set_popover(Some(&mood_pop));
+        mood_more_btn.set_valign(gtk4::Align::Start);
+        mood_more_btn.set_visible(false);
+        if let Some(tb) = mood_more_btn.first_child() {
+            tb.add_css_class("preset-chip");
+        }
+        let more_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        more_inner.append(&gtk4::Label::new(Some("More")));
+        more_inner.append(&gtk4::Image::from_icon_name("pan-down-symbolic"));
+        mood_more_btn.set_child(Some(&more_inner));
+
+        moods_bar.append(&moods_flow);
+        moods_bar.append(&mood_more_btn);
+        g_moods.add(&moods_bar);
+
+        // 4. Unified Lighting effect editor ([Built-in | Software] + single Apply effect)
+        let effect_grp = adw::PreferencesGroup::new();
+        effect_grp.set_title("Lighting effect");
+        effect_grp.set_description(Some(HW_NOTE));
+        let apply_effect_btn = action_button("Apply effect", "suggested-action", None);
+        apply_effect_btn.set_sensitive(false);
+        effect_grp.set_header_suffix(Some(&apply_effect_btn));
+
+        let init_is_soft = initial_cfg.effects.active.is_some();
+        let source_row = adw::ActionRow::new();
+        source_row.set_title("Effect source");
+        let source_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        source_box.set_valign(gtk4::Align::Center);
+        source_box.add_css_class("linked");
+        let source_hw_btn = gtk4::ToggleButton::with_label("Built-in");
+        let source_soft_btn = gtk4::ToggleButton::with_label("Software");
+        source_soft_btn.set_group(Some(&source_hw_btn));
+        source_hw_btn.set_active(!init_is_soft);
+        source_soft_btn.set_active(init_is_soft);
+        source_box.append(&source_hw_btn);
+        source_box.append(&source_soft_btn);
+        source_row.add_suffix(&source_box);
+        effect_grp.add(&source_row);
 
         let mode_dd = adw::ComboRow::new();
         mode_dd.set_title("Effect");
@@ -860,9 +937,7 @@ impl KeyboardPage {
 
         let blend_row = adw::SwitchRow::new();
         blend_row.set_title("Two colours");
-        blend_row.set_subtitle(
-            "Fade Colour 1 – Colour 2 instead. Run by asusiusd, a few writes per second.",
-        );
+        blend_row.set_subtitle("Fade Colour 1 – Colour 2 using the background service.");
         blend_row.set_subtitle_lines(0);
 
         let palette_row = adw::ActionRow::new();
@@ -901,24 +976,22 @@ impl KeyboardPage {
         let fx_err = info_row("Effects unavailable", "", "dialog-warning-symbolic");
         fx_err.set_visible(false);
 
-        fx_grp.add(&mode_dd);
-        fx_grp.add(&blend_row);
-        fx_grp.add(&palette_row);
-        fx_grp.add(&c1_row);
-        fx_grp.add(&c2_row);
-        fx_grp.add(&speed_row);
-        fx_grp.add(&dir_row);
-        fx_grp.add(&fx_err);
+        effect_grp.add(&mode_dd);
+        effect_grp.add(&blend_row);
+        effect_grp.add(&palette_row);
+        effect_grp.add(&c1_row);
+        effect_grp.add(&c2_row);
+        effect_grp.add(&speed_row);
+        effect_grp.add(&dir_row);
+        effect_grp.add(&fx_err);
 
-        // 4. Software Effects section
-        let soft_grp = adw::PreferencesGroup::new();
-        soft_grp.set_title("Effects (software)");
-        soft_grp.set_description(Some(
-            "Run by asusiusd at a few writes per second. Off brings the hardware effect back.",
-        ));
-        let soft_apply = action_button("Apply", "suggested-action", None);
-        soft_apply.set_sensitive(false);
-        soft_grp.set_header_suffix(Some(&soft_apply));
+        // Software section rows (toggled cleanly by Effect source)
+        let soft_desc_row = info_row(
+            "Software lighting",
+            "Software effects use the background service. Turn them off to restore built-in lighting.",
+            "dialog-information-symbolic",
+        );
+        effect_grp.add(&soft_desc_row);
 
         let mut soft_titles = vec!["Off"];
         for fx in SOFTWARE_EFFECTS {
@@ -936,23 +1009,21 @@ impl KeyboardPage {
             .map(|i| i + 1)
             .unwrap_or(0);
         soft_pick.set_selected(init_soft_idx as u32);
-        soft_grp.add(&soft_pick);
+        effect_grp.add(&soft_pick);
 
         let soft_note = info_row("", "", "dialog-information-symbolic");
         soft_note.set_visible(false);
-        soft_grp.add(&soft_note);
+        effect_grp.add(&soft_note);
 
         let soft_smooth_row = adw::SpinRow::with_range(0.0, 5.0, 0.05);
         soft_smooth_row.set_title("Transition smoothing (s)");
         soft_smooth_row.set_subtitle("Exponential colour damping across rapid changes");
         soft_smooth_row.set_digits(2);
         soft_smooth_row.set_value(initial_cfg.effects.smoothing_s);
-        soft_grp.add(&soft_smooth_row);
 
         let soft_fps_row = adw::SpinRow::with_range(1.0, 60.0, 1.0);
         soft_fps_row.set_title("Target FPS");
         soft_fps_row.set_value(f64::from(initial_cfg.effects.fps));
-        soft_grp.add(&soft_fps_row);
 
         let soft_flash_sw = adw::SwitchRow::new();
         soft_flash_sw.set_title("Flash on notifications");
@@ -961,7 +1032,6 @@ impl KeyboardPage {
             "preferences-system-notifications-symbolic",
         ));
         soft_flash_sw.set_active(initial_cfg.effects.notifications.enabled);
-        soft_grp.add(&soft_flash_sw);
 
         let soft_flash_col_btn = gtk4::ColorDialogButton::new(Some(shared_color_dialog.clone()));
         soft_flash_col_btn.set_rgba(&rgba_from_rgb(init_notif_col));
@@ -969,12 +1039,19 @@ impl KeyboardPage {
         let soft_flash_col_row = adw::ActionRow::new();
         soft_flash_col_row.set_title("Flash colour");
         soft_flash_col_row.add_suffix(&soft_flash_col_btn);
-        soft_grp.add(&soft_flash_col_row);
 
         let soft_flash_dur_row = adw::SpinRow::with_range(200.0, 5000.0, 50.0);
         soft_flash_dur_row.set_title("Flash duration (ms)");
         soft_flash_dur_row.set_value(f64::from(initial_cfg.effects.notifications.duration_ms));
-        soft_grp.add(&soft_flash_dur_row);
+
+        let soft_adv_exp = adw::ExpanderRow::new();
+        soft_adv_exp.set_title("Advanced settings");
+        soft_adv_exp.set_expanded(false);
+        soft_adv_exp.add_row(&soft_smooth_row);
+        soft_adv_exp.add_row(&soft_fps_row);
+        soft_adv_exp.add_row(&soft_flash_sw);
+        soft_adv_exp.add_row(&soft_flash_col_row);
+        soft_adv_exp.add_row(&soft_flash_dur_row);
 
         let soft_prev_row = adw::ActionRow::new();
         soft_prev_row.set_title("Preview");
@@ -990,7 +1067,8 @@ impl KeyboardPage {
         soft_prev_row.add_suffix(&soft_test_flash);
         soft_prev_row.add_suffix(&soft_hex);
         soft_prev_row.add_suffix(soft_swatch.widget());
-        soft_grp.add(&soft_prev_row);
+        effect_grp.add(&soft_prev_row);
+        effect_grp.add(&soft_adv_exp);
 
         let svc_row = adw::ActionRow::new();
         svc_row.set_title("Background service");
@@ -1004,7 +1082,7 @@ impl KeyboardPage {
         svc_row.add_suffix(&svc_pill);
         svc_row.add_suffix(&svc_enable_btn);
         svc_row.add_suffix(&svc_btn);
-        soft_grp.add(&svc_row);
+        effect_grp.add(&svc_row);
 
         let soft_state = SoftState {
             selected: initial_cfg.effects.active.clone(),
@@ -1032,12 +1110,18 @@ impl KeyboardPage {
             preview,
             hud_pill,
             swatch,
+            mood_flow_btns,
+            mood_more_btn,
             bri_row,
             bri_btns: bri_btns.clone(),
             brightness: Cell::new(3),
             quiet_hw: Cell::new(true),
-            fx_grp,
-            apply_btn: apply_btn.clone(),
+            effect_grp,
+            apply_effect_btn: apply_effect_btn.clone(),
+            source_hw_btn: source_hw_btn.clone(),
+            source_soft_btn: source_soft_btn.clone(),
+            hw_online: Cell::new(true),
+            hw_err_active: Cell::new(false),
             mode_dd: mode_dd.clone(),
             blend_row: blend_row.clone(),
             palette_row: palette_row.clone(),
@@ -1049,11 +1133,11 @@ impl KeyboardPage {
             dir_row: dir_row.clone(),
             fx_err,
             form: RefCell::new(KbdFormState::default()),
-            soft_grp,
-            soft_apply: soft_apply.clone(),
+            soft_desc_row,
             soft_pick: soft_pick.clone(),
             soft_param_rows: RefCell::new(Vec::new()),
             soft_note,
+            soft_adv_exp,
             soft_smooth_row: soft_smooth_row.clone(),
             soft_fps_row: soft_fps_row.clone(),
             soft_flash_sw: soft_flash_sw.clone(),
@@ -1064,6 +1148,7 @@ impl KeyboardPage {
             soft_test_flash: soft_test_flash.clone(),
             soft_hex,
             soft_swatch,
+            soft_dirty: Cell::new(false),
             svc_row,
             svc_pill,
             svc_btn: svc_btn.clone(),
@@ -1089,12 +1174,42 @@ impl KeyboardPage {
         });
         ui.palette_row.add_suffix(&pbox);
 
-        // Wire Curated Aura Moods
+        // Wire Curated Lighting presets (inline + overflow popover)
         for (mood, btn) in mood_btns {
             let ui_md = Rc::downgrade(&ui);
             btn.connect_clicked(move |_| {
                 let Some(u) = ui_md.upgrade() else { return };
                 apply_aura_mood(&u, mood);
+            });
+        }
+        for (mood, btn) in mood_pop_btns {
+            let ui_md = Rc::downgrade(&ui);
+            let pop_w = mood_pop.downgrade();
+            btn.connect_clicked(move |_| {
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
+                if let Some(u) = ui_md.upgrade() {
+                    apply_aura_mood(&u, mood);
+                }
+            });
+        }
+
+        // Wire Effect source toggle ([Built-in | Software])
+        {
+            let ui_src = Rc::downgrade(&ui);
+            source_hw_btn.connect_toggled(move |_| {
+                if let Some(u) = ui_src.upgrade() {
+                    sync_effect_source_visibility(&u);
+                }
+            });
+        }
+        {
+            let ui_src = Rc::downgrade(&ui);
+            source_soft_btn.connect_toggled(move |_| {
+                if let Some(u) = ui_src.upgrade() {
+                    sync_effect_source_visibility(&u);
+                }
             });
         }
 
@@ -1171,10 +1286,14 @@ impl KeyboardPage {
             }
         });
 
-        let ui_hw_apply = Rc::downgrade(&ui);
-        apply_btn.connect_clicked(move |_| {
-            if let Some(u) = ui_hw_apply.upgrade() {
-                apply_hardware(&u);
+        let ui_apply_eff = Rc::downgrade(&ui);
+        apply_effect_btn.connect_clicked(move |_| {
+            if let Some(u) = ui_apply_eff.upgrade() {
+                if u.source_soft_btn.is_active() {
+                    apply_software(&u);
+                } else {
+                    apply_hardware(&u);
+                }
             }
         });
 
@@ -1258,13 +1377,6 @@ impl KeyboardPage {
             sync_soft_timer(&u);
         });
 
-        let ui_sa = Rc::downgrade(&ui);
-        soft_apply.connect_clicked(move |_| {
-            if let Some(u) = ui_sa.upgrade() {
-                apply_software(&u);
-            }
-        });
-
         let ui_svc = Rc::downgrade(&ui);
         svc_btn.connect_clicked(move |_| {
             let Some(u) = ui_svc.upgrade() else { return };
@@ -1299,9 +1411,10 @@ impl KeyboardPage {
         ui.quiet_soft.set(false);
         rebuild_soft_param_rows(&ui);
         sync_hw_widgets(&ui, false);
+        sync_effect_source_visibility(&ui);
 
         Self {
-            root: prefs_scroll_page(&[&g_prev, &g_moods, &g_bri, &ui.fx_grp, &ui.soft_grp]),
+            root: prefs_scroll_page(&[&g_prev, &g_bri, &g_moods, &ui.effect_grp]),
             ui,
         }
     }
@@ -1327,6 +1440,19 @@ impl PageWidget for KeyboardPage {
     fn on_hidden(&mut self) {
         self.ui.visible.set(false);
         stop_soft_timer(&self.ui);
+    }
+
+    fn on_breakpoint(&mut self, level: u8) {
+        let narrow = level >= 2;
+        for (idx, btn) in self.ui.mood_flow_btns.iter().enumerate() {
+            let vis = !narrow || idx < 2;
+            if let Some(ch) = btn.parent() {
+                ch.set_visible(vis);
+            } else {
+                btn.set_visible(vis);
+            }
+        }
+        self.ui.mood_more_btn.set_visible(narrow);
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, _temp_unit: &str) {
@@ -1497,13 +1623,14 @@ impl PageWidget for KeyboardPage {
                 self.ui.quiet_soft.set(false);
             }
             rebuild_soft_param_rows(&self.ui);
-            self.ui.soft_apply.set_sensitive(false);
+            self.ui.soft_dirty.set(false);
 
             // Hardware state hydration
             if let Some(st) = rgb {
+                self.ui.hw_online.set(true);
+                self.ui.hw_err_active.set(false);
                 self.ui.preview.widget().set_opacity(1.0);
                 set_hw_rows_sensitive(&self.ui, true);
-                self.ui.fx_err.set_visible(false);
                 {
                     let mut f = self.ui.form.borrow_mut();
                     f.load(Some(st), config);
@@ -1524,13 +1651,15 @@ impl PageWidget for KeyboardPage {
                 }
                 sync_hw_widgets(&self.ui, false);
             } else {
+                self.ui.hw_online.set(false);
+                self.ui.hw_err_active.set(true);
                 set_hw_rows_sensitive(&self.ui, false);
                 self.ui.fx_err.set_subtitle(
                     "Not available right now: the asusd service did not answer, so hardware keyboard effects cannot be read.",
                 );
-                self.ui.fx_err.set_visible(true);
                 self.ui.preview.widget().set_opacity(0.4);
                 show_hw_preview(&self.ui, false);
+                sync_effect_source_visibility(&self.ui);
             }
         }
     }
@@ -1581,20 +1710,59 @@ fn sync_hw_widgets(ui: &Rc<UiRefs>, preview_hw: bool) {
 
     ui.mode_dd.set_subtitle(&esc(ctl.summary));
     ui.c1_row.set_title(ctl.colour1_title);
-    ui.c1_row.set_visible(ctl.colour1);
-    ui.c2_row.set_visible(ctl.colour2);
-    ui.blend_row.set_visible(ctl.blend);
-    ui.palette_row.set_visible(ctl.palettes);
-    ui.speed_row.set_visible(ctl.speed);
-    ui.dir_row.set_visible(ctl.direction);
-    ui.apply_btn.set_sensitive(dirty);
     ui.swatch.widget().set_visible(eff.mode != 0);
+    let _ = (ctl, dirty);
 
-    describe_hw(ui);
+    sync_effect_source_visibility(ui);
     show_hw_preview(ui, preview_hw);
 }
 
+fn sync_effect_source_visibility(ui: &Rc<UiRefs>) {
+    let show_soft = ui.source_soft_btn.is_active();
+    let (ctl, hw_dirty) = {
+        let f = ui.form.borrow();
+        (
+            kbd_controls(f.current.mode, f.device_type, f.blend),
+            f.dirty(),
+        )
+    };
+    ui.mode_dd.set_visible(!show_soft);
+    ui.c1_row.set_visible(!show_soft && ctl.colour1);
+    ui.c2_row.set_visible(!show_soft && ctl.colour2);
+    ui.blend_row.set_visible(!show_soft && ctl.blend);
+    ui.palette_row.set_visible(!show_soft && ctl.palettes);
+    ui.speed_row.set_visible(!show_soft && ctl.speed);
+    ui.dir_row.set_visible(!show_soft && ctl.direction);
+    ui.fx_err.set_visible(!show_soft && ui.hw_err_active.get());
+
+    let soft_sel = ui.soft.borrow().selected.clone();
+    let soft_active = soft_sel.is_some();
+    let has_soft_note = soft_sel.as_deref().and_then(effect_note).is_some();
+    ui.soft_desc_row.set_visible(show_soft);
+    ui.soft_pick.set_visible(show_soft);
+    ui.soft_note.set_visible(show_soft && has_soft_note);
+    for w in ui.soft_param_rows.borrow().iter() {
+        w.set_visible(show_soft);
+    }
+    ui.soft_prev_row.set_visible(show_soft && soft_active);
+    ui.soft_adv_exp.set_visible(show_soft);
+    ui.svc_row.set_visible(show_soft);
+
+    let can_apply = if show_soft {
+        ui.soft_dirty.get()
+    } else {
+        hw_dirty && ui.hw_online.get()
+    };
+    ui.apply_effect_btn.set_sensitive(can_apply);
+    describe_hw(ui);
+}
+
 fn describe_hw(ui: &Rc<UiRefs>) {
+    if ui.source_soft_btn.is_active() {
+        ui.effect_grp
+            .set_description(Some("Runs via the background service."));
+        return;
+    }
     let base = ui.hw_note.borrow().clone();
     let soft_active = ui.soft.borrow().selected.is_some();
     let breathe = {
@@ -1602,14 +1770,14 @@ fn describe_hw(ui: &Rc<UiRefs>) {
         kbd_controls(f.current.mode, f.device_type, f.blend).breathe
     };
     let note = if base == HW_NOTE && soft_active {
-        "Paused while a software effect is selected below; choose Off there to resume firmware lighting.".to_string()
+        "Paused while a software effect is selected; switch to Software → Off to resume firmware lighting.".to_string()
     } else if breathe == "blend" && base == HW_NOTE {
         "The firmware breathes Colour 1; Two colours adds the fade to Colour 2 in software."
             .to_string()
     } else {
         base
     };
-    ui.fx_grp.set_description(Some(&esc(&note)));
+    ui.effect_grp.set_description(Some(&esc(&note)));
 }
 
 fn sync_hud_pill(ui: &UiRefs, rgb: [u8; 3], bri: u32, effect_label: Option<&str>) {
@@ -1769,7 +1937,7 @@ fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
     {
         let mut rows = ui.soft_param_rows.borrow_mut();
         for w in rows.drain(..) {
-            ui.soft_grp.remove(&w);
+            ui.effect_grp.remove(&w);
         }
     }
     let selected = ui.soft.borrow().selected.clone();
@@ -1780,18 +1948,14 @@ fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
             ui.soft_pick.set_tooltip_text(Some(meta.title));
         }
         // Remove trailing fixed rows, append parameter rows, then re-append fixed rows cleanly
-        let fixed: [gtk4::Widget; 8] = [
+        let fixed: [gtk4::Widget; 4] = [
             ui.soft_note.clone().upcast(),
-            ui.soft_smooth_row.clone().upcast(),
-            ui.soft_fps_row.clone().upcast(),
-            ui.soft_flash_sw.clone().upcast(),
-            ui.soft_flash_col_row.clone().upcast(),
-            ui.soft_flash_dur_row.clone().upcast(),
             ui.soft_prev_row.clone().upcast(),
+            ui.soft_adv_exp.clone().upcast(),
             ui.svc_row.clone().upcast(),
         ];
         for w in &fixed {
-            ui.soft_grp.remove(w);
+            ui.effect_grp.remove(w);
         }
 
         let mut added = Vec::new();
@@ -1816,7 +1980,7 @@ fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
                 }
             });
             pal_row.add_suffix(&pbox);
-            ui.soft_grp.add(&pal_row);
+            ui.effect_grp.add(&pal_row);
             added.push(pal_row.upcast());
         }
 
@@ -1831,7 +1995,7 @@ fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
         let color_dialog = ui.color_dialog.clone();
         for spec in effect_params_spec(fx_id) {
             let row = build_param_row(ui, fx_id, spec, cur_vals.get(spec.key), &color_dialog);
-            ui.soft_grp.add(&row);
+            ui.effect_grp.add(&row);
             added.push(row);
         }
         *ui.soft_param_rows.borrow_mut() = added;
@@ -1845,11 +2009,11 @@ fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
         }
 
         for w in &fixed {
-            ui.soft_grp.add(w);
+            ui.effect_grp.add(w);
         }
     } else {
         ui.soft_pick
-            .set_subtitle("The keyboard runs its hardware effect");
+            .set_subtitle("The keyboard runs its built-in effect");
         ui.soft_pick.set_tooltip_text(Some("Off"));
         ui.soft_note.set_visible(false);
     }
@@ -1860,6 +2024,7 @@ fn rebuild_soft_param_rows(ui: &Rc<UiRefs>) {
     ui.soft_flash_dur_row.set_sensitive(active);
     ui.soft_prev_row.set_visible(active);
     on_soft_edited(ui);
+    sync_effect_source_visibility(ui);
 }
 
 fn build_param_row(
@@ -2050,7 +2215,10 @@ fn on_soft_edited(ui: &Rc<UiRefs>) {
     };
     ui.soft_test_flash
         .set_visible(ui.soft.borrow().selected.is_some());
-    ui.soft_apply.set_sensitive(dirty);
+    ui.soft_dirty.set(dirty);
+    if ui.source_soft_btn.is_active() {
+        ui.apply_effect_btn.set_sensitive(dirty);
+    }
     render_soft_frame(ui);
     sync_soft_timer(ui);
 }
@@ -2096,7 +2264,10 @@ fn apply_software(ui: &Rc<UiRefs>) {
         (prev, next, need_start, title)
     };
 
-    ui.soft_apply.set_sensitive(false);
+    ui.soft_dirty.set(false);
+    if ui.source_soft_btn.is_active() {
+        ui.apply_effect_btn.set_sensitive(false);
+    }
     ui.ctx.hub.send(GuiCommand::PatchAppConfig {
         patch: ConfigPatch::SetEffects {
             expected: Some(prev_fx),
@@ -2174,8 +2345,13 @@ fn apply_aura_mood(ui: &Rc<UiRefs>, mood: AuraMoodSpec) {
             None
         },
     );
+    if mood.effect.is_some() {
+        ui.source_soft_btn.set_active(true);
+    } else {
+        ui.source_hw_btn.set_active(true);
+    }
     apply_software(ui);
-    (ui.ctx.toast)(&format!("Applied {} aura mood", mood.title));
+    (ui.ctx.toast)(&format!("Applied {} preset", mood.title));
 }
 
 fn render_soft_frame(ui: &Rc<UiRefs>) {

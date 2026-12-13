@@ -883,13 +883,24 @@ impl KeyboardPreview {
     }
 }
 
+fn deck_bounds(w: i32, h: i32) -> (f64, f64, f64, f64) {
+    let wf = (w as f64).max(40.0);
+    let hf = (h as f64).max(40.0);
+    let total_hr: f64 = KEY_SPEC.iter().map(|(hr, _)| *hr).sum();
+    let target_aspect = 15.6 / total_hr.max(1.0);
+    let deck_w = wf.min(hf * target_aspect);
+    let deck_h = (deck_w / target_aspect).min(hf);
+    let deck_x = (wf - deck_w) * 0.5;
+    let deck_y = (hf - deck_h) * 0.5;
+    (deck_x, deck_y, deck_w, deck_h)
+}
+
 fn ensure_key_geom(st: &mut KbdPreviewState, w: i32, h: i32) -> &[KeyCell] {
     if st.geom.as_ref().is_none_or(|g| g.0 != (w, h)) {
-        let wf = w as f64;
-        let hf = h as f64;
-        let pad_x = if w >= 380 { 14.0 } else { 10.0 };
+        let (dx, dy, wf, hf) = deck_bounds(w, h);
+        let pad_x = if wf >= 380.0 { 14.0 } else { 10.0 };
         let pad_y = 12.0;
-        let gap_x = if w >= 420 { 4.0 } else { 2.5 };
+        let gap_x = if wf >= 420.0 { 4.0 } else { 2.5 };
         let gap_y = 4.0;
         let inner_w = (wf - 2.0 * pad_x).max(40.0);
         let inner_h = (hf - 2.0 * pad_y).max(40.0);
@@ -897,7 +908,7 @@ fn ensure_key_geom(st: &mut KbdPreviewState, w: i32, h: i32) -> &[KeyCell] {
         let unit_h = (inner_h - gap_y * ((KEY_SPEC.len() - 1) as f64)) / total_hr;
 
         let mut cells = Vec::new();
-        let mut y = pad_y;
+        let mut y = dy + pad_y;
         for &(hr, row) in KEY_SPEC {
             let kh = (unit_h * hr).max(4.0);
             let n_keys = row
@@ -907,7 +918,7 @@ fn ensure_key_geom(st: &mut KbdPreviewState, w: i32, h: i32) -> &[KeyCell] {
             let n_gaps = n_keys.saturating_sub(1);
             let total_u: f64 = row.iter().map(|(u, _)| *u).sum();
             let unit_w = ((inner_w - (n_gaps as f64) * gap_x) / total_u).max(2.0);
-            let mut x = pad_x;
+            let mut x = dx + pad_x;
             for &(u, tag) in row {
                 let ww = u * unit_w;
                 if matches!(tag, KeyTag::Spacer) {
@@ -918,8 +929,8 @@ fn ensure_key_geom(st: &mut KbdPreviewState, w: i32, h: i32) -> &[KeyCell] {
                         y,
                         w: ww,
                         h: kh,
-                        px: (x + ww * 0.5) / wf.max(1.0),
-                        py: (y + kh * 0.5) / hf.max(1.0),
+                        px: (x - dx + ww * 0.5) / wf.max(1.0),
+                        py: (y - dy + kh * 0.5) / hf.max(1.0),
                         tag,
                     });
                     x += ww + gap_x;
@@ -933,12 +944,11 @@ fn ensure_key_geom(st: &mut KbdPreviewState, w: i32, h: i32) -> &[KeyCell] {
 }
 
 fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mut KbdPreviewState) {
-    let wf = w as f64;
-    let hf = h as f64;
+    let (dx, dy, wf, hf) = deck_bounds(w, h);
     let dark = is_dark();
 
     // Outer brushed chassis + recessed tray well
-    rounded_rect(cr, 0.0, 0.0, wf, hf, 14.0);
+    rounded_rect(cr, dx, dy, wf, hf, 14.0);
     if dark {
         cr.set_source_rgb(0.06, 0.048, 0.055);
     } else {
@@ -946,15 +956,22 @@ fn draw_staggered_kbd(cr: &cairo::Context, w: i32, h: i32, elapsed: f64, st: &mu
     }
     let _ = cr.fill();
 
-    rounded_rect(cr, 0.5, 0.5, (wf - 1.0).max(1.0), (hf - 1.0).max(1.0), 14.0);
+    rounded_rect(
+        cr,
+        dx + 0.5,
+        dy + 0.5,
+        (wf - 1.0).max(1.0),
+        (hf - 1.0).max(1.0),
+        14.0,
+    );
     cr.set_source_rgba(1.0, 1.0, 1.0, if dark { 0.09 } else { 0.16 });
     cr.set_line_width(1.0);
     let _ = cr.stroke();
 
     rounded_rect(
         cr,
-        7.0,
-        7.0,
+        dx + 7.0,
+        dy + 7.0,
         (wf - 14.0).max(10.0),
         (hf - 14.0).max(10.0),
         9.0,
