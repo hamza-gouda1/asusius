@@ -36,6 +36,7 @@ pub struct WorldState {
     pub on_ac: Option<bool>,
     pub battery: Option<u8>,
     pub apps: BTreeSet<String>,
+    pub desktop_ids: BTreeSet<String>,
     pub profile: Option<String>,
 }
 
@@ -44,25 +45,57 @@ fn norm_app(name: &str) -> String {
     low.strip_suffix(".desktop").unwrap_or(&low).to_string()
 }
 
-pub fn app_matches(names: &[String], apps: &BTreeSet<String>) -> bool {
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn match_in_set(
+    names: &[String],
+    set: &BTreeSet<String>,
+    allow_tail_and_comm: bool,
+) -> Option<String> {
     for raw in names {
         let key = norm_app(raw);
         if key.is_empty() {
             continue;
         }
-        if apps.contains(&key) {
-            return true;
+        if set.contains(&key) {
+            return Some(key);
         }
-        if let Some((_, tail)) = key.rsplit_once('.') {
-            if apps.contains(tail) {
-                return true;
+        if allow_tail_and_comm {
+            if let Some((_, tail)) = key.rsplit_once('.') {
+                if set.contains(tail) {
+                    return Some(tail.to_string());
+                }
+            }
+            if key.len() > 15 {
+                let short = truncate_utf8_bytes(&key, 15);
+                if !short.is_empty() && set.contains(short) {
+                    return Some(short.to_string());
+                }
             }
         }
-        if key.len() > 15 && apps.contains(&key[..15]) {
-            return true;
-        }
     }
-    false
+    None
+}
+
+/// Returns `(matched_name, is_resolved_desktop_id)` for an app rule trigger.
+pub fn matched_app(names: &[String], st: &WorldState) -> Option<(String, bool)> {
+    if let Some(id) = match_in_set(names, &st.desktop_ids, false) {
+        return Some((id, true));
+    }
+    match_in_set(names, &st.apps, true).map(|p| (p, false))
+}
+
+pub fn app_matches(names: &[String], apps: &BTreeSet<String>) -> bool {
+    match_in_set(names, apps, true).is_some()
 }
 
 pub fn in_schedule(
@@ -105,7 +138,7 @@ pub fn trigger_active(trig: &RuleTrigger, st: &WorldState, prev: bool) -> Option
                 Some(false)
             }
         }
-        RuleTrigger::App { names } => Some(app_matches(names, &st.apps)),
+        RuleTrigger::App { names } => Some(matched_app(names, st).is_some()),
         RuleTrigger::Schedule { days, start, end } => {
             Some(in_schedule(days, start, end, st.weekday, st.local_minutes))
         }
@@ -573,7 +606,18 @@ impl AutomationEngine {
             {
                 rt.active = rt.pending;
                 let kind = if rt.active { "activate" } else { "deactivate" };
-                let detail = rule.trigger.describe();
+                let detail = match (&rule.trigger, rt.active) {
+                    (RuleTrigger::App { names }, true) => match matched_app(names, st) {
+                        Some((m, true)) => {
+                            format!("{} (matched desktop app {m})", rule.trigger.describe())
+                        }
+                        Some((m, false)) => {
+                            format!("{} (matched process {m})", rule.trigger.describe())
+                        }
+                        None => rule.trigger.describe(),
+                    },
+                    _ => rule.trigger.describe(),
+                };
                 out.log
                     .push(self.record_entry(st.now_unix_s, kind, &rule.id, detail, ""));
             }

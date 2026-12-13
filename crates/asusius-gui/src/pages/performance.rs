@@ -414,7 +414,7 @@ impl PerformancePage {
         let gm_group = adw::PreferencesGroup::new();
         gm_group.set_title("Smart Game Mode");
         gm_group.set_description(Some(
-            "Automatically activates a performance scenario when fullscreen or listed games run.",
+            "Switch presets when a recognized game process starts.",
         ));
         let gm_save_btn = action_button("Save", "suggested-action", None);
         gm_group.set_header_suffix(Some(&gm_save_btn));
@@ -452,7 +452,7 @@ impl PerformancePage {
         let gm_hint = adw::ActionRow::new();
         gm_hint.set_title(&esc("Automatic detection & rules"));
         gm_hint.set_subtitle(&esc(
-            "Detects fullscreen windows, Steam/Proton/Lutris wrappers, and custom process names above. Custom automation triggers live on the Automation page.",
+            "Matches running game processes, Steam/Proton/Lutris launchers, and custom process names above. Custom automation triggers live on the Automation page.",
         ));
         gm_hint.set_subtitle_lines(0);
         let auto_btn = action_button("Automation", "flat", None);

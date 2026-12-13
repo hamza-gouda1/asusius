@@ -125,6 +125,7 @@ async fn automation_engine_debounce_hysteresis_priority_and_restore() {
         on_ac: Some(false),
         battery: Some(20),
         apps: BTreeSet::from(["steam".into()]),
+        desktop_ids: BTreeSet::new(),
         profile: Some("balanced".into()),
     };
     let s1 = eng.step(&world1, 10.0, &sink).await;
@@ -155,6 +156,7 @@ async fn automation_engine_debounce_hysteresis_priority_and_restore() {
         on_ac: Some(true),
         battery: Some(30),
         apps: BTreeSet::new(),
+        desktop_ids: BTreeSet::new(),
         profile: Some("quiet".into()),
     };
     let _ = eng.step(&world_clear, 20.0, &sink).await;
@@ -335,6 +337,7 @@ async fn a6_dry_run_never_populates_live_holds_and_disable_reconciles_retryably(
         on_ac: Some(false),
         battery: Some(20),
         apps: BTreeSet::new(),
+        desktop_ids: BTreeSet::new(),
         profile: Some("balanced".into()),
     };
 
@@ -392,4 +395,97 @@ async fn a6_dry_run_never_populates_live_holds_and_disable_reconciles_retryably(
     let second_rec = eng.reconcile_disabled(1015, &sink).await;
     assert!(second_rec.holders.is_empty());
     assert_eq!(sink.read("profile").await.unwrap(), json!("balanced"));
+}
+
+#[tokio::test]
+async fn a7_utf8_app_matching_logs_matched_process_and_separates_desktop_ids() {
+    use asusius_core::scenarios::GameModeConfig;
+    use asusius_sys::procs::ProcEntry;
+    use asusiusd::automation_engine::{matched_app, truncate_utf8_bytes};
+    use asusiusd::game_mode::find_running_game;
+
+    // 1) Localized multi-byte UTF-8 name > 15 bytes truncates on char boundary without panicking.
+    let utf8_name = "übungsspiel_αβγδ_launcher";
+    let trunc = truncate_utf8_bytes(utf8_name, 15);
+    assert!(trunc.len() <= 15);
+    assert!(trunc.is_char_boundary(trunc.len()));
+
+    // 2) Matched process vs resolved desktop ID distinction + activation log detail.
+    let mut world = WorldState {
+        apps: BTreeSet::from([trunc.to_string(), "steam".into()]),
+        desktop_ids: BTreeSet::from(["org.kde.dolphin".into()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        matched_app(&[utf8_name.into()], &world),
+        Some((trunc.to_string(), false))
+    );
+    assert_eq!(
+        matched_app(&["org.kde.dolphin.desktop".into()], &world),
+        Some(("org.kde.dolphin".into(), true))
+    );
+
+    let rules = parse_rules_from_values(&[json!({
+        "id": "app-utf8",
+        "name": "UTF-8 Game",
+        "enabled": true,
+        "priority": 10,
+        "debounce_s": 0,
+        "restore": true,
+        "trigger": { "type": "app", "names": [utf8_name] },
+        "actions": [{ "type": "profile", "value": "performance" }]
+    })])
+    .unwrap();
+    let sink = MemorySink::new(BTreeMap::from([("profile".into(), json!("balanced"))]));
+    let mut eng = AutomationEngine::new(false, false);
+    eng.set_rules(rules);
+    world.now_unix_s = 2000;
+    let res = eng.step(&world, 1.0, &sink).await;
+    let act_entry = res
+        .log
+        .iter()
+        .find(|e| e.kind == "activate")
+        .expect("activate log entry");
+    assert!(
+        act_entry.detail.contains("matched process "),
+        "unexpected log detail: {}",
+        act_entry.detail
+    );
+
+    // 3) Bare Steam/steamwebhelper without a game must not trigger Game Mode; multiple matches pick first deterministic game.
+    let gm_cfg = GameModeConfig::default();
+    let steam_only = vec![
+        ProcEntry {
+            pid: 100,
+            name: "steam".into(),
+            cmdline: "/usr/bin/steam".into(),
+            ..Default::default()
+        },
+        ProcEntry {
+            pid: 101,
+            name: "steamwebhelper".into(),
+            cmdline: "/home/user/.local/share/Steam/ubuntu12_64/steamwebhelper".into(),
+            ..Default::default()
+        },
+    ];
+    assert!(find_running_game(&steam_only, &gm_cfg).is_none());
+
+    let mut with_games = steam_only;
+    with_games.push(ProcEntry {
+        pid: 201,
+        name: "gamescope".into(),
+        cmdline: "gamescope -- ./game1".into(),
+        ..Default::default()
+    });
+    with_games.push(ProcEntry {
+        pid: 202,
+        name: "Cyberpunk2077.exe".into(),
+        cmdline:
+            "/home/user/.local/share/Steam/steamapps/common/Cyberpunk/bin/x64/Cyberpunk2077.exe"
+                .into(),
+        ..Default::default()
+    });
+    let m = find_running_game(&with_games, &gm_cfg).expect("game match");
+    assert_eq!(m.pid, 201);
+    assert_eq!(m.process, "gamescope");
 }

@@ -382,6 +382,24 @@ impl DaemonRouter {
     }
 }
 
+fn extract_desktop_id_from_unit(unit: &str) -> Option<String> {
+    let low = unit.trim().to_ascii_lowercase();
+    let stem = low.strip_suffix(".scope")?;
+    for prefix in ["app-flatpak-", "app-gnome-", "app-kde-", "app-"] {
+        if let Some(rest) = stem.strip_prefix(prefix) {
+            let trimmed = match rest.rsplit_once('-') {
+                Some((head, _)) if head.contains('.') => head,
+                _ => rest,
+            };
+            let clean = trimmed.strip_suffix(".desktop").unwrap_or(trimmed);
+            if clean.contains('.') {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn collect_world_state(
     sysfs: &SysfsBackend,
     profile: Option<String>,
@@ -391,6 +409,7 @@ fn collect_world_state(
     let now_i = now_s as i64;
     let (weekday, local_minutes) = local_weekday_and_minutes(now_i);
     let mut apps = BTreeSet::new();
+    let mut desktop_ids = BTreeSet::new();
     for p in procs {
         if p.kthread {
             continue;
@@ -398,6 +417,11 @@ fn collect_world_state(
         let n = p.name.trim().to_ascii_lowercase();
         if !n.is_empty() {
             apps.insert(n);
+        }
+        if let Some(ref u) = p.unit {
+            if let Some(id) = extract_desktop_id_from_unit(u) {
+                desktop_ids.insert(id);
+            }
         }
         if let Some(first) = p.cmdline.split_whitespace().next() {
             if let Some(base) = Path::new(first).file_name().and_then(|s| s.to_str()) {
@@ -415,6 +439,7 @@ fn collect_world_state(
         on_ac: sysfs.on_ac(),
         battery: sysfs.read_battery_snapshot().0,
         apps,
+        desktop_ids,
         profile: profile.or_else(|| sysfs.get_profile().ok().map(|p| p.as_str().to_string())),
     }
 }
