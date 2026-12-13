@@ -334,7 +334,7 @@ pub fn pill_label(text: &str, tone: &str) -> gtk4::Label {
 
 pub fn set_pill_tone(lbl: &gtk4::Label, text: &str, tone: &str) {
     lbl.set_text(text);
-    for cls in ["ok", "warn", "err", "dim"] {
+    for cls in ["ok", "warn", "err", "dim", "sleeping"] {
         lbl.remove_css_class(cls);
     }
     if !tone.is_empty() {

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::rc::Rc;
 
+use asusius_core::models::GpuMode;
 use asusius_sys::nvml::DGPU_IDLE_BACKOFF_S;
 use asusius_sys::sampler::{DgpuSample, StaticSystemInfo, TelemetrySnapshot};
 use gtk4::glib;
@@ -21,12 +22,14 @@ use libadwaita::prelude::*;
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
     action_button, clear_pref_group_rows, confirm_dialog, esc, hero_header, monitor_note,
-    monitor_panel, monitor_scroll_page, pill_label, set_pill_tone, stat_cell, PageContext,
+    monitor_panel, monitor_scroll_page, pill_label, set_pill_tone, stat_cell, stat_strip,
+    PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{
-    classify_dgpu_culprits, fmt_bytes, fmt_percent, fmt_rpm, fmt_temp, fmt_watts, gpu_vendor_title,
+    classify_dgpu_culprits, fmt_bytes, fmt_duration, fmt_percent, fmt_rpm, fmt_temp, fmt_watts,
+    gpu_vendor_title,
 };
 
 const DGPU_LOST_TEXT: &str = "GPU unavailable: the NVIDIA driver lost the GPU (runtime power error). A restart usually recovers it.";
@@ -263,6 +266,17 @@ pub struct DgpuPage {
     sub_lbl: gtk4::Label,
     state_pill: gtk4::Label,
     banner_lbl: gtk4::Label,
+    sleeping_box: gtk4::Box,
+    awake_box: gtk4::Box,
+    sleep_title_lbl: gtk4::Label,
+    sleep_mode_row: adw::ActionRow,
+    sleep_last_row: adw::ActionRow,
+    sleep_act_row: adw::ActionRow,
+    sleep_pci_row: adw::ActionRow,
+    sleep_rt_row: adw::ActionRow,
+    sleep_drv_row: adw::ActionRow,
+    sleep_src_row: adw::ActionRow,
+    top_strip_vals: Vec<gtk4::Label>,
     util_chart: Chart,
     vram_chart: Chart,
     clocks_chart: Chart,
@@ -301,7 +315,97 @@ impl DgpuPage {
         banner_lbl.set_visible(false);
         body.append(&banner_lbl);
 
-        // Utilisation % panel + stat_grid
+        // Calm sleeping view (no empty charts or dashed placeholder cells)
+        let sleeping_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        sleeping_box.set_visible(false);
+
+        let sleep_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        sleep_card.add_css_class("tile");
+        sleep_card.add_css_class("monitor-panel");
+        let sleep_ico = gtk4::Image::from_icon_name("weather-clear-night-symbolic");
+        sleep_ico.set_pixel_size(32);
+        sleep_ico.set_valign(gtk4::Align::Start);
+        sleep_card.append(&sleep_ico);
+        let sleep_txt = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        sleep_txt.set_hexpand(true);
+        let sleep_title_lbl = gtk4::Label::new(Some("NVIDIA graphics · ☾ Sleeping"));
+        sleep_title_lbl.add_css_class("panel-title");
+        sleep_title_lbl.set_xalign(0.0);
+        sleep_title_lbl.set_wrap(true);
+        let sleep_sub = monitor_note(
+            "Powered down (D3cold) to save battery. Sensors are not polled while asleep so the GPU stays off.",
+        );
+        sleep_txt.append(&sleep_title_lbl);
+        sleep_txt.append(&sleep_sub);
+        sleep_card.append(&sleep_txt);
+        sleeping_box.append(&sleep_card);
+
+        let sleep_grp = adw::PreferencesGroup::new();
+        let sleep_mode_row = adw::ActionRow::new();
+        sleep_mode_row.set_title("Graphics mode");
+        sleep_mode_row.set_subtitle("Checking graphics mode…");
+        let sleep_mode_btn = action_button("GPU mode…", "flat", None);
+        let nav_mode = Rc::clone(&ctx.navigate);
+        sleep_mode_btn.connect_clicked(move |_| nav_mode("gpu"));
+        sleep_mode_row.add_suffix(&sleep_mode_btn);
+        sleep_grp.add(&sleep_mode_row);
+
+        let sleep_last_row = adw::ActionRow::new();
+        sleep_last_row.set_title("Last active");
+        sleep_last_row.set_subtitle("Not woken since Asusius opened");
+        sleep_grp.add(&sleep_last_row);
+
+        let sleep_act_row = adw::ActionRow::new();
+        sleep_act_row.set_title("GPU activity");
+        sleep_act_row.set_subtitle("No processes inspected yet");
+        sleep_act_row.set_subtitle_lines(0);
+        let sleep_scan_btn =
+            action_button("Find GPU users", "pill-button", Some("edit-find-symbolic"));
+        let hub_sleep_scan = Rc::clone(&ctx.hub);
+        sleep_scan_btn.connect_clicked(move |_| {
+            hub_sleep_scan.send(GuiCommand::FetchDgpuCulprits);
+        });
+        sleep_act_row.add_suffix(&sleep_scan_btn);
+        sleep_grp.add(&sleep_act_row);
+        sleeping_box.append(&sleep_grp);
+
+        let sleep_det_grp = adw::PreferencesGroup::new();
+        let sleep_det_exp = adw::ExpanderRow::new();
+        sleep_det_exp.set_title("Technical details");
+        sleep_det_exp.set_expanded(false);
+        let make_sleep_detail = |title: &str| {
+            let r = adw::ActionRow::new();
+            r.set_title(title);
+            r.set_subtitle("–");
+            r.add_css_class("property");
+            sleep_det_exp.add_row(&r);
+            r
+        };
+        let sleep_pci_row = make_sleep_detail("PCI address");
+        let sleep_rt_row = make_sleep_detail("Runtime power state");
+        let sleep_drv_row = make_sleep_detail("Driver");
+        let sleep_src_row = make_sleep_detail("Telemetry source");
+        sleep_det_grp.add(&sleep_det_exp);
+        sleeping_box.append(&sleep_det_grp);
+        body.append(&sleeping_box);
+
+        // Awake telemetry view
+        let awake_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        body.append(&awake_box);
+
+        let (top_strip, top_strip_vals) = stat_strip(
+            &[
+                ("Utilisation", "–"),
+                ("VRAM", "–"),
+                ("Temperature", "–"),
+                ("Power", "–"),
+            ],
+            2,
+            4,
+        );
+        awake_box.append(&top_strip);
+
+        // Utilisation % panel
         let util_legend = legend_widget(&[("GPU", "primary", None)]);
         let (util_panel, _) = monitor_panel("Utilisation", None, Some(util_legend.upcast_ref()));
         let util_chart = Chart::new(
@@ -338,8 +442,7 @@ impl DgpuPage {
             ("util", "GPU busy", None),
             ("vram", "VRAM used", None),
         ]);
-        util_panel.append(&stats.flow);
-        body.append(&util_panel);
+        awake_box.append(&util_panel);
 
         // Conditional Video Encode / Decode panel
         let video_legend = legend_widget(&[("Encode", "primary", None), ("Decode", "gold", None)]);
@@ -359,7 +462,7 @@ impl DgpuPage {
         );
         video_panel.append(video_chart.widget());
         video_panel.set_visible(false);
-        body.append(&video_panel);
+        awake_box.append(&video_panel);
 
         // VRAM usage % panel
         let vram_legend = legend_widget(&[("VRAM usage", "slate", None)]);
@@ -371,7 +474,7 @@ impl DgpuPage {
             125,
         );
         vram_panel.append(vram_chart.widget());
-        body.append(&vram_panel);
+        awake_box.append(&vram_panel);
 
         // Clocks MHz panel
         let clocks_legend = legend_widget(&[
@@ -389,7 +492,7 @@ impl DgpuPage {
             125,
         );
         clocks_panel.append(clocks_chart.widget());
-        body.append(&clocks_panel);
+        awake_box.append(&clocks_panel);
 
         // Temperature & Power panel
         let therm_legend =
@@ -406,7 +509,7 @@ impl DgpuPage {
             125,
         );
         therm_panel.append(thermals_chart.widget());
-        body.append(&therm_panel);
+        awake_box.append(&therm_panel);
 
         // Processes panel
         let (procs_panel, _) = monitor_panel("Processes using the dGPU", None, None);
@@ -415,10 +518,10 @@ impl DgpuPage {
         procs_panel.append(&monitor_note(
             "A process listed here with a few MiB (often the compositor) holds a context on the GPU; that alone can keep it from sleeping.",
         ));
-        body.append(&procs_panel);
+        awake_box.append(&procs_panel);
 
-        // Wake culprits panel
-        let scan_btn = action_button("Scan culprits", "pill-button", Some("edit-find-symbolic"));
+        // Wake culprits / GPU users panel
+        let scan_btn = action_button("Find GPU users", "pill-button", Some("edit-find-symbolic"));
         scan_btn.set_tooltip_text(Some(
             "Inspect /dev/nvidia* open file descriptors without waking a suspended card",
         ));
@@ -426,17 +529,35 @@ impl DgpuPage {
         scan_btn.connect_clicked(move |_| {
             hub_scan.send(GuiCommand::FetchDgpuCulprits);
         });
-        let (culprits_panel, _) = monitor_panel("Wake culprits", None, Some(scan_btn.upcast_ref()));
+        let (culprits_panel, _) = monitor_panel("GPU users", None, Some(scan_btn.upcast_ref()));
         let culprits_grp = adw::PreferencesGroup::new();
         let init_row = adw::ActionRow::new();
-        init_row.set_title(&esc("No wake culprit scan run yet"));
+        init_row.set_title(&esc("No GPU user scan run yet"));
         init_row.set_subtitle(&esc(
-            "Click Scan culprits to inspect /dev/nvidia* without waking a suspended card.",
+            "Click Find GPU users to inspect /dev/nvidia* without waking a suspended card.",
         ));
         let init_w: gtk4::Widget = init_row.upcast();
         culprits_grp.add(&init_w);
         culprits_panel.append(&culprits_grp);
-        body.append(&culprits_panel);
+        awake_box.append(&culprits_panel);
+
+        // Collapsed Technical details disclosure when awake
+        let awake_det_grp = adw::PreferencesGroup::new();
+        let awake_det_exp = adw::ExpanderRow::new();
+        awake_det_exp.set_title("Technical details");
+        awake_det_exp.set_expanded(false);
+        let stats_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        stats_wrap.set_margin_top(10);
+        stats_wrap.set_margin_bottom(10);
+        stats_wrap.set_margin_start(12);
+        stats_wrap.set_margin_end(12);
+        stats_wrap.append(&stats.flow);
+        let stats_row = adw::PreferencesRow::new();
+        stats_row.set_activatable(false);
+        stats_row.set_child(Some(&stats_wrap));
+        awake_det_exp.add_row(&stats_row);
+        awake_det_grp.add(&awake_det_exp);
+        awake_box.append(&awake_det_grp);
 
         let mut page = Self {
             root: monitor_scroll_page(&body),
@@ -447,6 +568,17 @@ impl DgpuPage {
             sub_lbl,
             state_pill,
             banner_lbl,
+            sleeping_box,
+            awake_box,
+            sleep_title_lbl,
+            sleep_mode_row,
+            sleep_last_row,
+            sleep_act_row,
+            sleep_pci_row,
+            sleep_rt_row,
+            sleep_drv_row,
+            sleep_src_row,
+            top_strip_vals,
             util_chart,
             vram_chart,
             clocks_chart,
@@ -492,7 +624,8 @@ impl DgpuPage {
     }
 
     fn fill_active_metrics(&self, d: &DgpuSample, snap: &TelemetrySnapshot) {
-        self.stats.set("util", &fmt_percent(d.util_pct));
+        let util_txt = fmt_percent(d.util_pct);
+        self.stats.set("util", &util_txt);
         let v_used = d.vram_used_bytes;
         let v_tot = d.vram_total_bytes.or(self.static_vram_total);
         let vram_txt = match (v_used, v_tot) {
@@ -501,6 +634,15 @@ impl DgpuPage {
             _ => "–".into(),
         };
         self.stats.set("vram", &vram_txt);
+
+        let temp_txt = fmt_temp(d.temp_c, &self.temp_unit);
+        let w_txt = fmt_watts(d.power_w);
+        if self.top_strip_vals.len() >= 4 {
+            self.top_strip_vals[0].set_text(&util_txt);
+            self.top_strip_vals[1].set_text(&vram_txt);
+            self.top_strip_vals[2].set_text(&temp_txt);
+            self.top_strip_vals[3].set_text(&w_txt);
+        }
 
         let gr_str = d
             .gr_mhz
@@ -591,6 +733,8 @@ impl DgpuPage {
                 "{vendor} is unavailable until the laptop restarts."
             ));
             set_pill_tone(&self.state_pill, "Driver lost", "err");
+            self.sleeping_box.set_visible(false);
+            self.awake_box.set_visible(false);
             self.banner_lbl.set_text(DGPU_LOST_TEXT);
             self.banner_lbl.set_visible(true);
             self.stats.set("state", "Driver lost");
@@ -609,6 +753,8 @@ impl DgpuPage {
                 "No readings from {vendor}. Check that the driver is installed and working, then reopen this page."
             ));
             set_pill_tone(&self.state_pill, "Unavailable", "warn");
+            self.sleeping_box.set_visible(false);
+            self.awake_box.set_visible(false);
             self.banner_lbl.set_text(&format!(
                 "No readings from {vendor}. Check that the driver is installed and working, then reopen this page."
             ));
@@ -637,19 +783,37 @@ impl DgpuPage {
         );
         self.stats.set("source", src_label);
 
-        // 3. Sleeping (D3cold) — never poll or wake!
+        // 3. Sleeping (D3cold) — calm dedicated sleeping presentation, never poll or wake!
         if state_lbl == "suspended" || state_lbl == "sleeping" || ps == "D3cold" || !d.active {
             let pill_txt = if ps == "D3cold" || ps.is_empty() {
                 "Sleeping (D3cold)".to_string()
             } else {
                 format!("Sleeping ({ps})")
             };
-            set_pill_tone(&self.state_pill, &pill_txt, "ok");
+            let short_name = title
+                .replace("NVIDIA GeForce ", "GeForce ")
+                .replace(" Laptop GPU", "");
+            set_pill_tone(&self.state_pill, "☾ Sleeping", "sleeping");
+            self.sleep_title_lbl
+                .set_text(&format!("{short_name} · ☾ Sleeping"));
+            let last_txt = match self.last_active_ts {
+                Some(lt) => format!("{} ago", fmt_duration((snap.ts - lt).max(0.0))),
+                None => "Not woken since Asusius opened".to_string(),
+            };
+            self.sleep_last_row.set_subtitle(&esc(&last_txt));
+            self.sleep_pci_row.set_subtitle(&esc(pci_addr));
+            self.sleep_rt_row
+                .set_subtitle(&esc(&format!("{} · {ps}", rt.unwrap_or("suspended"))));
+            self.sleep_drv_row.set_subtitle(&esc(d
+                .driver_version
+                .as_deref()
+                .or(self.static_driver.as_deref())
+                .unwrap_or("nvidia")));
+            self.sleep_src_row.set_subtitle(&esc(src_label));
             self.stats.set("state", &pill_txt);
-            self.banner_lbl.set_text(&format!(
-                "The GPU is powered down ({ps}). Reading its sensors would wake it and cost battery, so nothing is queried until something else wakes it. Graphs resume then."
-            ));
-            self.banner_lbl.set_visible(true);
+            self.banner_lbl.set_visible(false);
+            self.sleeping_box.set_visible(true);
+            self.awake_box.set_visible(false);
             self.clear_active_metrics();
             self.video_panel.set_visible(false);
             self.procs.set_rows(Vec::new());
@@ -658,6 +822,8 @@ impl DgpuPage {
         }
 
         // 4. Idle, released
+        self.sleeping_box.set_visible(false);
+        self.awake_box.set_visible(true);
         if state_lbl == "idle-released" || d.source.as_deref() == Some("idle-released") {
             let start = *self.idle_released_since.get_or_insert(snap.ts);
             let elapsed = (snap.ts - start).max(0.0);
@@ -741,6 +907,7 @@ impl PageWidget for DgpuPage {
             self.apply_snapshot(&snap);
             self.last_snap = Some(snap);
         }
+        self.ctx.hub.send(GuiCommand::FetchGpuStatus);
         self.ctx.hub.send(GuiCommand::FetchDgpuCulprits);
     }
 
@@ -785,9 +952,21 @@ impl PageWidget for DgpuPage {
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
-        if let GuiEvent::DgpuCulpritsLoaded(rep) = ev {
+        if let GuiEvent::GpuStatusLoaded(Ok(st)) = ev {
+            let mode_txt = match st.mode {
+                GpuMode::Hybrid => "Hybrid (switchable)",
+                GpuMode::Integrated => "Integrated only",
+                GpuMode::NvidiaNoModeset => "No-modeset NVIDIA",
+                GpuMode::Vfio => "VFIO passthrough",
+                GpuMode::AsusEgpu => "External GPU",
+                GpuMode::AsusMuxDgpu => "Dedicated MUX",
+                GpuMode::None => "Unknown",
+            };
+            self.sleep_mode_row.set_subtitle(&esc(mode_txt));
+        } else if let GuiEvent::DgpuCulpritsLoaded(rep) = ev {
             clear_pref_group_rows(&self.culprits_grp, &mut self.culprit_rows);
             let analysis = classify_dgpu_culprits(rep);
+            self.sleep_act_row.set_subtitle(&esc(&analysis.headline));
             let diag = adw::ActionRow::new();
             diag.set_title(&esc(&analysis.headline));
             diag.set_subtitle(&esc(&analysis.guidance));
