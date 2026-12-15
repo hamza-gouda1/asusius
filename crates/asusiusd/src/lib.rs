@@ -22,7 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use asusius_core::analytics::summarize_samples;
 use asusius_core::automation::{parse_rules_from_values, AutomationRule};
 use asusius_core::config::{
-    config_dir, runtime_dir, state_dir, write_json_atomic, AppConfig, EffectsConfig,
+    clear_one_shot_charge_state, config_dir, load_one_shot_charge_state, runtime_dir,
+    save_one_shot_charge_state, state_dir, write_json_atomic, AppConfig, EffectsConfig,
 };
 use asusius_core::ipc::{IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::Profile;
@@ -975,6 +976,12 @@ pub async fn run_daemon(
 
     let mut rgb = RgbRunner::new_with_wake(st_dir, Some(wake_notify.clone()));
     let _ = rgb.recover_if_dirty(dbus.as_ref()).await;
+    if step_one_shot_charge(st_dir, &sysfs, dbus.as_ref(), now_unix_s() as i64, true)
+        .await
+        .is_some()
+    {
+        wake_notify.notify_one();
+    }
 
     let mut analytics = AnalyticsSampler::new(st_dir);
     let mut scheduler = UpdateScheduler::load(st_dir);
@@ -1132,6 +1139,14 @@ pub async fn run_daemon(
                     }
                 } else {
                     rgb.invalidate_cache();
+                    let _ = step_one_shot_charge(
+                        st_dir,
+                        &sysfs,
+                        dbus.as_ref(),
+                        now_unix_s() as i64,
+                        true,
+                    )
+                    .await;
                     wake_notify.notify_one();
                 }
             }
@@ -1209,10 +1224,21 @@ pub async fn run_daemon(
                         .await;
                 }
 
+                if let Some(restored_lim) =
+                    step_one_shot_charge(st_dir, &sysfs, dbus.as_ref(), now as i64, false).await
+                {
+                    cur_st.battery_threshold = Some(restored_lim);
+                }
+
                 let cur_on_ac = sysfs.on_ac();
                 if cur_on_ac != last_on_ac {
                     last_on_ac = cur_on_ac;
                     rgb.invalidate_cache();
+                }
+                if let Some(restored_lim) =
+                    step_one_shot_charge(st_dir, &sysfs, dbus.as_ref(), now as i64, false).await
+                {
+                    cur_st.battery_threshold = Some(restored_lim);
                 }
 
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
@@ -1441,6 +1467,12 @@ pub async fn run_daemon(
                             dbus.as_ref(),
                         )
                         .await;
+                }
+
+                if let Some(restored_lim) =
+                    step_one_shot_charge(st_dir, &sysfs, dbus.as_ref(), now as i64, false).await
+                {
+                    cur_st.battery_threshold = Some(restored_lim);
                 }
 
                 let cur_on_ac = sysfs.on_ac();
@@ -1760,6 +1792,64 @@ async fn collect_rgb_inputs(
     inputs
 }
 
+pub async fn step_one_shot_charge(
+    st_dir: &Path,
+    sysfs: &SysfsBackend,
+    dbus: &dyn DbusTransport,
+    now_s: i64,
+    after_startup_or_resume: bool,
+) -> Option<i64> {
+    let mut st = load_one_shot_charge_state(st_dir)?;
+    let cur = match dbus.get_battery_threshold().await {
+        Ok(v) => Some(v),
+        Err(_) => sysfs.get_battery_threshold().ok(),
+    };
+    if cur == Some(100) && !st.saw_hundred {
+        st.saw_hundred = true;
+        let _ = save_one_shot_charge_state(st_dir, &st);
+    }
+
+    let (bat_pct, bat_status, _) = sysfs.read_battery_snapshot();
+    let on_ac = sysfs.on_ac();
+    let full = bat_status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("Full"))
+        || (bat_pct.is_some_and(|p| p >= 99)
+            && bat_status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Not charging")));
+    let unplugged = on_ac == Some(false);
+    let drifted_wrong = cur.is_some_and(|c| c < 100 && c != st.restore_limit);
+    let reverted_clean = st.saw_hundred && cur == Some(st.restore_limit);
+    let post_resume_below_100 = after_startup_or_resume && cur.is_some_and(|c| c < 100);
+
+    if reverted_clean && !drifted_wrong {
+        clear_one_shot_charge_state(st_dir);
+        return None;
+    }
+
+    let elapsed_s = now_s.saturating_sub(st.started_ts);
+    let should_restore = drifted_wrong
+        || post_resume_below_100
+        || (st.saw_hundred && (unplugged || full))
+        || (elapsed_s >= 15 && (unplugged || full));
+    if !should_restore {
+        return None;
+    }
+
+    let ok = if dbus.set_battery_threshold(st.restore_limit).await.is_ok() {
+        true
+    } else {
+        sysfs.set_battery_threshold(st.restore_limit).is_ok()
+    };
+    if ok {
+        clear_one_shot_charge_state(st_dir);
+        Some(st.restore_limit)
+    } else {
+        None
+    }
+}
+
 pub fn default_paths() -> (PathBuf, PathBuf, PathBuf) {
     (config_dir().join("config.json"), runtime_dir(), state_dir())
 }
@@ -1914,5 +2004,95 @@ mod display_auto_tests {
             "org.freedesktop.UPower.PowerProfiles",
             ["ActiveProfileHolds"]
         ));
+    }
+
+    #[tokio::test]
+    async fn step_one_shot_charge_restores_custom_75_after_wrong_80_revert_or_full_or_unplug() {
+        let dir = std::env::temp_dir().join(format!("asusius-oneshot-step-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sys_root = dir.join("sysroot");
+        let st_dir = dir.join("state");
+        std::fs::create_dir_all(sys_root.join("sys/class/power_supply/BAT0")).unwrap();
+        std::fs::create_dir_all(sys_root.join("sys/class/power_supply/ADP0")).unwrap();
+        std::fs::create_dir_all(&st_dir).unwrap();
+        let bat = sys_root.join("sys/class/power_supply/BAT0");
+        let ac = sys_root.join("sys/class/power_supply/ADP0");
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("charge_control_end_threshold"), "100\n").unwrap();
+        std::fs::write(bat.join("capacity"), "76\n").unwrap();
+        std::fs::write(bat.join("status"), "Charging\n").unwrap();
+        std::fs::write(ac.join("type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("online"), "1\n").unwrap();
+
+        let sysfs = SysfsBackend::with_root(&sys_root);
+        let dbus = MockDbusTransport::default();
+        dbus.set_battery_threshold(100).await.unwrap();
+
+        // Case 1: Active one-shot (100% charging on AC) -> preserves state, records saw_hundred.
+        save_one_shot_charge_state(
+            &st_dir,
+            &asusius_core::config::OneShotChargeState {
+                version: 1,
+                restore_limit: 75,
+                started_ts: 1000,
+                saw_hundred: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            step_one_shot_charge(&st_dir, &sysfs, &dbus, 1002, false).await,
+            None
+        );
+        assert!(load_one_shot_charge_state(&st_dir).unwrap().saw_hundred);
+
+        // Case 2: asusd wrongly snaps threshold back to 80 instead of 75 -> restored to 75 and cleared.
+        dbus.set_battery_threshold(80).await.unwrap();
+        assert_eq!(
+            step_one_shot_charge(&st_dir, &sysfs, &dbus, 1005, false).await,
+            Some(75)
+        );
+        assert_eq!(dbus.get_battery_threshold().await.unwrap(), 75);
+        assert_eq!(load_one_shot_charge_state(&st_dir), None);
+
+        // Case 3: Unplug AC while threshold still 100 -> restores 75 and clears state.
+        dbus.set_battery_threshold(100).await.unwrap();
+        save_one_shot_charge_state(
+            &st_dir,
+            &asusius_core::config::OneShotChargeState {
+                version: 1,
+                restore_limit: 75,
+                started_ts: 2000,
+                saw_hundred: true,
+            },
+        )
+        .unwrap();
+        std::fs::write(ac.join("online"), "0\n").unwrap();
+        std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+        assert_eq!(
+            step_one_shot_charge(&st_dir, &sysfs, &dbus, 2010, false).await,
+            Some(75)
+        );
+        assert_eq!(dbus.get_battery_threshold().await.unwrap(), 75);
+        assert_eq!(load_one_shot_charge_state(&st_dir), None);
+
+        // Case 4: asusd already cleanly reverted to 75 -> clears state without extra write.
+        dbus.set_battery_threshold(75).await.unwrap();
+        save_one_shot_charge_state(
+            &st_dir,
+            &asusius_core::config::OneShotChargeState {
+                version: 1,
+                restore_limit: 75,
+                started_ts: 3000,
+                saw_hundred: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            step_one_shot_charge(&st_dir, &sysfs, &dbus, 3010, false).await,
+            None
+        );
+        assert_eq!(load_one_shot_charge_state(&st_dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

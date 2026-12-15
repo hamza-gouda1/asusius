@@ -1014,8 +1014,6 @@ impl BatteryPage {
         ));
         oneshot_row.set_subtitle_lines(0);
         let oneshot_btn = action_button("Charge once", "suggested-action", None);
-        let hub_os = Rc::clone(&ctx.hub);
-        oneshot_btn.connect_clicked(move |_| hub_os.send(GuiCommand::OneShotFullCharge));
         oneshot_row.add_suffix(&oneshot_btn);
 
         let limit_err_row = info_row("Charge limit unavailable", "", "dialog-warning-symbolic");
@@ -1368,6 +1366,13 @@ impl BatteryPage {
                 },
             );
             *u.pending_timer.borrow_mut() = Some(id);
+        });
+
+        let ui_os = Rc::downgrade(&ui);
+        oneshot_btn.connect_clicked(move |_| {
+            let Some(u) = ui_os.upgrade() else { return };
+            flush_charge_limit(&u);
+            u.ctx.hub.send(GuiCommand::OneShotFullCharge);
         });
 
         // History device selector
@@ -2143,6 +2148,12 @@ impl PageWidget for BatteryPage {
                     }
                 }
                 rebuild_efficiency_and_wear(&self.ui, summary);
+            }
+            GuiEvent::ActionOk(msg)
+                if self.ui.pending_timer.borrow().is_none()
+                    && (msg.contains("One-shot") || msg.contains("Charge limit")) =>
+            {
+                self.ui.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
             }
             GuiEvent::ActionErr(_) if self.ui.pending_timer.borrow().is_none() => {
                 // Re-sync charge limit from hardware if a write failed.

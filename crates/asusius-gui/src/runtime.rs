@@ -15,7 +15,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::{summarize_samples, AnalyticsSummary};
 use asusius_core::automation::{parse_rules_from_values, AutomationRule};
-use asusius_core::config::{config_path, runtime_dir, state_dir, AppConfig, ConfigPatch};
+use asusius_core::config::{
+    clear_one_shot_charge_state, config_path, load_one_shot_charge_state, runtime_dir,
+    save_one_shot_charge_state, state_dir, AppConfig, ConfigPatch, OneShotChargeState,
+};
 use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
     CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuMode, GpuStatus,
@@ -1534,6 +1537,9 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetChargeLimit(pct) => {
+            let st_dir = ctx.effective_state_dir();
+            clear_one_shot_charge_state(&st_dir);
+            let mut dbus_used = false;
             let res = if ctx.is_simulated() {
                 let r = ctx.sysfs.set_battery_threshold(pct);
                 if let Some(d) = ctx.dbus_transport().await {
@@ -1541,10 +1547,17 @@ async fn handle_command(
                 }
                 r
             } else if let Some(d) = ctx.dbus().await {
-                d.set_battery_threshold(pct).await
+                dbus_used = true;
+                match d.set_battery_threshold(pct).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => ctx.sysfs.set_battery_threshold(pct),
+                }
             } else {
                 ctx.sysfs.set_battery_threshold(pct)
             };
+            if res.is_ok() && !ctx.is_simulated() && ctx.sock_path.exists() && !dbus_used {
+                let _ = send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
+            }
             notify_res(
                 ev_tx,
                 res.map(|()| format!("Charge limit set to {pct}%"))
@@ -1553,16 +1566,67 @@ async fn handle_command(
             .await;
         }
         GuiCommand::OneShotFullCharge => {
-            let res = if let Some(d) = ctx.dbus_transport().await {
-                d.one_shot_full_charge().await.map_err(|e| e.to_string())
+            let st_dir = ctx.effective_state_dir();
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let existing = load_one_shot_charge_state(&st_dir);
+            let hw_cur = if let Some(d) = ctx.dbus_transport().await {
+                d.get_battery_threshold()
+                    .await
+                    .ok()
+                    .or_else(|| ctx.sysfs.get_battery_threshold().ok())
             } else {
-                Err("asusd D-Bus interface unavailable".to_string())
+                ctx.sysfs.get_battery_threshold().ok()
             };
-            notify_res(
-                ev_tx,
-                res.map(|()| "One-shot 100% charge enabled".to_string()),
-            )
-            .await;
+            let prev_baseline = hw_cur.filter(|&v| v < 100);
+            let mut saved_new = false;
+            if let Some(prev) = prev_baseline {
+                if let Some(d) = ctx.dbus().await {
+                    // Sync asusd's own base threshold to the active custom limit before OneShotFullCharge.
+                    let _ = d.set_battery_threshold(prev).await;
+                }
+                if save_one_shot_charge_state(
+                    &st_dir,
+                    &OneShotChargeState {
+                        version: 1,
+                        restore_limit: prev,
+                        started_ts: now_s,
+                        saw_hundred: false,
+                    },
+                )
+                .is_ok()
+                {
+                    saved_new = true;
+                }
+            }
+            let restore_target =
+                prev_baseline.or_else(|| existing.as_ref().map(|e| e.restore_limit));
+            let res = if let Some(d) = ctx.dbus_transport().await {
+                let r = d.one_shot_full_charge().await.map_err(|e| e.to_string());
+                if r.is_ok() && ctx.is_simulated() {
+                    let _ = ctx.sysfs.set_battery_threshold(100);
+                }
+                r
+            } else {
+                ctx.sysfs
+                    .set_battery_threshold(100)
+                    .map_err(|e| e.to_string())
+            };
+            if res.is_err() && saved_new && existing.is_none() {
+                clear_one_shot_charge_state(&st_dir);
+            }
+            if res.is_ok() && !ctx.is_simulated() && ctx.sock_path.exists() {
+                let _ = send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
+            }
+            let ok_msg = match restore_target {
+                Some(lim) => {
+                    format!("One-shot 100% charge enabled (will return to {lim}% afterwards)")
+                }
+                None => "One-shot 100% charge enabled".to_string(),
+            };
+            notify_res(ev_tx, res.map(|()| ok_msg)).await;
         }
         GuiCommand::SetKbdBrightness(lvl) => {
             let res = if ctx.is_simulated() {
@@ -3136,6 +3200,35 @@ mod tests {
             "expected BatteryAnalyticsLoaded with 75% cap"
         );
         assert!(saw_fan_applied, "expected FanCurveApplied from mock dbus");
+    }
+
+    #[tokio::test]
+    async fn one_shot_full_charge_saves_75_baseline_and_manual_limit_clears_it() {
+        let (_sim_dir, ctx, mock) = simulated_test_ctx();
+        let (ev_tx, _ev_rx) = async_channel::unbounded();
+
+        handle_command(GuiCommand::SetChargeLimit(75), &ctx, &ev_tx).await;
+        assert_eq!(ctx.sysfs.get_battery_threshold().unwrap(), 75);
+        assert_eq!(mock.get_battery_threshold().await.unwrap(), 75);
+
+        handle_command(GuiCommand::OneShotFullCharge, &ctx, &ev_tx).await;
+        let saved = load_one_shot_charge_state(&ctx.effective_state_dir()).unwrap();
+        assert_eq!(saved.restore_limit, 75);
+        assert_eq!(ctx.sysfs.get_battery_threshold().unwrap(), 100);
+
+        // Repeated click must preserve 75%, never overwrite it with 100%.
+        handle_command(GuiCommand::OneShotFullCharge, &ctx, &ev_tx).await;
+        assert_eq!(
+            load_one_shot_charge_state(&ctx.effective_state_dir())
+                .unwrap()
+                .restore_limit,
+            75
+        );
+
+        // Explicit manual limit overrides and clears pending one-shot restore.
+        handle_command(GuiCommand::SetChargeLimit(60), &ctx, &ev_tx).await;
+        assert_eq!(load_one_shot_charge_state(&ctx.effective_state_dir()), None);
+        assert_eq!(ctx.sysfs.get_battery_threshold().unwrap(), 60);
     }
 
     #[tokio::test]

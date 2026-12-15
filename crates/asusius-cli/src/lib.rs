@@ -15,7 +15,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::{summarize_samples, AnalyticsStore};
-use asusius_core::config::{config_dir, runtime_dir, state_dir, AppConfig};
+use asusius_core::config::{
+    clear_one_shot_charge_state, config_dir, runtime_dir, state_dir, AppConfig,
+};
 use asusius_core::ipc::{IpcOp, IpcRequest};
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::QuirkRegistry;
@@ -425,22 +427,27 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                 if let Err(e) = asusius_core::validate_charge_limit(percent) {
                     return (1, format!("error: {e}"));
                 }
+                let mut backend = "sysfs";
                 if !dry_run {
-                    if let Err(e) = sysfs.set_battery_threshold(percent) {
-                        return (1, format!("error: {e}"));
+                    if percent < 100 {
+                        clear_one_shot_charge_state(&state_dir());
+                    }
+                    match set_battery_threshold_preferred(&sysfs, percent) {
+                        Ok(b) => backend = b,
+                        Err(e) => return (1, format!("error: {e}")),
                     }
                 }
                 let res = json!({
                     "ok": true,
                     "dry_run": dry_run,
-                    "backend": "sysfs",
+                    "backend": backend,
                     "detail": format!("charge limit -> {percent}%")
                 });
                 let out = if as_json {
                     serde_json::to_string_pretty(&res).unwrap_or_default()
                 } else {
                     format!(
-                        "charge limit -> {percent}% via sysfs{}",
+                        "charge limit -> {percent}% via {backend}{}",
                         if dry_run { " (dry run)" } else { "" }
                     )
                 };
@@ -1526,6 +1533,38 @@ pub fn scenario_capabilities_from_sysfs(
         available_ppt_limits,
         service_running,
     }
+}
+
+pub(crate) fn set_battery_threshold_preferred(
+    sysfs: &SysfsBackend,
+    percent: i64,
+) -> Result<&'static str, String> {
+    asusius_core::validate_charge_limit(percent).map_err(|e| e.to_string())?;
+    if !sysfs.is_fake() {
+        let dbus_res = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| {
+                rt.block_on(async {
+                    let tr = tokio::time::timeout(
+                        std::time::Duration::from_millis(900),
+                        ZbusTransport::system(),
+                    )
+                    .await
+                    .ok()?
+                    .ok()?;
+                    Some(tr.set_battery_threshold(percent).await)
+                })
+            });
+        if let Some(Ok(())) = dbus_res {
+            return Ok("asusd");
+        }
+    }
+    sysfs
+        .set_battery_threshold(percent)
+        .map(|()| "sysfs")
+        .map_err(|e| e.to_string())
 }
 
 pub fn try_delegate_scenario_ipc(

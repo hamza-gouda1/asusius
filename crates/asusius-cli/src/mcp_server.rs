@@ -15,7 +15,9 @@ use asusius_core::analytics::{summarize_samples, AnalyticsStore};
 use asusius_core::automation::{
     evaluate_rules_preview, parse_hhmm, parse_rules_from_values, WorldState, DAYS,
 };
-use asusius_core::config::{config_dir, state_dir, write_json_atomic, AppConfig};
+use asusius_core::config::{
+    clear_one_shot_charge_state, config_dir, state_dir, write_json_atomic, AppConfig,
+};
 use asusius_core::mcp::{
     params_hash, AgentAccess, ApprovalEntry, ApprovalQueueFile, RateLimiter, ToolTier,
     APPROVED_TTL_S, GLOBAL_RATE_PER_MIN, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
@@ -1095,10 +1097,11 @@ impl McpServer {
             }
             "set_charge_limit" => {
                 let pct = args.get("percent").and_then(|v| v.as_i64()).unwrap_or(80);
-                self.sysfs
-                    .set_battery_threshold(pct)
-                    .map_err(|e| e.to_string())?;
-                Ok(json!({"ok": true, "percent": pct}))
+                if pct < 100 {
+                    clear_one_shot_charge_state(&state_dir());
+                }
+                let backend = crate::set_battery_threshold_preferred(&self.sysfs, pct)?;
+                Ok(json!({"ok": true, "percent": pct, "backend": backend}))
             }
             "set_keyboard_brightness" => {
                 let level = args.get("level").and_then(|v| v.as_u64()).unwrap_or(1) as u32;

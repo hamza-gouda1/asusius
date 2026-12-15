@@ -712,6 +712,45 @@ pub fn preserve_malformed_snapshot(path: &Path, now_ts: u64) -> Option<PathBuf> 
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneShotChargeState {
+    pub version: u32,
+    pub restore_limit: i64,
+    pub started_ts: i64,
+    #[serde(default)]
+    pub saw_hundred: bool,
+}
+
+pub fn one_shot_charge_path(st_dir: &Path) -> PathBuf {
+    st_dir.join("one-shot-charge.json")
+}
+
+pub fn load_one_shot_charge_state(st_dir: &Path) -> Option<OneShotChargeState> {
+    let raw = fs::read_to_string(one_shot_charge_path(st_dir)).ok()?;
+    let st = serde_json::from_str::<OneShotChargeState>(&raw).ok()?;
+    if crate::models::validate_charge_limit(st.restore_limit).is_err() || st.restore_limit >= 100 {
+        return None;
+    }
+    Some(st)
+}
+
+pub fn save_one_shot_charge_state(st_dir: &Path, state: &OneShotChargeState) -> Result<()> {
+    crate::models::validate_charge_limit(state.restore_limit)?;
+    if state.restore_limit >= 100 {
+        return Err(AsusiusError::Validation(
+            "one-shot restore limit must be < 100%".into(),
+        ));
+    }
+    write_json_atomic(&one_shot_charge_path(st_dir), state, true)
+}
+
+pub fn clear_one_shot_charge_state(st_dir: &Path) {
+    let p = one_shot_charge_path(st_dir);
+    if p.exists() {
+        let _ = fs::remove_file(p);
+    }
+}
+
 pub fn acquire_private_lock(path: &Path) -> Result<Option<File>> {
     if let Some(parent) = path.parent() {
         prepare_private_dir(parent)?;
@@ -782,6 +821,33 @@ mod tests {
             },
         };
         assert!(AppConfig::apply_patch(Some(&path), &bad_patch).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_shot_charge_state_roundtrips_validates_and_clears() {
+        let dir = std::env::temp_dir().join(format!("asusius-core-oneshot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let st = OneShotChargeState {
+            version: 1,
+            restore_limit: 75,
+            started_ts: 1_700_000_000,
+            saw_hundred: false,
+        };
+        save_one_shot_charge_state(&dir, &st).unwrap();
+        assert_eq!(load_one_shot_charge_state(&dir), Some(st));
+
+        // 100% cannot be recorded as a restore baseline.
+        let bad = OneShotChargeState {
+            version: 1,
+            restore_limit: 100,
+            started_ts: 1_700_000_000,
+            saw_hundred: false,
+        };
+        assert!(save_one_shot_charge_state(&dir, &bad).is_err());
+
+        clear_one_shot_charge_state(&dir);
+        assert_eq!(load_one_shot_charge_state(&dir), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
