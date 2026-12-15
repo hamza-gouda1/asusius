@@ -502,12 +502,18 @@ pub fn evaluate_effect_rgb(cfg: &EffectsConfig, t_s: f64) -> [u8; 3] {
 
 #[derive(Debug, Default)]
 pub struct NotificationMonitor {
-    queue: Arc<Mutex<VecDeque<String>>>,
+    queue: Arc<Mutex<VecDeque<(std::time::Instant, String)>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
+const MAX_NOTIFICATION_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl NotificationMonitor {
     pub fn start_session_monitor() -> Self {
+        Self::start_session_monitor_with_wake(None)
+    }
+
+    pub fn start_session_monitor_with_wake(wake_notify: Option<Arc<tokio::sync::Notify>>) -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let q_clone = Arc::clone(&queue);
         let task = tokio::spawn(async move {
@@ -547,11 +553,22 @@ impl NotificationMonitor {
                         std::collections::HashMap<String, zbus::OwnedVariant>,
                         i32,
                     )>() {
+                        let now = std::time::Instant::now();
                         if let Ok(mut g) = q_clone.lock() {
+                            while let Some((ts, _)) = g.front() {
+                                if now.saturating_duration_since(*ts) > MAX_NOTIFICATION_AGE {
+                                    g.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
                             if g.len() >= 16 {
                                 g.pop_front();
                             }
-                            g.push_back(app_name);
+                            g.push_back((now, app_name));
+                        }
+                        if let Some(wake) = &wake_notify {
+                            wake.notify_one();
                         }
                     }
                 }
@@ -563,11 +580,27 @@ impl NotificationMonitor {
         }
     }
 
+    pub fn push_at(&self, app_name: String, at: std::time::Instant) {
+        if let Ok(mut g) = self.queue.lock() {
+            if g.len() >= 16 {
+                g.pop_front();
+            }
+            g.push_back((at, app_name));
+        }
+    }
+
     pub fn pop_matching(&self, allow_apps: &[String]) -> bool {
+        self.pop_matching_at(allow_apps, std::time::Instant::now())
+    }
+
+    pub fn pop_matching_at(&self, allow_apps: &[String], now: std::time::Instant) -> bool {
         let Ok(mut g) = self.queue.lock() else {
             return false;
         };
-        while let Some(app) = g.pop_front() {
+        while let Some((ts, app)) = g.pop_front() {
+            if now.saturating_duration_since(ts) > MAX_NOTIFICATION_AGE {
+                continue;
+            }
             if allow_apps.is_empty()
                 || allow_apps
                     .iter()
@@ -611,13 +644,19 @@ pub struct RgbRunner {
     audio_mon: Option<AudioMonitor>,
     ambient_mon: Option<AmbientMonitor>,
     notif_mon: Option<NotificationMonitor>,
+    wake_notify: Option<Arc<tokio::sync::Notify>>,
     flash_until: f64,
     flash_started: f64,
+    flash_dirty: bool,
     pub status: EffectsStatus,
 }
 
 impl RgbRunner {
     pub fn new(state_dir: &Path) -> Self {
+        Self::new_with_wake(state_dir, None)
+    }
+
+    pub fn new_with_wake(state_dir: &Path, wake_notify: Option<Arc<tokio::sync::Notify>>) -> Self {
         Self {
             journal_path: state_dir.join("keyboard-effect-state.json"),
             last_written_rgb: None,
@@ -641,8 +680,10 @@ impl RgbRunner {
             audio_mon: None,
             ambient_mon: None,
             notif_mon: None,
+            wake_notify,
             flash_until: 0.0,
             flash_started: 0.0,
+            flash_dirty: false,
             status: EffectsStatus::default(),
         }
     }
@@ -667,10 +708,15 @@ impl RgbRunner {
         let total_s = (cfg.notifications.duration_ms.clamp(200, 5000) as f64) / 1000.0;
         self.flash_started = now_s;
         self.flash_until = now_s + total_s;
+        self.flash_dirty = true;
     }
 
     pub fn is_flash_active(&self, now_s: f64) -> bool {
         now_s < self.flash_until
+    }
+
+    pub fn needs_flash_step(&self, now_s: f64) -> bool {
+        self.is_flash_active(now_s) || self.flash_dirty
     }
 
     pub fn status(&self) -> &EffectsStatus {
@@ -821,7 +867,9 @@ impl RgbRunner {
         }
         if cfg.notifications.enabled {
             if self.notif_mon.is_none() {
-                self.notif_mon = Some(NotificationMonitor::start_session_monitor());
+                self.notif_mon = Some(NotificationMonitor::start_session_monitor_with_wake(
+                    self.wake_notify.clone(),
+                ));
             }
         } else {
             self.notif_mon = None;
@@ -857,6 +905,9 @@ impl RgbRunner {
             } else {
                 self.status = EffectsStatus::default();
             }
+            if !self.active_dirty {
+                self.flash_dirty = false;
+            }
             return None;
         }
 
@@ -872,9 +923,18 @@ impl RgbRunner {
                 Ok((b, _)) => Some(b),
                 Err(_) => sysfs.and_then(|s| s.get_kbd_brightness().ok().map(|x| x.0)),
             };
+            let was_off = self.backlight_off;
             self.backlight_off = bri == Some(0);
+            if was_off && !self.backlight_off {
+                // Ensure waking backlight from 0 re-applies the active RGB state immediately.
+                self.last_written_rgb = None;
+            }
         }
         if self.backlight_off {
+            if !flash_active {
+                self.flash_dirty = false;
+                self.last_written_rgb = None;
+            }
             self.status.running = true;
             self.status.effect = Some(active_name.to_string());
             self.status.backlight_off = true;
@@ -955,7 +1015,9 @@ impl RgbRunner {
             let flashes = cfg.notifications.flashes.clamp(1, 6) as f64;
             let phase = ((now_s - self.flash_started) / total_s).clamp(0.0, 1.0) * flashes;
             let amp = (std::f64::consts::PI * phase.fract()).sin().max(0.0);
-            scale_rgb(flash_col, amp)
+            // Keep a minimum brightness floor so frame 0/flash troughs never turn LEDs black.
+            let level = 0.18 + 0.82 * amp;
+            scale_rgb(flash_col, level)
         } else {
             evaluate_effect_rgb_with_inputs(cfg, &inputs, now_s)
         };
@@ -977,6 +1039,7 @@ impl RgbRunner {
         if let Some(prev) = self.last_written_rgb {
             if !animated && prev == rgb && self.last_written_effect.as_deref() == Some(active_name)
             {
+                self.flash_dirty = false;
                 return None;
             }
             if animated
@@ -1060,6 +1123,7 @@ impl RgbRunner {
                 self.last_written_rgb = Some(rgb);
                 self.last_written_effect = Some(active_name.to_string());
                 self.last_write_ts = now_s;
+                self.flash_dirty = flash_active;
                 self.status = EffectsStatus {
                     running: true,
                     effect: Some(active_name.to_string()),
@@ -1125,4 +1189,155 @@ impl RgbRunner {
 
 pub fn daemon_state_fallback_dir() -> PathBuf {
     state_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asusius_sys::dbus::MockDbusTransport;
+    use tempfile::tempdir;
+
+    #[test]
+    fn notification_monitor_drops_stale_entries_and_matches_fresh_ones() {
+        let nm = NotificationMonitor::default();
+        let now = std::time::Instant::now();
+        nm.push_at(
+            "notify-send".into(),
+            now - MAX_NOTIFICATION_AGE - std::time::Duration::from_secs(1),
+        );
+        assert!(
+            !nm.pop_matching_at(&[], now),
+            "stale notification >5s old must not fire on delayed wake"
+        );
+
+        nm.push_at("Slack".into(), now - std::time::Duration::from_secs(1));
+        assert!(nm.pop_matching_at(&[], now));
+    }
+
+    #[tokio::test]
+    async fn notification_flash_never_writes_black_and_restores_static_profile_colour() {
+        let td = tempdir().unwrap();
+        let mut runner = RgbRunner::new(td.path());
+        let dbus = MockDbusTransport::default();
+        let cfg = EffectsConfig {
+            active: Some("profile".into()),
+            ..Default::default()
+        };
+        let inputs = RgbInputs {
+            profile: Some(Profile::Quiet),
+            ..Default::default()
+        };
+
+        // Initial static profile apply -> Quiet blue [47, 111, 223].
+        let c0 = runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 100.0, false)
+            .await;
+        assert_eq!(c0, Some(BLUE_COOL));
+        assert!(!runner.needs_flash_step(100.0));
+
+        // Trigger flash at 105.0s; step at exact flash start (phase == 0) must NOT write [0,0,0].
+        runner.trigger_notification_flash(&cfg, 105.0);
+        assert!(runner.needs_flash_step(105.0));
+        let f0 = runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 105.0, false)
+            .await
+            .unwrap();
+        assert_ne!(f0, [0, 0, 0], "flash frame 0 must keep visibility floor");
+        assert_ne!(
+            dbus.get_kbd_rgb().await.unwrap().mode_data.colour1,
+            [0, 0, 0]
+        );
+
+        // After flash_until (105.9s) passes, needs_flash_step remains true until restored!
+        assert!(runner.needs_flash_step(106.5));
+        let restored = runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 106.5, false)
+            .await;
+        assert_eq!(restored, Some(BLUE_COOL));
+        assert_eq!(
+            dbus.get_kbd_rgb().await.unwrap().mode_data.colour1,
+            BLUE_COOL
+        );
+        assert!(!runner.needs_flash_step(106.5));
+    }
+
+    #[tokio::test]
+    async fn notification_flash_with_off_effect_restores_saved_lighting_and_clears_dirty() {
+        let td = tempdir().unwrap();
+        let mut runner = RgbRunner::new(td.path());
+        let dbus = MockDbusTransport::default();
+        let orig = KbdEffect {
+            mode: 0,
+            zone: 0,
+            colour1: [12, 34, 56],
+            colour2: [0, 0, 0],
+            speed: 1,
+            direction: 0,
+        };
+        dbus.set_kbd_effect(&orig).await.unwrap();
+
+        let cfg = EffectsConfig {
+            active: Some("off".into()),
+            ..Default::default()
+        };
+        runner.trigger_notification_flash(&cfg, 200.0);
+        let f0 = runner
+            .step_with_inputs(&cfg, &dbus, None, &RgbInputs::default(), 200.1, false)
+            .await;
+        assert!(f0.is_some());
+        assert!(runner.needs_flash_step(201.5));
+
+        let after = runner
+            .step_with_inputs(&cfg, &dbus, None, &RgbInputs::default(), 201.5, false)
+            .await;
+        assert_eq!(after, None);
+        assert!(!runner.needs_flash_step(201.5));
+        assert_eq!(dbus.get_kbd_rgb().await.unwrap().mode_data, orig);
+    }
+
+    #[tokio::test]
+    async fn backlight_waking_from_zero_rewrites_active_static_colour() {
+        let td = tempdir().unwrap();
+        let mut runner = RgbRunner::new(td.path());
+        let dbus = MockDbusTransport::default();
+        *dbus.kbd_brightness.lock().unwrap() = (3, 3);
+        let cfg = EffectsConfig {
+            active: Some("profile".into()),
+            ..Default::default()
+        };
+        let inputs = RgbInputs {
+            profile: Some(Profile::Quiet),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            runner
+                .step_with_inputs(&cfg, &dbus, None, &inputs, 10.0, false)
+                .await,
+            Some(BLUE_COOL)
+        );
+        // Backlight drops to 0 at 13.0s
+        *dbus.kbd_brightness.lock().unwrap() = (0, 3);
+        assert_eq!(
+            runner
+                .step_with_inputs(&cfg, &dbus, None, &inputs, 13.0, false)
+                .await,
+            None
+        );
+        assert!(runner.status().backlight_off);
+
+        // Hardware colour externally wiped while off; brightness returns at 16.0s -> re-applies!
+        dbus.set_kbd_effect(&KbdEffect::default()).await.unwrap();
+        *dbus.kbd_brightness.lock().unwrap() = (2, 3);
+        assert_eq!(
+            runner
+                .step_with_inputs(&cfg, &dbus, None, &inputs, 16.0, false)
+                .await,
+            Some(BLUE_COOL)
+        );
+        assert_eq!(
+            dbus.get_kbd_rgb().await.unwrap().mode_data.colour1,
+            BLUE_COOL
+        );
+    }
 }

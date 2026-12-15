@@ -641,8 +641,10 @@ fn static_rgb_effects_schedule_zero_idle_timer_wakeups() {
     cfg.active = Some("accent".into());
     assert_eq!(asusiusd::rgb_timer_interval(&cfg, false), None);
 
-    // Flash or animated effects DO arm a bounded timer
-    assert!(asusiusd::rgb_timer_interval(&cfg, true).is_some());
+    // Flash on static profile uses a fast cadence (<= 60ms) so flashes never stall after frame 0.
+    assert!(asusiusd::rgb_timer_interval(&cfg, true).unwrap() <= Duration::from_millis(60));
+    cfg.active = Some("profile".into());
+    assert!(asusiusd::rgb_timer_interval(&cfg, true).unwrap() <= Duration::from_millis(60));
     cfg.active = Some("breathe".into());
     assert!(asusiusd::rgb_timer_interval(&cfg, false).is_some());
 }

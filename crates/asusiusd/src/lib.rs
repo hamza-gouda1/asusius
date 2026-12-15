@@ -778,8 +778,12 @@ impl IpcCommandHandler for DaemonRouter {
     }
 }
 
-pub fn rgb_timer_interval(eff_cfg: &EffectsConfig, flash_active: bool) -> Option<Duration> {
-    if is_animated_effect(eff_cfg) || flash_active {
+pub fn rgb_timer_interval(eff_cfg: &EffectsConfig, flash_needs_step: bool) -> Option<Duration> {
+    if flash_needs_step {
+        let flash_fps = 20.0_f64.min((eff_cfg.fps.clamp(1, 60)) as f64).max(1.0);
+        let ms = (1000.0 / flash_fps).round().clamp(16.0, 1000.0) as u64;
+        Some(Duration::from_millis(ms))
+    } else if is_animated_effect(eff_cfg) {
         let ms = (1000.0 / effect_max_fps(eff_cfg))
             .round()
             .clamp(16.0, 1000.0) as u64;
@@ -807,6 +811,7 @@ where
         "xyz.ljones.Platform" => changed_keys
             .into_iter()
             .any(|k| matches!(k, "PlatformProfile" | "ChargeControlEndThreshold")),
+        "org.freedesktop.UPower" => changed_keys.into_iter().any(|k| k == "OnBattery"),
         "org.freedesktop.UPower.PowerProfiles" => {
             changed_keys.into_iter().any(|k| k == "ActiveProfile")
         }
@@ -968,7 +973,7 @@ pub async fn run_daemon(
     let dgpu_sm = Arc::new(Mutex::new(DgpuStateMachine::new_fd_free(!sysfs.is_fake())));
     let effect_override = Arc::new(std::sync::Mutex::new(None::<String>));
 
-    let mut rgb = RgbRunner::new(st_dir);
+    let mut rgb = RgbRunner::new_with_wake(st_dir, Some(wake_notify.clone()));
     let _ = rgb.recover_if_dirty(dbus.as_ref()).await;
 
     let mut analytics = AnalyticsSampler::new(st_dir);
@@ -1044,6 +1049,7 @@ pub async fn run_daemon(
                 for rule in [
                     "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
                     "type='signal',path='/xyz/ljones',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+                    "type='signal',path='/org/freedesktop/UPower',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                     "type='signal',path='/org/freedesktop/UPower/PowerProfiles',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                     "type='signal',path_namespace='/xyz/ljones/aura',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                 ] {
@@ -1098,13 +1104,14 @@ pub async fn run_daemon(
     let mut prev_cfg_snapshot = cfg.lock().await.clone();
     let mut last_rgb_profile: Option<String> = None;
     let mut last_rgb_cfg: Option<EffectsConfig> = None;
+    let mut last_on_ac: Option<bool> = sysfs.on_ac();
     wake_notify.notify_one();
 
     loop {
         let rgb_active = {
             let g = cfg.lock().await;
             let (eff_cfg, _) = effective_effects(&g.effects, &effect_override);
-            rgb_timer_interval(&eff_cfg, rgb.is_flash_active(now_unix_s()))
+            rgb_timer_interval(&eff_cfg, rgb.needs_flash_step(now_unix_s()))
         };
         let house_cadence = {
             let g = cfg.lock().await;
@@ -1200,6 +1207,12 @@ pub async fn run_daemon(
                             dbus.as_ref(),
                         )
                         .await;
+                }
+
+                let cur_on_ac = sysfs.on_ac();
+                if cur_on_ac != last_on_ac {
+                    last_on_ac = cur_on_ac;
+                    rgb.invalidate_cache();
                 }
 
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
@@ -1430,10 +1443,18 @@ pub async fn run_daemon(
                         .await;
                 }
 
+                let cur_on_ac = sysfs.on_ac();
+                let ac_changed = cur_on_ac != last_on_ac;
+                if ac_changed {
+                    last_on_ac = cur_on_ac;
+                    rgb.invalidate_cache();
+                }
+
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
                 let rgb_needs_tick = is_animated_effect(&eff_cfg)
                     || eff_cfg.active.as_deref() == Some("night")
-                    || rgb.is_flash_active(now)
+                    || rgb.needs_flash_step(now)
+                    || ac_changed
                     || cur_st.profile != last_rgb_profile
                     || last_rgb_cfg.as_ref() != Some(&eff_cfg);
                 if rgb_needs_tick {
@@ -1872,6 +1893,14 @@ mod display_auto_tests {
         assert!(should_wake_on_props_changed(
             "org.freedesktop.UPower.PowerProfiles",
             ["ActiveProfile"]
+        ));
+        assert!(should_wake_on_props_changed(
+            "org.freedesktop.UPower",
+            ["OnBattery"]
+        ));
+        assert!(!should_wake_on_props_changed(
+            "org.freedesktop.UPower",
+            ["Percentage"]
         ));
         assert!(should_wake_on_props_changed(
             "xyz.ljones.Aura",

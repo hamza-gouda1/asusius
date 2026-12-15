@@ -19,7 +19,7 @@ RestartSec=5
 # A user daemon: protected writes require asusd/PPD; pkexec cannot elevate here.
 # Resource caps apply where the user manager delegates them; avoid swap thrashing on updates.
 NoNewPrivileges=yes
-MemoryHigh=160M
+MemoryHigh=256M
 MemoryMax=512M
 MemorySwapMax=0
 CPUQuota=25%
