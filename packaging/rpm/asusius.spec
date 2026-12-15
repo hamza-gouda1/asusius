@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.1
+Version:        1.5.2
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -89,6 +89,8 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Wed Dec 16 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.2-1
+- Keep keyboard lighting active across AC plug/unplug and notification flashes, persist and restore custom battery charge limits across Charge to 100% once, and raise asusiusd MemoryHigh to 256M
 * Sun Dec 13 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.1-1
 - Apply keyboard colour changes immediately, eliminate re-entrant selection crashes in Processes and Services, and fix APT phasing detection, host matching, and filter handling in Updates
 * Sun Dec 13 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.0-1

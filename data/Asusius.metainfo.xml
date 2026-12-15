@@ -47,6 +47,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.2" date="2026-12-16">
+      <description>
+        <p>Fixed keyboard lighting turning off around AC plug/unplug and notification flashes
+        by enforcing a non-black flash floor, 20 fps active flash stepping, UPower OnBattery
+        wake handling, and zero-brightness rewrite recovery; persisted custom battery charge
+        limits across Charge to 100% once via validated one-shot recovery state and D-Bus
+        sync; and raised asusiusd MemoryHigh to 256M.</p>
+      </description>
+    </release>
     <release version="1.5.1" date="2026-12-13">
       <description>
         <p>Applied profile-linked and software keyboard colour changes immediately without

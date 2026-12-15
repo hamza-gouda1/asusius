@@ -4,6 +4,12 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-16
+
+### Fixed
+- **Keyboard Backlight Stability Across AC Transitions & Notification Flashes (`asusiusd`)**: Prevent notification flash frames from writing `[0, 0, 0]` black, wake `asusiusd` immediately on D-Bus `Notify` and UPower `OnBattery` transitions, step active notification flashes at `20 fps` (`<= 60 ms`), clear `last_written_rgb` when backlight brightness wakes from zero or AC state changes, and raise `asusiusd.service` `MemoryHigh` from `160M` to `256M`.
+- **Custom Battery Charge Limit Persistence Across One-Shot 100% Charge (`Battery`, `asusiusd`, `CLI`, `MCP`)**: Flush pending slider changes before enabling `Charge to 100% once`, keep `asusd` D-Bus config synchronized from CLI/MCP/GUI writes so `/etc/asusd/asusd.ron` reflects custom limits (`20%–99%`), persist the baseline threshold in `one-shot-charge.json`, and restore custom limits cleanly if `asusd` snaps back to a mismatched default (`80%`), completes a full charge, unplugs, or resumes below `100%`.
+
 ## [1.5.1] - 2026-12-13
 
 ### Fixed
