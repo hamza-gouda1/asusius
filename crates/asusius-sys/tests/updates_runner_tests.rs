@@ -1182,3 +1182,74 @@ gaze:
         vec!["chatgpt", "dirmngr"]
     );
 }
+
+#[test]
+fn latest_apt_lists_mtime_prefers_newest_list_file_and_ignores_special_entries() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use asusius_sys::updates_runner::latest_apt_lists_mtime;
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("var/cache/apt")).unwrap();
+    fs::create_dir_all(root.join("var/lib/apt/periodic")).unwrap();
+    fs::create_dir_all(root.join("var/lib/apt/lists/partial")).unwrap();
+    fs::create_dir_all(root.join("var/lib/apt/lists/auxfiles")).unwrap();
+
+    let set_ts = |rel: &str, secs: u64| {
+        let p = root.join(rel);
+        let f = fs::File::create(&p).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    };
+
+    set_ts("var/cache/apt/pkgcache.bin", 1_000_000);
+    set_ts("var/lib/apt/periodic/update-success-stamp", 1_100_000);
+    let pkg_ts = 1_500_000u64;
+    set_ts(
+        "var/lib/apt/lists/downloads.claude.ai_claude-desktop_apt_stable_dists_stable_main_binary-amd64_Packages",
+        pkg_ts,
+    );
+    // Special lock/partial/auxfiles entries must never count as refreshed repo metadata.
+    set_ts("var/lib/apt/lists/lock", 2_000_000);
+    set_ts("var/lib/apt/lists/partial/tmp", 2_100_000);
+    set_ts("var/lib/apt/lists/auxfiles/extra", 2_200_000);
+
+    let got = latest_apt_lists_mtime(root).expect("mtime should exist");
+    assert!(
+        (got - pkg_ts as f64).abs() < 1.0,
+        "expected Packages mtime {pkg_ts}, got {got}"
+    );
+}
+
+#[test]
+fn pk_refresh_timeout_bounds_unreachable_repo_wait() {
+    use std::time::Duration;
+
+    use asusius_sys::updates_runner::pk_refresh_timeout;
+
+    assert_eq!(pk_refresh_timeout(&[]), Duration::from_secs(45));
+
+    let all_ok = vec![RepoProbeResult {
+        origin_url: "https://downloads.claude.ai/claude-desktop/apt/stable".into(),
+        host: "downloads.claude.ai".into(),
+        reachable: true,
+        status_code: Some(200),
+        latency_ms: 120,
+        error: None,
+        skipped: false,
+    }];
+    assert_eq!(pk_refresh_timeout(&all_ok), Duration::from_secs(45));
+
+    let mut with_bad = all_ok;
+    with_bad.push(RepoProbeResult {
+        origin_url: "https://repo.protonvpn.com/debian".into(),
+        host: "repo.protonvpn.com".into(),
+        reachable: false,
+        status_code: None,
+        latency_ms: 5000,
+        error: Some("Timed out after 5s".into()),
+        skipped: false,
+    });
+    assert_eq!(pk_refresh_timeout(&with_bad), Duration::from_secs(20));
+}

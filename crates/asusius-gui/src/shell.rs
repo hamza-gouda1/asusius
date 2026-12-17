@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use asusius_core::config::ConfigPatch;
+use asusius_core::config::{config_path, AppConfig, ConfigPatch};
 use asusius_core::ipc::IpcEventKind;
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::DmiInfo;
@@ -1641,8 +1641,18 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
         "charge:80" => hub.send(GuiCommand::SetChargeLimit(80)),
         "charge:100" => hub.send(GuiCommand::SetChargeLimit(100)),
         "updates:check" => {
-            hub.send(GuiCommand::CheckUpdates);
-            add_toast(&toast_overlay, "Checking for system updates…", 3);
+            let skip_unreachable = AppConfig::load(Some(&config_path()))
+                .map(|c| c.updates.skip_unreachable)
+                .unwrap_or(false);
+            hub.send(GuiCommand::RefreshUpdates {
+                refresh_metadata: true,
+                skip_unreachable,
+            });
+            add_toast(
+                &toast_overlay,
+                "Refreshing package lists and checking updates…",
+                3,
+            );
         }
         "dgpu:culprits" => {
             hub.send(GuiCommand::FetchDgpuCulprits);

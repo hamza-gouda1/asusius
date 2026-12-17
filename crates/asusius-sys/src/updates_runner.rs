@@ -41,6 +41,11 @@ const PK_TX_IFACE: &str = "org.freedesktop.PackageKit.Transaction";
 const PK_TX_FLAG_ONLY_TRUSTED: u64 = 1 << 1;
 const PK_EXIT_SUCCESS: u32 = 1;
 const PK_EXIT_CANCELLED: u32 = 3;
+const PK_REFRESH_TIMEOUT_NORMAL: Duration = Duration::from_secs(45);
+const PK_REFRESH_TIMEOUT_UNREACHABLE: Duration = Duration::from_secs(20);
+const PK_REFRESH_CANCEL_GRACE: Duration = Duration::from_secs(2);
+const FWUPD_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+const FLATPAK_REMOTE_LS_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub type UpdatesFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -248,6 +253,167 @@ pub struct UpdatesReport {
     pub metadata_refreshed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_refresh_note: Option<String>,
+}
+
+/// Maximum wait for a PackageKit `RefreshCache` transaction. Uses a shorter deadline when
+/// APT repo preflight already flagged at least one unreachable origin so healthy repositories
+/// still surface promptly.
+pub fn pk_refresh_timeout(preflight: &[RepoProbeResult]) -> Duration {
+    if preflight.iter().any(|p| !p.reachable) {
+        PK_REFRESH_TIMEOUT_UNREACHABLE
+    } else {
+        PK_REFRESH_TIMEOUT_NORMAL
+    }
+}
+
+/// Latest modification timestamp across APT cache, periodic stamp, and `/var/lib/apt/lists`
+/// index files (skipping directories and internal `lock`, `partial`, and `auxfiles` entries).
+pub fn latest_apt_lists_mtime(root: &Path) -> Option<f64> {
+    let mut latest: Option<f64> = None;
+    let mut consider = |path: &Path| {
+        if let Ok(meta) = fs::metadata(path) {
+            if let Ok(mod_t) = meta.modified() {
+                if let Ok(dur) = mod_t.duration_since(UNIX_EPOCH) {
+                    let secs = dur.as_secs_f64();
+                    latest = Some(latest.map_or(secs, |cur| cur.max(secs)));
+                }
+            }
+        }
+    };
+    consider(&root.join("var/cache/apt/pkgcache.bin"));
+    consider(&root.join("var/lib/apt/periodic/update-success-stamp"));
+    if let Ok(rd) = fs::read_dir(root.join("var/lib/apt/lists")) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            if matches!(
+                name.to_string_lossy().as_ref(),
+                "lock" | "partial" | "auxfiles"
+            ) {
+                continue;
+            }
+            if let Ok(ft) = ent.file_type() {
+                if ft.is_file() {
+                    consider(&ent.path());
+                }
+            }
+        }
+    }
+    latest
+}
+
+enum PkRefreshOutcome {
+    Success,
+    Error { detail: String },
+    TimedOut,
+    Unavailable(String),
+}
+
+async fn refresh_packagekit_cache(
+    preflight: &[RepoProbeResult],
+    interactive: bool,
+) -> PkRefreshOutcome {
+    let conn = match zbus::Connection::system().await {
+        Ok(c) => c,
+        Err(e) => return PkRefreshOutcome::Unavailable(format!("system bus unavailable: {e}")),
+    };
+    let pk = match zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS).await {
+        Ok(p) => p,
+        Err(e) => return PkRefreshOutcome::Unavailable(format!("PackageKit unavailable: {e}")),
+    };
+    let tx_path = match pk
+        .call::<_, _, zbus::OwnedObjectPath>("CreateTransaction", &())
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return PkRefreshOutcome::Unavailable(format!("PackageKit CreateTransaction: {e}"))
+        }
+    };
+    let tx = match zbus::Proxy::new(&conn, PK_BUS, tx_path.as_str(), PK_TX_IFACE).await {
+        Ok(t) => t,
+        Err(e) => return PkRefreshOutcome::Unavailable(format!("PackageKit transaction: {e}")),
+    };
+    let hint = if interactive {
+        "interactive=true"
+    } else {
+        "interactive=false"
+    };
+    let _ = tx.call::<_, _, ()>("SetHints", &(vec![hint],)).await;
+
+    let mut err_stream = match tx.receive_signal("ErrorCode").await {
+        Ok(s) => s,
+        Err(e) => return PkRefreshOutcome::Unavailable(format!("PackageKit ErrorCode: {e}")),
+    };
+    let mut done_stream = match tx.receive_signal("Finished").await {
+        Ok(s) => s,
+        Err(e) => return PkRefreshOutcome::Unavailable(format!("PackageKit Finished: {e}")),
+    };
+
+    let flags = if interactive {
+        zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH
+    } else {
+        zbus::proxy::MethodFlags::empty()
+    };
+    if let Err(e) = tx
+        .call_with_flags::<_, _, ()>("RefreshCache", flags, &(true,))
+        .await
+    {
+        return PkRefreshOutcome::Error {
+            detail: format!("PackageKit RefreshCache: {e}"),
+        };
+    }
+
+    let sleep =
+        tokio::time::sleep_until(tokio::time::Instant::now() + pk_refresh_timeout(preflight));
+    tokio::pin!(sleep);
+    let mut last_err: Option<String> = None;
+    loop {
+        tokio::select! {
+            msg = err_stream.next() => {
+                if let Some(msg) = msg {
+                    if let Ok((_code, details)) = msg.body().deserialize::<(u32, String)>() {
+                        let d = details.trim();
+                        if !d.is_empty() {
+                            last_err = Some(d.to_string());
+                        }
+                    }
+                }
+            }
+            msg = done_stream.next() => {
+                match msg {
+                    Some(msg) => {
+                        if let Ok((exit_code, _rt)) = msg.body().deserialize::<(u32, u32)>() {
+                            if exit_code == PK_EXIT_SUCCESS {
+                                return PkRefreshOutcome::Success;
+                            }
+                            return PkRefreshOutcome::Error {
+                                detail: last_err.unwrap_or_else(|| {
+                                    format!("PackageKit exit code {exit_code}")
+                                }),
+                            };
+                        }
+                        return PkRefreshOutcome::Error {
+                            detail: last_err.unwrap_or_else(|| {
+                                "PackageKit refresh finished with invalid status".into()
+                            }),
+                        };
+                    }
+                    None => {
+                        return PkRefreshOutcome::Error {
+                            detail: last_err.unwrap_or_else(|| {
+                                "PackageKit Finished stream closed".into()
+                            }),
+                        };
+                    }
+                }
+            }
+            () = &mut sleep => {
+                let _ = tx.call::<_, _, ()>("Cancel", &()).await;
+                let _ = tokio::time::timeout(PK_REFRESH_CANCEL_GRACE, done_stream.next()).await;
+                return PkRefreshOutcome::TimedOut;
+            }
+        }
+    }
 }
 
 /// Unique unreachable repository hosts referenced by pending items in `report`.
@@ -1695,6 +1861,17 @@ impl SystemUpdatesRunner {
         refresh_metadata: bool,
         skip_unreachable: bool,
     ) -> Result<UpdatesReport> {
+        self.check_with_options_and_mode(sys_root, refresh_metadata, skip_unreachable, true)
+            .await
+    }
+
+    pub async fn check_with_options_and_mode(
+        &self,
+        sys_root: &Path,
+        refresh_metadata: bool,
+        skip_unreachable: bool,
+        interactive: bool,
+    ) -> Result<UpdatesReport> {
         let root = sys_root.to_path_buf();
         let is_fake = root != Path::new("/");
 
@@ -1713,14 +1890,16 @@ impl SystemUpdatesRunner {
         let mut sources = Vec::new();
         if !is_fake {
             if refresh_metadata {
-                let (ok, note) = self.refresh_metadata_best_effort(&preflight).await;
+                let (ok, note) = self
+                    .refresh_metadata_best_effort(&root, &preflight, interactive)
+                    .await;
                 metadata_refreshed = ok;
                 metadata_refresh_note = note;
             }
             let (apt_res, snap_res, flatpak_res, fwupd_res) = tokio::join!(
                 self.check_apt_or_distro(&root),
                 self.snapd.check(),
-                self.check_flatpak(),
+                self.check_flatpak(refresh_metadata),
                 self.check_fwupd(),
             );
             sources.push(apt_res);
@@ -1775,55 +1954,74 @@ impl SystemUpdatesRunner {
 
     async fn refresh_metadata_best_effort(
         &self,
+        root: &Path,
         preflight: &[RepoProbeResult],
+        interactive: bool,
     ) -> (bool, Option<String>) {
-        let mut refreshed = false;
-        if let Ok(conn) = zbus::Connection::system().await {
-            if let Ok(pk) = zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS).await {
-                if let Ok(tx_path) = pk
-                    .call::<_, _, zbus::OwnedObjectPath>("CreateTransaction", &())
-                    .await
-                {
-                    if let Ok(tx) =
-                        zbus::Proxy::new(&conn, PK_BUS, tx_path.as_str(), PK_TX_IFACE).await
-                    {
-                        let _ = tx
-                            .call::<_, _, ()>("SetHints", &(vec!["interactive=true"],))
-                            .await;
-                        let flags = zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH;
-                        if tx
-                            .call_with_flags::<_, _, ()>("RefreshCache", flags, &(false,))
-                            .await
-                            .is_ok()
-                        {
-                            refreshed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(out) = Command::new("fwupdmgr")
-            .args(["refresh", "--no-wait"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-        {
-            if out.status.success() {
-                refreshed = true;
-            }
-        }
+        let before_mtime = latest_apt_lists_mtime(root);
+        let fwupd_fut = async {
+            matches!(
+                tokio::time::timeout(
+                    FWUPD_REFRESH_TIMEOUT,
+                    Command::new("fwupdmgr")
+                        .args(["refresh"])
+                        .stdin(std::process::Stdio::null())
+                        .output(),
+                )
+                .await,
+                Ok(Ok(out)) if matches!(out.status.code(), Some(0 | 2))
+            )
+        };
+        let (pk_out, fwupd_ok) =
+            tokio::join!(refresh_packagekit_cache(preflight, interactive), fwupd_fut);
+
+        let after_mtime = latest_apt_lists_mtime(root);
+        let apt_lists_updated = match (before_mtime, after_mtime) {
+            (Some(b), Some(a)) => a > b,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        let refreshed =
+            matches!(pk_out, PkRefreshOutcome::Success) || fwupd_ok || apt_lists_updated;
+
         let unreachable_hosts: Vec<String> = preflight
             .iter()
             .filter(|r| !r.reachable)
             .map(|r| r.host.clone())
             .collect();
-        let note = if unreachable_hosts.is_empty() {
-            None
-        } else {
+        let note = if !unreachable_hosts.is_empty() && matches!(pk_out, PkRefreshOutcome::TimedOut)
+        {
+            if apt_lists_updated {
+                Some(format!(
+                    "Refreshed reachable package lists; stopped waiting on unreachable host(s): {}",
+                    unreachable_hosts.join(", ")
+                ))
+            } else {
+                Some(format!(
+                    "Metadata refresh timed out waiting on unreachable host(s): {}",
+                    unreachable_hosts.join(", ")
+                ))
+            }
+        } else if !unreachable_hosts.is_empty() {
             Some(format!(
                 "Metadata refresh queried configured sources; unreachable hosts detected: {}",
                 unreachable_hosts.join(", ")
             ))
+        } else if !refreshed {
+            match pk_out {
+                PkRefreshOutcome::Error { detail } => {
+                    Some(format!("Package list refresh failed: {detail}"))
+                }
+                PkRefreshOutcome::TimedOut => {
+                    Some("Package list refresh timed out waiting for repositories.".into())
+                }
+                PkRefreshOutcome::Unavailable(reason) => {
+                    Some(format!("Package list refresh unavailable: {reason}"))
+                }
+                PkRefreshOutcome::Success => None,
+            }
+        } else {
+            None
         };
         (refreshed, note)
     }
@@ -1868,15 +2066,8 @@ impl SystemUpdatesRunner {
                 "method".into(),
                 serde_json::json!("apt-get -s dist-upgrade"),
             );
-            if let Ok(meta) = fs::metadata(root.join("var/cache/apt/pkgcache.bin"))
-                .or_else(|_| fs::metadata(root.join("var/lib/apt/periodic/update-success-stamp")))
-            {
-                if let Ok(mod_t) = meta.modified() {
-                    if let Ok(dur) = mod_t.duration_since(UNIX_EPOCH) {
-                        res.info
-                            .insert("lists_mtime".into(), serde_json::json!(dur.as_secs_f64()));
-                    }
-                }
+            if let Some(ts) = latest_apt_lists_mtime(root) {
+                res.info.insert("lists_mtime".into(), serde_json::json!(ts));
             }
 
             match dist_out {
@@ -2011,7 +2202,7 @@ impl SystemUpdatesRunner {
         }
     }
 
-    async fn check_flatpak(&self) -> SourceResult {
+    async fn check_flatpak(&self, refresh_metadata: bool) -> SourceResult {
         let t0 = std::time::Instant::now();
         if which_bin("flatpak").is_none() {
             return SourceResult {
@@ -2043,14 +2234,44 @@ impl SystemUpdatesRunner {
             }
         }
         let mut items = Vec::new();
+        let mut used_cached_fallback = !refresh_metadata;
         for inst in ["system", "user"] {
             if inst == "user" && !installed.keys().any(|k| k.2 == "user") {
+                continue;
+            }
+            let inst_flag = format!("--{inst}");
+            let live_out = if refresh_metadata {
+                let mut cmd = Command::new("flatpak");
+                cmd.args([
+                    "remote-ls",
+                    &inst_flag,
+                    "--updates",
+                    "--columns=application,version,branch,arch,origin,download-size",
+                ])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null());
+                match tokio::time::timeout(FLATPAK_REMOTE_LS_TIMEOUT, cmd.output()).await {
+                    Ok(Ok(o)) if o.status.success() => Some(o),
+                    _ => {
+                        used_cached_fallback = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(o) = live_out {
+                items.extend(parse_flatpak_remote_ls(
+                    &String::from_utf8_lossy(&o.stdout),
+                    inst,
+                    &installed,
+                ));
                 continue;
             }
             if let Ok(o) = Command::new("flatpak")
                 .args([
                     "remote-ls",
-                    &format!("--{inst}"),
+                    &inst_flag,
                     "--updates",
                     "--cached",
                     "--columns=application,version,branch,arch,origin,download-size",
@@ -2074,6 +2295,11 @@ impl SystemUpdatesRunner {
                 }
             }
         }
+        let method_label = if refresh_metadata && !used_cached_fallback {
+            "flatpak remote-ls --updates"
+        } else {
+            "flatpak remote-ls --cached"
+        };
         SourceResult {
             source: "flatpak".into(),
             available: true,
@@ -2082,10 +2308,7 @@ impl SystemUpdatesRunner {
             items,
             info: BTreeMap::from([
                 ("installed".into(), serde_json::json!(installed.len())),
-                (
-                    "method".into(),
-                    serde_json::json!("flatpak remote-ls --cached"),
-                ),
+                ("method".into(), serde_json::json!(method_label)),
             ]),
             duration_s: t0.elapsed().as_secs_f64(),
         }

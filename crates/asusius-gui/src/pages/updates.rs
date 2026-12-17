@@ -558,7 +558,7 @@ impl UpdatesPage {
         check_btn.set_child(Some(&check_inner));
         check_btn.set_menu_model(Some(&check_menu));
         check_btn.set_tooltip_text(Some(
-            "Check for available updates (open menu to force refresh, export list, or open Software)",
+            "Refresh package lists and check all sources for updates",
         ));
         check_btn.set_valign(gtk4::Align::Center);
         btns_secondary.append(&check_btn);
@@ -779,7 +779,7 @@ impl UpdatesPage {
         let ui_chk = Rc::downgrade(&ui);
         check_btn.connect_clicked(move |_| {
             if let Some(u) = ui_chk.upgrade() {
-                trigger_check(&u, false);
+                trigger_check(&u, true);
             }
         });
 
@@ -1010,7 +1010,7 @@ impl PageWidget for UpdatesPage {
             .hub
             .send(GuiCommand::FetchUpdateHistory);
         if should_check && self.ui.borrow().ctx.hub.claim_initial_updates_check() {
-            trigger_check(&self.ui, false);
+            trigger_check(&self.ui, true);
         }
         let running = self.ui.borrow().state.borrow().prog_running;
         if running {
@@ -2251,7 +2251,7 @@ fn build_source_group(
         } else {
             pill_label(&format!("{} repos OK", rep.preflight.len()), "ok")
         };
-        let tip: Vec<String> = rep
+        let mut tip: Vec<String> = rep
             .preflight
             .iter()
             .map(|p| {
@@ -2266,6 +2266,11 @@ fn build_source_group(
                 }
             })
             .collect();
+        if let Some(ref note) = rep.metadata_refresh_note {
+            if !note.trim().is_empty() {
+                tip.push(note.clone());
+            }
+        }
         if !tip.is_empty() {
             pill.set_tooltip_text(Some(&tip.join("\n")));
         }

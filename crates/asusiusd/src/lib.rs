@@ -1530,7 +1530,12 @@ pub async fn run_daemon(
                         tokio::spawn(async move {
                             let runner = SystemUpdatesRunner::default();
                             if let Ok(rep) = runner
-                                .check_with_options(Path::new("/"), false, skip_unreach)
+                                .check_with_options_and_mode(
+                                    Path::new("/"),
+                                    true,
+                                    skip_unreach,
+                                    false,
+                                )
                                 .await
                             {
                                 let _ = write_updates_cache(&rep);
