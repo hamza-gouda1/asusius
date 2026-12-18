@@ -12,6 +12,7 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer, `--release --locked --offline`):
 
 - **Production binaries (without `qa` feature):** `asusius-gui` `6.30 MiB`, `asusius` `4.48 MiB`, `asusiusd` `3.71 MiB`, `asusius-helper` `311 KiB` (static `#![forbid(unsafe_code)]`).
+- **Live `asusiusd` service:** `6.39 MiB` settled `VmRSS` (`0 kB` swap), `0.00%` idle CPU, `0` `/dev/nvidia*` file descriptors.
 - **Headless Mutter UI QA (`--qa-audit`):** `105/105` page/viewport/scale checks passed across all 21 pages (`0` collisions, `0` horizontal overflows, `0` missing accessible names, `0` NVIDIA mappings, `0` stderr bytes).
 - **5-sweep 21-page `--soak`:** Local FX608JHR Peak RSS `73.68 MiB`, Peak PSS `38.64 MiB`, Peak `Pss_Anon` `19.98 MiB`, `SwapPss` `0.00 MiB`, drift `+0.41 MiB`, `0` violations, `0` stderr bytes.
 - **Automated test suite:** `2,493` workspace Rust tests (`1` ignored hardware test in `rgb_dbus_subproc_tests.rs`, `0` failed) + `64` `--features qa` unit tests = `2,557` passing Rust tests, `429` GNOME Shell GJS assertions across 6 test scripts, and `105` headless Mutter UI QA checks (`3,091` total passing checks).

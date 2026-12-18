@@ -71,10 +71,10 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
   Rule Simulator** (`Simulate changes` / `Test rules now`) to preview rule precedence, conflicts,
   and restoration plans.
 - **Updates & Maintenance**: Unified APT, Flatpak, Snap, PackageKit, fwupd, and kernel/NVIDIA
-  mismatch scanner with `All / Security` quick filter, accurate APT phasing detection & candidate
-  repository host matching, ~3 s Happy Eyeballs concurrent repo pre-flight, CVE changelog
-  inspection, pre-dispatch safe cancellation (letting active `fwupd` writes finish), and post-apply
-  version verification.
+  mismatch scanner with live PackageKit `RefreshCache` & `flatpak remote-ls --updates` metadata
+  refresh, `All / Security` quick filter, accurate APT phasing detection & candidate repository host
+  matching, ~3 s Happy Eyeballs concurrent repo pre-flight, CVE changelog inspection, pre-dispatch
+  safe cancellation (letting active `fwupd` writes finish), and post-apply version verification.
 
 <p align="center">
   <img src="docs/screenshots/keyboard-effects-dark.png" alt="Keyboard lighting deck and effects" width="32%">
@@ -110,7 +110,7 @@ Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo rendere
 | Component | Binary Size | Memory / Runtime Footprint | Notes |
 | --- | --- | --- | --- |
 | `asusius-gui` | `6.30 MiB` | `38.64 MiB` Peak PSS (`73.68 MiB` RSS, `0.00 MiB` `SwapPss`) | `NoopNvml` isolation (`0` NVIDIA library mappings), `0` stderr bytes |
-| `asusiusd` | `3.71 MiB` | `< 10 MiB` RSS budget (`0.00%` idle CPU) | `0` `/dev/nvidia*` FDs idle, atomic config patches, NDJSON v1 IPC |
+| `asusiusd` | `3.71 MiB` | `6.39 MiB` settled `VmRSS` (`0.00%` idle CPU) | `0` `/dev/nvidia*` FDs idle, atomic config patches, NDJSON v1 IPC |
 | `asusius` CLI / MCP | `4.48 MiB` | `< 1 ms` `--version` / `~5 ms` `status` | 24 read/dry-run/write MCP tools, `--json` & `--dry-run` everywhere |
 | `asusius-helper` | `311 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, `openat`/`O_NOFOLLOW`, zero shell |
 | **QA Verification** | — | **`3,091` automated checks passing** | `2,557` Rust tests (`2,493` workspace + `64` QA), `429` GJS checks, `105/105` Mutter UI QA |
@@ -130,7 +130,7 @@ drop-in replacement. "Partial" means present but narrower than the original.
 | Display refresh & VRR | yes | yes | yes (auto AC/battery refresh rate + GNOME VRR) |
 | Keyboard RGB effects | yes (Aura Sync) | yes | partial: single-zone hardware + 10 daemon effects; no per-key RGB |
 | Automation | Scenario profiles (model dependent) | AC/battery profile, GPU and display rules | AC/battery, battery %, app/game & time rules + simulator (`asusiusd`) |
-| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`< 10 MiB` RSS budget, skip with `--no-daemon`) |
+| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`6.39 MiB` settled RSS, skip with `--no-daemon`) |
 | Open source | no | yes | yes (GPL-3.0-or-later) |
 | Runs on Linux | no | no | yes |
 
