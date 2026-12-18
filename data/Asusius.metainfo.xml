@@ -47,6 +47,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.3" date="2026-12-18">
+      <description>
+        <p>Fixed missing third-party APT and Flatpak updates by subscribing to and awaiting
+        PackageKit RefreshCache signals (with shorter timeouts when unreachable repositories
+        stall and lock-release grace on cancellation), computing latest /var/lib/apt/lists
+        timestamps directly, running live Flatpak remote-ls checks with cached fallback, and
+        triggering metadata refresh across Check for updates, Ctrl+K updates:check, and
+        asusiusd background checks.</p>
+      </description>
+    </release>
     <release version="1.5.2" date="2026-12-16">
       <description>
         <p>Fixed keyboard lighting turning off around AC plug/unplug and notification flashes

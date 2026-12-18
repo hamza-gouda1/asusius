@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.2
+Version:        1.5.3
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -89,6 +89,8 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Fri Dec 18 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.3-1
+- Await PackageKit RefreshCache signals with unreachable-host timeout caps, add live Flatpak remote-ls checks, track latest /var/lib/apt/lists timestamps, and trigger metadata refresh on GUI, command palette, and daemon update checks
 * Wed Dec 16 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.2-1
 - Keep keyboard lighting active across AC plug/unplug and notification flashes, persist and restore custom battery charge limits across Charge to 100% once, and raise asusiusd MemoryHigh to 256M
 * Sun Dec 13 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.1-1

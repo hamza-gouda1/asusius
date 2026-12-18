@@ -4,6 +4,11 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-18
+
+### Fixed
+- **Live APT, Flatpak & Firmware Metadata Refresh (`Updates`, `asusius-sys`, `asusiusd`)**: Subscribe to and await PackageKit `ErrorCode` and `Finished` signals when calling `RefreshCache(true)` (bounded by `45s` normally or `20s` when APT preflight detects unreachable hosts, with `Cancel` + `2s` lock-release grace), track the newest file timestamp across `/var/lib/apt/lists/` alongside `pkgcache.bin` and `update-success-stamp`, query `flatpak remote-ls --updates` directly during metadata refreshes with `--cached` fallback, and run metadata refresh across **Check for updates**, initial >6h checks, `Ctrl+K` `updates:check`, and non-interactive `asusiusd` background checks.
+
 ## [1.5.2] - 2026-12-16
 
 ### Fixed
