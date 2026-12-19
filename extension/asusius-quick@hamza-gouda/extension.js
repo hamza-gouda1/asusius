@@ -19,13 +19,15 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-import {AsusdProfileSource, GpuModeSource, PpdProfileSource} from './dbus.js';
+import {
+    AsusdProfileSource, CardwireGpuSource, GpuModeSource, PpdProfileSource,
+} from './dbus.js';
 import {GestureWatcher, shellActions} from './gestures.js';
 import {createGestureInput} from './gesture_input.js';
 import {createDaemonIpcSource} from './ipc.js';
 import {
-    ICONS, LABELS, PROFILES, ProfileAnnouncer, ProfileModel, chargeLabel, gpuModeName,
-    isToggleActive, pickToggleTarget, subtitleFor,
+    GpuModeModel, ICONS, LABELS, PROFILES, ProfileAnnouncer, ProfileModel, cardwireModeName,
+    chargeLabel, gpuModeName, isToggleActive, pickToggleTarget, subtitleFor,
 } from './profiles.js';
 
 const APP_DESKTOP_ID = 'io.github.hamzagouda.Asusius.desktop';
@@ -264,9 +266,10 @@ class AsusiusProfileToggle extends QuickMenuToggle {
             item.setOrnament(known && name === profile
                 ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
         }
-        const gpuName = gpuModeName(this._gpu.mode);
+        const gpuName = this._gpu.modeName ?? gpuModeName(this._gpu.mode);
+        const gpuSuffix = gpuName && this._gpu.legacy ? ' (legacy)' : '';
         this._gpuItem.visible = !!gpuName;
-        this._gpuItem.label.text = gpuName ? `GPU mode: ${gpuName}` : '';
+        this._gpuItem.label.text = gpuName ? `GPU mode: ${gpuName}${gpuSuffix}` : '';
         const charge = chargeLabel(this._asusd.chargeLimit);
         this._chargeItem.visible = !!charge;
         this._chargeItem.label.text = charge ?? '';
@@ -308,7 +311,10 @@ export default class AsusiusQuickExtension extends Extension {
 
             this._asusd = new AsusdProfileSource();
             this._ppd = new PpdProfileSource();
-            this._gpu = new GpuModeSource();
+            this._gpu = new GpuModeModel([
+                {name: 'cardwire', source: new CardwireGpuSource(), labelFn: cardwireModeName},
+                {name: 'supergfxd', source: new GpuModeSource(), labelFn: gpuModeName},
+            ]);
             this._model = new ProfileModel([
                 {name: 'asusd', source: this._asusd},
                 {name: 'ppd', source: this._ppd},

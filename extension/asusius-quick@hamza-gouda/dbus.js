@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: 2026 Hamza Gouda
 //
 // System-bus sources built on Gio.DBusProxy. Everything is asynchronous, so the
-// shell never blocks on asusd, supergfxd or power-profiles-daemon.
+// shell never blocks on asusd, cardwire, supergfxd or power-profiles-daemon.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -18,6 +18,9 @@ const PPD_UPOWER = 'org.freedesktop.UPower.PowerProfiles';
 const PPD_UPOWER_PATH = '/org/freedesktop/UPower/PowerProfiles';
 const PPD_HADESS = 'net.hadess.PowerProfiles';
 const PPD_HADESS_PATH = '/net/hadess/PowerProfiles';
+const CARDWIRE = 'org.opengamingcollective.cardwire';
+const CARDWIRE_PATH = '/org/opengamingcollective/cardwire';
+const CARDWIRE_MODE_IFACE = 'org.opengamingcollective.cardwire.Mode';
 const SUPERGFX = 'org.supergfxctl.Daemon';
 
 /**
@@ -267,7 +270,30 @@ export class PpdProfileSource extends Emitter {
     }
 }
 
-/** supergfxd current mode (method call, refreshed on its NotifyGfx signal). */
+/** cardwire current GPU mode (cached Mode property, updated via PropertiesChanged). */
+export class CardwireGpuSource extends ProxySource {
+    constructor() {
+        super(CARDWIRE, CARDWIRE_PATH, CARDWIRE_MODE_IFACE);
+        this.mode = null;
+    }
+
+    _read(proxy) {
+        const val = proxy.get_cached_property('Mode');
+        if (!val)
+            return false;
+        const mode = val.deepUnpack();
+        if (!Number.isInteger(mode) || mode < 0 || mode > 3)
+            return false;
+        this.mode = mode;
+        return true;
+    }
+
+    _reset() {
+        this.mode = null;
+    }
+}
+
+/** Legacy supergfxd current mode (method call, refreshed on its NotifyGfx signal). */
 export class GpuModeSource extends ProxySource {
     constructor() {
         super(SUPERGFX, '/org/supergfxctl/Gfx', SUPERGFX);

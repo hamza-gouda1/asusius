@@ -28,6 +28,8 @@ eq(P.asusdChoices(null), [], 'null choices');
 eq([P.ppdName('quiet'), P.ppdName('balanced')], ['power-saver', 'balanced'], 'ppd names');
 eq([P.ppdProfile('power-saver'), P.ppdProfile('performance'), P.ppdProfile('x')], ['quiet', 'performance', null], 'ppd parse');
 eq([P.gpuModeName(0), P.gpuModeName(5), P.gpuModeName(6)], ['Hybrid', 'Dedicated (MUX)', null], 'gpu names');
+eq([P.cardwireModeName(0), P.cardwireModeName(1), P.cardwireModeName(2), P.cardwireModeName(3), P.cardwireModeName(4)],
+    ['Integrated', 'Hybrid', 'Manual', 'Smart', null], 'cardwire gpu names');
 eq([P.chargeLabel(80), P.chargeLabel(5), P.chargeLabel(null)], ['Charge limit: 80%', null, null], 'charge label');
 eq([P.subtitleFor('quiet', 'asusd'), P.subtitleFor(null, 'asusd'), P.subtitleFor(null, null)],
     ['Quiet', 'Unknown', 'Unavailable'], 'subtitle');
@@ -255,9 +257,14 @@ class Clock {
 
 // --- real Gio sources: read-only smoke (construct, let proxies settle, destroy)
 const D = await import('../extension/asusius-quick@hamza-gouda/dbus.js');
-const sources = [new D.AsusdProfileSource(), new D.PpdProfileSource(), new D.GpuModeSource()];
+const sources = [
+    new D.AsusdProfileSource(),
+    new D.PpdProfileSource(),
+    new D.CardwireGpuSource(),
+    new D.GpuModeSource(),
+];
 await new Promise(res => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => { res(); return GLib.SOURCE_REMOVE; }));
-print(`  live: asusd=${sources[0].available}/${sources[0].profile} ppd=${sources[1].available}/${sources[1].profile} gpu=${sources[2].mode}`);
+print(`  live: asusd=${sources[0].available}/${sources[0].profile} ppd=${sources[1].available}/${sources[1].profile} cardwire=${sources[2].mode} supergfxd=${sources[3].mode}`);
 const generation = sources[0]._generation;
 sources.forEach(s => s.destroy());
 const lateProxy = {connect() { throw new Error('late proxy connected after destroy'); }};
@@ -293,6 +300,52 @@ ok(sources.every(s => s.size === 0 && s._watchId === 0 && s._proxy === null), 'd
     eq([gpu.mode, gpu.available], [null, false], 'stale GpuModeSource async reply is ignored');
     gpu._proxy = null;
     gpu.destroy();
+}
+
+// --- GpuModeModel prefers cardwire and falls back to legacy supergfxd ---
+{
+    class FakeGpu extends P.Emitter {
+        constructor(available, mode) {
+            super();
+            this.available = available;
+            this.mode = mode;
+            this.destroyed = false;
+        }
+        destroy() {
+            this.destroyed = true;
+            this.clear();
+        }
+    }
+    const cw = new FakeGpu(true, 3);
+    const sg = new FakeGpu(true, 0);
+    const gm = new P.GpuModeModel([
+        {name: 'cardwire', source: cw, labelFn: P.cardwireModeName},
+        {name: 'supergfxd', source: sg, labelFn: P.gpuModeName},
+    ]);
+    let gpuEvents = 0;
+    const subId = gm.connect(() => gpuEvents++);
+    eq([gm.backend, gm.modeName, gm.legacy], ['cardwire', 'Smart', false], 'cardwire preferred over supergfxd');
+    cw.available = false;
+    cw.emit();
+    eq([gm.backend, gm.modeName, gm.legacy, gpuEvents], ['supergfxd', 'Hybrid', true, 1], 'fallback to legacy supergfxd');
+    cw.available = true;
+    cw.mode = 0;
+    cw.emit();
+    eq([gm.backend, gm.modeName, gm.legacy], ['cardwire', 'Integrated', false], 'cardwire recovery');
+    gm.disconnect(subId);
+    gm.destroy();
+    ok(cw.destroyed && sg.destroyed && cw.size === 0 && sg.size === 0 && gm.size === 0, 'GpuModeModel cleaned up');
+}
+
+// --- CardwireGpuSource._read validates cached Mode property ---
+{
+    const cw = new D.CardwireGpuSource();
+    ok(cw._read({get_cached_property: k => (k === 'Mode' ? {deepUnpack: () => 2} : null)}) && cw.mode === 2,
+        'CardwireGpuSource reads valid Mode');
+    ok(!cw._read({get_cached_property: () => ({deepUnpack: () => 9})}), 'CardwireGpuSource rejects out-of-range Mode');
+    ok(!cw._read({get_cached_property: () => null}), 'CardwireGpuSource handles missing Mode');
+    cw._proxy = null;
+    cw.destroy();
 }
 
 print(`${passed} passed, ${failed} failed`);

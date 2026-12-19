@@ -40,9 +40,13 @@ export function asusdChoices(ids) {
     return PROFILES.filter(p => have.has(p));
 }
 
-// supergfxd GfxMode numbering
+// supergfxd GfxMode numbering (legacy fallback)
 const GPU_NAMES = ['Hybrid', 'Integrated', 'NVIDIA (no modeset)', 'VFIO', 'eGPU', 'Dedicated (MUX)'];
 export const gpuModeName = mode => GPU_NAMES[mode] ?? null;
+
+// org.opengamingcollective.cardwire.Mode numbering
+const CARDWIRE_GPU_NAMES = ['Integrated', 'Hybrid', 'Manual', 'Smart'];
+export const cardwireModeName = mode => CARDWIRE_GPU_NAMES[mode] ?? null;
 
 export function subtitleFor(profile, backend) {
     if (!profile)
@@ -145,6 +149,55 @@ export class ProfileModel extends Emitter {
             return;
         }
         a.source.set(profile, done);
+    }
+
+    destroy() {
+        if (this._destroyed)
+            return;
+        this._destroyed = true;
+        this._sources.forEach((s, i) => {
+            s.source.disconnect(this._ids[i]);
+            s.source.destroy();
+        });
+        this.clear();
+    }
+}
+
+/**
+ * Picks the first available GPU mode source (cardwire preferred, supergfxd legacy fallback).
+ * sources = [{name: 'cardwire' | 'supergfxd', source, labelFn}]
+ */
+export class GpuModeModel extends Emitter {
+    constructor(sources) {
+        super();
+        this._sources = sources;
+        this._destroyed = false;
+        this._ids = sources.map(s => s.source.connect(() => this.emit()));
+    }
+
+    get active() {
+        return this._sources.find(s => s.source.available && s.labelFn(s.source.mode) !== null) ?? null;
+    }
+
+    get available() {
+        return this.active !== null;
+    }
+
+    get backend() {
+        return this.active?.name ?? null;
+    }
+
+    get legacy() {
+        return this.backend === 'supergfxd';
+    }
+
+    get mode() {
+        return this.active?.source.mode ?? null;
+    }
+
+    get modeName() {
+        const a = this.active;
+        return a ? a.labelFn(a.source.mode) : null;
     }
 
     destroy() {
