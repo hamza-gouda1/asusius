@@ -47,6 +47,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.4" date="2026-12-19">
+      <description>
+        <p>Replaced the jwalk/rayon disk scanner with a zero-thread, arena-backed iterative
+        DFS scanner and fixed StoragePage parking and shell retry scheduling so a full / scan
+        stays at 93.4 MiB peak RSS (down from 967.1 MiB VmHWM) and drops back to 75.0 MiB RSS
+        35 s after switching away. Completed a repository-wide memory, thread, FD, and
+        lifecycle audit across asusius-gui, asusius-sys, and asusiusd.</p>
+      </description>
+    </release>
     <release version="1.5.3" date="2026-12-18">
       <description>
         <p>Fixed missing third-party APT and Flatpak updates by subscribing to and awaiting

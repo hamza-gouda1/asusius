@@ -7,6 +7,28 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 - **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 - **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
 
+### v1.5.4 Verified Footprint & QA (2026-12-19)
+
+Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer, `--release --locked`):
+
+- **Production binaries (without `qa` feature):** `asusius-gui` `6.21 MiB` (`6,514,632` B), `asusius` `4.48 MiB` (`4,695,744` B), `asusiusd` `3.71 MiB` (`3,891,136` B), `asusius-helper` `311 KiB` (`318,480` B, static `#![forbid(unsafe_code)]`).
+- **Live `asusiusd` service:** `6.09 MiB` settled `VmRSS` (`6,240 kB`), `3.64 MiB` `Pss` (`3,724 kB`), `0.65 MiB` `Pss_Anon` (`664 kB`), `0 kB` `SwapPss`, `3` threads, `0` `/dev/nvidia*` file descriptors.
+- **Headless Mutter UI QA (`--qa-audit`):** `105/105` page/viewport/scale checks passed across all 21 pages (`0` collisions, `0` horizontal overflows, `0` missing accessible names, `0` NVIDIA mappings, `0` stderr bytes).
+- **1-sweep `--measure`:** Peak RSS `72.84 MiB`, Peak PSS `46.66 MiB`, Peak `Pss_Anon` `19.71 MiB`, `SwapPss` `0.00 MiB`, drift `0.00 MiB`, `1` live page, `0` stderr bytes.
+- **5-sweep 21-page `--soak`:** Local FX608JHR Peak RSS `73.20 MiB`, Peak PSS `47.00 MiB`, Peak `Pss_Anon` `20.25 MiB`, `SwapPss` `0.00 MiB`, drift `+0.13 MiB`, `0` violations, `0` stderr bytes.
+- **Live `/` disk usage scan benchmark (`2.56M` inodes, Cairo, `30.67 s`):**
+
+  | Stage | RSS (MiB) | PSS (MiB) | `Pss_Anon` (MiB) | `SwapPss` (MiB) | Threads | Live Pages |
+  | --- | ---: | ---: | ---: | ---: | ---: | --- |
+  | Previous `v1.5.3` live process (pinned after `/` scan) | `282.8` (`967.1` `VmHWM`) | `257.0` | `246.0` | `658.5` (`941.3` `Rss+SwapPss`) | `9` | pinned |
+  | `v1.5.4` Baseline (Dashboard) | `69.2` | `41.3` | `15.5` | `0.0` | `8` | — |
+  | `v1.5.4` Peak during `/` scan | `93.4` | `65.6` | `40.1` | `0.0` | `11` | — |
+  | `v1.5.4` Settled on Storage | `92.6` | `64.7` | `39.2` | `0.0` | `8` | `2` |
+  | `v1.5.4` `35 s` after switching to Processes | `75.0` | `47.2` | `21.6` | `0.0` | `7` | `2` |
+
+  `post_scan_disk_threads=[]`, `post_park_disk_threads=[]`. Peak RSS dropped **90.3%** vs `v1.5.3` `VmHWM` and settled within `+5.8 MiB` of idle baseline after the real 30 s park timer fired.
+- **Automated test suite:** `2,501` workspace Rust tests (`1` ignored hardware test in `rgb_dbus_subproc_tests.rs`, `0` failed) + `64` `--features qa` unit tests (`1` ignored live `/` benchmark) = `2,565` passing Rust tests, `429` GNOME Shell GJS assertions across 6 test scripts, and `105` headless Mutter UI QA checks (`3,099` total passing checks).
+
 ### v1.5.3 Verified Footprint & QA (2026-12-18)
 
 Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer, `--release --locked --offline`):

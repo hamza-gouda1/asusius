@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.3
+Version:        1.5.4
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -89,6 +89,9 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Sat Dec 19 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.4-1
+- Replace jwalk/rayon disk scanner with a zero-thread arena-backed DFS scanner, fix StoragePage parking and shell retry scheduling (full / scan peak RSS 93.4 MiB vs 967.1 MiB VmHWM, returning to 75.0 MiB after parking), and complete GUI/sys/daemon memory, thread, FD, and lifecycle audit
+
 * Fri Dec 18 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.3-1
 - Await PackageKit RefreshCache signals with unreachable-host timeout caps, add live Flatpak remote-ls checks, track latest /var/lib/apt/lists timestamps, and trigger metadata refresh on GUI, command palette, and daemon update checks
 * Wed Dec 16 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.2-1

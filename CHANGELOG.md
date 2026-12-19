@@ -4,6 +4,15 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-19
+
+### Changed
+- **Zero-Thread Arena-Backed Disk Scanner (`Storage`, `asusius-sys`)**: Replaced `jwalk` and `rayon` (dropping 9 crates from `Cargo.lock`) with a single-thread iterative DFS scanner backed by a contiguous `name_arena: String`, flat CSR `children_pool: Vec<u32>`, compact `DirNode`, zero-allocation bucket/reclaimable-tag helpers, temporary hardlink `HashSet<u64>` dropped before returning, in-place child sorting, globally capped `CompactHog` table (`16,384` entries) with on-demand subtree `top_hogs_for()`, `shrink_to_fit()`, and `trim_heap()`. Eliminates per-directory cloning of full-path `TopHog` lists and persistent worker-pool thread arenas.
+
+### Fixed
+- **`StoragePage` Parking & Lifecycle Eviction (`asusius-gui`)**: Fixed `StoragePage::can_park()` returning `false` whenever a scan result was loaded (previously pinning the scan tree permanently in memory). Changed `can_park()` to `!scanning`, persisted only lightweight UI state (`folder`, `apparent`, `mode`), cleared `dmap`/`scan_result` and trimmed the heap in `finish_scan()`, `on_disposed()`, and `Drop`, and updated `shell.rs::schedule_park()` to retry transiently busy pages once idle. Live `/` scan (`2.56M` inodes, Cairo): peak RSS dropped from **`967.1 MiB` `VmHWM` (`941.3 MiB` `Rss+SwapPss`)** to **`93.4 MiB`** (`65.6 MiB` PSS, `30.67 s`), settling at `92.6 MiB` on Storage and dropping to **`75.0 MiB` RSS / `47.2 MiB` PSS** (`+5.8 MiB` above `69.2 MiB` baseline, `0` scan threads) `35 s` after switching to Processes.
+- **Full Memory, Thread, FD & Lifecycle Audit (`asusius-gui`, `asusius-sys`, `asusiusd`)**: Broke strong GObject-`Rc` cycles in Automation rule editor dialogs and `Performance` preset editor; disconnected and removed CSS providers in `ThemeStyles::Drop`; pruned/shrunk caches in `AppResolver`, `Processes`, and `Memory`; guarded `set_from_gicon` with equality checks; added `UpdatesPage::can_park()`; stopped `ReconnectingZbusTransport::drop_if_bus_error` from tearing down healthy bus connections on absent optional peers; switched short-lived D-Bus proxies to `CacheProperties::No`; added `NvmlProvider::shutdown_if_open()` and dropped stderr reader threads in `run_cmd_with_timeout`; bounded `prev_drm_engines`/`prev_disks`/`cached_nvme_smart`/`prev_net` maps; guarded `ManagedChild::terminate()` against recycled PIDs after reap; added `ProcessWalker::clear()` on daemon idle transitions; added `.kill_on_drop(true)` and PackageKit stream `None`/timeout guards; enabled `configure_low_mem_allocator()` and `.max_blocking_threads(4)` in `asusiusd`; hardened `accept_task` and `SubscriberHub` (closed-sender pruning, 64-client cap, 5 s write timeouts); added 60 s backoff in `query_mutter_idle_ms`; removed redundant 30 Hz `kbd_idle` and duplicate `step_one_shot_charge` calls; and shared `display_bus` on `LiveAutomationSink`.
+
 ## [1.5.3] - 2026-12-18
 
 ### Fixed

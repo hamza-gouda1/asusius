@@ -17,7 +17,7 @@
 </p>
 
 A 100% pure-Rust hardware control centre and system monitor for ASUS TUF and ROG laptops on
-Linux (`v1.5.3`). Built around the **Bordeaux — Precision Instrument Panel** design language
+Linux (`v1.5.4`). Built around the **Bordeaux — Precision Instrument Panel** design language
 across a native 21-page GTK 4 / Libadwaita GUI (`asusius-gui`), CLI & MCP server (`asusius`),
 zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
 (`asusius-helper`), and GNOME Quick Settings extension.
@@ -27,7 +27,7 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
   <img src="docs/screenshots/performance-dark.png" alt="Performance profiles, Power presets and policy explainer" width="48%">
 </p>
 
-[Two-minute hardware-free quickstart](docs/QUICKSTART.md) · [Changelog (`v1.5.3`)](CHANGELOG.md) · [Animated walkthrough](docs/demo/quickstart.gif)
+[Two-minute hardware-free quickstart](docs/QUICKSTART.md) · [Changelog (`v1.5.4`)](CHANGELOG.md) · [Animated walkthrough](docs/demo/quickstart.gif)
 
 ## Features
 
@@ -88,7 +88,7 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
   `Pause/Resume` toggle), **Processor** (24-thread P/E core grid, governor/EPP, SMT-deduped
   thermal throttling), **Memory** (full 5-minute 2 Hz rings, swap/zram, PSI), **NVIDIA / Intel GPUs**
   (never wakes `D3cold` via `NoopNvml` in GUI + scoped daemon probing), **Fans & temperatures**,
-  **Storage** (NVMe health + `jwalk`/`rayon` disk treemap & rings), and **Network** (`Bytes/s` vs
+  **Storage** (NVMe health + zero-thread arena-backed disk treemap & rings), and **Network** (`Bytes/s` vs
   `Bits/s` toggle).
 - **Services**: Start/stop/restart/enable/disable user & system systemd units with critical-unit
   protection and a lazy inline `journalctl` recent log viewer for the selected unit.
@@ -102,18 +102,18 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
 Hardware-free demo mode launches directly with isolated simulated hardware:
 `ASUSIUS_FAKE_WORLD=1 asusius-gui`.
 
-## Measured Footprint (`v1.5.3`)
+## Measured Footprint (`v1.5.4`)
 
 Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer;
 [PERFORMANCE.md](docs/PERFORMANCE.md)):
 
 | Component | Binary Size | Memory / Runtime Footprint | Notes |
 | --- | --- | --- | --- |
-| `asusius-gui` | `6.30 MiB` | `38.64 MiB` Peak PSS (`73.68 MiB` RSS, `0.00 MiB` `SwapPss`) | `NoopNvml` isolation (`0` NVIDIA library mappings), `0` stderr bytes |
-| `asusiusd` | `3.71 MiB` | `6.39 MiB` settled `VmRSS` (`0.00%` idle CPU) | `0` `/dev/nvidia*` FDs idle, atomic config patches, NDJSON v1 IPC |
+| `asusius-gui` | `6.21 MiB` | `47.00 MiB` Peak PSS (`73.20 MiB` RSS, `0.00 MiB` `SwapPss`); full `/` scan `93.4 MiB` peak RSS → `75.0 MiB` parked | `NoopNvml` isolation (`0` NVIDIA library mappings), `0` stderr bytes |
+| `asusiusd` | `3.71 MiB` | `6.09 MiB` settled `VmRSS` (`3.64 MiB` PSS, `0.65 MiB` `Pss_Anon`, `0 kB` swap) | `0` `/dev/nvidia*` FDs idle, `3` threads, atomic config patches, NDJSON v1 IPC |
 | `asusius` CLI / MCP | `4.48 MiB` | `< 1 ms` `--version` / `~5 ms` `status` | 24 read/dry-run/write MCP tools, `--json` & `--dry-run` everywhere |
 | `asusius-helper` | `311 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, `openat`/`O_NOFOLLOW`, zero shell |
-| **QA Verification** | — | **`3,091` automated checks passing** | `2,557` Rust tests (`2,493` workspace + `64` QA), `429` GJS checks, `105/105` Mutter UI QA |
+| **QA Verification** | — | **`3,099` automated checks passing** | `2,565` Rust tests (`2,501` workspace + `64` QA), `429` GJS checks, `105/105` Mutter UI QA |
 
 ## Comparison
 
@@ -243,7 +243,7 @@ Six-crate Rust workspace (`asusius-core`, `asusius-sys`, `asusius-helper`, `asus
                             asusius-sys / asusiusd
                                        |
      +---------------------------------+---------------------------------+
- D-Bus (asusd,                    sysfs / proc / jwalk             asusctl / pkcon /
+ D-Bus (asusd,                    sysfs / proc / disk              asusctl / pkcon /
  supergfxd, PPD, UPower)          (+ writer)                       apt / fwupdmgr
                                        |
                   direct write -> EACCES -> pkexec asusius-helper (0-unsafe static Rust)
