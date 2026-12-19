@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.4
+Version:        1.5.5
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -89,6 +89,9 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Sat Dec 19 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.5-1
+- Add passive evdev touchpad gesture observer in asusiusd for instant 4-finger tap, 4-finger double-tap, and 5-finger tap/swipe/pinch gestures, expand GNOME Shell extension with MPRIS-aware pause-or-mute, brightness, profile cycling, and stepped 15-degree rotation dials, and expose all 20 gestures and 23 actions in GesturesPage
+
 * Sat Dec 19 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.4-1
 - Replace jwalk/rayon disk scanner with a zero-thread arena-backed DFS scanner, fix StoragePage parking and shell retry scheduling (full / scan peak RSS 93.4 MiB vs 967.1 MiB VmHWM, returning to 75.0 MiB after parking), and complete GUI/sys/daemon memory, thread, FD, and lifecycle audit
 

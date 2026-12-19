@@ -4,6 +4,13 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-19
+
+### Added
+- **Passive `evdev` Touchpad Gesture Observer (`asusius-sys`, `asusiusd`, `asusius-core`)**: Added `IpcEventKind::TouchpadGesture` (`"touchpad_gesture"`) and a passive, read-only MT Protocol B observer (`O_NONBLOCK`, `AsyncFd`, zero `EVIOCGRAB`, zero extra OS threads, `0.00%` idle CPU) in `asusius-sys::touchpad_evdev`. Recognizes instant 4-finger tap (`0 ms` release detection) and 5-finger tap, 4-way swipe, and pinch in/out gestures while ignoring 1–3 finger contacts, 4-finger swipes, physical clicks, and palms so `libinput` and Mutter remain untouched.
+- **Expanded Gesture Actions, Stepped Dials & Lazy IPC Intake (`extension`)**: Added MPRIS-aware `pause-or-mute` (pauses active playback or resumes within 5 minutes, otherwise toggles system mute), `volume-mute`, `mic-mute`, screen and keyboard brightness controls, and `cycle-profile` with OSD feedback; added two-direction rotation gestures (`rotate-cw`, `rotate-ccw`) with continuous `15°` stepped dial support; generalized continuous stepped 4-finger swipes across all four directions; and wired lazy `ipc.sock` consumption only while `gesture-enabled` is `true` (deduplicating instant 4-finger tap against Mutter hold within `500 ms` and adding optional 4-finger double-tap).
+- **Expanded Gesture Settings & Live `evdev` Status (`asusius-gui`, `docs`)**: Updated `GesturesPage` to expose all 20 gesture bindings and 23 actions, surface live touchpad `evdev` readability status in the Gesture bindings header, and documented all Mutter and `asusiusd` `evdev` gestures and `input` group permissions in `docs/GESTURES.md`.
+
 ## [1.5.4] - 2026-12-19
 
 ### Changed

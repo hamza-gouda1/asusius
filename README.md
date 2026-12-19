@@ -17,7 +17,7 @@
 </p>
 
 A 100% pure-Rust hardware control centre and system monitor for ASUS TUF and ROG laptops on
-Linux (`v1.5.4`). Built around the **Bordeaux — Precision Instrument Panel** design language
+Linux (`v1.5.5`). Built around the **Bordeaux — Precision Instrument Panel** design language
 across a native 21-page GTK 4 / Libadwaita GUI (`asusius-gui`), CLI & MCP server (`asusius`),
 zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
 (`asusius-helper`), and GNOME Quick Settings extension.
@@ -27,7 +27,7 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
   <img src="docs/screenshots/performance-dark.png" alt="Performance profiles, Power presets and policy explainer" width="48%">
 </p>
 
-[Two-minute hardware-free quickstart](docs/QUICKSTART.md) · [Changelog (`v1.5.4`)](CHANGELOG.md) · [Animated walkthrough](docs/demo/quickstart.gif)
+[Two-minute hardware-free quickstart](docs/QUICKSTART.md) · [Changelog (`v1.5.5`)](CHANGELOG.md) · [Animated walkthrough](docs/demo/quickstart.gif)
 
 ## Features
 
@@ -96,24 +96,24 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
   `Alt+1–9` quick Monitor jumps, `asusius doctor [--hardware-report]`, and one-click anonymised
   JSON/Markdown snapshots on **About**.
 - **GNOME Quick Settings & Touchpad Gestures**: Top-bar profile toggle with `Fn+F5` OSD
-  sync, GPU mode / charge limit readouts, and 3/4-finger swipe & pinch bindings
+  sync, GPU mode / charge limit readouts, and 3/4/5-finger swipe, pinch, rotation, and instant 4/5-finger tap bindings
   ([GESTURES.md](docs/GESTURES.md)).
 
 Hardware-free demo mode launches directly with isolated simulated hardware:
 `ASUSIUS_FAKE_WORLD=1 asusius-gui`.
 
-## Measured Footprint (`v1.5.4`)
+## Measured Footprint (`v1.5.5`)
 
 Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer;
 [PERFORMANCE.md](docs/PERFORMANCE.md)):
 
 | Component | Binary Size | Memory / Runtime Footprint | Notes |
 | --- | --- | --- | --- |
-| `asusius-gui` | `6.21 MiB` | `47.00 MiB` Peak PSS (`73.20 MiB` RSS, `0.00 MiB` `SwapPss`); full `/` scan `93.4 MiB` peak RSS → `75.0 MiB` parked | `NoopNvml` isolation (`0` NVIDIA library mappings), `0` stderr bytes |
-| `asusiusd` | `3.71 MiB` | `6.09 MiB` settled `VmRSS` (`3.64 MiB` PSS, `0.65 MiB` `Pss_Anon`, `0 kB` swap) | `0` `/dev/nvidia*` FDs idle, `3` threads, atomic config patches, NDJSON v1 IPC |
+| `asusius-gui` | `6.23 MiB` | `105/105` Mutter QA (`0` stderr bytes); full `/` scan `93.4 MiB` peak RSS → `75.0 MiB` parked (`v1.5.4`) | `NoopNvml` isolation (`0` NVIDIA library mappings), 20 gesture bindings / 23 actions |
+| `asusiusd` | `3.74 MiB` | `5.70 MiB` settled `VmRSS` (`3.51 MiB` PSS, `0.62 MiB` `Pss_Anon`, `0 kB` swap) | `0` `/dev/nvidia*` FDs idle, `3` threads, passive `/dev/input/event12` FD, NDJSON v1 IPC |
 | `asusius` CLI / MCP | `4.48 MiB` | `< 1 ms` `--version` / `~5 ms` `status` | 24 read/dry-run/write MCP tools, `--json` & `--dry-run` everywhere |
 | `asusius-helper` | `311 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, `openat`/`O_NOFOLLOW`, zero shell |
-| **QA Verification** | — | **`3,099` automated checks passing** | `2,565` Rust tests (`2,501` workspace + `64` QA), `429` GJS checks, `105/105` Mutter UI QA |
+| **QA Verification** | — | **`3,476` automated checks passing** | `2,591` Rust tests (`2,527` workspace + `64` QA), `780` GJS checks, `105/105` Mutter UI QA |
 
 ## Comparison
 
@@ -130,7 +130,7 @@ drop-in replacement. "Partial" means present but narrower than the original.
 | Display refresh & VRR | yes | yes | yes (auto AC/battery refresh rate + GNOME VRR) |
 | Keyboard RGB effects | yes (Aura Sync) | yes | partial: single-zone hardware + 10 daemon effects; no per-key RGB |
 | Automation | Scenario profiles (model dependent) | AC/battery profile, GPU and display rules | AC/battery, battery %, app/game & time rules + simulator (`asusiusd`) |
-| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`6.39 MiB` settled RSS, skip with `--no-daemon`) |
+| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`5.70 MiB` settled RSS, skip with `--no-daemon`) |
 | Open source | no | yes | yes (GPL-3.0-or-later) |
 | Runs on Linux | no | no | yes |
 

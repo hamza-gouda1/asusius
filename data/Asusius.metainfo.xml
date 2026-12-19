@@ -47,6 +47,17 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.5" date="2026-12-19">
+      <description>
+        <p>Added a passive read-only evdev touchpad gesture observer in asusiusd for instant
+        4-finger tap, 4-finger double-tap, and 5-finger tap, swipe, and pinch gestures without
+        grabbing input devices or spawning extra threads. Expanded the GNOME Shell extension
+        with MPRIS-aware pause-or-mute, volume and microphone mute, screen and keyboard
+        brightness, power-profile cycling, and stepped 15-degree rotation dials, and updated
+        GesturesPage to expose all 20 gesture bindings and 23 actions with live evdev access
+        status.</p>
+      </description>
+    </release>
     <release version="1.5.4" date="2026-12-19">
       <description>
         <p>Replaced the jwalk/rayon disk scanner with a zero-thread, arena-backed iterative
