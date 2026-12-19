@@ -14,6 +14,7 @@ finish-args:
   - --filesystem=/proc:ro
   - --filesystem=xdg-run/asusius:create
   - --talk-name=xyz.ljones.Asusd
+  - --talk-name=org.opengamingcollective.cardwire
   - --talk-name=org.supergfxctl.Daemon
   - --talk-name=org.freedesktop.UPower
   - --talk-name=org.freedesktop.UPower.PowerProfiles

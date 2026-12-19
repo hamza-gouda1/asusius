@@ -23,7 +23,8 @@ Requires:       hicolor-icon-theme
 Requires:       polkit
 
 Recommends:     asusctl
-Recommends:     supergfxctl
+Suggests:       cardwire
+Suggests:       supergfxctl
 
 %description
 Asusius provides a pure-Rust GTK 4 / Libadwaita control centre, live telemetry,

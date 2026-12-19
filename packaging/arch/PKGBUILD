@@ -11,7 +11,8 @@ url='https://github.com/hamza-gouda1/asusius'
 license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'cairo' 'pango' 'hicolor-icon-theme' 'polkit')
 optdepends=('asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd'
-            'supergfxctl: GPU mode switching through supergfxd'
+            'cardwire: instant rebootless GPU mode switching via cardwired'
+            'supergfxctl: legacy GPU mode switching fallback through supergfxd'
             'gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures'
             'power-profiles-daemon: fallback power profile switching when asusd is unavailable')
 makedepends=('cargo' 'glib2' 'pkgconf')

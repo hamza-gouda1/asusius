@@ -6,7 +6,8 @@ Architecture: amd64
 Maintainer: Hamza Gouda <hraafat357@gmail.com>
 Homepage: https://github.com/hamza-gouda1/asusius
 Depends: libgtk-4-1, libadwaita-1-0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libglib2.0-bin, policykit-1 | pkexec
-Recommends: asusctl, supergfxctl
+Recommends: asusctl
+Suggests: cardwire, supergfxctl
 Description: Fans, power, graphics and lighting for ASUS laptops
  A pure-Rust GTK 4 and Libadwaita control centre, CLI, MCP server, and
  background daemon for ASUS TUF and ROG laptops: live sensors, power profiles,
