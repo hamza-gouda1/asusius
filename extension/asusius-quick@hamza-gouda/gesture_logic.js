@@ -2,16 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Hamza Gouda
 //
-// Pure helpers (no gi imports): what a stream of touchpad swipe and pinch
-// events means. Clutter delivers per-event deltas at UPDATE, so the tracker
-// accumulates them and only decides at END. A swipe counts when the dominant
-// axis travelled SWIPE_DISTANCE logical px and carried DOMINANCE times the
-// other axis; a pinch when the accumulated scale change reached PINCH_SCALE.
-// Tested with gjs -m.
+// Pure helpers (no gi imports): what a stream of touchpad swipe, pinch, and
+// rotate events means. Clutter delivers per-event deltas at UPDATE, so the
+// tracker accumulates them and only decides at END. A swipe counts when the
+// dominant axis travelled SWIPE_DISTANCE logical px and carried DOMINANCE times
+// the other axis; a pinch when the accumulated scale change reached PINCH_SCALE;
+// a rotate when the accumulated angle reached ROTATE_ANGLE without strong pinch
+// scaling. Tested with gjs -m.
 
 export const GESTURES = [
     'swipe3-down', 'swipe3-left', 'swipe3-right', 'swipe4-up', 'swipe4-down', 'swipe4-left', 'swipe4-right',
     'pinch-in', 'pinch-out', 'hold4',
+    'rotate-cw', 'rotate-ccw', 'tap4-double', 'tap5',
+    'swipe5-up', 'swipe5-down', 'swipe5-left', 'swipe5-right',
+    'pinch5-in', 'pinch5-out',
 ];
 
 // Everything a gesture can be bound to; 'none' disables it. These are the
@@ -19,8 +23,10 @@ export const GESTURES = [
 export const ACTIONS = [
     'none', 'overview', 'app-grid', 'show-desktop', 'switch-windows',
     'prev-workspace', 'next-workspace', 'launch-app',
-    'prev-window', 'next-window', 'volume-up', 'volume-down', 'play-pause',
-    'media-next', 'media-prev',
+    'prev-window', 'next-window', 'volume-up', 'volume-down', 'volume-mute',
+    'pause-or-mute', 'mic-mute', 'brightness-up', 'brightness-down',
+    'kbd-brightness-up', 'kbd-brightness-down', 'cycle-profile',
+    'play-pause', 'media-next', 'media-prev',
 ];
 
 // Measured on the owner's FX608JHR: a natural three-finger swipe down accumulates
@@ -29,6 +35,8 @@ export const ACTIONS = [
 export const SWIPE_DISTANCE = 50; // logical px a swipe must travel
 export const PINCH_SCALE = 0.25;  // total scale change a pinch must reach
 export const DOMINANCE = 1.4;     // dominant axis vs the other axis
+export const ROTATE_ANGLE = 25;   // total angle delta (degrees) a rotate must reach
+export const PINCH_ROTATE_SCALE_MAX = 0.15;
 
 // Clutter.TouchpadGesturePhase (values verified against mutter 46)
 export const PHASE_BEGIN = 0;
@@ -40,10 +48,10 @@ export const PHASE_CANCEL = 3;
  * Turns (phase, fingers, dx, dy) calls into completed gesture names.
  *
  * Swipes and pinches are separate paths: for a pinch, dx is the angle delta
- * (ignored) and dy the cumulative scale, so pinch() keeps the latest scale minus 1.0. BEGIN
- * starts a gesture from zero, anything but a matching UPDATE is dropped, and
- * END returns the gesture — or null — and resets, so consecutive gestures do
- * not add up.
+ * (degrees, accumulated) and dy the cumulative scale (tracker stores dy - 1.0).
+ * BEGIN starts a gesture from zero, anything but a matching UPDATE is dropped,
+ * and END returns the gesture — or null — and resets, so consecutive gestures
+ * do not add up.
  */
 export class GestureTracker {
     constructor() {
@@ -65,12 +73,14 @@ export class GestureTracker {
         this._fingers = 0;
         this._dx = 0;
         this._dy = 0;
+        this._angle = 0;
     }
 
     /** The accumulated state, for diagnostics (what a swipe actually carried). */
     stats() {
         return {active: this._active, pinch: this._pinch, fingers: this._fingers,
-                dx: Math.round(this._dx), dy: Math.round(this._dy)};
+                dx: Math.round(this._dx), dy: Math.round(this._dy),
+                angle: Math.round(this._angle)};
     }
 
     _event(pinch, phase, fingers, dx, dy) {
@@ -80,6 +90,7 @@ export class GestureTracker {
             this._fingers = fingers;
             this._dx = 0;
             this._dy = 0;
+            this._angle = 0;
             return null;
         }
         if (phase === PHASE_UPDATE) {
@@ -87,9 +98,11 @@ export class GestureTracker {
                 this.reset();
                 return null;
             }
-            if (pinch)
+            if (pinch) {
+                if (Number.isFinite(dx))
+                    this._angle += dx;
                 this._dy = Number.isFinite(dy) && dy > 0 ? dy - 1 : 0;
-            else {
+            } else {
                 this._dx += dx;
                 this._dy += dy;
             }
@@ -107,9 +120,15 @@ export class GestureTracker {
 
     _decide() {
         if (this._pinch) {
-            if (Math.abs(this._dy) < PINCH_SCALE)
-                return null;
-            return this._dy > 0 ? 'pinch-out' : 'pinch-in';
+            const absAngle = Math.abs(this._angle);
+            const absScale = Math.abs(this._dy);
+            const scaleMag = absScale / PINCH_SCALE;
+            const rotMag = absAngle / ROTATE_ANGLE;
+            if (absAngle >= ROTATE_ANGLE && (absScale < PINCH_ROTATE_SCALE_MAX || rotMag > scaleMag))
+                return this._angle > 0 ? 'rotate-cw' : 'rotate-ccw';
+            if (absScale >= PINCH_SCALE)
+                return this._dy > 0 ? 'pinch-out' : 'pinch-in';
+            return null;
         }
         const absDx = Math.abs(this._dx), absDy = Math.abs(this._dy);
         if (this._fingers === 3) {
@@ -128,6 +147,21 @@ export class GestureTracker {
         }
         return null;
     }
+}
+
+/**
+ * Decide whether smart "pause-or-mute" should emit play-pause or volume-mute.
+ * - Any Playing MPRIS player -> play-pause (remembers 'mpris')
+ * - Recently paused MPRIS player (<= 5 min) -> play-pause to resume it
+ * - Otherwise -> volume-mute (remembers 'mute')
+ */
+export function decidePauseOrMute(statuses, lastMode = null, elapsedMs = Infinity) {
+    const list = Array.isArray(statuses) ? statuses : [];
+    if (list.includes('Playing'))
+        return {key: 'play-pause', nextMode: 'mpris'};
+    if (lastMode === 'mpris' && elapsedMs <= 300_000 && list.includes('Paused'))
+        return {key: 'play-pause', nextMode: 'mpris'};
+    return {key: 'volume-mute', nextMode: 'mute'};
 }
 
 /**

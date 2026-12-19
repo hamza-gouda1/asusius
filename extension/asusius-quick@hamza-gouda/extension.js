@@ -22,6 +22,7 @@ import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/q
 import {AsusdProfileSource, GpuModeSource, PpdProfileSource} from './dbus.js';
 import {GestureWatcher, shellActions} from './gestures.js';
 import {createGestureInput} from './gesture_input.js';
+import {createDaemonIpcSource} from './ipc.js';
 import {
     ICONS, LABELS, PROFILES, ProfileAnnouncer, ProfileModel, chargeLabel, gpuModeName,
     isToggleActive, pickToggleTarget, subtitleFor,
@@ -338,12 +339,26 @@ export default class AsusiusQuickExtension extends Extension {
 
             // Touchpad gestures, off until 'gesture-enabled' says otherwise. The
             // settings are read per gesture, so changed bindings need no restart.
-            this._gestureInput = createGestureInput(Main);
+            const cycleProfile = () => {
+                const choices = this._model?.choices ?? [];
+                if (!choices.length)
+                    return;
+                const cur = this._model.profile;
+                const idx = choices.indexOf(cur);
+                const next = choices[(idx + 1) % choices.length];
+                // Do not suppress announcer so GNOME OSD displays the new profile.
+                this._model.set(next, err => {
+                    if (err)
+                        Main.notifyError('Asusius', `Could not switch profile: ${err.message}`);
+                });
+            };
+            this._gestureInput = createGestureInput(Main, {cycleProfile});
             this._gestures = new GestureWatcher({
                 settings,
                 stage: global.stage,
                 actions: shellActions(Main, Meta, settings, this._gestureInput),
                 input: this._gestureInput,
+                createIpc: createDaemonIpcSource,
                 clutter: Clutter,
             });
             const resetGestureMotion = () => {

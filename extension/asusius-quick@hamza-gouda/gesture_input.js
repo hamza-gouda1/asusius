@@ -2,6 +2,7 @@
 // Copyright (C) Hamza Gouda
 
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -9,17 +10,24 @@ import St from 'gi://St';
 
 import {DesktopDrag} from './drag_desktop.js';
 import {AppDrag} from './drag_switcher.js';
+import {decidePauseOrMute} from './gesture_logic.js';
 
 const MEDIA_KEYS = {
     'volume-up': Clutter.KEY_AudioRaiseVolume,
     'volume-down': Clutter.KEY_AudioLowerVolume,
+    'volume-mute': Clutter.KEY_AudioMute,
+    'mic-mute': Clutter.KEY_AudioMicMute,
+    'brightness-up': Clutter.KEY_MonBrightnessUp,
+    'brightness-down': Clutter.KEY_MonBrightnessDown,
+    'kbd-brightness-up': Clutter.KEY_KbdBrightnessUp,
+    'kbd-brightness-down': Clutter.KEY_KbdBrightnessDown,
     'play-pause': Clutter.KEY_AudioPlay,
     'media-next': Clutter.KEY_AudioNext,
     'media-prev': Clutter.KEY_AudioPrev,
 };
 
 /** Bind pure gesture state to the existing Shell actors and input devices. */
-export function createGestureInput(main) {
+export function createGestureInput(main, options = {}) {
     const focus = () => global.display.focus_window;
     const actor = window => window.get_compositor_private();
     const windows = () => global.workspace_manager.get_active_workspace().list_windows();
@@ -132,6 +140,91 @@ export function createGestureInput(main) {
         desktop.restore(false);
     };
     let keyboard = null;
+    let lastMediaMode = null;
+    let lastMediaAt = 0;
+    const emitMedia = action => {
+        const key = MEDIA_KEYS[action];
+        if (!key)
+            return;
+        try {
+            const backend = global.stage?.get_context?.()?.get_backend?.()
+                ?? Clutter.get_default_backend();
+            keyboard ??= backend.get_default_seat()
+                .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+            const now = GLib.get_monotonic_time();
+            keyboard.notify_keyval(now, key, Clutter.KeyState.PRESSED);
+            keyboard.notify_keyval(now, key, Clutter.KeyState.RELEASED);
+        } catch {
+            keyboard = null;
+        }
+    };
+    const pauseOrMute = () => {
+        const bus = Gio.DBus.session;
+        const nowMs = Math.floor(GLib.get_monotonic_time() / 1000);
+        bus.call(
+            'org.freedesktop.DBus',
+            '/org/freedesktop/DBus',
+            'org.freedesktop.DBus',
+            'ListNames',
+            null,
+            null,
+            Gio.DBusCallFlags.NONE,
+            1000,
+            null,
+            (conn, res) => {
+                let names = [];
+                try {
+                    const reply = conn.call_finish(res);
+                    const all = reply.get_child_value(0).deep_unpack();
+                    names = all.filter(n => n.startsWith('org.mpris.MediaPlayer2.'));
+                } catch {
+                    emitMedia('volume-mute');
+                    lastMediaMode = 'mute';
+                    lastMediaAt = nowMs;
+                    return;
+                }
+                if (!names.length) {
+                    const d = decidePauseOrMute([], lastMediaMode, nowMs - lastMediaAt);
+                    lastMediaMode = d.nextMode;
+                    lastMediaAt = nowMs;
+                    emitMedia(d.key);
+                    return;
+                }
+                let remaining = names.length;
+                const statuses = [];
+                for (const name of names) {
+                    bus.call(
+                        name,
+                        '/org/mpris/MediaPlayer2',
+                        'org.freedesktop.DBus.Properties',
+                        'Get',
+                        new GLib.Variant('(ss)', ['org.mpris.MediaPlayer2.Player', 'PlaybackStatus']),
+                        null,
+                        Gio.DBusCallFlags.NONE,
+                        500,
+                        null,
+                        (c2, r2) => {
+                            try {
+                                const val = c2.call_finish(r2).get_child_value(0).unpack().unpack();
+                                if (typeof val === 'string')
+                                    statuses.push(val);
+                            } catch {
+                                // ignore unresponsive player
+                            }
+                            remaining--;
+                            if (remaining === 0) {
+                                const curMs = Math.floor(GLib.get_monotonic_time() / 1000);
+                                const d = decidePauseOrMute(statuses, lastMediaMode, curMs - lastMediaAt);
+                                lastMediaMode = d.nextMode;
+                                lastMediaAt = curMs;
+                                emitMedia(d.key);
+                            }
+                        },
+                    );
+                }
+            },
+        );
+    };
     return {
         desktop,
         apps,
@@ -146,22 +239,9 @@ export function createGestureInput(main) {
             if (apps.begin(step))
                 apps.end(true);
         },
-        media: action => {
-            const key = MEDIA_KEYS[action];
-            if (!key)
-                return;
-            try {
-                const backend = global.stage?.get_context?.()?.get_backend?.()
-                    ?? Clutter.get_default_backend();
-                keyboard ??= backend.get_default_seat()
-                    .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-                const now = GLib.get_monotonic_time();
-                keyboard.notify_keyval(now, key, Clutter.KeyState.PRESSED);
-                keyboard.notify_keyval(now, key, Clutter.KeyState.RELEASED);
-            } catch {
-                keyboard = null;
-            }
-        },
+        media: emitMedia,
+        pauseOrMute,
+        cycleProfile: options.cycleProfile ?? (() => {}),
         destroy: () => {
             keyboard = null;
         },

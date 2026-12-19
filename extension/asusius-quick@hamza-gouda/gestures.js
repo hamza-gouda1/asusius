@@ -11,6 +11,7 @@
 // outside the shell (tests).
 
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 
 import {GestureSession} from './gesture_session.js';
 import {DesktopToggle} from './desktop.js';
@@ -125,6 +126,14 @@ export function shellActions(main, meta, settings, motion = null) {
         'next-window': () => motion?.switchApp(1),
         'volume-up': () => motion?.media('volume-up'),
         'volume-down': () => motion?.media('volume-down'),
+        'volume-mute': () => motion?.media('volume-mute'),
+        'pause-or-mute': () => motion?.pauseOrMute?.(),
+        'mic-mute': () => motion?.media('mic-mute'),
+        'brightness-up': () => motion?.media('brightness-up'),
+        'brightness-down': () => motion?.media('brightness-down'),
+        'kbd-brightness-up': () => motion?.media('kbd-brightness-up'),
+        'kbd-brightness-down': () => motion?.media('kbd-brightness-down'),
+        'cycle-profile': () => motion?.cycleProfile?.(),
         'play-pause': () => motion?.media('play-pause'),
         'media-next': () => motion?.media('media-next'),
         'media-prev': () => motion?.media('media-prev'),
@@ -140,18 +149,67 @@ export function shellActions(main, meta, settings, motion = null) {
 
 /** Routes configured swipes and holds, and dispatches discrete swipe/pinch actions. */
 export class GestureWatcher {
-    constructor({settings, stage, actions, clutter, tracker, input = null, log = null, debug = null}) {
+    constructor({
+        settings, stage, actions, clutter, tracker,
+        input = null, createIpc = null, timers = null, log = null, debug = null,
+    }) {
         this._settings = settings;
         this._stage = stage;
         this._actions = actions;
         this._clutter = clutter;
         this._tracker = tracker ?? new GestureTracker();
-        this._session = input ? new GestureSession(settings, actions, input) : null;
+        const defaultTimers = timers ?? {
+            schedule: (ms, fn) => {
+                const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                    fn();
+                    return GLib.SOURCE_REMOVE;
+                });
+                return id;
+            },
+            cancelTimer: id => GLib.source_remove(id),
+        };
+        this._session = input ? new GestureSession(settings, actions, input, defaultTimers) : null;
+        this._createIpc = createIpc;
+        this._ipc = null;
+        this._ipcSig = 0;
+        this._enabledSig = 0;
+        this._lastEvdevTs = -1;
         this._log = log ?? (msg => console.debug(`[${LOG_TAG}] ${msg}`));
         this._debug = debug ?? (msg => console.debug(`[${LOG_TAG}] ${msg}`));
         this._handler = 0;
         this._usingFilter = false;
         this._startedOverview = false;
+    }
+
+    _syncIpc() {
+        const want = Boolean(this._createIpc && this._session && this._settings.get_boolean('gesture-enabled'));
+        if (want && !this._ipc) {
+            this._ipc = this._createIpc();
+            this._ipcSig = this._ipc.connect(() => {
+                const ev = this._ipc?.lastEvent;
+                if (!ev || ev.event !== 'touchpad_gesture')
+                    return;
+                if (typeof ev.ts === 'number') {
+                    if (ev.ts === this._lastEvdevTs)
+                        return;
+                    this._lastEvdevTs = ev.ts;
+                }
+                const gesture = ev.data?.gesture;
+                if (typeof gesture !== 'string')
+                    return;
+                if (!(this._actions.actionAllowed?.() ?? true))
+                    return;
+                const nowMs = Math.floor(GLib.get_monotonic_time() / 1000);
+                if (this._session?.evdevGesture(gesture, nowMs))
+                    this._log(`evdev ${gesture}`);
+            });
+        } else if (!want && this._ipc) {
+            if (this._ipcSig)
+                this._ipc.disconnect(this._ipcSig);
+            this._ipcSig = 0;
+            this._ipc.destroy();
+            this._ipc = null;
+        }
     }
 
     enable() {
@@ -165,9 +223,23 @@ export class GestureWatcher {
             this._handler = this._stage.connect('captured-event', (stage, event) => this._event(event));
             this._usingFilter = false;
         }
+        if (this._createIpc && typeof this._settings.connect === 'function')
+            this._enabledSig = this._settings.connect('changed::gesture-enabled', () => this._syncIpc());
+        this._syncIpc();
     }
 
     disable() {
+        if (this._enabledSig && typeof this._settings.disconnect === 'function') {
+            this._settings.disconnect(this._enabledSig);
+            this._enabledSig = 0;
+        }
+        if (this._ipc) {
+            if (this._ipcSig)
+                this._ipc.disconnect(this._ipcSig);
+            this._ipcSig = 0;
+            this._ipc.destroy();
+            this._ipc = null;
+        }
         if (!this._handler)
             return;
         if (this._usingFilter)
@@ -227,8 +299,10 @@ export class GestureWatcher {
         if (phase === PHASE_BEGIN || phase === PHASE_END)
             this._debug(`${pinch ? 'pinch' : 'swipe'} fingers=${fingers} phase=${phase === PHASE_BEGIN ? 'begin' : 'end'}`);
         if (this._session) {
-            if (pinch && phase === PHASE_BEGIN)
-                this._session.cancel();
+            if (pinch && this._session.pinch(phase, fingers, dx, dy, event.get_time())) {
+                this._tracker.reset();
+                return this._clutter.EVENT_STOP;
+            }
             if (!pinch && this._session.swipe(phase, fingers, sx, sy,
                 event.get_time()))
                 return this._clutter.EVENT_STOP;

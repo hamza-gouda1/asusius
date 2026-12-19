@@ -22,12 +22,20 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for a three-finger swipe down</summary>
-      <description>Only fires on the desktop: while the overview is up the shell uses the gesture itself to close it again. One of none, overview, app-grid, show-desktop, switch-windows, prev-workspace, next-workspace, launch-app, prev-window, next-window, volume-up, volume-down, play-pause, media-next or media-prev.</description>
+      <description>Only fires on the desktop: while the overview is up the shell uses the gesture itself to close it again.</description>
     </key>
     <key name="gesture-swipe3-left" type="s">
       <default>'none'</default>
@@ -44,6 +52,14 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
@@ -66,6 +82,14 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
@@ -88,12 +112,50 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for a four-finger tap</summary>
-      <description>Runs when four fingers touch the touchpad and lift again within 450 ms without moving or sliding: a tap, not a hold. Moving into a swipe, changing the finger count, or resting past the window cancels it.</description>
+      <description>Fires instantaneously via asusiusd passive evdev when touchpad access is available, falling back automatically to Mutter TOUCHPAD_HOLD (within 450 ms without movement).</description>
+    </key>
+    <key name="gesture-tap4-double" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a four-finger double-tap</summary>
+      <description>Runs on two quick four-finger taps within 260 ms. When bound, single four-finger taps wait briefly to distinguish double-taps.</description>
     </key>
     <key name="gesture-swipe4-up" type="s">
       <default>'none'</default>
@@ -110,12 +172,20 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for a four-finger swipe up</summary>
-      <description>One of none, overview, app-grid, show-desktop, switch-windows, prev-workspace, next-workspace, launch-app, prev-window, next-window, volume-up, volume-down, play-pause, media-next or media-prev.</description>
+      <description>One of the supported gesture actions. Volume and brightness actions step continuously during travel.</description>
     </key>
     <key name="gesture-swipe4-down" type="s">
       <default>'none'</default>
@@ -132,12 +202,20 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for a four-finger swipe down</summary>
-      <description>One of none, overview, app-grid, show-desktop, switch-windows, prev-workspace, next-workspace, launch-app, prev-window, next-window, volume-up, volume-down, play-pause, media-next or media-prev.</description>
+      <description>One of the supported gesture actions. Volume and brightness actions step continuously during travel.</description>
     </key>
     <key name="gesture-swipe4-left" type="s">
       <default>'none'</default>
@@ -154,12 +232,20 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for a four-finger swipe left</summary>
-      <description>One of none, overview, app-grid, show-desktop, switch-windows, prev-workspace, next-workspace, launch-app, prev-window, next-window, volume-up, volume-down, play-pause, media-next or media-prev.</description>
+      <description>One of the supported gesture actions. Volume and brightness actions step continuously during travel.</description>
     </key>
     <key name="gesture-swipe4-right" type="s">
       <default>'none'</default>
@@ -176,12 +262,20 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for a four-finger swipe right</summary>
-      <description>One of none, overview, app-grid, show-desktop, switch-windows, prev-workspace, next-workspace, launch-app, prev-window, next-window, volume-up, volume-down, play-pause, media-next or media-prev.</description>
+      <description>One of the supported gesture actions. Volume and brightness actions step continuously during travel.</description>
     </key>
     <key name="gesture-pinch-in" type="s">
       <default>'none'</default>
@@ -198,12 +292,20 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for pinching in</summary>
-      <description>Fingers drawn together, the pinch shrinking. One of none, overview, app-grid, show-desktop, switch-windows, prev-workspace, next-workspace, launch-app, prev-window, next-window, volume-up, volume-down, play-pause, media-next or media-prev.</description>
+      <description>Fingers drawn together, the pinch shrinking.</description>
     </key>
     <key name="gesture-pinch-out" type="s">
       <default>'none'</default>
@@ -220,12 +322,290 @@
         <choice value='next-window'/>
         <choice value='volume-up'/>
         <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
         <choice value='play-pause'/>
         <choice value='media-next'/>
         <choice value='media-prev'/>
       </choices>
       <summary>Action for pinching out</summary>
-      <description>Fingers spread apart, the pinch growing. One of none, overview, app-grid, show-desktop, switch-windows, prev-workspace, next-workspace, launch-app, prev-window, next-window, volume-up, volume-down, play-pause, media-next or media-prev.</description>
+      <description>Fingers spread apart, the pinch growing.</description>
+    </key>
+    <key name="gesture-rotate-cw" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for rotating fingers clockwise</summary>
+      <description>Twist fingers clockwise on the touchpad. Volume and brightness actions step continuously every 15 degrees.</description>
+    </key>
+    <key name="gesture-rotate-ccw" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for rotating fingers counter-clockwise</summary>
+      <description>Twist fingers counter-clockwise on the touchpad. Volume and brightness actions step continuously every 15 degrees.</description>
+    </key>
+    <key name="gesture-tap5" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a five-finger tap</summary>
+      <description>Requires asusiusd passive evdev touchpad access (user in the input group).</description>
+    </key>
+    <key name="gesture-swipe5-up" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a five-finger swipe up</summary>
+      <description>Requires asusiusd passive evdev touchpad access (user in the input group).</description>
+    </key>
+    <key name="gesture-swipe5-down" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a five-finger swipe down</summary>
+      <description>Requires asusiusd passive evdev touchpad access (user in the input group).</description>
+    </key>
+    <key name="gesture-swipe5-left" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a five-finger swipe left</summary>
+      <description>Requires asusiusd passive evdev touchpad access (user in the input group).</description>
+    </key>
+    <key name="gesture-swipe5-right" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a five-finger swipe right</summary>
+      <description>Requires asusiusd passive evdev touchpad access (user in the input group).</description>
+    </key>
+    <key name="gesture-pinch5-in" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a five-finger pinch in</summary>
+      <description>Requires asusiusd passive evdev touchpad access (user in the input group).</description>
+    </key>
+    <key name="gesture-pinch5-out" type="s">
+      <default>'none'</default>
+      <choices>
+        <choice value='none'/>
+        <choice value='overview'/>
+        <choice value='app-grid'/>
+        <choice value='show-desktop'/>
+        <choice value='switch-windows'/>
+        <choice value='prev-workspace'/>
+        <choice value='next-workspace'/>
+        <choice value='launch-app'/>
+        <choice value='prev-window'/>
+        <choice value='next-window'/>
+        <choice value='volume-up'/>
+        <choice value='volume-down'/>
+        <choice value='volume-mute'/>
+        <choice value='pause-or-mute'/>
+        <choice value='mic-mute'/>
+        <choice value='brightness-up'/>
+        <choice value='brightness-down'/>
+        <choice value='kbd-brightness-up'/>
+        <choice value='kbd-brightness-down'/>
+        <choice value='cycle-profile'/>
+        <choice value='play-pause'/>
+        <choice value='media-next'/>
+        <choice value='media-prev'/>
+      </choices>
+      <summary>Action for a five-finger pinch out</summary>
+      <description>Requires asusiusd passive evdev touchpad access (user in the input group).</description>
     </key>
     <key name="gesture-launch-app" type="s">
       <default>''</default>

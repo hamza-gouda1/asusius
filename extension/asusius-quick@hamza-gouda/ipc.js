@@ -304,3 +304,7 @@ export class DaemonIpcSource extends Emitter {
         this.clear();
     }
 }
+
+export function createDaemonIpcSource(options = {}) {
+    return new DaemonIpcSource(options);
+}

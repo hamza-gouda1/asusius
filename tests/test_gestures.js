@@ -28,13 +28,18 @@ const {PHASE_BEGIN, PHASE_UPDATE, PHASE_END, PHASE_CANCEL} = L;
 // --- tables -------------------------------------------------------------------
 eq(L.GESTURES,
     ['swipe3-down', 'swipe3-left', 'swipe3-right', 'swipe4-up', 'swipe4-down', 'swipe4-left', 'swipe4-right',
-        'pinch-in', 'pinch-out', 'hold4'], 'gestures');
+        'pinch-in', 'pinch-out', 'hold4',
+        'rotate-cw', 'rotate-ccw', 'tap4-double', 'tap5',
+        'swipe5-up', 'swipe5-down', 'swipe5-left', 'swipe5-right',
+        'pinch5-in', 'pinch5-out'], 'gestures');
 eq(L.ACTIONS,
     ['none', 'overview', 'app-grid', 'show-desktop', 'switch-windows',
         'prev-workspace', 'next-workspace', 'launch-app',
-        'prev-window', 'next-window', 'volume-up', 'volume-down', 'play-pause',
-        'media-next', 'media-prev'], 'actions');
-eq([L.SWIPE_DISTANCE, L.PINCH_SCALE, L.DOMINANCE], [50, 0.25, 1.4], 'thresholds');
+        'prev-window', 'next-window', 'volume-up', 'volume-down', 'volume-mute',
+        'pause-or-mute', 'mic-mute', 'brightness-up', 'brightness-down',
+        'kbd-brightness-up', 'kbd-brightness-down', 'cycle-profile',
+        'play-pause', 'media-next', 'media-prev'], 'actions');
+eq([L.SWIPE_DISTANCE, L.PINCH_SCALE, L.DOMINANCE, L.ROTATE_ANGLE], [50, 0.25, 1.4, 25], 'thresholds');
 
 // --- Clutter constants ------------------------------------------------------------
 // Clutter's typelib ships with mutter, outside gjs's default search path. Load
@@ -158,6 +163,25 @@ eq(runPinch([[0, 1.125], [0, 1.25]]), 'pinch-out', 'exactly +0.25 counts');
 eq(runPinch([[0, 0.875], [0, 0.75]]), 'pinch-in', 'exactly -0.25 counts');
 eq(runPinch([[1000, 1], [-1000, 1]]), null, 'angle deltas (dx) never count');
 eq(runPinch([[0, 1.2], [0, 1.0]]), null, 'a pinch that undoes itself is nothing');
+eq(runPinch([[15, 1.0], [10, 1.0]]), 'rotate-cw', '25 deg clockwise counts as rotate-cw');
+eq(runPinch([[-12, 1.0], [-14, 1.0]]), 'rotate-ccw', '-26 deg counter-clockwise counts as rotate-ccw');
+eq(runPinch([[24, 1.0]]), null, '24 deg is below rotate threshold');
+eq(runPinch([[30, 1.4]]), 'pinch-out', 'strong pinch dominates modest rotation');
+eq(runPinch([[60, 1.26]]), 'rotate-cw', 'strong rotation dominates modest pinch');
+
+// --- decidePauseOrMute -------------------------------------------------------------------------
+eq(L.decidePauseOrMute(['Playing'], null, Infinity),
+    {key: 'play-pause', nextMode: 'mpris'}, 'playing MPRIS triggers play-pause');
+eq(L.decidePauseOrMute(['Paused'], 'mpris', 60_000),
+    {key: 'play-pause', nextMode: 'mpris'}, 'recently paused MPRIS resumes via play-pause');
+eq(L.decidePauseOrMute(['Paused'], 'mpris', 300_001),
+    {key: 'volume-mute', nextMode: 'mute'}, 'stale paused MPRIS falls back to mute');
+eq(L.decidePauseOrMute(['Paused'], 'mute', 1000),
+    {key: 'volume-mute', nextMode: 'mute'}, 'paused MPRIS after mute stays mute');
+eq(L.decidePauseOrMute(['Stopped'], null, Infinity),
+    {key: 'volume-mute', nextMode: 'mute'}, 'stopped MPRIS triggers mute');
+eq(L.decidePauseOrMute([], 'mpris', 1000),
+    {key: 'volume-mute', nextMode: 'mute'}, 'no MPRIS players triggers mute');
 
 // --- reset between gestures ----------------------------------------------------------------------
 {
@@ -688,6 +712,87 @@ function makeWatcher({bindings = {}, enabled = true, overview = false,
         'actionAllowed=true fires pinch without calling get_gesture_motion_delta_unaccelerated');
     watcher.disable();
     eq([filters.size, removedFilters.length], [0, 1], 'disable removes Clutter event filter');
+}
+
+// --- lazy IPC connect/disconnect & evdev touchpad_gesture dispatch ----------------------------
+{
+    let enabled = false;
+    let listeners = new Map();
+    let nextSig = 1;
+    let created = 0;
+    let destroyed = 0;
+    let ipcListeners = new Map();
+    let fakeIpc = null;
+    const settings = {
+        get_boolean: () => enabled,
+        get_string: k => ({
+            'gesture-tap5': 'mic-mute',
+            'gesture-hold4': 'pause-or-mute',
+        })[k] ?? 'none',
+        connect: (_sig, fn) => {
+            const id = nextSig++;
+            listeners.set(id, fn);
+            return id;
+        },
+        disconnect: id => listeners.delete(id),
+    };
+    const createIpc = () => {
+        created++;
+        fakeIpc = {
+            lastEvent: null,
+            connect: fn => {
+                const id = nextSig++;
+                ipcListeners.set(id, fn);
+                return id;
+            },
+            disconnect: id => ipcListeners.delete(id),
+            destroy: () => {
+                destroyed++;
+                ipcListeners.clear();
+            },
+            emit: ev => {
+                fakeIpc.lastEvent = ev;
+                for (const fn of ipcListeners.values())
+                    fn();
+            },
+        };
+        return fakeIpc;
+    };
+    const fired = [];
+    const actions = {
+        actionAllowed: () => true,
+        'mic-mute': () => fired.push('mic-mute'),
+        'pause-or-mute': () => fired.push('pause-or-mute'),
+    };
+    const input = {
+        dragAllowed: () => true,
+        mediaAllowed: () => true,
+        desktop: {begin: () => false, update() {}, end() {}, cancel() {}, restore() {}},
+        apps: {begin: () => false, update() {}, end() {}, cancel() {}, destroy() {}},
+    };
+    const stage = {connect: () => 1, disconnect: () => {}};
+    const watcher = new G.GestureWatcher({
+        settings, stage, actions, input, createIpc,
+        timers: {schedule: () => 1, cancelTimer: () => {}},
+        clutter: {EventType: {TOUCHPAD_SWIPE: 14, TOUCHPAD_PINCH: 13, TOUCHPAD_HOLD: 15}, EVENT_PROPAGATE: false, EVENT_STOP: true},
+        log: () => {}, debug: () => {},
+    });
+    watcher.enable();
+    eq([created, destroyed], [0, 0], 'IPC stays disconnected when gesture-enabled is false');
+    enabled = true;
+    for (const fn of listeners.values())
+        fn();
+    eq([created, destroyed], [1, 0], 'IPC connects lazily when gesture-enabled turns true');
+    fakeIpc.emit({v: 1, event: 'touchpad_gesture', ts: 100.5, data: {gesture: 'tap5', fingers: 5}});
+    fakeIpc.emit({v: 1, event: 'touchpad_gesture', ts: 100.5, data: {gesture: 'tap5', fingers: 5}});
+    fakeIpc.emit({v: 1, event: 'touchpad_gesture', ts: 101.0, data: {gesture: 'tap4', fingers: 4}});
+    eq(fired, ['mic-mute', 'pause-or-mute'], 'evdev events dispatch and dedup by timestamp');
+    enabled = false;
+    for (const fn of listeners.values())
+        fn();
+    eq([created, destroyed], [1, 1], 'IPC destroys cleanly when gesture-enabled turns false');
+    watcher.disable();
+    eq(listeners.size, 0, 'disable disconnects settings listener');
 }
 
 print(`${passed} passed, ${failed} failed`);

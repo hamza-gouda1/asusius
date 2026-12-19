@@ -191,5 +191,88 @@ function fixture(desktopHidden = false) {
     gs.hold(END, 4, 500);
     equal(fired, ['play-pause'], 'hold4 still triggers media bindings while mediaAllowed is true');
 }
+{
+    // Stepped 4-finger horizontal brightness & vertical kbd-brightness + stepped rotation
+    const calls = [];
+    const bindings = {
+        'swipe4-left': 'brightness-down',
+        'swipe4-right': 'brightness-up',
+        'swipe4-up': 'kbd-brightness-up',
+        'swipe4-down': 'kbd-brightness-down',
+        'rotate-cw': 'volume-up',
+        'rotate-ccw': 'volume-down',
+    };
+    const {input} = fixture();
+    const settings = {get_boolean: () => true, get_string: k => bindings[k.slice(8)] ?? 'none'};
+    const actions = Object.fromEntries(
+        ['brightness-up', 'brightness-down', 'kbd-brightness-up', 'kbd-brightness-down', 'volume-up', 'volume-down']
+            .map(a => [a, () => calls.push(a)]),
+    );
+    const gs = new GestureSession(settings, actions, input);
+    gs.swipe(BEGIN, 4, 0, 0, 0);
+    equal(gs.swipe(UPDATE, 4, 57, 0, 50), true, 'horizontal stepped 4-finger swipe is consumed');
+    gs.swipe(END, 4, 0, 0, 80);
+    gs.swipe(BEGIN, 4, 0, 0, 100);
+    gs.swipe(UPDATE, 4, 0, -29, 130);
+    gs.swipe(END, 4, 0, 0, 150);
+    gs.pinch(BEGIN, 2, 0, 1.0, 200);
+    equal(gs.pinch(UPDATE, 2, 10, 1.0, 210), false, 'sub-15 deg rotation stays uncaptured');
+    equal(gs.pinch(UPDATE, 2, 21, 1.0, 220), true, 'rotation >= 15 deg captures and steps');
+    gs.pinch(UPDATE, 2, -16, 1.0, 230);
+    gs.pinch(END, 2, 0, 1.0, 240);
+    equal(calls, ['brightness-up', 'brightness-up', 'kbd-brightness-up', 'volume-up', 'volume-up', 'volume-down'],
+        '4-finger brightness/kbd-brightness and stepped dial rotation fire cleanly');
+}
+{
+    // evdev tap4 instant fire, dedup against hold(4) in both directions, double-tap timer, and 5-finger dispatch
+    const calls = [];
+    const scheduled = [];
+    const cancelled = [];
+    let nextId = 1;
+    const timers = {
+        schedule: (ms, fn) => {
+            const id = nextId++;
+            scheduled.push({id, ms, fn});
+            return id;
+        },
+        cancelTimer: id => cancelled.push(id),
+    };
+    const bindings = {hold4: 'pause-or-mute', tap5: 'mic-mute', 'swipe5-up': 'cycle-profile'};
+    const {input} = fixture();
+    const settings = {get_boolean: () => true, get_string: k => bindings[k.slice(8)] ?? 'none'};
+    const actions = Object.fromEntries(
+        ['pause-or-mute', 'mic-mute', 'cycle-profile', 'volume-mute'].map(a => [a, () => calls.push(a)]),
+    );
+    const gs = new GestureSession(settings, actions, input, timers);
+
+    // Without tap4-double bound, tap4 fires immediately (no timer)
+    equal(gs.evdevGesture('tap4', 100), true, 'evdev tap4 fires immediately');
+    equal([calls, scheduled.length], [['pause-or-mute'], 0], 'no double-tap delay when unbound');
+    // hold(4) arriving 200ms later is deduplicated
+    gs.hold(BEGIN, 4, 150);
+    gs.hold(END, 4, 300);
+    equal(calls, ['pause-or-mute'], 'hold4 after evdev tap4 within 500 ms is deduped');
+
+    // Reverse order: hold(4) first, evdev tap4 within 500ms deduped
+    gs.hold(BEGIN, 4, 1000);
+    gs.hold(END, 4, 1100);
+    equal(gs.evdevGesture('tap4', 1200), false, 'evdev tap4 after hold4 within 500 ms is deduped');
+    equal(calls.length, 2, 'only one tap fired for hold+evdev pair');
+
+    // 5-finger gestures dispatch directly
+    equal(gs.evdevGesture('tap5', 2000), true, 'tap5 dispatches');
+    equal(gs.evdevGesture('swipe5-up', 2100), true, 'swipe5-up dispatches');
+    equal(calls.slice(2), ['mic-mute', 'cycle-profile'], '5-finger actions ran');
+
+    // With tap4-double bound: single tap waits, second tap cancels timer and runs double action
+    bindings['tap4-double'] = 'volume-mute';
+    gs.evdevGesture('tap4', 3000);
+    equal([calls.length, scheduled.length], [4, 1], 'single tap schedules 260ms timer');
+    scheduled[0].fn();
+    equal(calls.at(-1), 'pause-or-mute', 'expired timer fires single-tap action');
+    gs.evdevGesture('tap4', 4000);
+    gs.evdevGesture('tap4', 4150);
+    equal([cancelled.length, calls.at(-1)], [1, 'volume-mute'], 'second tap cancels timer and fires double-tap');
+}
 
 print(`gesture session: ${passed} passed, 0 failed`);
