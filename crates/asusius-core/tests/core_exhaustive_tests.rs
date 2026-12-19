@@ -657,6 +657,20 @@ gpu_id_roundtrip_case!(gpu_rt_4, 4, GpuMode::AsusEgpu, "asus_egpu");
 gpu_id_roundtrip_case!(gpu_rt_5, 5, GpuMode::AsusMuxDgpu, "asus_mux_dgpu");
 gpu_id_roundtrip_case!(gpu_rt_6, 6, GpuMode::None, "none");
 
+#[test]
+fn cardwire_gpu_id_roundtrip() {
+    for (id, mode, name) in [
+        (0, GpuMode::Integrated, "integrated"),
+        (1, GpuMode::Hybrid, "hybrid"),
+        (2, GpuMode::Manual, "manual"),
+        (3, GpuMode::Smart, "smart"),
+    ] {
+        assert_eq!(GpuMode::from_cardwire_u32(id).unwrap(), mode);
+        assert_eq!(mode.to_cardwire_u32(), Some(id));
+        assert_eq!(GpuMode::parse_name(name).unwrap(), mode);
+    }
+}
+
 macro_rules! quirk_board_case {
     ($fn_name:ident, $board:literal, $cpu:expr, $drv:expr) => {
         #[test]

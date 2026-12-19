@@ -145,7 +145,37 @@ impl Profile {
     }
 }
 
-/// supergfxd GfxMode numbering.
+/// GPU mode management backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuBackend {
+    Cardwire,
+    #[default]
+    Supergfxd,
+}
+
+impl GpuBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cardwire => "cardwire",
+            Self::Supergfxd => "supergfxd",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cardwire => "cardwire",
+            Self::Supergfxd => "supergfxd (legacy fallback)",
+        }
+    }
+
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Self::Supergfxd)
+    }
+}
+
+/// GPU operating modes. Variants 0..=6 match supergfxd GfxMode numbering;
+/// `Manual` and `Smart` are cardwire modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GpuMode {
@@ -156,6 +186,8 @@ pub enum GpuMode {
     AsusEgpu = 4,
     AsusMuxDgpu = 5,
     None = 6,
+    Manual = 7,
+    Smart = 8,
 }
 
 impl GpuMode {
@@ -172,6 +204,45 @@ impl GpuMode {
         }
     }
 
+    pub fn to_supergfx_u32(self) -> Option<u32> {
+        match self {
+            Self::Hybrid => Some(0),
+            Self::Integrated => Some(1),
+            Self::NvidiaNoModeset => Some(2),
+            Self::Vfio => Some(3),
+            Self::AsusEgpu => Some(4),
+            Self::AsusMuxDgpu => Some(5),
+            Self::None => Some(6),
+            Self::Manual | Self::Smart => None,
+        }
+    }
+
+    /// Decode `org.opengamingcollective.cardwire.Mode` numbering (`0..=3`).
+    pub fn from_cardwire_u32(v: u32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Integrated),
+            1 => Ok(Self::Hybrid),
+            2 => Ok(Self::Manual),
+            3 => Ok(Self::Smart),
+            _ => Err(AsusiusError::Validation(format!(
+                "unknown cardwire GPU mode id {v}"
+            ))),
+        }
+    }
+
+    /// Encode into `org.opengamingcollective.cardwire.Mode` numbering (`0..=3`).
+    pub fn to_cardwire_u32(self) -> Option<u32> {
+        match self {
+            Self::Integrated => Some(0),
+            Self::Hybrid => Some(1),
+            Self::Manual => Some(2),
+            Self::Smart => Some(3),
+            Self::NvidiaNoModeset | Self::Vfio | Self::AsusEgpu | Self::AsusMuxDgpu | Self::None => {
+                None
+            }
+        }
+    }
+
     pub fn parse_name(text: &str) -> Result<Self> {
         match text.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "hybrid" => Ok(Self::Hybrid),
@@ -180,6 +251,8 @@ impl GpuMode {
             "vfio" => Ok(Self::Vfio),
             "asus_egpu" => Ok(Self::AsusEgpu),
             "asus_mux_dgpu" | "ultimate" => Ok(Self::AsusMuxDgpu),
+            "manual" => Ok(Self::Manual),
+            "smart" => Ok(Self::Smart),
             "none" => Ok(Self::None),
             _ => Err(AsusiusError::Validation(format!(
                 "unknown GPU mode {text:?}"
@@ -196,6 +269,8 @@ impl GpuMode {
             Self::AsusEgpu => "asus_egpu",
             Self::AsusMuxDgpu => "asus_mux_dgpu",
             Self::None => "none",
+            Self::Manual => "manual",
+            Self::Smart => "smart",
         }
     }
 }
@@ -233,6 +308,8 @@ pub struct GpuStatus {
     pub pending_mode: Option<GpuMode>,
     pub pending_action: Option<GpuAction>,
     pub dgpu_power: Option<String>,
+    #[serde(default)]
+    pub backend: GpuBackend,
 }
 
 /// An integer firmware attribute whose firmware min/max are hard bounds.

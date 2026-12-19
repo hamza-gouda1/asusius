@@ -106,6 +106,48 @@ fn gpu_mode_and_action_roundtrip() {
 }
 
 #[test]
+fn cardwire_gpu_mode_and_backend_roundtrip() {
+    use asusius_core::GpuBackend;
+
+    assert_eq!(GpuBackend::Cardwire.as_str(), "cardwire");
+    assert_eq!(GpuBackend::Cardwire.display_name(), "cardwire");
+    assert!(!GpuBackend::Cardwire.is_legacy());
+    assert_eq!(GpuBackend::Supergfxd.as_str(), "supergfxd");
+    assert_eq!(
+        GpuBackend::Supergfxd.display_name(),
+        "supergfxd (legacy fallback)"
+    );
+    assert!(GpuBackend::Supergfxd.is_legacy());
+    assert_eq!(GpuBackend::default(), GpuBackend::Supergfxd);
+
+    for (id, mode, name) in [
+        (0, GpuMode::Integrated, "integrated"),
+        (1, GpuMode::Hybrid, "hybrid"),
+        (2, GpuMode::Manual, "manual"),
+        (3, GpuMode::Smart, "smart"),
+    ] {
+        assert_eq!(GpuMode::from_cardwire_u32(id).unwrap(), mode);
+        assert_eq!(mode.to_cardwire_u32(), Some(id));
+        assert_eq!(mode.as_str(), name);
+        assert_eq!(GpuMode::parse_name(name).unwrap(), mode);
+    }
+    assert!(GpuMode::from_cardwire_u32(4).is_err());
+    assert!(GpuMode::from_cardwire_u32(99).is_err());
+    assert_eq!(GpuMode::AsusMuxDgpu.to_cardwire_u32(), None);
+    assert_eq!(GpuMode::Vfio.to_cardwire_u32(), None);
+    assert_eq!(GpuMode::Manual.to_supergfx_u32(), None);
+    assert_eq!(GpuMode::Smart.to_supergfx_u32(), None);
+    assert_eq!(GpuMode::Hybrid.to_supergfx_u32(), Some(0));
+    assert_eq!(GpuMode::Integrated.to_supergfx_u32(), Some(1));
+    assert_eq!(GpuMode::AsusMuxDgpu.to_supergfx_u32(), Some(5));
+
+    // Legacy JSON without `backend` defaults cleanly to Supergfxd.
+    let legacy_json = r#"{"mode":"hybrid","supported":["integrated","hybrid"],"pending_mode":null,"pending_action":null,"dgpu_power":"suspended"}"#;
+    let decoded: asusius_core::GpuStatus = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded.backend, GpuBackend::Supergfxd);
+}
+
+#[test]
 fn capability_names_match_expected() {
     assert_eq!(Capability::ALL.len(), 10);
     assert_eq!(Capability::PowerLimits.as_str(), "power_limits");
