@@ -365,7 +365,7 @@ pub fn build_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "set_gpu_mode",
             title: "Set GPU mode (high risk)",
-            description: "HIGH RISK. Switch GPU mode through supergfxd.",
+            description: "HIGH RISK. Switch GPU mode through cardwire (or legacy supergfxd fallback).",
             tier: ToolTier::High,
             rate_per_min: 4,
             writes: true,
@@ -374,7 +374,7 @@ pub fn build_tool_specs() -> Vec<ToolSpec> {
             schema: wobj(
                 serde_json::Map::from_iter([(
                     "mode".into(),
-                    json!({"type": "string", "enum": ["integrated", "hybrid", "ultimate", "asus_mux_dgpu"]}),
+                    json!({"type": "string", "enum": ["integrated", "hybrid", "smart", "manual", "ultimate", "asus_mux_dgpu"]}),
                 )]),
                 &["mode"],
             ),

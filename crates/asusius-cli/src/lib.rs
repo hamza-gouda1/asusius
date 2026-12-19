@@ -1123,9 +1123,9 @@ pub fn probe_capabilities_live(
             if let Ok(Ok(d)) =
                 tokio::time::timeout(Duration::from_millis(800), ZbusTransport::system()).await
             {
-                if d.get_gpu_status().await.is_ok() {
+                if let Ok(gs) = d.get_gpu_status().await {
                     caps.insert(Capability::GpuMode, CapStatus::ok());
-                    backends.insert(Capability::GpuMode, "supergfxd".into());
+                    backends.insert(Capability::GpuMode, gs.backend.display_name().into());
                 }
                 if d.get_kbd_rgb().await.is_ok() {
                     caps.insert(Capability::KbdRgb, CapStatus::ok());
@@ -1210,12 +1210,14 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
 
         tools = json!({
             "asusctl": probe_cmd_first_line("asusctl", &["--version"], ctx),
+            "cardwire": probe_cmd_first_line("cardwire", &["--version"], ctx),
             "supergfxctl": probe_cmd_first_line("supergfxctl", &["--version"], ctx),
             "gnome_shell": probe_cmd_first_line("gnome-shell", &["--version"], ctx),
             "polkit_helper": helper_path,
             "extension_installed": extension_installed,
             "services": {
                 "asusd": probe_systemctl_active("asusd.service", false),
+                "cardwired": probe_systemctl_active("cardwired.service", false),
                 "supergfxd": probe_systemctl_active("supergfxd.service", false),
                 "power_profiles": ppd_active,
                 "asusiusd": probe_systemctl_active("asusiusd.service", true),
@@ -1384,16 +1386,18 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
         let opt_s =
             |k: &str| -> &str { tools.get(k).and_then(|v| v.as_str()).unwrap_or("missing") };
         lines.push(format!(
-            "Tools: asusctl={} | supergfxctl={} | gnome-shell={}",
+            "Tools: asusctl={} | cardwire={} | supergfxctl(legacy)={} | gnome-shell={}",
             opt_s("asusctl"),
+            opt_s("cardwire"),
             opt_s("supergfxctl"),
             opt_s("gnome_shell")
         ));
         if let Some(svcs) = tools.get("services").and_then(|v| v.as_object()) {
             let s_opt = |k: &str| -> &str { svcs.get(k).and_then(|v| v.as_str()).unwrap_or("?") };
             lines.push(format!(
-                "Services: asusd={} | supergfxd={} | ppd={} | asusiusd={}",
+                "Services: asusd={} | cardwired={} | supergfxd(legacy)={} | ppd={} | asusiusd={}",
                 s_opt("asusd"),
+                s_opt("cardwired"),
                 s_opt("supergfxd"),
                 s_opt("power_profiles"),
                 s_opt("asusiusd")
