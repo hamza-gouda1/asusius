@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::nvml::{DgpuStateMachine, NvmlProcessEntry, NvmlProvider, NvmlSession, NvmlSnapshot};
+use crate::nvml::{NvmlProcessEntry, NvmlProvider, NvmlSession, NvmlSnapshot};
 use crate::pci::lookup_pci_device_name;
 use crate::procs::ProcEntry;
 use crate::sysfs::{read_i64, read_trimmed, SysfsBackend};
@@ -727,7 +727,6 @@ pub struct TelemetrySampler {
     cached_epp: Option<String>,
     cached_turbo_enabled: Option<bool>,
     cached_policy_groups: Vec<CpuPolicyGroup>,
-    dgpu_sm: DgpuStateMachine,
     fan_peaks: BTreeMap<String, u32>,
     nvml: Box<dyn NvmlProvider>,
     nvml_session_shutdown_cb: Option<Box<dyn Fn() + Send + Sync>>,
@@ -763,7 +762,6 @@ impl TelemetrySampler {
             cached_epp: None,
             cached_turbo_enabled: None,
             cached_policy_groups: Vec::new(),
-            dgpu_sm: DgpuStateMachine::new(),
             fan_peaks: BTreeMap::new(),
             nvml,
             nvml_session_shutdown_cb: shutdown_cb,
@@ -1465,7 +1463,7 @@ impl TelemetrySampler {
             if let Some(cb) = &self.nvml_session_shutdown_cb {
                 cb();
             }
-            self.dgpu_sm.shutdown_if_open();
+            self.nvml.shutdown_if_open();
             let state_label: String = match rt.as_deref() {
                 Some("suspended") => "suspended",
                 Some("error") => "lost",
@@ -1683,7 +1681,7 @@ impl TelemetrySampler {
         now_s: f64,
     ) -> (Vec<DrmClientEntry>, BTreeMap<String, f64>, usize) {
         const RESCAN_S: f64 = 10.0;
-        if (now_s - self.last_drm_fd_scan) >= RESCAN_S || self.cached_drm_fds.is_empty() {
+        if (now_s - self.last_drm_fd_scan) >= RESCAN_S {
             self.last_drm_fd_scan = now_s;
             let pids: Vec<u32> = fs::read_dir(root.join("proc"))
                 .ok()
@@ -1813,6 +1811,11 @@ impl TelemetrySampler {
             });
         }
         self.prev_drm_engines.retain(|k, _| seen.contains(k));
+        if self.prev_drm_engines.capacity() > 64
+            && self.prev_drm_engines.len() * 4 < self.prev_drm_engines.capacity()
+        {
+            self.prev_drm_engines.shrink_to_fit();
+        }
         for v in engine_totals.values_mut() {
             *v = (*v).clamp(0.0, 100.0);
         }
@@ -2018,6 +2021,16 @@ impl TelemetrySampler {
             });
         }
         self.prev_disks.retain(|k, _| seen.contains(k));
+        self.cached_nvme_smart.retain(|k, _| seen.contains(k));
+        if self.prev_disks.capacity() > 64 && self.prev_disks.len() * 4 < self.prev_disks.capacity()
+        {
+            self.prev_disks.shrink_to_fit();
+        }
+        if self.cached_nvme_smart.capacity() > 64
+            && self.cached_nvme_smart.len() * 4 < self.cached_nvme_smart.capacity()
+        {
+            self.cached_nvme_smart.shrink_to_fit();
+        }
         out
     }
 
@@ -2155,6 +2168,9 @@ impl TelemetrySampler {
         }
         // Evict transient interfaces (e.g. veth/docker) that disappeared from /proc/net/dev.
         self.prev_net.retain(|k, _| seen.contains(k));
+        if self.prev_net.capacity() > 64 && self.prev_net.len() * 4 < self.prev_net.capacity() {
+            self.prev_net.shrink_to_fit();
+        }
         out
     }
 }

@@ -1569,7 +1569,7 @@ impl DiskUsageChart {
                         st.tree
                             .as_ref()
                             .and_then(|t| t.nodes.get(st.view_idx))
-                            .and_then(|n| n.parent_idx)
+                            .and_then(|n| n.parent_idx())
                     };
                     if let Some(p_idx) = parent {
                         set_disk_view(&area, &st_c, p_idx);
@@ -1608,7 +1608,7 @@ impl DiskUsageChart {
                         return glib::Propagation::Proceed;
                     };
                     let sibs = ordered_tree_children(tree, st.view_idx, st.apparent);
-                    let parent = tree.nodes.get(st.view_idx).and_then(|n| n.parent_idx);
+                    let parent = tree.nodes.get(st.view_idx).and_then(|n| n.parent_idx());
                     (sibs, st.kb_sel, st.view_idx, parent)
                 };
                 if siblings.is_empty() && key != gdk::Key::BackSpace {
@@ -1778,7 +1778,7 @@ impl DiskUsageChart {
             st.tree
                 .as_ref()
                 .and_then(|t| t.nodes.get(st.view_idx))
-                .and_then(|n| n.parent_idx)
+                .and_then(|n| n.parent_idx())
         };
         if let Some(p) = parent {
             set_disk_view(&self.area, &self.state, p);
@@ -1810,16 +1810,24 @@ impl DiskUsageChart {
     pub fn clear(&self) {
         let mut st = self.state.borrow_mut();
         st.items.clear();
+        st.items.shrink_to_fit();
         st.tree = None;
         st.rects.clear();
+        st.rects.shrink_to_fit();
         st.arcs.clear();
+        st.arcs.shrink_to_fit();
         st.tiles.clear();
+        st.tiles.shrink_to_fit();
         st.segs.clear();
+        st.segs.shrink_to_fit();
         st.center = None;
         st.geom_key = None;
         st.hovered = None;
         st.kb_sel = None;
         st.sel = None;
+        if let Some(pop) = st.popover.take() {
+            pop.unparent();
+        }
     }
 }
 
@@ -1852,17 +1860,21 @@ fn node_size(tree: &DiskScanResult, idx: usize, apparent: bool) -> u64 {
 }
 
 fn ordered_tree_children(tree: &DiskScanResult, idx: usize, apparent: bool) -> Vec<usize> {
-    let Some(node) = tree.nodes.get(idx) else {
+    if idx >= tree.nodes.len() {
         return Vec::new();
-    };
-    let mut pairs: Vec<(usize, u64)> = node
-        .children
+    }
+    let mut pairs: Vec<(usize, u64)> = tree
+        .node_children(idx)
         .iter()
-        .copied()
-        .map(|c| (c, node_size(tree, c, apparent)))
+        .map(|&c| {
+            let ci = c as usize;
+            (ci, node_size(tree, ci, apparent))
+        })
         .filter(|(_, sz)| *sz > 0)
         .collect();
-    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if apparent {
+        pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
     pairs
         .into_iter()
         .take(MAX_TILES_PER_LEVEL)
@@ -2184,14 +2196,14 @@ fn disk_tooltip(st: &DiskChartState, idx: usize) -> Option<String> {
     if let Some(ref tree) = st.tree {
         let node = tree.nodes.get(idx)?;
         let raw = node_size(tree, idx, st.apparent);
-        let mut lines = vec![node.path.clone()];
+        let mut lines = vec![tree.node_path(idx)];
         let mut size_line = fmt_bytes(raw);
-        if let Some(pi) = node.parent_idx {
-            if let Some(pnode) = tree.nodes.get(pi) {
+        if let Some(pi) = node.parent_idx() {
+            if pi < tree.nodes.len() {
                 let psize = node_size(tree, pi, st.apparent);
                 if psize > 0 {
                     let share = 100.0 * (raw as f64) / (psize as f64);
-                    size_line = format!("{size_line} · {share:.0}% of {}", pnode.name);
+                    size_line = format!("{size_line} · {share:.0}% of {}", tree.node_name(pi));
                 }
             }
         }
@@ -2222,11 +2234,11 @@ fn popup_disk_menu(
         let Some(ref tree) = st.tree else {
             return;
         };
-        let Some(node) = tree.nodes.get(node_idx) else {
+        if node_idx >= tree.nodes.len() {
             return;
-        };
+        }
         let allowed = st.trash_allowed.as_ref().is_some_and(|f| f(tree, node_idx));
-        (node.path.clone(), allowed)
+        (tree.node_path(node_idx), allowed)
     };
 
     let pop = {
@@ -2480,9 +2492,10 @@ fn draw_tree_treemap(cr: &cairo::Context, w: f64, h: f64, st: &DiskChartState) {
         if band <= 0.0 {
             continue;
         }
-        let Some(node) = tree.nodes.get(t.node_idx) else {
+        if t.node_idx >= tree.nodes.len() {
             continue;
-        };
+        }
+        let name = tree.node_name(t.node_idx);
         let col = slice_color(t.hue);
         let blended = blend_rgb((col.r, col.g, col.b), bg, 0.91);
         let (ink, contrast) = pick_contrast_ink_with_ratio(blended);
@@ -2490,11 +2503,7 @@ fn draw_tree_treemap(cr: &cairo::Context, w: f64, h: f64, st: &DiskChartState) {
         let ly = t.y + 4.0;
         let avail = ((t.w - 12.0).max(4.0) * f64::from(pango::SCALE)) as i32;
         name_l.set_width(avail);
-        name_l.set_text(if node.name.is_empty() {
-            "…"
-        } else {
-            &node.name
-        });
+        name_l.set_text(if name.is_empty() { "…" } else { name });
         size_l.set_width(avail);
         size_l.set_text(&fmt_bytes(node_size(tree, t.node_idx, st.apparent)));
         let (nw, nh) = name_l.pixel_size();
@@ -2587,14 +2596,14 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
         if seg.depth != 1 || sweep < WEDGE_LABEL_SWEEP || thick < WEDGE_LABEL_THICK {
             continue;
         }
-        let Some(node) = tree.nodes.get(seg.node_idx) else {
+        if seg.node_idx >= tree.nodes.len() {
             continue;
-        };
+        }
         let mid = (seg.a0 + seg.a1) * 0.5;
         let mr = (seg.r_in + seg.r_out) * 0.5;
         let avail_w = (sweep * mr * 0.7).max(24.0);
         wl.set_width((avail_w * f64::from(pango::SCALE)) as i32);
-        wl.set_text(&node.name);
+        wl.set_text(tree.node_name(seg.node_idx));
         let (ww, wh) = wl.pixel_size();
         let tx = cx + mid.cos() * mr - f64::from(ww) * 0.5;
         let ty = cy + mid.sin() * mr - f64::from(wh) * 0.5;
@@ -2620,7 +2629,7 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
     }
 
     // Center summary readout
-    if let Some(vnode) = tree.nodes.get(st.view_idx) {
+    if st.view_idx < tree.nodes.len() {
         let avail = ((2.0 * center_r - 16.0).max(20.0) * f64::from(pango::SCALE)) as i32;
         let total_l = new_layout(cr);
         total_l.set_font_description(Some(&sans_font_desc(11.5, true)));
@@ -2639,7 +2648,7 @@ fn draw_tree_rings(cr: &cairo::Context, st: &DiskChartState) {
             name_l.set_font_description(Some(&sans_font_desc(8.5, false)));
             name_l.set_ellipsize(pango::EllipsizeMode::End);
             name_l.set_width(avail);
-            name_l.set_text(&vnode.name);
+            name_l.set_text(tree.node_name(st.view_idx));
             let (nw, _) = name_l.pixel_size();
             cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, pal.dim.a);
             cr.move_to(

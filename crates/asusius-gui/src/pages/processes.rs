@@ -235,7 +235,7 @@ struct ProcRowData {
     count: usize,
     children: Option<gio::ListStore>,
     child_ids: Vec<(u32, u64)>,
-    procs: Vec<ProcEntry>,
+    targets: Vec<(u32, u64, Option<u32>)>,
     cells: HashMap<&'static str, glib::WeakRef<gtk4::Label>>,
     icon_img: Option<glib::WeakRef<gtk4::Image>>,
 }
@@ -265,7 +265,7 @@ impl ProcRowData {
             count: 1,
             children: (kind != RowKind::Proc).then(gio::ListStore::new::<glib::BoxedAnyObject>),
             child_ids: Vec::new(),
-            procs: Vec::new(),
+            targets: Vec::new(),
             cells: HashMap::new(),
             icon_img: None,
         }
@@ -1207,8 +1207,8 @@ fn proc_row_from_cache(p: &ProcEntry, cache: &mut HashMap<(u32, u64), SharedRow>
         .saturating_add(p.io_write_bytes.unwrap_or(0));
     r.gpu = p.gpu_util_pct;
     r.vram = p.gpu_mem_bytes.unwrap_or(0);
-    r.procs.clear();
-    r.procs.push(p.clone());
+    r.targets.clear();
+    r.targets.push((p.pid, p.start, p.uid));
     drop(r);
     row
 }
@@ -1252,9 +1252,9 @@ fn fill_group(
 
     let first_uid = kids.first().and_then(|k| k.borrow().uid);
     let same_uid = first_uid.is_some() && kids.iter().all(|k| k.borrow().uid == first_uid);
-    let raw_procs: Vec<ProcEntry> = kids
+    let targets: Vec<(u32, u64, Option<u32>)> = kids
         .iter()
-        .filter_map(|k| k.borrow().procs.first().cloned())
+        .filter_map(|k| k.borrow().targets.first().copied())
         .collect();
     let new_ids: Vec<(u32, u64)> = kids
         .iter()
@@ -1275,7 +1275,7 @@ fn fill_group(
     gr.vram = vram_sum;
     gr.uid = if same_uid { first_uid } else { None };
     gr.mixed_uids = !same_uid;
-    gr.procs = raw_procs;
+    gr.targets = targets;
 
     let pending_splice = if gr.child_ids != new_ids {
         gr.child_ids = new_ids;
@@ -1316,7 +1316,13 @@ fn update_bound_cells_for(row_rc: &SharedRow) {
     }
     if let Some((im, ico, is_app)) = icon_update {
         if let Some(ref gicon) = ico {
-            im.set_from_gicon(gicon);
+            let already_same = im
+                .gicon()
+                .as_ref()
+                .is_some_and(|cur| cur.equal(Some(gicon)));
+            if !already_same {
+                im.set_from_gicon(gicon);
+            }
             im.set_visible(true);
         } else {
             im.set_visible(is_app);
@@ -1521,6 +1527,12 @@ fn rebuild(rc: &Rc<RefCell<ProcPageInner>>, force: bool) {
     app_rows_map.retain(|k, _| live_app_ids.contains(k));
     app_proc_map.retain(|k, _| live_app_kids.contains(k));
     flat_map.retain(|k, _| live_flat.contains(k));
+    st.expanded.retain(|k, _| {
+        k == SECTION_APPS
+            || k == SECTION_PROCS
+            || k.strip_prefix("app:")
+                .is_some_and(|id| live_app_ids.contains(id))
+    });
 
     st.app_rows = app_rows_map;
     st.app_proc_rows = app_proc_map;
@@ -1714,8 +1726,8 @@ fn align_headers(rc: &Rc<RefCell<ProcPageInner>>) {
 }
 
 fn refusal_for_row(r: &ProcRowData, own_pid: u32) -> Option<String> {
-    for p in &r.procs {
-        if let Err(why) = validate_signal_target(p.pid, own_pid) {
+    for &(pid, _, _) in &r.targets {
+        if let Err(why) = validate_signal_target(pid, own_pid) {
             return Some(why);
         }
     }
@@ -1879,10 +1891,12 @@ fn end_selected_task(rc: &Rc<RefCell<ProcPageInner>>, force_kill: bool) {
             return;
         }
         let targets: Vec<(u32, u64)> = r
-            .procs
+            .targets
             .iter()
-            .filter(|p| p.uid == Some(own_uid) && validate_signal_target(p.pid, own_pid).is_ok())
-            .map(|p| (p.pid, p.start))
+            .filter(|&&(pid, _, uid)| {
+                uid == Some(own_uid) && validate_signal_target(pid, own_pid).is_ok()
+            })
+            .map(|&(pid, start, _)| (pid, start))
             .collect();
         if targets.is_empty() {
             return;
@@ -2361,8 +2375,11 @@ impl PageWidget for ProcessesPage {
                 id.remove();
             }
             st.order_set = false;
+            st.pending_procs = None;
             st.sec_app_keys.clear();
+            st.sec_app_keys.shrink_to_fit();
             st.sec_flat_keys.clear();
+            st.sec_flat_keys.shrink_to_fit();
             st.app_rows.clear();
             st.app_rows.shrink_to_fit();
             st.app_proc_rows.clear();
@@ -2544,10 +2561,19 @@ impl ProcessesPage {
             if let Some(id) = st.insp_timer.take() {
                 id.remove();
             }
+            st.pending_procs = None;
+            st.sec_app_keys.clear();
+            st.sec_app_keys.shrink_to_fit();
+            st.sec_flat_keys.clear();
+            st.sec_flat_keys.shrink_to_fit();
             st.app_rows.clear();
+            st.app_rows.shrink_to_fit();
             st.app_proc_rows.clear();
+            st.app_proc_rows.shrink_to_fit();
             st.flat_rows.clear();
+            st.flat_rows.shrink_to_fit();
             st.last_procs.clear();
+            st.last_procs.shrink_to_fit();
             let apps_store = st.sec_apps.borrow().children.clone();
             let procs_store = st.sec_procs.borrow().children.clone();
             (

@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use asusius_sys::culprits::detect_dgpu_culprits_with;
-use asusius_sys::disk::{bucket_for_name, reclaimable_tag, scan_disk, TOP_FILES_PER_DIR};
+use asusius_sys::disk::{
+    bucket_for_name, reclaimable_tag, scan_disk, DirNode, MAX_RETAINED_HOGS, TOP_FILES_PER_DIR,
+};
 use asusius_sys::nvml::{sample_dgpu_if_active, NvmlProcessEntry, NvmlProvider, NvmlSnapshot};
 use asusius_sys::procs::{
     app_from_cgroup, parse_io, parse_pid_stat, parse_uid, parse_vmswap, unescape_unit,
@@ -221,21 +223,152 @@ fn disk_scanner_preserves_hardlink_dedup_top8_rollup_and_cancel() {
 
     let res = scan_disk(r, None).unwrap();
     assert!(!res.cancelled);
-    assert_eq!(res.nodes[0].top_files.len(), TOP_FILES_PER_DIR);
-    assert!(res.nodes[0].top_files[0].size >= res.nodes[0].top_files[1].size);
+    let top_files = res.top_files_for(0, TOP_FILES_PER_DIR);
+    assert_eq!(top_files.len(), TOP_FILES_PER_DIR);
+    assert!(top_files[0].size >= top_files[1].size);
     assert!(res
         .nodes
         .iter()
-        .any(|n| n.reclaimable_tag.as_deref() == Some("node_modules")));
+        .any(|n| n.reclaimable_tag() == Some("node_modules")));
 
     // Parent rollup invariant: root.size == sum(child.size) + direct_files
-    let sub_node = res.nodes.iter().find(|n| n.name == "sub").unwrap();
-    assert_eq!(sub_node.file_count, 1);
+    let sub_idx = (0..res.nodes.len())
+        .find(|&i| res.node_name(i) == "sub")
+        .unwrap();
+    assert_eq!(res.nodes[sub_idx].file_count, 1);
 
     // Cancellation stops cleanly
     let cancel = AtomicBool::new(true);
     let cancelled = scan_disk(r, Some(&cancel)).unwrap();
     assert!(cancelled.cancelled);
+}
+
+#[test]
+fn disk_scanner_size_apparent_sort_hogs_paths_and_tags() {
+    let dir = tempdir().unwrap();
+    let r = dir.path();
+    fs::create_dir_all(r.join("alpha/nested")).unwrap();
+    fs::create_dir_all(r.join("beta")).unwrap();
+    fs::create_dir_all(r.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(r.join("zz_empty")).unwrap();
+
+    // Create files with distinct sizes and a hardlink
+    let big_file = r.join("beta/big.mp4");
+    fs::write(&big_file, vec![b'b'; 128 * 1024]).unwrap();
+    hard_link(&big_file, r.join("beta/big_link.mp4")).unwrap();
+
+    // Sparse-ish or normal small file in alpha/nested
+    let nested_file = r.join("alpha/nested/report.pdf");
+    fs::write(&nested_file, vec![b'n'; 16 * 1024]).unwrap();
+    fs::write(r.join("node_modules/pkg/index.js"), vec![b'j'; 4 * 1024]).unwrap();
+
+    let res = scan_disk(r, None).unwrap();
+    assert!(!res.cancelled);
+    assert_eq!(res.node_path(0), r.to_string_lossy());
+
+    // Children of root sorted descending by on-disk size (beta must come before alpha/zz_empty)
+    let root_children = res.node_children(0);
+    assert_eq!(root_children.len(), 4);
+    assert_eq!(res.node_name(root_children[0] as usize), "beta");
+    for pair in root_children.windows(2) {
+        let sa = res.nodes[pair[0] as usize].size;
+        let sb = res.nodes[pair[1] as usize].size;
+        assert!(sa >= sb, "expected descending child sizes: {sa} >= {sb}");
+    }
+
+    // Nested path reconstruction & reclaimable tags
+    let nested_idx = (0..res.nodes.len())
+        .find(|&i| res.node_name(i) == "nested")
+        .unwrap();
+    assert_eq!(
+        res.node_path(nested_idx),
+        r.join("alpha/nested").to_string_lossy()
+    );
+    let nm_idx = (0..res.nodes.len())
+        .find(|&i| res.node_name(i) == "node_modules")
+        .unwrap();
+    assert_eq!(res.node_reclaimable_tag(nm_idx), Some("node_modules"));
+
+    // Hardlink deduplication: beta should count 1 file, not 2
+    let beta_idx = root_children[0] as usize;
+    assert_eq!(res.nodes[beta_idx].file_count, 1);
+    assert_eq!(res.nodes[beta_idx].apparent_size, 128 * 1024);
+
+    // Subtree top_hogs_for (on-disk & apparent)
+    let root_hogs = res.top_hogs_for(0, false, 20);
+    assert_eq!(root_hogs.len(), 3);
+    assert_eq!(root_hogs[0].name, "big.mp4");
+    assert_eq!(root_hogs[0].path, big_file.to_string_lossy());
+    assert_eq!(root_hogs[0].bucket, "media");
+
+    let alpha_idx = (0..res.nodes.len())
+        .find(|&i| res.node_name(i) == "alpha")
+        .unwrap();
+    let alpha_hogs = res.top_hogs_for(alpha_idx, true, 20);
+    assert_eq!(alpha_hogs.len(), 1);
+    assert_eq!(alpha_hogs[0].name, "report.pdf");
+    assert_eq!(alpha_hogs[0].path, nested_file.to_string_lossy());
+    assert_eq!(alpha_hogs[0].apparent_size, 16 * 1024);
+
+    // Cancellation stops cleanly
+    let cancel = AtomicBool::new(true);
+    let cancelled = scan_disk(r, Some(&cancel)).unwrap();
+    assert!(cancelled.cancelled);
+}
+
+#[test]
+fn disk_scanner_bounded_memory_and_zero_lingering_threads() {
+    fn read_thread_count() -> usize {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Threads:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    assert!(
+        std::mem::size_of::<DirNode>() <= 64,
+        "DirNode grew to {} bytes",
+        std::mem::size_of::<DirNode>()
+    );
+
+    let dir = tempdir().unwrap();
+    let r = dir.path();
+    // Create 1,000 directories with 20 files each (20,000 files > MAX_RETAINED_HOGS = 16,384)
+    for d in 0..1000 {
+        let sub = r.join(format!("d{d:04}"));
+        fs::create_dir(&sub).unwrap();
+        for f in 0..20 {
+            let len = if d == 999 && f == 19 { 4096 } else { 16 };
+            fs::write(sub.join(format!("f{f:02}.txt")), vec![b'x'; len]).unwrap();
+        }
+    }
+
+    let threads_before = read_thread_count();
+    let res = scan_disk(r, None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let threads_after = read_thread_count();
+
+    assert!(!res.cancelled);
+    assert_eq!(res.total_files, 20_000);
+    assert!(
+        res.retained_hog_count() <= MAX_RETAINED_HOGS,
+        "retained {} hogs > cap {}",
+        res.retained_hog_count(),
+        MAX_RETAINED_HOGS
+    );
+    let top = res.top_hogs_for(0, true, 1);
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].name, "f19.txt");
+    assert_eq!(top[0].apparent_size, 4096);
+    assert_eq!(
+        threads_after, threads_before,
+        "disk scanner leaked/parked threads: before={threads_before} after={threads_after}"
+    );
 }
 
 macro_rules! bucket_case {

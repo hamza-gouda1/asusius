@@ -365,6 +365,10 @@ struct StorageInner {
     up_btn: gtk4::Button,
     crumbs_flow: gtk4::FlowBox,
     toggles_row: gtk4::Box,
+    units_disk: gtk4::ToggleButton,
+    units_app: gtk4::ToggleButton,
+    mode_tree: gtk4::ToggleButton,
+    mode_rings: gtk4::ToggleButton,
     strip: gtk4::Box,
     prog_lab: gtk4::Label,
     scan_note: gtk4::Label,
@@ -482,10 +486,10 @@ impl StorageInner {
                 let lbl = if i == 0 {
                     root_label(&res.root)
                 } else {
-                    n.name.clone()
+                    res.node_name(i).to_string()
                 };
                 chain.push((i, lbl));
-                cur = n.parent_idx;
+                cur = n.parent_idx();
             } else {
                 break;
             }
@@ -512,8 +516,8 @@ impl StorageInner {
             btn.set_child(Some(&inner_lbl));
             btn.add_css_class("flat");
             btn.add_css_class("disk-crumb");
-            if let Some(node) = res.nodes.get(idx) {
-                btn.set_tooltip_text(Some(&node.path));
+            if idx < res.nodes.len() {
+                btn.set_tooltip_text(Some(&res.node_path(idx)));
             }
             let dmap_w = self.dmap.downgrade();
             btn.connect_clicked(move |_| {
@@ -547,25 +551,30 @@ impl StorageInner {
             self.list_note.set_visible(true);
             return;
         };
-        let Some(view) = res.nodes.get(self.view_idx) else {
+        if self.view_idx >= res.nodes.len() {
             self.list_note
                 .set_text("Scan a folder to list its folders.");
             self.list_note.set_visible(true);
             return;
-        };
+        }
         self.list_note.set_visible(false);
 
         let total = self.metric(&res, self.view_idx).max(1);
-        let mut kids: Vec<usize> = view.children.clone();
-        kids.sort_by(|&a, &b| {
-            let ma = self.metric(&res, a);
-            let mb = self.metric(&res, b);
-            mb.cmp(&ma).then_with(|| {
-                let na = res.nodes.get(a).map(|n| n.name.as_str()).unwrap_or("");
-                let nb = res.nodes.get(b).map(|n| n.name.as_str()).unwrap_or("");
-                na.cmp(nb)
-            })
-        });
+        let raw_kids = res.node_children(self.view_idx);
+        let sorted_apparent: Vec<u32>;
+        let kids: &[u32] = if self.apparent {
+            let mut v = raw_kids.to_vec();
+            v.sort_unstable_by(|&a, &b| {
+                let ma = self.metric(&res, a as usize);
+                let mb = self.metric(&res, b as usize);
+                mb.cmp(&ma)
+                    .then_with(|| res.node_name(a as usize).cmp(res.node_name(b as usize)))
+            });
+            sorted_apparent = v;
+            &sorted_apparent
+        } else {
+            raw_kids
+        };
 
         let max_start = kids.len().saturating_sub(1) / LIST_PAGE_SIZE * LIST_PAGE_SIZE;
         self.list_offset = self.list_offset.min(max_start);
@@ -584,17 +593,20 @@ impl StorageInner {
             self.list_note.set_visible(true);
         }
 
-        for &c_idx in &kids[start..end] {
+        for &c_idx_u32 in &kids[start..end] {
+            let c_idx = c_idx_u32 as usize;
             let Some(n) = res.nodes.get(c_idx) else {
                 continue;
             };
             let val = self.metric(&res, c_idx);
+            let cname = res.node_name(c_idx);
+            let cpath = res.node_path(c_idx);
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
             row.set_margin_top(2);
             row.set_margin_bottom(2);
             row.add_css_class("disk-map-row");
 
-            let name_lbl = gtk4::Label::new(Some(&n.name));
+            let name_lbl = gtk4::Label::new(Some(cname));
             name_lbl.set_xalign(0.0);
             name_lbl.set_hexpand(true);
             name_lbl.set_wrap(true);
@@ -622,8 +634,8 @@ impl StorageInner {
 
             let menu_btn = build_row_menu(
                 c_idx,
-                &n.name,
-                &n.path,
+                cname,
+                &cpath,
                 trash_allowed_for(&res, c_idx),
                 &self.dmap,
                 weak_self,
@@ -659,24 +671,7 @@ impl StorageInner {
             self.hogs_box.set_visible(false);
             return;
         };
-        let Some(node) = res.nodes.get(self.view_idx) else {
-            self.hogs_box.set_visible(false);
-            return;
-        };
-        let mut hogs = node.top_hogs.clone();
-        hogs.sort_by(|a, b| {
-            let sa = if self.apparent {
-                a.apparent_size
-            } else {
-                a.size
-            };
-            let sb = if self.apparent {
-                b.apparent_size
-            } else {
-                b.size
-            };
-            sb.cmp(&sa).then_with(|| a.path.cmp(&b.path))
-        });
+        let hogs = res.top_hogs_for(self.view_idx, self.apparent, 6);
         if hogs.is_empty() {
             self.hogs_box.set_visible(false);
             return;
@@ -697,7 +692,7 @@ impl StorageInner {
         flow.set_max_children_per_line(3);
         flow.add_css_class("disk-hogs");
 
-        for hog in hogs.into_iter().take(6) {
+        for hog in hogs {
             let sz = if self.apparent {
                 hog.apparent_size
             } else {
@@ -1180,6 +1175,8 @@ fn finish_scan(
                     if was_cancelled || scan.cancelled {
                         (None, Some("Scan cancelled".to_string()))
                     } else {
+                        st.dmap.clear();
+                        st.scan_result = None;
                         let arc_res = Arc::new(scan);
                         let apparent = st.apparent;
                         st.dmap.set_tree(Arc::clone(&arc_res), 0, apparent);
@@ -1222,6 +1219,7 @@ fn finish_scan(
         }
     };
 
+    asusius_sys::mem::trim_heap();
     if let Some(msg) = toast_msg {
         if let Some(st_rc) = weak_self.upgrade() {
             (st_rc.borrow().ctx.toast)(&msg);
@@ -1271,15 +1269,16 @@ fn prompt_trash(weak_self: &std::rc::Weak<RefCell<StorageInner>>, idx: usize) {
         if !trash_allowed_for(res, idx) {
             return;
         }
-        let Some(node) = res.nodes.get(idx) else {
+        if idx >= res.nodes.len() {
             return;
-        };
-        let meta = fs::symlink_metadata(&node.path).ok();
+        }
+        let node_path = res.node_path(idx);
+        let meta = fs::symlink_metadata(&node_path).ok();
         let id = meta.map(|m| (m.dev(), m.ino()));
         (
             st.ctx.window.clone(),
             Arc::clone(res),
-            node.path.clone(),
+            node_path,
             res.root.clone(),
             id,
         )
@@ -1420,12 +1419,14 @@ fn is_fake_env() -> bool {
 }
 
 fn trash_allowed_for(res: &DiskScanResult, idx: usize) -> bool {
-    if idx == 0 || is_fake_env() {
+    if idx == 0 || is_fake_env() || idx >= res.nodes.len() {
         return false;
     }
-    res.nodes
-        .get(idx)
-        .is_some_and(|n| !is_protected_path(&n.path))
+    !is_protected_path(&res.node_path(idx))
+}
+
+pub(crate) fn storage_can_park(scanning: bool) -> bool {
+    !scanning
 }
 
 fn default_folder(snap: Option<&TelemetrySnapshot>) -> String {
@@ -1716,6 +1717,10 @@ impl StoragePage {
             up_btn: up_btn.clone(),
             crumbs_flow,
             toggles_row,
+            units_disk: units_disk.clone(),
+            units_app: units_app.clone(),
+            mode_tree: mode_tree.clone(),
+            mode_rings: mode_rings.clone(),
             strip,
             prog_lab,
             scan_note,
@@ -1910,17 +1915,36 @@ impl StoragePage {
     }
 }
 
-impl Drop for StoragePage {
-    fn drop(&mut self) {
+impl StoragePage {
+    fn cleanup(&self) {
         let mut st = self.inner.borrow_mut();
+        if st.destroyed {
+            return;
+        }
         st.destroyed = true;
         st.cancel_scan();
         st.clear_list_rows();
         clear_box(&st.crumbs_flow);
         clear_box(&st.hogs_box);
         clear_box(&st.buckets_box);
+        for (_, dp) in std::mem::take(&mut st.drives) {
+            st.disks_box.remove(&dp.panel);
+        }
+        for (_, slot) in std::mem::take(&mut st.fs_slots) {
+            st.fs_rows_box.remove(&slot.row);
+        }
         st.dmap.clear();
         st.scan_result = None;
+        st.last_snap = None;
+        st.fs_key = None;
+        drop(st);
+        asusius_sys::mem::trim_heap();
+    }
+}
+
+impl Drop for StoragePage {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
@@ -1930,8 +1954,74 @@ impl PageWidget for StoragePage {
     }
 
     fn can_park(&self) -> bool {
+        storage_can_park(self.inner.borrow().scanning)
+    }
+
+    fn on_disposed(&mut self) {
+        self.cleanup();
+    }
+
+    fn save_state(&self) -> Option<serde_json::Value> {
         let st = self.inner.borrow();
-        st.scan_result.is_none() && !st.scanning
+        let mode = match st.mode {
+            DiskChartMode::Treemap => "treemap",
+            DiskChartMode::Rings => "rings",
+        };
+        Some(serde_json::json!({
+            "folder": st.folder,
+            "apparent": st.apparent,
+            "mode": mode,
+        }))
+    }
+
+    fn restore_state(&mut self, state: serde_json::Value) {
+        let Some(obj) = state.as_object() else {
+            return;
+        };
+        let (folder_opt, apparent_opt, mode_opt) = (
+            obj.get("folder")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            obj.get("apparent").and_then(|v| v.as_bool()),
+            obj.get("mode").and_then(|v| v.as_str()),
+        );
+        let (units_btn, mode_btn) = {
+            let mut st = self.inner.borrow_mut();
+            if let Some(folder) = folder_opt {
+                st.folder = folder;
+                st.update_folder_row();
+            }
+            let ub = apparent_opt.map(|app| {
+                st.apparent = app;
+                st.dmap.set_apparent(app);
+                if app {
+                    st.units_app.clone()
+                } else {
+                    st.units_disk.clone()
+                }
+            });
+            let mb = mode_opt.map(|m| {
+                let dm = if m == "rings" {
+                    DiskChartMode::Rings
+                } else {
+                    DiskChartMode::Treemap
+                };
+                st.mode = dm;
+                st.dmap.set_mode(dm);
+                match dm {
+                    DiskChartMode::Treemap => st.mode_tree.clone(),
+                    DiskChartMode::Rings => st.mode_rings.clone(),
+                }
+            });
+            (ub, mb)
+        };
+        if let Some(b) = units_btn {
+            b.set_active(true);
+        }
+        if let Some(b) = mode_btn {
+            b.set_active(true);
+        }
     }
 
     fn on_shown(&mut self) {
@@ -1989,5 +2079,28 @@ impl PageWidget for StoragePage {
             let w = Rc::downgrade(&self.inner);
             finish_scan(&w, sid, res.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_can_park_allows_parking_after_scan_completes() {
+        assert!(storage_can_park(false));
+        assert!(!storage_can_park(true));
+    }
+
+    #[test]
+    fn protected_paths_and_trash_guard() {
+        assert!(is_protected_path("/"));
+        assert!(is_protected_path("/home"));
+        assert!(is_protected_path("/usr/bin"));
+        assert!(!is_protected_path("/tmp/some-user-cache-dir"));
+        let td = tempfile::tempdir().unwrap();
+        let scan = asusius_sys::disk::scan_disk(td.path(), None).unwrap();
+        assert!(!trash_allowed_for(&scan, 0));
+        assert!(!trash_allowed_for(&scan, 999));
     }
 }

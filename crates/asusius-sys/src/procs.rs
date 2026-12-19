@@ -508,7 +508,12 @@ impl ProcessWalker {
         self
     }
 
-    /// Walk `/proc` (or `<root>/proc`) in parallel using `rayon`.
+    pub fn clear(&mut self) {
+        self.meta_cache = HashMap::new();
+        self.prev_ticks = HashMap::new();
+    }
+
+    /// Walk `/proc` (or `<root>/proc`) sequentially to avoid global thread-pool arenas.
     pub fn walk(&mut self, root: &Path, now_s: f64) -> Vec<ProcEntry> {
         let proc_dir = root.join("proc");
         let pids: Vec<u32> = fs::read_dir(&proc_dir)
@@ -658,5 +663,21 @@ impl ProcessWalker {
         self.prev_ticks = next_prev;
         entries.sort_by_key(|a| a.pid);
         entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_walker_clear_empties_caches() {
+        let mut walker = ProcessWalker::new();
+        let _ = walker.walk(Path::new("/"), 1.0);
+        assert!(!walker.meta_cache.is_empty());
+        assert!(!walker.prev_ticks.is_empty());
+        walker.clear();
+        assert!(walker.meta_cache.is_empty());
+        assert!(walker.prev_ticks.is_empty());
     }
 }

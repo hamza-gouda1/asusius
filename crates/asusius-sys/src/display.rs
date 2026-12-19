@@ -232,14 +232,14 @@ impl MutterDisplayConfig {
             .await
     }
     pub async fn get_state_on(&self, conn: &zbus::Connection) -> Result<DisplayState> {
-        let proxy = zbus::Proxy::new(
-            conn,
-            MUTTER_DISPLAY_BUS,
-            MUTTER_DISPLAY_PATH,
-            MUTTER_DISPLAY_BUS,
-        )
-        .await
-        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let proxy = zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+            .destination(MUTTER_DISPLAY_BUS)
+            .path(MUTTER_DISPLAY_PATH)
+            .interface(MUTTER_DISPLAY_BUS)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
         let (serial, raw_mons, raw_logical, _props): RawDisplayState = proxy
             .call("GetCurrentState", &())
             .await
@@ -344,14 +344,14 @@ impl MutterDisplayConfig {
         mode_id: &str,
     ) -> Result<()> {
         let logical = build_apply_config(state, connector, mode_id)?;
-        let proxy = zbus::Proxy::new(
-            conn,
-            MUTTER_DISPLAY_BUS,
-            MUTTER_DISPLAY_PATH,
-            MUTTER_DISPLAY_BUS,
-        )
-        .await
-        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+        let proxy = zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+            .destination(MUTTER_DISPLAY_BUS)
+            .path(MUTTER_DISPLAY_PATH)
+            .interface(MUTTER_DISPLAY_BUS)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
         let empty_props: HashMap<String, OwnedVariant> = HashMap::new();
         proxy
             .call::<_, _, ()>(

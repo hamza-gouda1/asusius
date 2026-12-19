@@ -163,7 +163,6 @@ fn decode_app_icon_texture() -> Option<gdk::Texture> {
     gdk::Texture::from_bytes(&bytes).ok()
 }
 
-#[allow(dead_code)]
 pub struct ThemeStyles {
     display: gdk::Display,
     base: gtk4::CssProvider,
@@ -171,7 +170,22 @@ pub struct ThemeStyles {
     popover: gtk4::CssProvider,
     popover_dark: gtk4::CssProvider,
     dark_on: Rc<RefCell<bool>>,
-    notify_id: glib::SignalHandlerId,
+    notify_id: Option<glib::SignalHandlerId>,
+}
+
+impl Drop for ThemeStyles {
+    fn drop(&mut self) {
+        if let Some(id) = self.notify_id.take() {
+            adw::StyleManager::default().disconnect(id);
+        }
+        gtk4::style_context_remove_provider_for_display(&self.display, &self.base);
+        gtk4::style_context_remove_provider_for_display(&self.display, &self.popover);
+        if *self.dark_on.borrow() {
+            gtk4::style_context_remove_provider_for_display(&self.display, &self.dark);
+            gtk4::style_context_remove_provider_for_display(&self.display, &self.popover_dark);
+            *self.dark_on.borrow_mut() = false;
+        }
+    }
 }
 
 impl ThemeStyles {
@@ -236,7 +250,7 @@ impl ThemeStyles {
             popover,
             popover_dark,
             dark_on,
-            notify_id,
+            notify_id: Some(notify_id),
         })
     }
 }

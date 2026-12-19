@@ -213,7 +213,12 @@ impl UPowerDbus {
         timespan: u32,
         resolution: u32,
     ) -> Result<Vec<HistoryPoint>> {
-        let proxy = zbus::Proxy::new(conn, UPOWER_BUS, device_path, UPOWER_DEVICE_IFACE)
+        let proxy = zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+            .destination(UPOWER_BUS)
+            .path(device_path)
+            .interface(UPOWER_DEVICE_IFACE)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
             .await
             .map_err(|e| AsusiusError::Backend(e.to_string()))?;
         let res = timespan.clamp(MIN_RESOLUTION_S, MAX_TIMESPAN_S);
@@ -243,7 +248,12 @@ impl UPowerDbus {
 
 impl UPowerDbus {
     pub async fn enumerate_devices_on(&self, conn: &zbus::Connection) -> Result<Vec<PowerDevice>> {
-        let mgr = zbus::Proxy::new(conn, UPOWER_BUS, UPOWER_PATH, UPOWER_BUS)
+        let mgr = zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+            .destination(UPOWER_BUS)
+            .path(UPOWER_PATH)
+            .interface(UPOWER_BUS)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
             .await
             .map_err(|e| AsusiusError::Backend(e.to_string()))?;
         let mut paths: Vec<String> = mgr
@@ -259,13 +269,13 @@ impl UPowerDbus {
 
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
-            let Ok(prop_proxy) = zbus::Proxy::new(
-                conn,
-                UPOWER_BUS,
-                path.as_str(),
-                "org.freedesktop.DBus.Properties",
-            )
-            .await
+            let Ok(prop_proxy) = zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+                .destination(UPOWER_BUS)
+                .path(path.as_str())
+                .interface("org.freedesktop.DBus.Properties")
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
             else {
                 continue;
             };
@@ -617,7 +627,7 @@ impl LocalVoltageStore {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .custom_flags(0o400000)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
                 .mode(0o600)
                 .open(&tmp)?;
             for s in samples {

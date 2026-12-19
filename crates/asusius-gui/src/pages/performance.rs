@@ -1195,7 +1195,7 @@ fn open_preset_editor(ui: &Rc<UiRefs>, editing_id: Option<String>, seed: PowerSc
 
     let ppt_keep = seed.ppt_limits.clone();
     let editing_c = editing_id.clone();
-    let ui_build = Rc::clone(ui);
+    let ui_build = Rc::downgrade(ui);
     let build_draft: Rc<dyn Fn() -> Option<PowerScenario>> = Rc::new(glib::clone!(
         #[weak]
         name_row,
@@ -1218,8 +1218,9 @@ fn open_preset_editor(ui: &Rc<UiRefs>, editing_id: Option<String>, seed: PowerSc
         #[upgrade_or]
         None,
         move || {
+            let u = ui_build.upgrade()?;
             let name = name_row.text().trim().to_string();
-            let taken: BTreeSet<String> = ui_build
+            let taken: BTreeSet<String> = u
                 .cur_cfg
                 .borrow()
                 .scenarios

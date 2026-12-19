@@ -2013,6 +2013,7 @@ async fn handle_command(
             let tx = ev_tx.clone();
             tokio::task::spawn_blocking(move || {
                 let res = scan_disk(&root, Some(cancel.as_ref())).map_err(|e| e.to_string());
+                asusius_sys::mem::trim_heap();
                 let _ = tx.send_blocking(GuiEvent::DiskScanDone(res));
             });
         }

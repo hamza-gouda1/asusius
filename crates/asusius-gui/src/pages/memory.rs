@@ -1502,7 +1502,14 @@ fn refresh_app_panel(rc: &Rc<RefCell<MemPageInner>>) {
     for (idx, (row, name, icon)) in ranked.iter().enumerate() {
         let slot = &panel.slots[idx];
         if let Some(ref ico) = icon {
-            slot.img.set_from_gicon(ico);
+            let already_same = slot
+                .img
+                .gicon()
+                .as_ref()
+                .is_some_and(|cur| cur.equal(Some(ico)));
+            if !already_same {
+                slot.img.set_from_gicon(ico);
+            }
             slot.img.set_visible(true);
         } else {
             slot.img.set_visible(false);
@@ -1725,6 +1732,18 @@ impl PageWidget for MemoryPage {
     fn on_hidden(&mut self) {
         let mut st = self.inner.borrow_mut();
         st.shown = false;
+        if !st.app_open {
+            st.last_apps.clear();
+            st.last_apps.shrink_to_fit();
+        }
+    }
+
+    fn on_disposed(&mut self) {
+        let mut st = self.inner.borrow_mut();
+        st.shown = false;
+        st.last_apps.clear();
+        st.last_apps.shrink_to_fit();
+        st.last_snap = None;
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {

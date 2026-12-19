@@ -961,6 +961,10 @@ impl PageWidget for UpdatesPage {
         self.root.clone().upcast()
     }
 
+    fn can_park(&self) -> bool {
+        !self.ui.borrow().state.borrow().prog_running
+    }
+
     fn on_shown(&mut self) {
         // Reload config and cached updates.json on show; auto-check if stale > 6h.
         let fresh_cfg = AppConfig::load(Some(&config_path())).unwrap_or_default();

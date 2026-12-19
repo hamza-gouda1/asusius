@@ -54,18 +54,29 @@ impl ManagedChild {
 
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self.child.as_mut() {
-            Some(c) => c.try_wait(),
+            Some(c) => {
+                let res = c.try_wait();
+                if matches!(res, Ok(Some(_))) {
+                    self.pgid = None;
+                }
+                res
+            }
             None => Ok(None),
         }
     }
 
     pub fn terminate(&mut self) {
-        if let Some(pgid) = self.pgid {
-            let _ = kill_process_group(pgid, Signal::TERM);
-            let _ = kill_process_group(pgid, Signal::KILL);
+        let alive = self.child.as_ref().and_then(|c| c.id()).is_some();
+        if let Some(pgid) = self.pgid.take() {
+            if alive {
+                let _ = kill_process_group(pgid, Signal::TERM);
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
         }
         if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
+            if alive {
+                let _ = child.start_kill();
+            }
         }
     }
 }
@@ -275,9 +286,8 @@ impl Drop for AudioMonitor {
         if let Some(h) = self.reader_task.take() {
             h.abort();
         }
-        if let Some(mut c) = self.child.take() {
-            c.terminate();
-        }
+        // `ManagedChild::drop` terminates and kills the process group once.
+        self.child = None;
     }
 }
 
@@ -398,9 +408,8 @@ impl Drop for AmbientMonitor {
         if let Some(h) = self.reader_task.take() {
             h.abort();
         }
-        if let Some(mut c) = self.child.take() {
-            c.terminate();
-        }
+        // `ManagedChild::drop` terminates and kills the process group once.
+        self.child = None;
     }
 }
 
@@ -489,4 +498,27 @@ pub fn tzif_utc_offset_secs(data: &[u8], unix_secs: i64) -> Option<i32> {
     Some(i32::from_be_bytes(
         data[rec_off..rec_off + 4].try_into().ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn managed_child_terminate_is_idempotent_after_reap() {
+        let mut child = ManagedChild::spawn("true", &[]).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(exited, "expected `true` child to exit and be reaped");
+        assert!(child.pgid.is_none(), "pgid must be cleared after reap");
+        child.terminate();
+        child.terminate();
+    }
 }

@@ -741,6 +741,7 @@ impl IpcCommandHandler for DaemonRouter {
                                     updated_kbd,
                                     wake_notify: None,
                                     fake_display: None,
+                                    display_bus: None,
                                 };
                                 let actions = dry_run_rule(&single, &sink).await;
                                 if let Some(obj) = eval.as_object_mut() {
@@ -898,23 +899,55 @@ impl KbdIdleController {
     }
 }
 
-async fn query_mutter_idle_ms(session_conn: &mut Option<zbus::Connection>) -> Option<u64> {
+async fn query_mutter_idle_ms(
+    session_conn: &mut Option<zbus::Connection>,
+    backoff_until: &mut Option<std::time::Instant>,
+) -> Option<u64> {
+    if let Some(until) = *backoff_until {
+        if std::time::Instant::now() < until {
+            return None;
+        }
+        *backoff_until = None;
+    }
     if session_conn.is_none() {
-        *session_conn = zbus::Connection::session().await.ok();
+        match zbus::Connection::session().await {
+            Ok(c) => *session_conn = Some(c),
+            Err(_) => {
+                *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+                return None;
+            }
+        }
     }
     let conn = session_conn.as_ref()?;
-    let proxy = zbus::Proxy::new(
-        conn,
-        "org.gnome.Mutter.IdleMonitor",
-        "/org/gnome/Mutter/IdleMonitor/Core",
-        "org.gnome.Mutter.IdleMonitor",
-    )
-    .await
-    .ok()?;
-    match proxy.call::<_, _, u64>("GetIdletime", &()).await {
-        Ok(ms) => Some(ms),
+    let proxy = match zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+        .destination("org.gnome.Mutter.IdleMonitor")
+        .path("/org/gnome/Mutter/IdleMonitor/Core")
+        .interface("org.gnome.Mutter.IdleMonitor")
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+    {
+        Ok(p) => p,
+        Err(zbus::Error::MethodError(..)) => {
+            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+            return None;
+        }
         Err(_) => {
             *session_conn = None;
+            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+            return None;
+        }
+    };
+    match proxy.call::<_, _, u64>("GetIdletime", &()).await {
+        Ok(ms) => Some(ms),
+        Err(zbus::Error::MethodError(..)) => {
+            // Peer service absent/refused — keep healthy session connection and back off 60s.
+            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+            None
+        }
+        Err(_) => {
+            *session_conn = None;
+            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
             None
         }
     }
@@ -987,14 +1020,17 @@ pub async fn run_daemon(
     let mut scheduler = UpdateScheduler::load(st_dir);
     let mut tracker = StatusTracker::new(status_path, 30.0);
     let mut walker = ProcessWalker::new();
+    let mut walker_was_active = false;
     let mut cpu_sampler = CpuTotalSampler::new();
     let allow_subproc = !sysfs.is_fake();
     let fake_display = sysfs
         .is_fake()
         .then(asusius_sys::display::FakeDisplayConfig::default);
+    let display_bus = asusius_sys::dbus::new_shared_bus();
     let updates_busy = Arc::new(AtomicBool::new(false));
     let mut kbd_idle = KbdIdleController::default();
     let mut session_bus: Option<zbus::Connection> = None;
+    let mut idle_backoff_until: Option<std::time::Instant> = None;
     let mut last_auto_poll_mono = -1000.0_f64;
     let mut last_volt_ts = -1000.0_f64;
     let mono_start = std::time::Instant::now();
@@ -1029,11 +1065,26 @@ pub async fn run_daemon(
 
     let accept_hub = hub.clone();
     let accept_router = router.clone();
+    let accept_sem = Arc::new(tokio::sync::Semaphore::new(64));
     let accept_task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let h = accept_hub.clone();
-            let r = accept_router.clone();
-            tokio::spawn(serve_client(stream, h, r));
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let Ok(permit) = accept_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let h = accept_hub.clone();
+                    let r = accept_router.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        serve_client(stream, h, r).await;
+                    });
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
     });
 
@@ -1202,7 +1253,8 @@ pub async fn run_daemon(
                 cur_st.active_rules = active_rules;
                 cur_st.automation_holders = automation_holders;
                 if cur_cfg.kbd_idle.enabled {
-                    let idle_ms = query_mutter_idle_ms(&mut session_bus).await;
+                    let idle_ms =
+                        query_mutter_idle_ms(&mut session_bus, &mut idle_backoff_until).await;
                     kbd_idle
                         .step_with_idle_ms(
                             &cur_cfg.kbd_idle,
@@ -1222,12 +1274,6 @@ pub async fn run_daemon(
                             dbus.as_ref(),
                         )
                         .await;
-                }
-
-                if let Some(restored_lim) =
-                    step_one_shot_charge(st_dir, &sysfs, dbus.as_ref(), now as i64, false).await
-                {
-                    cur_st.battery_threshold = Some(restored_lim);
                 }
 
                 let cur_on_ac = sysfs.on_ac();
@@ -1281,29 +1327,6 @@ pub async fn run_daemon(
             } => {
                 let now = now_unix_s();
                 let cur_cfg = cfg.lock().await.clone();
-                if cur_cfg.kbd_idle.enabled {
-                    let idle_ms = query_mutter_idle_ms(&mut session_bus).await;
-                    kbd_idle
-                        .step_with_idle_ms(
-                            &cur_cfg.kbd_idle,
-                            sysfs.on_ac(),
-                            idle_ms,
-                            &sysfs,
-                            dbus.as_ref(),
-                        )
-                        .await;
-                } else if kbd_idle.dimmed {
-                    kbd_idle
-                        .step_with_idle_ms(
-                            &cur_cfg.kbd_idle,
-                            sysfs.on_ac(),
-                            None,
-                            &sysfs,
-                            dbus.as_ref(),
-                        )
-                        .await;
-                }
-
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
                 let mut cur_st = shared_status.lock().await.clone();
                 let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
@@ -1347,8 +1370,14 @@ pub async fn run_daemon(
                         && eng.rules().iter().any(|r| r.enabled && matches!(r.trigger, asusius_core::automation::RuleTrigger::App { .. }))
                 };
                 let procs = if cur_cfg.game_mode.enabled || need_auto_procs {
+                    walker_was_active = true;
                     walker.walk(sysfs.root(), now)
                 } else {
+                    if walker_was_active {
+                        walker_was_active = false;
+                        walker.clear();
+                        asusius_sys::mem::trim_heap();
+                    }
                     Vec::new()
                 };
                 let (tr, gm_active, gm_sc, gm_owner) = {
@@ -1394,6 +1423,7 @@ pub async fn run_daemon(
                         updated_kbd: updated_kbd.clone(),
                         wake_notify: Some(&wake_notify),
                         fake_display: fake_display.as_ref(),
+                        display_bus: Some(&display_bus),
                     };
                     let step_out = auto_eng.lock().await.step(&world, now_mono, &sink).await;
                     if let Ok(Some(eff)) = updated_kbd.lock().map(|g| g.clone()) {
@@ -1423,6 +1453,7 @@ pub async fn run_daemon(
                             updated_kbd: updated_kbd.clone(),
                             wake_notify: Some(&wake_notify),
                             fake_display: fake_display.as_ref(),
+                            display_bus: Some(&display_bus),
                         };
                         let rec = auto_eng.lock().await.reconcile_disabled(now as i64, &sink).await;
                         if let Ok(Some(eff)) = updated_kbd.lock().map(|g| g.clone()) {
@@ -1447,7 +1478,8 @@ pub async fn run_daemon(
                 }
 
                 if cur_cfg.kbd_idle.enabled {
-                    let idle_ms = query_mutter_idle_ms(&mut session_bus).await;
+                    let idle_ms =
+                        query_mutter_idle_ms(&mut session_bus, &mut idle_backoff_until).await;
                     kbd_idle
                         .step_with_idle_ms(
                             &cur_cfg.kbd_idle,
@@ -1559,6 +1591,7 @@ pub async fn run_daemon(
                                     .await;
                             }
                             busy.store(false, Ordering::SeqCst);
+                            asusius_sys::mem::trim_heap();
                         });
                     }
                 }
@@ -1628,6 +1661,7 @@ pub async fn run_daemon(
             updated_kbd,
             wake_notify: None,
             fake_display: fake_display.as_ref(),
+            display_bus: Some(&display_bus),
         };
         let shut_log = auto_eng
             .lock()
@@ -1897,6 +1931,7 @@ mod display_auto_tests {
             updated_kbd: Arc::new(std::sync::Mutex::new(None)),
             wake_notify: None,
             fake_display: Some(&fake_disp),
+            display_bus: None,
         };
 
         let mut st = asusius_core::automation::WorldState {

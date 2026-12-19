@@ -364,3 +364,244 @@ proptest! {
         prop_assert!(rep.passed);
     }
 }
+
+#[test]
+#[ignore = "scans real host / under headless Mutter; run manually with --ignored --nocapture"]
+fn live_root_disk_scan_memory_and_park_benchmark() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use asusius_gui::qa::read_self_memory;
+    use asusius_gui::shell::{build_main_window_qa, init_app_theme_and_actions};
+    use asusius_gui::theme::APP_ID;
+    use gtk4::prelude::*;
+    use gtk4::{gio, glib};
+    use libadwaita as adw;
+
+    fn read_threads() -> (usize, Vec<String>) {
+        let mut comms = Vec::new();
+        if let Ok(rd) = fs::read_dir("/proc/self/task") {
+            for ent in rd.flatten() {
+                let comm = fs::read_to_string(ent.path().join("comm"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                comms.push(comm);
+            }
+        }
+        comms.sort();
+        (comms.len(), comms)
+    }
+
+    fn widget_label_text(root: &gtk4::Widget) -> Option<String> {
+        if let Some(bc) = root.downcast_ref::<adw::ButtonContent>() {
+            return Some(bc.label().to_string());
+        }
+        if let Some(lbl) = root.downcast_ref::<gtk4::Label>() {
+            return Some(lbl.text().to_string());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            if let Some(t) = widget_label_text(&c) {
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    fn button_label_text(btn: &gtk4::Button) -> String {
+        btn.label()
+            .map(|s| s.to_string())
+            .or_else(|| btn.child().and_then(|c| widget_label_text(&c)))
+            .unwrap_or_default()
+    }
+
+    fn find_button_by_label(root: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
+        if let Some(btn) = root.downcast_ref::<gtk4::Button>() {
+            if button_label_text(btn) == label {
+                return Some(btn.clone());
+            }
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_button_by_label(&c, label) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    fn pump_for(ms: u64) {
+        let ctx = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    asusius_sys::mem::configure_low_mem_allocator();
+
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let result: Rc<RefCell<Option<Result<String, String>>>> = Rc::new(RefCell::new(None));
+    let res_cb = Rc::clone(&result);
+    let ran = Rc::new(Cell::new(false));
+    let ran_cb = Rc::clone(&ran);
+
+    let styles_slot: Rc<RefCell<Option<Rc<asusius_gui::theme::ThemeStyles>>>> =
+        Rc::new(RefCell::new(None));
+    let styles_cb = Rc::clone(&styles_slot);
+
+    app.connect_activate(move |app| {
+        if ran_cb.replace(true) {
+            return;
+        }
+        init_app_theme_and_actions(app, &styles_cb);
+        let (win, ctrl) = build_main_window_qa(app, "dashboard");
+        win.present();
+        pump_for(1500);
+
+        let base_mem = read_self_memory();
+        let (base_thr, _) = read_threads();
+
+        ctrl.navigate("storage");
+        pump_for(600);
+
+        let Some(active_w) = ctrl.active_widget() else {
+            *res_cb.borrow_mut() = Some(Err("storage page widget missing".into()));
+            ctrl.close();
+            return;
+        };
+        let Some(scan_btn) = find_button_by_label(&active_w, "Analyse") else {
+            *res_cb.borrow_mut() = Some(Err("Analyse button not found on storage page".into()));
+            ctrl.close();
+            return;
+        };
+
+        let t0 = Instant::now();
+        scan_btn.emit_clicked();
+        pump_for(250);
+
+        let mut peak_rss = base_mem.rss_mib();
+        let mut peak_pss = base_mem.pss_mib();
+        let mut peak_anon = base_mem.pss_anon_mib();
+        let mut peak_swap = base_mem.swap_pss_mib();
+        let mut peak_thr = base_thr;
+        let mut saw_scanning = false;
+        let mut finished = false;
+        let scan_deadline = Instant::now() + Duration::from_secs(240);
+
+        while Instant::now() < scan_deadline {
+            pump_for(250);
+            let m = read_self_memory();
+            let (thr, _) = read_threads();
+            peak_rss = peak_rss.max(m.rss_mib());
+            peak_pss = peak_pss.max(m.pss_mib());
+            peak_anon = peak_anon.max(m.pss_anon_mib());
+            peak_swap = peak_swap.max(m.swap_pss_mib());
+            peak_thr = peak_thr.max(thr);
+
+            let lbl = button_label_text(&scan_btn);
+            if lbl == "Cancel" {
+                saw_scanning = true;
+            } else if lbl == "Analyse" && (saw_scanning || t0.elapsed() > Duration::from_secs(2)) {
+                finished = true;
+                break;
+            }
+        }
+        let scan_elapsed_s = t0.elapsed().as_secs_f64();
+        if !finished {
+            *res_cb.borrow_mut() = Some(Err(format!(
+                "disk scan did not finish within 240s (saw_scanning={saw_scanning})"
+            )));
+            ctrl.close();
+            return;
+        }
+
+        // Let finish_scan + trim_heap settle on Storage
+        pump_for(1500);
+        let post_scan_mem = read_self_memory();
+        let (post_scan_thr, post_scan_comms) = read_threads();
+        let live_before_leave = ctrl.live_page_count();
+
+        // Switch to Processes WITHOUT calling force_park_inactive() and wait for the 30s park timer.
+        ctrl.navigate("processes");
+        pump_for(35_000);
+        let parked_mem = read_self_memory();
+        let (parked_thr, parked_comms) = read_threads();
+        let live_after_park = ctrl.live_page_count();
+
+        let leftover_scan_threads: Vec<String> = parked_comms
+            .iter()
+            .filter(|c| c.starts_with("asusius-disk-sc") || c.starts_with("rayon"))
+            .cloned()
+            .collect();
+        let post_scan_scan_threads: Vec<String> = post_scan_comms
+            .iter()
+            .filter(|c| c.starts_with("asusius-disk-sc") || c.starts_with("rayon"))
+            .cloned()
+            .collect();
+
+        let report = format!(
+            "\n=== Live / Disk Scan Benchmark ===\n\
+             scan_elapsed_s={scan_elapsed_s:.2}\n\
+             Stage                | RSS (MiB) | PSS (MiB) | Pss_Anon | Swap | Threads | LivePages\n\
+             Baseline (Dashboard) | {:9.1} | {:9.1} | {:8.1} | {:4.1} | {:7} | -\n\
+             Peak during / scan   | {:9.1} | {:9.1} | {:8.1} | {:4.1} | {:7} | -\n\
+             Settled on Storage   | {:9.1} | {:9.1} | {:8.1} | {:4.1} | {:7} | {live_before_leave}\n\
+             35s after Processes  | {:9.1} | {:9.1} | {:8.1} | {:4.1} | {:7} | {live_after_park}\n\
+             post_scan_disk_threads={post_scan_scan_threads:?}\n\
+             post_park_disk_threads={leftover_scan_threads:?}\n",
+            base_mem.rss_mib(),
+            base_mem.pss_mib(),
+            base_mem.pss_anon_mib(),
+            base_mem.swap_pss_mib(),
+            base_thr,
+            peak_rss,
+            peak_pss,
+            peak_anon,
+            peak_swap,
+            peak_thr,
+            post_scan_mem.rss_mib(),
+            post_scan_mem.pss_mib(),
+            post_scan_mem.pss_anon_mib(),
+            post_scan_mem.swap_pss_mib(),
+            post_scan_thr,
+            parked_mem.rss_mib(),
+            parked_mem.pss_mib(),
+            parked_mem.pss_anon_mib(),
+            parked_mem.swap_pss_mib(),
+            parked_thr,
+        );
+        println!("{report}");
+
+        if live_after_park > 2 {
+            *res_cb.borrow_mut() = Some(Err(format!(
+                "expected <= 2 live pages after 35s park window, got {live_after_park}\n{report}"
+            )));
+        } else if !leftover_scan_threads.is_empty() {
+            *res_cb.borrow_mut() = Some(Err(format!(
+                "leftover scan threads after parking: {leftover_scan_threads:?}\n{report}"
+            )));
+        } else {
+            *res_cb.borrow_mut() = Some(Ok(report));
+        }
+        ctrl.close();
+        app.quit();
+    });
+
+    app.run_with_args::<&str>(&[]);
+    let outcome = result
+        .borrow_mut()
+        .take()
+        .unwrap_or_else(|| Err("application exited without running benchmark".into()));
+    assert!(outcome.is_ok(), "{}", outcome.unwrap_err());
+}

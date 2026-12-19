@@ -89,6 +89,7 @@ pub struct LiveAutomationSink<'a> {
     pub updated_kbd: Arc<Mutex<Option<KbdEffect>>>,
     pub wake_notify: Option<&'a tokio::sync::Notify>,
     pub fake_display: Option<&'a FakeDisplayConfig>,
+    pub display_bus: Option<&'a asusius_sys::dbus::SharedBusCell>,
 }
 
 fn parse_kbd_value(v: &Value) -> Result<KbdEffect> {
@@ -220,7 +221,10 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                             "fake display backend not wired".into(),
                         ));
                     } else {
-                        muter = MutterDisplayConfig::default();
+                        muter = match self.display_bus {
+                            Some(cell) => MutterDisplayConfig::with_shared_bus(cell.clone()),
+                            None => MutterDisplayConfig::default(),
+                        };
                         &muter
                     };
                     let state = backend.get_state().await?;
@@ -401,7 +405,10 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                             "fake display backend not wired".into(),
                         ));
                     } else {
-                        muter = MutterDisplayConfig::default();
+                        muter = match self.display_bus {
+                            Some(cell) => MutterDisplayConfig::with_shared_bus(cell.clone()),
+                            None => MutterDisplayConfig::default(),
+                        };
                         &muter
                     };
                     let state = backend.get_state().await?;

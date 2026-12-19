@@ -1527,6 +1527,32 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
         Effect(adw::ComboRow),
     }
 
+    enum WeakActionEditor {
+        Profile(glib::WeakRef<adw::ComboRow>),
+        KbdColour(glib::WeakRef<gtk4::ColorDialogButton>),
+        KbdBrightness(glib::WeakRef<adw::ComboRow>),
+        ChargeLimit(glib::WeakRef<adw::SpinRow>),
+        PanelOverdrive(glib::WeakRef<adw::SwitchRow>),
+        RefreshRate(glib::WeakRef<adw::SpinRow>),
+        Ppd(glib::WeakRef<adw::ComboRow>),
+        Effect(glib::WeakRef<adw::ComboRow>),
+    }
+
+    impl ActionEditor {
+        fn downgrade(&self) -> WeakActionEditor {
+            match self {
+                Self::Profile(r) => WeakActionEditor::Profile(r.downgrade()),
+                Self::KbdColour(r) => WeakActionEditor::KbdColour(r.downgrade()),
+                Self::KbdBrightness(r) => WeakActionEditor::KbdBrightness(r.downgrade()),
+                Self::ChargeLimit(r) => WeakActionEditor::ChargeLimit(r.downgrade()),
+                Self::PanelOverdrive(r) => WeakActionEditor::PanelOverdrive(r.downgrade()),
+                Self::RefreshRate(r) => WeakActionEditor::RefreshRate(r.downgrade()),
+                Self::Ppd(r) => WeakActionEditor::Ppd(r.downgrade()),
+                Self::Effect(r) => WeakActionEditor::Effect(r.downgrade()),
+            }
+        }
+    }
+
     let mut action_widgets: Vec<(&'static str, adw::ExpanderRow, ActionEditor)> = Vec::new();
     for (kind, title, sub) in ACTION_SPECS {
         let existing_act = init_actions.iter().find(|a| a.action_type == kind);
@@ -1730,7 +1756,25 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
         .map(|r| r.id.clone())
         .collect();
 
-    let action_widgets = Rc::new(action_widgets);
+    let day_btns_w: Vec<(&'static str, glib::WeakRef<gtk4::ToggleButton>)> =
+        day_btns.iter().map(|(d, b)| (*d, b.downgrade())).collect();
+    let action_widgets_w: Vec<(
+        &'static str,
+        glib::WeakRef<adw::ExpanderRow>,
+        WeakActionEditor,
+    )> = action_widgets
+        .iter()
+        .map(|(k, exp, ed)| (*k, exp.downgrade(), ed.downgrade()))
+        .collect();
+    let bat_rows_w: Vec<glib::WeakRef<gtk4::Widget>> =
+        bat_rows.iter().map(|w| w.downgrade()).collect();
+    let app_rows_w: Vec<glib::WeakRef<gtk4::Widget>> =
+        app_rows.iter().map(|w| w.downgrade()).collect();
+    let sched_rows_w: Vec<glib::WeakRef<gtk4::Widget>> =
+        sched_rows.iter().map(|w| w.downgrade()).collect();
+    let prof_rows_w: Vec<glib::WeakRef<gtk4::Widget>> =
+        prof_rows.iter().map(|w| w.downgrade()).collect();
+
     let collect_fn: Rc<dyn Fn() -> Value> = Rc::new(glib::clone!(
         #[weak]
         name_entry,
@@ -1756,10 +1800,6 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
         end_entry,
         #[weak]
         prof_trig,
-        #[strong]
-        day_btns,
-        #[strong]
-        action_widgets,
         #[strong]
         extra_actions,
         #[strong]
@@ -1797,9 +1837,9 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
                     json!({"type": "app", "names": names})
                 }
                 "schedule" => {
-                    let days: Vec<&str> = day_btns
+                    let days: Vec<&str> = day_btns_w
                         .iter()
-                        .filter(|(_, b)| b.is_active())
+                        .filter(|(_, b)| b.upgrade().is_some_and(|w| w.is_active()))
                         .map(|(d, _)| *d)
                         .collect();
                     json!({
@@ -1819,40 +1859,65 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
             };
 
             let mut actions: Vec<Value> = Vec::new();
-            for (kind, exp, ed) in action_widgets.iter() {
+            for (kind, exp_w, ed) in action_widgets_w.iter() {
+                let Some(exp) = exp_w.upgrade() else {
+                    continue;
+                };
                 if !exp.enables_expansion() {
                     continue;
                 }
                 let val = match ed {
-                    ActionEditor::Profile(r) => json!({
-                        "type": kind,
-                        "value": PROFILES.get(r.selected() as usize).copied().unwrap_or("performance")
-                    }),
-                    ActionEditor::KbdColour(btn) => json!({
-                        "type": kind,
-                        "colour": format_hex_rgb(rgb_from_rgba(&btn.rgba()))
-                    }),
-                    ActionEditor::KbdBrightness(r) => json!({
-                        "type": kind,
-                        "value": r.selected().min(3)
-                    }),
-                    ActionEditor::ChargeLimit(r) => json!({
-                        "type": kind,
-                        "value": r.value().round() as i64
-                    }),
-                    ActionEditor::PanelOverdrive(r) => json!({
-                        "type": kind,
-                        "value": r.is_active()
-                    }),
-                    ActionEditor::RefreshRate(r) => json!({
-                        "type": kind,
-                        "value": r.value().round()
-                    }),
-                    ActionEditor::Ppd(r) => json!({
-                        "type": kind,
-                        "value": PPD_NAMES.get(r.selected() as usize).copied().unwrap_or("balanced")
-                    }),
-                    ActionEditor::Effect(r) => {
+                    WeakActionEditor::Profile(rw) => {
+                        let Some(r) = rw.upgrade() else { continue };
+                        json!({
+                            "type": kind,
+                            "value": PROFILES.get(r.selected() as usize).copied().unwrap_or("performance")
+                        })
+                    }
+                    WeakActionEditor::KbdColour(btnw) => {
+                        let Some(btn) = btnw.upgrade() else { continue };
+                        json!({
+                            "type": kind,
+                            "colour": format_hex_rgb(rgb_from_rgba(&btn.rgba()))
+                        })
+                    }
+                    WeakActionEditor::KbdBrightness(rw) => {
+                        let Some(r) = rw.upgrade() else { continue };
+                        json!({
+                            "type": kind,
+                            "value": r.selected().min(3)
+                        })
+                    }
+                    WeakActionEditor::ChargeLimit(rw) => {
+                        let Some(r) = rw.upgrade() else { continue };
+                        json!({
+                            "type": kind,
+                            "value": r.value().round() as i64
+                        })
+                    }
+                    WeakActionEditor::PanelOverdrive(rw) => {
+                        let Some(r) = rw.upgrade() else { continue };
+                        json!({
+                            "type": kind,
+                            "value": r.is_active()
+                        })
+                    }
+                    WeakActionEditor::RefreshRate(rw) => {
+                        let Some(r) = rw.upgrade() else { continue };
+                        json!({
+                            "type": kind,
+                            "value": r.value().round()
+                        })
+                    }
+                    WeakActionEditor::Ppd(rw) => {
+                        let Some(r) = rw.upgrade() else { continue };
+                        json!({
+                            "type": kind,
+                            "value": PPD_NAMES.get(r.selected() as usize).copied().unwrap_or("balanced")
+                        })
+                    }
+                    WeakActionEditor::Effect(rw) => {
+                        let Some(r) = rw.upgrade() else { continue };
                         let i = r.selected() as usize;
                         if i == 0 {
                             json!({"type": kind, "name": "off", "stop": true})
@@ -1929,31 +1994,31 @@ fn open_rule_dialog(ui: &Rc<UiRefs>, edit_rule_id: Option<&str>) {
         #[weak]
         trig_dd,
         #[strong]
-        bat_rows,
-        #[strong]
-        app_rows,
-        #[strong]
-        sched_rows,
-        #[strong]
-        prof_rows,
-        #[strong]
         validate_fn,
         move || {
             let key = TRIGGERS
                 .get(trig_dd.selected() as usize)
                 .map(|(k, _, _)| *k)
                 .unwrap_or("power-ac");
-            for w in &bat_rows {
-                w.set_visible(key == "battery");
+            for ww in &bat_rows_w {
+                if let Some(w) = ww.upgrade() {
+                    w.set_visible(key == "battery");
+                }
             }
-            for w in &app_rows {
-                w.set_visible(key == "app");
+            for ww in &app_rows_w {
+                if let Some(w) = ww.upgrade() {
+                    w.set_visible(key == "app");
+                }
             }
-            for w in &sched_rows {
-                w.set_visible(key == "schedule");
+            for ww in &sched_rows_w {
+                if let Some(w) = ww.upgrade() {
+                    w.set_visible(key == "schedule");
+                }
             }
-            for w in &prof_rows {
-                w.set_visible(key == "profile");
+            for ww in &prof_rows_w {
+                if let Some(w) = ww.upgrade() {
+                    w.set_visible(key == "profile");
+                }
             }
             validate_fn();
         }

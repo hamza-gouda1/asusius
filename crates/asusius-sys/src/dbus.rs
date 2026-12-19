@@ -502,7 +502,23 @@ impl ReconnectingZbusTransport {
 
     async fn drop_if_bus_error<T>(&self, res: Result<T>) -> Result<T> {
         if let Err(AsusiusError::BackendUnavailable(_)) = &res {
-            *self.inner.write().await = None;
+            let conn = self.inner.read().await.as_ref().map(|t| t.conn.clone());
+            let bus_alive = match conn {
+                Some(c) => c
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "GetId",
+                        &(),
+                    )
+                    .await
+                    .is_ok(),
+                None => false,
+            };
+            if !bus_alive {
+                *self.inner.write().await = None;
+            }
         }
         res
     }
@@ -731,9 +747,9 @@ impl DbusTransport for ZbusTransport {
     fn get_profile<'a>(&'a self) -> BoxFuture<'a, Result<(Profile, String)>> {
         Box::pin(async move {
             if self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
-                let proxy = zbus::Proxy::new(&self.conn, ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
-                    .await
-                    .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                let proxy = self
+                    .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
+                    .await?;
                 let id: u32 = proxy
                     .get_property("PlatformProfile")
                     .await
@@ -741,9 +757,7 @@ impl DbusTransport for ZbusTransport {
                 return Ok((Profile::from_asusd_id(id)?, "asusd".into()));
             }
             if let Some((bus, path)) = self.ppd_endpoint().await {
-                let proxy = zbus::Proxy::new(&self.conn, bus, path, bus)
-                    .await
-                    .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                let proxy = self.nocache_proxy(bus, path, bus).await?;
                 let raw: String = proxy
                     .get_property("ActiveProfile")
                     .await
@@ -759,9 +773,9 @@ impl DbusTransport for ZbusTransport {
     fn set_profile<'a>(&'a self, profile: Profile) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             if self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
-                let proxy = zbus::Proxy::new(&self.conn, ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
-                    .await
-                    .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                let proxy = self
+                    .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
+                    .await?;
                 proxy
                     .set_property("PlatformProfile", profile.asusd_id())
                     .await
@@ -769,9 +783,7 @@ impl DbusTransport for ZbusTransport {
                 return Ok("asusd".into());
             }
             if let Some((bus, path)) = self.ppd_endpoint().await {
-                let proxy = zbus::Proxy::new(&self.conn, bus, path, bus)
-                    .await
-                    .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                let proxy = self.nocache_proxy(bus, path, bus).await?;
                 proxy
                     .set_property("ActiveProfile", profile.ppd_name())
                     .await
@@ -789,9 +801,9 @@ impl DbusTransport for ZbusTransport {
             if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
-            let proxy = zbus::Proxy::new(&self.conn, ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
+                .await?;
             let val: u8 = proxy
                 .get_property("ChargeControlEndThreshold")
                 .await
@@ -806,9 +818,9 @@ impl DbusTransport for ZbusTransport {
             if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
-            let proxy = zbus::Proxy::new(&self.conn, ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let proxy = self
+                .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
+                .await?;
             proxy
                 .set_property("ChargeControlEndThreshold", percent as u8)
                 .await
@@ -824,9 +836,9 @@ impl DbusTransport for ZbusTransport {
                     "supergfxd not running".into(),
                 ));
             }
-            let proxy = zbus::Proxy::new(&self.conn, SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let proxy = self
+                .nocache_proxy(SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
+                .await?;
             let mode_u: u32 = proxy
                 .call("Mode", &())
                 .await
@@ -862,9 +874,9 @@ impl DbusTransport for ZbusTransport {
                     "supergfxd not running".into(),
                 ));
             }
-            let proxy = zbus::Proxy::new(&self.conn, SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let proxy = self
+                .nocache_proxy(SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
+                .await?;
             let act: u32 = proxy
                 .call("SetMode", &(mode as u32,))
                 .await
@@ -1665,14 +1677,14 @@ pub async fn reboot_system_interactive() -> Result<()> {
     let conn = zbus::Connection::system()
         .await
         .map_err(|e| AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}")))?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )
-    .await
-    .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+    let proxy = zbus::proxy::Builder::<zbus::Proxy>::new(&conn)
+        .destination("org.freedesktop.login1")
+        .path("/org/freedesktop/login1")
+        .interface("org.freedesktop.login1.Manager")
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
     proxy
         .call_with_flags::<_, _, ()>(
             "Reboot",

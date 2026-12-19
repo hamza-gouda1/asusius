@@ -102,6 +102,7 @@ pub struct NvmlSnapshot {
 
 pub trait NvmlProvider: Send + Sync {
     fn query_active(&self, pci_addr: &str) -> Option<NvmlSnapshot>;
+    fn shutdown_if_open(&self) {}
 }
 
 /// Default dynamic NVML loader. Holds NO library handle until `query_active` is called.
@@ -200,6 +201,10 @@ impl NvmlProvider for NvmlSession {
         }
         snap
     }
+
+    fn shutdown_if_open(&self) {
+        NvmlSession::shutdown_if_open(self);
+    }
 }
 
 /// Guarded helper: checks PCI `runtime_status == "active"` BEFORE touching `NvmlProvider`.
@@ -261,12 +266,14 @@ unsafe fn query_open_nvml(lib: &libloading::Library, pci_addr: &str) -> Option<N
     if let Ok(get_name) = lib.get::<FnDeviceName>(b"nvmlDeviceGetName\0") {
         let mut buf = [0 as c_char; 96];
         if get_name(handle, buf.as_mut_ptr(), 96) == NVML_SUCCESS {
+            buf[buf.len() - 1] = 0;
             snap.name = Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
         }
     }
     if let Ok(get_drv) = lib.get::<FnDriverVer>(b"nvmlSystemGetDriverVersion\0") {
         let mut buf = [0 as c_char; 80];
         if get_drv(buf.as_mut_ptr(), 80) == NVML_SUCCESS {
+            buf[buf.len() - 1] = 0;
             snap.driver_version = Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
         }
     }
@@ -695,7 +702,7 @@ fn run_cmd_with_timeout(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd.spawn().ok()?;
     let pgid = i32::try_from(child.id())
@@ -703,17 +710,9 @@ fn run_cmd_with_timeout(
         .and_then(rustix::process::Pid::from_raw);
 
     let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
             let _ = p.read_to_end(&mut buf);
         }
         buf
@@ -746,11 +745,10 @@ fn run_cmd_with_timeout(
     };
 
     let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
     status.map(|st| std::process::Output {
         status: st,
         stdout,
-        stderr,
+        stderr: Vec::new(),
     })
 }
 

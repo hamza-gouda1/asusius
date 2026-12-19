@@ -1406,37 +1406,81 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
     }
 }
 
+pub(crate) fn park_decision(is_active: bool, can_park: bool) -> ParkDecision {
+    if is_active {
+        ParkDecision::SkipActive
+    } else if can_park {
+        ParkDecision::ParkNow
+    } else {
+        ParkDecision::RetryLater
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkDecision {
+    SkipActive,
+    ParkNow,
+    RetryLater,
+}
+
 fn schedule_park(state: &Rc<RefCell<WindowState>>, key: &str) {
-    let can_park = {
-        let st = state.borrow();
-        st.pages.get(key).is_some_and(|p| p.can_park())
+    if key == "dashboard" {
+        return;
+    }
+    let present = {
+        let mut st = state.borrow_mut();
+        if let Some(old_id) = st.park_timers.remove(key) {
+            old_id.remove();
+        }
+        st.pages.contains_key(key)
     };
-    if !can_park {
+    if !present {
         return;
     }
     let key_owned = key.to_string();
     let st_w = Rc::downgrade(state);
     let id = glib::timeout_add_seconds_local_once(PARK_AFTER_S as u32, move || {
         let mut parked = false;
+        let mut retry = false;
         if let Some(st_rc) = st_w.upgrade() {
-            let mut st = st_rc.borrow_mut();
-            st.park_timers.remove(&key_owned);
-            if st.active_key != key_owned && st.pages.get(&key_owned).is_some_and(|p| p.can_park())
             {
-                if let Some(mut page) = st.pages.remove(&key_owned) {
-                    if let Some(saved) = page.save_state() {
-                        st.parked_states.insert(key_owned.clone(), saved);
+                let mut st = st_rc.borrow_mut();
+                st.park_timers.remove(&key_owned);
+                let is_active = st.active_key == key_owned;
+                let decision = st
+                    .pages
+                    .get(&key_owned)
+                    .map(|p| park_decision(is_active, p.can_park()));
+                match decision {
+                    Some(ParkDecision::ParkNow) => {
+                        if let Some(mut page) = st.pages.remove(&key_owned) {
+                            if let Some(saved) = page.save_state() {
+                                st.parked_states.insert(key_owned.clone(), saved);
+                            }
+                            page.on_disposed();
+                            st.stack.remove(&page.widget());
+                            parked = true;
+                        }
+                        if key_owned == "services" {
+                            st.last_services_sys = None;
+                        } else if key_owned == "updates" {
+                            st.last_updates = None;
+                        }
+                        st.lru_order.retain(|k| k != &key_owned);
                     }
-                    page.on_disposed();
-                    st.stack.remove(&page.widget());
-                    parked = true;
+                    Some(ParkDecision::RetryLater) => {
+                        retry = true;
+                    }
+                    Some(ParkDecision::SkipActive) | None => {}
                 }
-                st.lru_order.retain(|k| k != &key_owned);
             }
-        }
-        if parked {
-            asusius_sys::mem::trim_heap();
-            glib::idle_add_local_once(asusius_sys::mem::trim_heap);
+            if parked {
+                st_rc.borrow().app_resolver.trim_cache();
+                asusius_sys::mem::trim_heap();
+                glib::idle_add_local_once(asusius_sys::mem::trim_heap);
+            } else if retry {
+                schedule_park(&st_rc, &key_owned);
+            }
         }
     });
     state.borrow_mut().park_timers.insert(key.to_string(), id);
@@ -1906,7 +1950,7 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_page_demand, PageWidget};
+    use super::{compute_page_demand, park_decision, PageWidget, ParkDecision};
     use crate::runtime::GuiBackendHub;
     use std::cell::Cell;
     use std::sync::atomic::Ordering;
@@ -2010,5 +2054,13 @@ mod tests {
         assert_eq!(proc_page.disposed.get(), 1);
         assert!(hub.want_processes.load(Ordering::Relaxed));
         assert!(hub.want_vmstat.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn park_decision_handles_active_idle_and_busy_pages() {
+        assert_eq!(park_decision(true, true), ParkDecision::SkipActive);
+        assert_eq!(park_decision(true, false), ParkDecision::SkipActive);
+        assert_eq!(park_decision(false, true), ParkDecision::ParkNow);
+        assert_eq!(park_decision(false, false), ParkDecision::RetryLater);
     }
 }

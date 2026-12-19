@@ -151,7 +151,16 @@ impl SubscriberHub {
 
     pub async fn subscribe(&self) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel(CLIENT_CHANNEL_CAP);
-        self.subscribers.lock().await.push(tx);
+        let mut guard = self.subscribers.lock().await;
+        guard.retain(|existing| !existing.is_closed());
+        if guard.len() >= 64 {
+            let drop_n = guard.len() + 1 - 64;
+            guard.drain(..drop_n);
+        }
+        guard.push(tx);
+        if guard.capacity() > 16 && guard.len() * 4 < guard.capacity() {
+            guard.shrink_to_fit();
+        }
         rx
     }
 
@@ -212,7 +221,14 @@ pub async fn serve_client(
                     Err(e) => IpcResponse::err("0", "invalid_request", e.to_string()),
                 };
                 if let Ok(nd) = resp.to_ndjson() {
-                    if write_half.write_all(nd.as_bytes()).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            write_half.write_all(nd.as_bytes()),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
@@ -225,7 +241,14 @@ pub async fn serve_client(
             } => {
                 match ev_opt {
                     Some(ev_line) => {
-                        if write_half.write_all(ev_line.as_bytes()).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                write_half.write_all(ev_line.as_bytes()),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -248,5 +271,26 @@ pub async fn serve_client(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn subscriber_hub_prunes_closed_and_caps_at_64() {
+        let hub = SubscriberHub::new();
+        for _ in 0..10 {
+            let rx = hub.subscribe().await;
+            drop(rx);
+        }
+        let mut keep = Vec::new();
+        for _ in 0..70 {
+            keep.push(hub.subscribe().await);
+        }
+        assert_eq!(hub.active_count().await, 64);
+        drop(keep);
+        assert_eq!(hub.active_count().await, 0);
     }
 }

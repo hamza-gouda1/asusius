@@ -28,10 +28,12 @@ fn main() {
         return;
     }
     let _cli = DaemonCli::parse();
+    asusius_sys::mem::configure_low_mem_allocator();
     let (cfg_path, rt_dir, st_dir) = default_paths();
     let sysfs = SysfsBackend::from_env();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .build()
     {

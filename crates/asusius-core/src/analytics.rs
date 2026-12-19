@@ -403,5 +403,5 @@ impl AnalyticsStore {
 }
 
 fn libc_o_nofollow() -> i32 {
-    0o400000 // Linux O_NOFOLLOW
+    rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }

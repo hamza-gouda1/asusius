@@ -424,7 +424,8 @@ pub async fn fetch_unit_journal_logs(
     }
     let count = lines.clamp(1, 200).to_string();
     let mut cmd = tokio::process::Command::new("journalctl");
-    cmd.stdin(Stdio::null())
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .arg("--no-pager")

@@ -380,9 +380,8 @@ fn proc_statm_name_recovery_uid_starttime_and_disk_scan_safety() {
     .unwrap();
     let cancel = AtomicBool::new(false);
     let scan = scan_disk_with_progress(&disk_root, Some(&cancel), |_| {}).unwrap();
-    let root_node = &scan.nodes[0];
-    assert_eq!(scan.nodes[root_node.children[0]].name, "big");
-    assert!(!root_node.top_hogs.is_empty());
+    assert_eq!(scan.node_name(scan.node_children(0)[0] as usize), "big");
+    assert!(!scan.top_hogs_for(0, false, 20).is_empty());
 
     // UPower peripheral classification
     assert_eq!(

@@ -650,7 +650,7 @@ impl UpdatesHistoryStore {
             .write(true)
             .create(true)
             .truncate(false)
-            .custom_flags(0o400000)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .mode(0o600)
             .open(&lock_path)?;
         flock(&lock_file, FlockOperation::LockExclusive)
@@ -672,7 +672,7 @@ impl UpdatesHistoryStore {
         let mut f = OpenOptions::new()
             .append(true)
             .create(true)
-            .custom_flags(0o400000)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .mode(0o600)
             .open(&self.path)?;
         f.write_all(&line)?;
@@ -683,7 +683,7 @@ impl UpdatesHistoryStore {
     fn read_lines_bounded(path: &Path) -> Vec<String> {
         let Ok(mut f) = OpenOptions::new()
             .read(true)
-            .custom_flags(0o400000)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path)
         else {
             return Vec::new();
@@ -1964,6 +1964,7 @@ impl SystemUpdatesRunner {
                 tokio::time::timeout(
                     FWUPD_REFRESH_TIMEOUT,
                     Command::new("fwupdmgr")
+                        .kill_on_drop(true)
                         .args(["refresh"])
                         .stdin(std::process::Stdio::null())
                         .output(),
@@ -2242,14 +2243,15 @@ impl SystemUpdatesRunner {
             let inst_flag = format!("--{inst}");
             let live_out = if refresh_metadata {
                 let mut cmd = Command::new("flatpak");
-                cmd.args([
-                    "remote-ls",
-                    &inst_flag,
-                    "--updates",
-                    "--columns=application,version,branch,arch,origin,download-size",
-                ])
-                .env("LC_ALL", "C.UTF-8")
-                .stdin(std::process::Stdio::null());
+                cmd.kill_on_drop(true)
+                    .args([
+                        "remote-ls",
+                        &inst_flag,
+                        "--updates",
+                        "--columns=application,version,branch,arch,origin,download-size",
+                    ])
+                    .env("LC_ALL", "C.UTF-8")
+                    .stdin(std::process::Stdio::null());
                 match tokio::time::timeout(FLATPAK_REMOTE_LS_TIMEOUT, cmd.output()).await {
                     Ok(Ok(o)) if o.status.success() => Some(o),
                     _ => {
@@ -2703,6 +2705,7 @@ impl UpdatesRunner for SystemUpdatesRunner {
                 if let Ok(Ok(out)) = tokio::time::timeout(
                     Duration::from_secs(10),
                     Command::new("apt-get")
+                        .kill_on_drop(true)
                         .args(["changelog", &item.name])
                         .env("LC_ALL", "C.UTF-8")
                         .stdin(std::process::Stdio::null())
@@ -2919,7 +2922,8 @@ where
 {
     use tokio::io::AsyncReadExt;
 
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.kill_on_drop(cancel_policy == CancelPolicy::TerminateChild)
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .stdin(std::process::Stdio::null());
     let mut child = cmd
@@ -3122,6 +3126,7 @@ where
         .collect();
     let mut update_ids = Vec::new();
     let mut install_ids = Vec::new();
+    let get_deadline = tokio::time::Instant::now() + Duration::from_secs(900);
     loop {
         if is_cancelled(cancel) {
             let _ = get_tx.call::<_, _, ()>("Cancel", &()).await;
@@ -3130,8 +3135,19 @@ where
             }
             return Ok(());
         }
+        if tokio::time::Instant::now() >= get_deadline {
+            let _ = get_tx.call::<_, _, ()>("Cancel", &()).await;
+            return Err(AsusiusError::Backend(
+                "PackageKit GetUpdates timed out after 900s".into(),
+            ));
+        }
         tokio::select! {
-            Some(msg) = pkg_stream.next() => {
+            msg = pkg_stream.next() => {
+                let Some(msg) = msg else {
+                    return Err(AsusiusError::Backend(
+                        "PackageKit Package signal stream ended unexpectedly".into(),
+                    ));
+                };
                 if let Ok((_info, pkg_id, _summary)) = msg.body().deserialize::<(u32, String, String)>() {
                     let pname = pkg_id.split(';').next().unwrap_or("");
                     if wanted_names.contains(pname) {
@@ -3143,8 +3159,12 @@ where
                     }
                 }
             }
-            Some(msg) = fin_stream.next() => {
-                let _ = msg;
+            msg = fin_stream.next() => {
+                let Some(_msg) = msg else {
+                    return Err(AsusiusError::Backend(
+                        "PackageKit Finished signal stream ended unexpectedly".into(),
+                    ));
+                };
                 break;
             }
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
@@ -3206,13 +3226,25 @@ where
             .map_err(|e| AsusiusError::Backend(format!("PackageKit {method}: {e}")))?;
 
         let mut last_err: Option<String> = None;
+        let tx_deadline = tokio::time::Instant::now() + Duration::from_secs(900);
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 let _ = tx.call::<_, _, ()>("Cancel", &()).await;
                 return Err(AsusiusError::Backend("PackageKit update cancelled".into()));
             }
+            if tokio::time::Instant::now() >= tx_deadline {
+                let _ = tx.call::<_, _, ()>("Cancel", &()).await;
+                return Err(AsusiusError::Backend(format!(
+                    "PackageKit {method} timed out after 900s"
+                )));
+            }
             tokio::select! {
-                Some(msg) = prog_stream.next() => {
+                msg = prog_stream.next() => {
+                    let Some(msg) = msg else {
+                        return Err(AsusiusError::Backend(
+                            "PackageKit ItemProgress signal stream ended unexpectedly".into(),
+                        ));
+                    };
                     if let Ok((id, _st, pct)) = msg.body().deserialize::<(String, u32, u32)>() {
                         let pname = id.split(';').next().unwrap_or(&id);
                         on_progress(UpdateProgress {
@@ -3223,12 +3255,22 @@ where
                         });
                     }
                 }
-                Some(msg) = err_stream.next() => {
+                msg = err_stream.next() => {
+                    let Some(msg) = msg else {
+                        return Err(AsusiusError::Backend(
+                            "PackageKit ErrorCode signal stream ended unexpectedly".into(),
+                        ));
+                    };
                     if let Ok((_code, details)) = msg.body().deserialize::<(u32, String)>() {
                         last_err = Some(details);
                     }
                 }
-                Some(msg) = done_stream.next() => {
+                msg = done_stream.next() => {
+                    let Some(msg) = msg else {
+                        return Err(AsusiusError::Backend(
+                            "PackageKit Finished signal stream ended unexpectedly".into(),
+                        ));
+                    };
                     if let Ok((exit_code, _rt)) = msg.body().deserialize::<(u32, u32)>() {
                         if exit_code == PK_EXIT_CANCELLED {
                             return Err(AsusiusError::Backend("PackageKit update cancelled".into()));

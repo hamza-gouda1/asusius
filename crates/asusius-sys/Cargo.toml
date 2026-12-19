@@ -14,9 +14,7 @@ description = "Hardware sysfs, zbus D-Bus, D3cold-safe NVML, wake-culprit, /proc
 [dependencies]
 asusius-core.workspace = true
 futures-util.workspace = true
-jwalk.workspace = true
 libloading.workspace = true
-rayon.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "param"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
