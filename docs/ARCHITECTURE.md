@@ -1,6 +1,6 @@
 # Architecture
 
-Asusius `v1.5.0` is a pure-Rust six-crate Cargo workspace paired with a GNOME Shell Quick
+Asusius `v1.5.5` is a pure-Rust six-crate Cargo workspace paired with a GNOME Shell Quick
 Settings GJS extension (zero Python runtime dependency).
 
 ## Workspace Crates
@@ -8,10 +8,12 @@ Settings GJS extension (zero Python runtime dependency).
 1. `crates/asusius-core`: pure domain models (`Profile`, `PowerLimit`, `FanCurve`, `GpuMode`,
    `BatteryHealth`, `PowerScenario`, `AnalyticsStore`, `DmiQuirks` from `data/quirks/models.json`),
    firmware bounds validation, sanitization, v1 NDJSON IPC frames, and the 24-tool MCP schema catalog.
-2. `crates/asusius-sys`: `zbus` system D-Bus client (`asusd`, `supergfxd`, `power-profiles-daemon`,
-   `systemd1`, `UPower`, `PackageKit`, `fwupd`), `/sys`/`ASUSIUS_FAKE_ROOT` sysfs backend,
-   D3cold-safe `libloading` NVML sampler + `NoopNvml` isolation + dGPU wake-culprit detector,
-   parallel `/proc` `ProcessWalker`, `jwalk`/`rayon` disk scanner, and `snapd`/APT pre-flight readers.
+2. `crates/asusius-sys`: `zbus` system D-Bus client (`asusd`, `cardwire` primary / legacy
+   `supergfxd` fallback, `power-profiles-daemon`, `systemd1`, `UPower`, `PackageKit`, `fwupd`),
+   `/sys`/`ASUSIUS_FAKE_ROOT` sysfs backend, D3cold-safe `libloading` NVML sampler + `NoopNvml`
+   isolation + dGPU wake-culprit detector, parallel `/proc` `ProcessWalker`, zero-thread
+   arena-backed disk scanner, passive read-only `evdev` touchpad gesture observer, and
+   `snapd`/APT pre-flight readers.
 3. `crates/asusius-helper`: zero-`unsafe` (`#![forbid(unsafe_code)]`) static polkit root
    helper using `openat`/`O_NOFOLLOW`, leaf-name equality, canonicalized platform LED support,
    parent-dirfd sibling limit checks, and strict ASCII digit parsing.
@@ -28,7 +30,10 @@ Settings GJS extension (zero Python runtime dependency).
 
 ## Backend order
 
-D-Bus, then sysfs, then `asusctl` CLI (allow-listed args, no shell). A capability is served by the
+For GPU mode switching, Asusius probes `org.opengamingcollective.cardwire` first (instant
+rebootless switching via eBPF LSM) and falls back to legacy `org.supergfxctl.Daemon`
+(`supergfxd`) only when `cardwire` is absent. For other capabilities, D-Bus comes first,
+then sysfs, then `asusctl` CLI (allow-listed args, no shell). A capability is served by the
 first backend whose probe reports it available. Reads fall through to the next backend if one
 fails; writes only fall through on "unsupported/unavailable", never after a validation error.
 When `ASUSIUS_FAKE_ROOT` or `ASUSIUS_FAKE_WORLD=1` is set only the fake backend is constructed, so

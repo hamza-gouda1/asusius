@@ -100,7 +100,7 @@ Graph axes never move with the data: percentages are 0 to 100, memory and VRAM 0
 total, temperatures 20 to 100 degrees, fans 0 to 7k rpm; the rest (rates, clocks, power) start
 from a generous minimum span and only ever widen. The time axis is fixed (-120 s to now).
 
-Laptop: Performance (3-card firmware profile triad, `"What controls this?"` policy explainer, `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Ultimate via supergfxd;
+Laptop: Performance (3-card firmware profile triad, `"What controls this?"` policy explainer, `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Smart / Manual instant rebootless switching via `cardwire`, or legacy `supergfxd` fallback with Integrated / Hybrid / Ultimate;
 pending-restart banner; collapsed sleeping dGPU summary),
 Display (per-monitor selector, refresh rate, AC/Battery automatic refresh-rate rules, panel overdrive, GNOME VRR switch), Touchpad & gestures (touchpad
 send-events, tap to click, natural scrolling, **Pointer speed**, click method; swipe and pinch bindings
@@ -122,11 +122,15 @@ user action), `get_attributes`, `set_attribute`, `one_shot_full_charge`. The sys
 can only read and write the active profile's fan curve; the Fan curves page follows the active
 profile and says so when another one is picked.
 
-D-Bus names and signatures were verified by read-only introspection of asusd 6.3.5 and
-supergfxd: `SetFanCurve(u, (s, (yyyyyyyy), (yyyyyyyy), b))`, `SetCurvesToDefaults(u)` (there is no
-`ResetProfileCurves`), `OneShotFullCharge()`, aura `LedModeData` is `(uu(yyy)(yyy)ss)` with speed
-and direction as enum *names* ("Low"/"Med"/"High", "Right"/"Left"/"Up"/"Down"), supergfxd
-`SetMode(u) -> u`, `PendingMode`, `PendingUserAction`, `Power`, `Supported`. The keyboard
+D-Bus names and signatures: `asusd` 6.3.5 (`SetFanCurve(u, (s, (yyyyyyyy), (yyyyyyyy), b))`,
+`SetCurvesToDefaults(u)` — there is no `ResetProfileCurves` — `OneShotFullCharge()`, aura
+`LedModeData` is `(uu(yyy)(yyy)ss)` with speed and direction as enum *names*
+("Low"/"Med"/"High", "Right"/"Left"/"Up"/"Down")), primary GPU mode backend
+`org.opengamingcollective.cardwire` at `/org/opengamingcollective/cardwire`
+(`org.opengamingcollective.cardwire.Mode`: `AvailableModes() -> au`, read/write `Mode: u`
+where `0 = Integrated`, `1 = Hybrid`, `2 = Manual`, `3 = Smart`;
+`org.opengamingcollective.cardwire.Manager`: `Status()`), and legacy `supergfxd` fallback
+(`SetMode(u) -> u`, `PendingMode`, `PendingUserAction`, `Power`, `Supported`). The keyboard
 `LedModeData`/`Brightness` writes were run against asusd 6.3.5 on the FX608JHR (byte-identical
 to `asusctl aura effect`, read back after each Apply); the other write calls have only been
 tested against a recording transport.

@@ -125,7 +125,7 @@ Start / Stop / Restart / Enable / Disable.
 * Safety: only services, sockets, timers and paths; masked/not-found units are refused;
   enable/disable only for `enabled`/`disabled` unit files; stop/restart/disable are refused for
   core units (D-Bus, `systemd-*`, polkit, NetworkManager and Wi-Fi, display managers, `user@`,
-  gettys, the GNOME Shell/session/portals/PipeWire, asusd/supergfxd/power-profiles-daemon,
+  gettys, the GNOME Shell/session/portals/PipeWire, asusd/cardwired/supergfxd/power-profiles-daemon,
   AppArmor/ufw, and Asusius's own units). The CLI and the backend apply the same rules.
 
 ```

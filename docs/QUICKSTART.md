@@ -1,7 +1,7 @@
 # Two-minute hardware-free quickstart
 
 This launches the pure-Rust Asusius GTK 4 / Libadwaita interface with simulated laptop
-data (`ASUSIUS_FAKE_WORLD=1`). It does not need an ASUS laptop, `asusd`, or `supergfxd`.
+data (`ASUSIUS_FAKE_WORLD=1`). It does not need an ASUS laptop, `asusd`, `cardwire`, or legacy `supergfxd`.
 It needs Linux, Rust (`cargo`), GTK 4, Libadwaita 1.5, and a running graphical session.
 
 ![Animated walkthrough of the simulated dashboard, performance controls, and fan curves. The

@@ -161,7 +161,7 @@ by the client and not by this document.
 11. **Process isolation.** The server runs as the desktop user and refuses to start as
     root. Its Controller never escalates: the polkit helper fallback the GUI may use is
     disabled, so a write that needs root fails instead of prompting. Privileged changes go
-    through asusd and supergfxd exactly as they do for the app. Errors never include
+    through `asusd` and `cardwire` (or legacy `supergfxd` fallback) exactly as they do for the app. Errors never include
     tracebacks.
 
 ### Threat model

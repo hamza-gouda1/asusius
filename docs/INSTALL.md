@@ -1,7 +1,7 @@
 # Install
 
 Requirements: Linux, GTK 4, Libadwaita 1.5, Cairo/Pango, and `glib-compile-schemas` (for the GNOME Shell extension), plus a Rust toolchain (`cargo` / `rustc >= 1.89`) when building from source.
-For ASUS hardware controls (fan curves, Aura RGB, GPU mux, charge limits): an ASUS TUF/ROG laptop with `asusd` (asusctl 6.x), `supergfxd`, and/or supported kernel sysfs drivers (`asus-nb-wmi`, `asus-armoury`). On non-ASUS machines or without `asusd`, system monitoring, process/service management, updates, and GNOME gestures remain available.
+For ASUS hardware controls (fan curves, Aura RGB, GPU switching, charge limits): an ASUS TUF/ROG laptop with `asusd` (asusctl 6.x), [`cardwire`](https://github.com/OpenGamingCollective/cardwire) (recommended for instant, rebootless GPU mode switching via eBPF LSM) or legacy `supergfxd` as a fallback, and/or supported kernel sysfs drivers (`asus-nb-wmi`, `asus-armoury`). On non-ASUS machines or without `asusd`, system monitoring, process/service management, updates, and GNOME gestures remain available.
 Nothing is downloaded by the installer; `./install.sh` verifies GTK 4 / Libadwaita / Cargo dependencies upfront and prints exact distro install commands if anything is missing:
 
 - **Ubuntu / Debian**: `sudo apt install cargo rustc pkg-config libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev libglib2.0-bin`
