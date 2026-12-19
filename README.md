@@ -16,18 +16,52 @@
   <img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License">
 </p>
 
-A 100% pure-Rust hardware control centre and system monitor for ASUS TUF and ROG laptops on
-Linux (`v1.5.5`). Built around the **Bordeaux — Precision Instrument Panel** design language
-across a native 21-page GTK 4 / Libadwaita GUI (`asusius-gui`), CLI & MCP server (`asusius`),
-zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
-(`asusius-helper`), and GNOME Quick Settings extension.
+<p align="center">
+  <strong>Armoury Crate / G-Helper alternative for ASUS TUF &amp; ROG on Linux — pure Rust, 5.7 MiB daemon, rebootless GPU switching with <a href="https://github.com/OpenGamingCollective/cardwire">cardwire</a>.</strong>
+</p>
 
 <p align="center">
   <img src="docs/screenshots/dashboard-dark.png" alt="Dashboard — Bordeaux Precision Instrument Panel" width="48%">
   <img src="docs/screenshots/performance-dark.png" alt="Performance profiles, Power presets and policy explainer" width="48%">
 </p>
 
-[Two-minute hardware-free quickstart](docs/QUICKSTART.md) · [Changelog (`v1.5.5`)](CHANGELOG.md) · [Animated walkthrough](docs/demo/quickstart.gif)
+<p align="center">
+  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.5.5</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
+</p>
+
+## Install
+
+**Debian / Ubuntu (`.deb` from GitHub Releases):**
+
+```sh
+curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.5.5/asusius_1.5.5_amd64.deb && sudo apt install ./asusius_1.5.5_amd64.deb
+```
+
+**From source (user-level under `~/.local`, zero root):**
+
+```sh
+git clone --branch main --depth 1 https://github.com/hamza-gouda1/asusius.git
+cd asusius
+./install.sh --dry-run
+./install.sh
+# On Wayland, log out and back in once if GNOME Shell does not list the extension yet:
+gnome-extensions enable asusius-quick@hamza-gouda
+```
+
+Try the GUI safely with simulated hardware first: `ASUSIUS_FAKE_WORLD=1 asusius-gui` ([quickstart](docs/QUICKSTART.md)).
+
+For full distro prerequisites (Ubuntu/Debian, Fedora, Arch Linux, openSUSE), optional root-only polkit helper setup (`./install.sh --system`), and Armoury Crate key bindings (`XF86Launch3`), see [docs/INSTALL.md](docs/INSTALL.md). Packaging definitions live under `packaging/deb/`, `packaging/rpm/asusius.spec`, `packaging/arch/PKGBUILD`, `flake.nix`, and `packaging/flatpak/`.
+
+## Hardware compatibility
+
+Hardware-tested by the author on **ASUS TUF Gaming F16 (`FX608JHR`)**, Ubuntu 24.04, GNOME Wayland 46. Other ASUS TUF/ROG models and generic Linux laptops are community-reported rather than author-tested — run `asusius capabilities --json` and open a [hardware report](https://github.com/hamza-gouda1/asusius/issues/new?template=hardware_report.yml) to add verified results.
+
+| Model | Status | Notes |
+| :--- | :--- | :--- |
+| TUF Gaming F16 FX608JHR | Tested | Power limits unavailable (missing kernel table entry); everything else verified |
+| Other TUF / ROG laptops with `asusd` | Community-reported | Expected to work where `asusd` and `cardwire` (or legacy `supergfxd`) expose the same D-Bus interfaces |
+| ASUS laptops via kernel sysfs (without `asusd`) | Partial (experimental) | `platform_profile`, battery charge threshold, and supported `asus-armoury`/`asus::kbd_backlight` controls can work directly or via the optional polkit helper; full multi-point fan curves and Aura modes rely on `asusd` |
+| Generic Linux laptops (non-ASUS / no `asusd`) | Partial (Monitor, Updates, Services, Gestures) | CPU/memory/GPU/storage/network monitoring, process control, system/user services, updates, and GNOME touchpad gestures work without ASUS hardware; ASUS profile/fan/RGB/charge-limit controls remain unavailable or fall back to standard `platform_profile`/PPD |
 
 ## Features
 
@@ -42,10 +76,11 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
 - **Fan Curves**: 8-point curves keyed independently by `(profile, fan)` with saved-vs-draft overlay,
   live temperature marker, per-fan hardware verification readback, thermal airflow guardrails, arrow
   key / drag editing, apply / revert / factory reset.
-- **GPU Mode & dGPU Sleep Assistant**: Switch `Integrated` / `Hybrid` / `Ultimate` via `supergfxd`
-  (showing explicit logout/restart requirements), inspect calm `D3cold` sleeping state without
-  waking the GPU, and classify wake culprits (`mutter`, user apps) with guided Sleep Assistant
-  actions (`asusius culprits`).
+- **GPU Mode & dGPU Sleep Assistant**: Instant, rebootless switching (`Integrated` / `Hybrid` /
+  `Smart` / `Manual`) via **`cardwire`** (`org.opengamingcollective.cardwire`, eBPF LSM), with
+  automatic fallback to legacy **`supergfxd`** (`Integrated` / `Hybrid` / `Ultimate`) when
+  `cardwire` is absent. Inspect calm `D3cold` sleeping state without waking the GPU and classify
+  wake culprits (`mutter`, user apps) with guided Sleep Assistant actions (`asusius culprits`).
 - **Display**: Per-monitor selector on multi-display setups, **automatic AC / battery refresh rate
   switching** with safe restore and automation triggers, live GNOME `variable-refresh-rate` (VRR)
   toggle, and panel overdrive.
@@ -96,11 +131,61 @@ zero-polling daemon (`asusiusd`), static `#![forbid(unsafe_code)]` polkit helper
   `Alt+1–9` quick Monitor jumps, `asusius doctor [--hardware-report]`, and one-click anonymised
   JSON/Markdown snapshots on **About**.
 - **GNOME Quick Settings & Touchpad Gestures**: Top-bar profile toggle with `Fn+F5` OSD
-  sync, GPU mode / charge limit readouts, and 3/4/5-finger swipe, pinch, rotation, and instant 4/5-finger tap bindings
-  ([GESTURES.md](docs/GESTURES.md)).
+  sync, GPU mode (`cardwire` / legacy `supergfxd`) & charge limit readouts, and 3/4/5-finger swipe,
+  pinch, rotation, and instant 4/5-finger tap bindings ([GESTURES.md](docs/GESTURES.md)).
 
-Hardware-free demo mode launches directly with isolated simulated hardware:
-`ASUSIUS_FAKE_WORLD=1 asusius-gui`.
+## Comparison
+
+Armoury Crate and G-Helper are Windows programs; this table compares what each offers, not a
+drop-in replacement. "Partial" means present but narrower than the original.
+
+| | Armoury Crate (Windows) | G-Helper (Windows) | Asusius (Linux) |
+| --- | --- | --- | --- |
+| Performance profiles | yes | yes | yes (profiles + custom coordinated presets) |
+| PPT power limits | yes | yes | yes, when firmware exposes bounds (see limitations) |
+| Fan curves | yes | yes | yes (8-point per profile/fan + draft overlay & verify) |
+| GPU mode (Eco / Standard / Ultimate) | yes | yes | yes (`cardwire` rebootless, legacy `supergfxd` fallback) + wake-culprit finder |
+| Charge limit | yes | yes | yes (+ one-shot 100%, wear trend & efficiency analytics) |
+| Display refresh & VRR | yes | yes | yes (auto AC/battery refresh rate + GNOME VRR) |
+| Keyboard RGB effects | yes (Aura Sync) | yes | partial: single-zone hardware + 10 daemon effects; no per-key RGB |
+| Automation | Scenario profiles (model dependent) | AC/battery profile, GPU and display rules | AC/battery, battery %, app/game & time rules + simulator (`asusiusd`) |
+| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`5.70 MiB` settled RSS, skip with `--no-daemon`) |
+| Open source | no | yes | yes (GPL-3.0-or-later) |
+| Runs on Linux | no | no | yes |
+
+Comparison sources checked 2026-11-01: [G-Helper README](https://github.com/seerge/g-helper) and
+[ASUS Armoury Crate documentation](https://www.asus.com/support/faq/1043747/).
+Features and firmware support vary by model; this is not a full parity claim.
+
+## Usage
+
+    asusius status
+    asusius doctor
+    asusius --version
+    asusius profile set quiet --dry-run
+    asusius battery limit 80
+    asusius-gui
+
+Development without hardware: `ASUSIUS_FAKE_WORLD=1 asusius-gui` or
+`ASUSIUS_FAKE_ROOT=/tmp/tree asusius status` (see [docs/UI.md](docs/UI.md)).
+
+## Limitations
+
+- **Power limits require support for the model in the kernel driver.** On the tested FX608JHR,
+  PPT attributes read `ENODEV` and `asusd` reports `-1`, consistent with a missing power-limit table
+  entry. Sliders remain hidden when real bounds are unavailable; draft details are documented in
+  [docs/upstream/FX608JHR-power-limits.md](docs/upstream/FX608JHR-power-limits.md).
+- Fan curves exist only for fans the firmware lists; through plain sysfs only the active profile's
+  curve can be edited.
+- Keyboard: per-key RGB is not supported. Hardware effects are single-zone, and software effects
+  write one colour across the deck through `asusiusd`. Firmware hardware Breathe displays one colour
+  only on TUF, so Two-colour Breathe uses the software two-colour gradient engine instead.
+- GPU mode switching is instant and rebootless with `cardwire` (eBPF LSM). The legacy `supergfxd`
+  fallback requires a log-out or reboot depending on the target mode.
+- The Quick Settings extension targets GNOME Shell 45–49 (hardware-tested on GNOME Shell 46); X11
+  and other laptop models remain community-reported.
+- Real `fwupd` firmware flashing is never executed automatically in tests; verified `fwupd` updates
+  display restart/confirmation states distinctly from confirmed version bumps.
 
 ## Measured Footprint (`v1.5.5`)
 
@@ -114,93 +199,6 @@ Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo rendere
 | `asusius` CLI / MCP | `4.48 MiB` | `< 1 ms` `--version` / `~5 ms` `status` | 24 read/dry-run/write MCP tools, `--json` & `--dry-run` everywhere |
 | `asusius-helper` | `311 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, `openat`/`O_NOFOLLOW`, zero shell |
 | **QA Verification** | — | **`3,476` automated checks passing** | `2,591` Rust tests (`2,527` workspace + `64` QA), `780` GJS checks, `105/105` Mutter UI QA |
-
-## Comparison
-
-Armoury Crate and G-Helper are Windows programs; this table compares what each offers, not a
-drop-in replacement. "Partial" means present but narrower than the original.
-
-| | Armoury Crate (Windows) | G-Helper (Windows) | Asusius (Linux) |
-| --- | --- | --- | --- |
-| Performance profiles | yes | yes | yes (profiles + custom coordinated presets) |
-| PPT power limits | yes | yes | yes, when firmware exposes bounds (see limitations) |
-| Fan curves | yes | yes | yes (8-point per profile/fan + draft overlay & verify) |
-| GPU mode (Eco / Standard / Ultimate) | yes | yes | yes, via `supergfxd` + wake-culprit finder |
-| Charge limit | yes | yes | yes (+ one-shot 100%, wear trend & efficiency analytics) |
-| Display refresh & VRR | yes | yes | yes (auto AC/battery refresh rate + GNOME VRR) |
-| Keyboard RGB effects | yes (Aura Sync) | yes | partial: single-zone hardware + 10 daemon effects; no per-key RGB |
-| Automation | Scenario profiles (model dependent) | AC/battery profile, GPU and display rules | AC/battery, battery %, app/game & time rules + simulator (`asusiusd`) |
-| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`5.70 MiB` settled RSS, skip with `--no-daemon`) |
-| Open source | no | yes | yes (GPL-3.0-or-later) |
-| Runs on Linux | no | no | yes |
-
-Comparison sources checked 2026-11-01: [G-Helper README](https://github.com/seerge/g-helper) and
-[ASUS Armoury Crate documentation](https://www.asus.com/support/faq/1043747/).
-Features and firmware support vary by model; this is not a full parity claim.
-
-## Hardware compatibility
-
-Only one model has been tested by the author. The other rows are what the design expects, not results.
-Run `asusius capabilities --json` on your laptop and open a
-[hardware report](https://github.com/hamza-gouda1/asusius/issues/new?template=hardware_report.yml)
-so this table can be filled in with real results.
-
-| Model | Status | Notes |
-| :--- | :--- | :--- |
-| TUF Gaming F16 FX608JHR | Tested | Power limits unavailable (missing kernel table entry); everything else verified |
-| Other TUF / ROG laptops with `asusd` | Untested | Expected to work where `asusd` and `supergfxd` expose the same D-Bus interfaces |
-| ASUS laptops via kernel sysfs (without `asusd`) | Partial (experimental) | `platform_profile`, battery charge threshold, and supported `asus-armoury`/`asus::kbd_backlight` controls can work directly or via the optional polkit helper; full multi-point fan curves and Aura modes rely on `asusd` |
-| Generic Linux laptops (non-ASUS / no `asusd`) | Partial (Monitor, Updates, Services, Gestures) | CPU/memory/GPU/storage/network monitoring, process control, system/user services, updates, and GNOME touchpad gestures work without ASUS hardware; ASUS profile/fan/RGB/charge-limit controls remain unavailable or fall back to standard `platform_profile`/PPD |
-
-## Limitations
-
-- **Power limits require support for the model in the kernel driver.** On the tested FX608JHR,
-  PPT attributes read `ENODEV` and `asusd` reports `-1`, consistent with a missing power-limit table
-  entry. Sliders remain hidden when real bounds are unavailable; draft details are documented in
-  [docs/upstream/FX608JHR-power-limits.md](docs/upstream/FX608JHR-power-limits.md).
-- Fan curves exist only for fans the firmware lists; through plain sysfs only the active profile's
-  curve can be edited.
-- Keyboard: per-key RGB is not supported. Hardware effects are single-zone, and software effects
-  write one colour across the deck through `asusiusd`. Firmware hardware Breathe displays one colour
-  only on TUF, so Two-colour Breathe uses the software two-colour gradient engine instead.
-- GPU mode changes require a log-out or reboot depending on what `supergfxd` reports.
-- Hardware-tested on ASUS TUF Gaming F16 (`FX608JHR`), Ubuntu 24.04, GNOME Wayland 46; the Quick
-  Settings extension targets GNOME Shell 45–49, while X11 and other laptop models are untested.
-- Real `fwupd` firmware flashing is never executed automatically in tests; verified `fwupd` updates
-  display restart/confirmation states distinctly from confirmed version bumps.
-
-## Install
-
-Try the GUI safely with simulated hardware first: [two-minute hardware-free quickstart](docs/QUICKSTART.md).
-
-    git clone --branch main --depth 1 https://github.com/hamza-gouda1/asusius.git
-    cd asusius
-    ./install.sh --dry-run
-    ./install.sh      # builds staged Rust release binaries cleanly under ~/.local
-    # On Wayland, log out and back in first if GNOME Shell does not list the new extension yet:
-    gnome-extensions enable asusius-quick@hamza-gouda
-
-Distro packaging definitions live under `packaging/deb/`, `packaging/rpm/asusius.spec`,
-`packaging/arch/PKGBUILD`, `flake.nix`, and `packaging/flatpak/`. See [docs/INSTALL.md](docs/INSTALL.md)
-for prerequisite packages across Ubuntu/Debian, Fedora, Arch Linux and openSUSE. `./install.sh` checks
-GTK 4 / Libadwaita / Cargo prerequisites upfront, installs at user level under `~/.local` with atomic
-staging and zero root, and prints optional root-only polkit helper commands with `./install.sh --system`.
-
-By default, the installer binds the Armoury Crate key (`XF86Launch3`) to Asusius while leaving the
-microphone mute and Copilot keys untouched unless you opt in (`--with-mic-key` /
-`--with-copilot-key`). Details and uninstall restoration in [docs/INSTALL.md](docs/INSTALL.md).
-
-## Usage
-
-    asusius status
-    asusius doctor
-    asusius --version
-    asusius profile set quiet --dry-run
-    asusius battery limit 80
-    asusius-gui
-
-Development without hardware: `ASUSIUS_FAKE_WORLD=1 asusius-gui` or
-`ASUSIUS_FAKE_ROOT=/tmp/tree asusius status` (see [docs/UI.md](docs/UI.md)).
 
 ## Agent access
 
@@ -243,8 +241,8 @@ Six-crate Rust workspace (`asusius-core`, `asusius-sys`, `asusius-helper`, `asus
                             asusius-sys / asusiusd
                                        |
      +---------------------------------+---------------------------------+
- D-Bus (asusd,                    sysfs / proc / disk              asusctl / pkcon /
- supergfxd, PPD, UPower)          (+ writer)                       apt / fwupdmgr
+ D-Bus (asusd, cardwire /         sysfs / proc / disk              asusctl / pkcon /
+ legacy supergfxd, PPD, UPower)   (+ writer)                       apt / fwupdmgr
                                        |
                   direct write -> EACCES -> pkexec asusius-helper (0-unsafe static Rust)
 ```
@@ -278,8 +276,9 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
 
 ## Credits and license
 
-Written by Hamza Gouda. Built on the work of the asus-linux project (`asusd`, `supergfxd`) and the
-kernel's `asus-wmi` and `asus-armoury` drivers; this project is not affiliated with ASUS.
-Version 3 or, at your option, any later version (SPDX: GPL-3.0-or-later). See [LICENSE](LICENSE).
+Written by Hamza Gouda. Built on the work of the [OpenGamingCollective/cardwire](https://github.com/OpenGamingCollective/cardwire)
+and asus-linux (`asusd`, legacy `supergfxd`) projects and the kernel's `asus-wmi` and `asus-armoury`
+drivers; this project is not affiliated with ASUS. Version 3 or, at your option, any later version
+(SPDX: GPL-3.0-or-later). See [LICENSE](LICENSE).
 
 <!-- mcp-name: io.github.hamza-gouda1/asusius -->
