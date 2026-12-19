@@ -39,7 +39,10 @@ fn decode_cardwire_status_maps_modes_and_skips_unknown() {
 #[tokio::test]
 async fn mock_prefers_cardwire_when_both_services_present() {
     let mock = MockDbusTransport::with_cardwire();
-    mock.owners.lock().unwrap().insert(SUPERGFX_BUS.into(), true);
+    mock.owners
+        .lock()
+        .unwrap()
+        .insert(SUPERGFX_BUS.into(), true);
 
     let st = mock.get_gpu_status().await.unwrap();
     assert_eq!(st.backend, GpuBackend::Cardwire);

@@ -237,9 +237,11 @@ impl GpuMode {
             Self::Hybrid => Some(1),
             Self::Manual => Some(2),
             Self::Smart => Some(3),
-            Self::NvidiaNoModeset | Self::Vfio | Self::AsusEgpu | Self::AsusMuxDgpu | Self::None => {
-                None
-            }
+            Self::NvidiaNoModeset
+            | Self::Vfio
+            | Self::AsusEgpu
+            | Self::AsusMuxDgpu
+            | Self::None => None,
         }
     }
 

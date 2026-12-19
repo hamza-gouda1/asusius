@@ -22,9 +22,8 @@ use asusius_core::config::{
 use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
     CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuBackend, GpuMode,
-    GpuStatus,
-    KbdEffect, KbdPowerZoneState, KbdRgbState, PowerLimit, PpdStatus, Profile, RepoProbeResult,
-    UpdateItem,
+    GpuStatus, KbdEffect, KbdPowerZoneState, KbdRgbState, PowerLimit, PpdStatus, Profile,
+    RepoProbeResult, UpdateItem,
 };
 use asusius_core::quirks::DmiInfo;
 use asusius_sys::apt_preflight::{
