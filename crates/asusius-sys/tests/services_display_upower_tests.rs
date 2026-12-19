@@ -74,6 +74,7 @@ protect_cases! {
     prot_getty_tty1_stop => ("getty@tty1.service", "", ServiceScope::System, ServiceAction::Stop, true),
     prot_autovt_tty2_stop => ("autovt@tty2.service", "", ServiceScope::System, ServiceAction::Stop, true),
     prot_asusd_stop => ("asusd.service", "", ServiceScope::System, ServiceAction::Stop, true),
+    prot_cardwired_restart => ("cardwired.service", "", ServiceScope::System, ServiceAction::Restart, true),
     prot_supergfxd_restart => ("supergfxd.service", "", ServiceScope::System, ServiceAction::Restart, true),
     prot_ppd_stop => ("power-profiles-daemon.service", "", ServiceScope::System, ServiceAction::Stop, true),
     prot_asusiusd_user_stop => ("asusiusd.service", "", ServiceScope::User, ServiceAction::Stop, true),

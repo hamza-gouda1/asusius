@@ -76,6 +76,7 @@ const CRITICAL_PATTERNS: &[&str] = &[
     "at-spi-dbus-bus.service",
     "gnome-keyring-daemon.*",
     "asusd.service",
+    "cardwired.service",
     "supergfxd.service",
     "power-profiles-daemon.service",
     "tlp.service",

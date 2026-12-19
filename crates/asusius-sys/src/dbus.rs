@@ -21,8 +21,8 @@ pub async fn get_or_connect_system(bus: &SharedBusCell) -> Result<&zbus::Connect
 }
 
 use asusius_core::models::{
-    aura_direction_from_name, aura_speed_from_name, FanCurve, GpuAction, GpuMode, GpuStatus,
-    KbdEffect, KbdPowerZoneState, KbdRgbState, PpdHold, PpdStatus, Profile,
+    aura_direction_from_name, aura_speed_from_name, FanCurve, GpuAction, GpuBackend, GpuMode,
+    GpuStatus, KbdEffect, KbdPowerZoneState, KbdRgbState, PpdHold, PpdStatus, Profile,
 };
 use asusius_core::{AsusiusError, Result};
 use zbus::OwnedVariant;
@@ -36,9 +36,47 @@ pub const ARMOURY_IFACE: &str = "xyz.ljones.AsusArmoury";
 pub const AURA_ROOT: &str = "/xyz/ljones/aura";
 pub const AURA_IFACE: &str = "xyz.ljones.Aura";
 
+pub const CARDWIRE_BUS: &str = "org.opengamingcollective.cardwire";
+pub const CARDWIRE_PATH: &str = "/org/opengamingcollective/cardwire";
+pub const CARDWIRE_MODE_IFACE: &str = "org.opengamingcollective.cardwire.Mode";
+pub const CARDWIRE_MANAGER_IFACE: &str = "org.opengamingcollective.cardwire.Manager";
+
 pub const SUPERGFX_BUS: &str = "org.supergfxctl.Daemon";
 pub const SUPERGFX_PATH: &str = "/org/supergfxctl/Gfx";
 pub const SUPERGFX_IFACE: &str = "org.supergfxctl.Daemon";
+
+/// Choose the GPU mode backend: prefer `cardwire`, fall back to legacy `supergfxd`.
+pub fn select_gpu_backend(has_cardwire: bool, has_supergfxd: bool) -> Option<GpuBackend> {
+    if has_cardwire {
+        Some(GpuBackend::Cardwire)
+    } else if has_supergfxd {
+        Some(GpuBackend::Supergfxd)
+    } else {
+        None
+    }
+}
+
+/// Decode `org.opengamingcollective.cardwire.Mode` state into a `GpuStatus`.
+pub fn decode_cardwire_status(
+    mode_u: u32,
+    available_u: Vec<u32>,
+    manager_status: Option<String>,
+) -> Result<GpuStatus> {
+    let mode = GpuMode::from_cardwire_u32(mode_u)?;
+    let supported = available_u
+        .into_iter()
+        .filter_map(|v| GpuMode::from_cardwire_u32(v).ok())
+        .collect();
+    let dgpu_power = manager_status.filter(|s| !s.trim().is_empty());
+    Ok(GpuStatus {
+        mode,
+        supported,
+        pending_mode: None,
+        pending_action: None,
+        dgpu_power,
+        backend: GpuBackend::Cardwire,
+    })
+}
 
 pub const PPD_UPOWER_BUS: &str = "org.freedesktop.UPower.PowerProfiles";
 pub const PPD_UPOWER_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
@@ -831,57 +869,118 @@ impl DbusTransport for ZbusTransport {
 
     fn get_gpu_status<'a>(&'a self) -> BoxFuture<'a, Result<GpuStatus>> {
         Box::pin(async move {
-            if !self.name_has_owner(SUPERGFX_BUS).await.unwrap_or(false) {
-                return Err(AsusiusError::BackendUnavailable(
-                    "supergfxd not running".into(),
-                ));
-            }
-            let proxy = self
-                .nocache_proxy(SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
-                .await?;
-            let mode_u: u32 = proxy
-                .call("Mode", &())
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-            let supported_u: Vec<u32> = proxy.call("Supported", &()).await.unwrap_or_default();
-            let pending_u: Option<u32> = proxy.call("PendingMode", &()).await.ok();
-            let action_u: Option<u32> = proxy.call("PendingUserAction", &()).await.ok();
-            let power: Option<String> = proxy.call("Power", &()).await.ok();
+            let has_cardwire = self.name_has_owner(CARDWIRE_BUS).await.unwrap_or(false);
+            let has_supergfx = if has_cardwire {
+                false
+            } else {
+                self.name_has_owner(SUPERGFX_BUS).await.unwrap_or(false)
+            };
+            match select_gpu_backend(has_cardwire, has_supergfx) {
+                Some(GpuBackend::Cardwire) => {
+                    let mode_proxy = self
+                        .nocache_proxy(CARDWIRE_BUS, CARDWIRE_PATH, CARDWIRE_MODE_IFACE)
+                        .await?;
+                    let mode_u: u32 = mode_proxy
+                        .get_property("Mode")
+                        .await
+                        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                    let available_u: Vec<u32> = mode_proxy
+                        .call("AvailableModes", &())
+                        .await
+                        .unwrap_or_default();
+                    let manager_status = match self
+                        .nocache_proxy(CARDWIRE_BUS, CARDWIRE_PATH, CARDWIRE_MANAGER_IFACE)
+                        .await
+                    {
+                        Ok(mgr) => mgr.call::<_, _, String>("Status", &()).await.ok(),
+                        Err(_) => None,
+                    };
+                    decode_cardwire_status(mode_u, available_u, manager_status)
+                }
+                Some(GpuBackend::Supergfxd) => {
+                    let proxy = self
+                        .nocache_proxy(SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
+                        .await?;
+                    let mode_u: u32 = proxy
+                        .call("Mode", &())
+                        .await
+                        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                    let supported_u: Vec<u32> =
+                        proxy.call("Supported", &()).await.unwrap_or_default();
+                    let pending_u: Option<u32> = proxy.call("PendingMode", &()).await.ok();
+                    let action_u: Option<u32> = proxy.call("PendingUserAction", &()).await.ok();
+                    let power: Option<String> = proxy.call("Power", &()).await.ok();
 
-            let pending_mode = pending_u
-                .and_then(|v| GpuMode::from_u32(v).ok())
-                .filter(|&m| m != GpuMode::None);
-            let pending_action = action_u
-                .and_then(|v| GpuAction::from_u32(v).ok())
-                .filter(|&a| a != GpuAction::Nothing);
-            Ok(GpuStatus {
-                mode: GpuMode::from_u32(mode_u)?,
-                supported: supported_u
-                    .into_iter()
-                    .filter_map(|v| GpuMode::from_u32(v).ok())
-                    .collect(),
-                pending_mode,
-                pending_action,
-                dgpu_power: power,
-            })
+                    let pending_mode = pending_u
+                        .and_then(|v| GpuMode::from_u32(v).ok())
+                        .filter(|&m| m != GpuMode::None);
+                    let pending_action = action_u
+                        .and_then(|v| GpuAction::from_u32(v).ok())
+                        .filter(|&a| a != GpuAction::Nothing);
+                    Ok(GpuStatus {
+                        mode: GpuMode::from_u32(mode_u)?,
+                        supported: supported_u
+                            .into_iter()
+                            .filter_map(|v| GpuMode::from_u32(v).ok())
+                            .collect(),
+                        pending_mode,
+                        pending_action,
+                        dgpu_power: power,
+                        backend: GpuBackend::Supergfxd,
+                    })
+                }
+                None => Err(AsusiusError::BackendUnavailable(
+                    "neither cardwire nor supergfxd is running".into(),
+                )),
+            }
         })
     }
 
     fn set_gpu_mode<'a>(&'a self, mode: GpuMode) -> BoxFuture<'a, Result<GpuAction>> {
         Box::pin(async move {
-            if !self.name_has_owner(SUPERGFX_BUS).await.unwrap_or(false) {
-                return Err(AsusiusError::BackendUnavailable(
-                    "supergfxd not running".into(),
-                ));
+            let has_cardwire = self.name_has_owner(CARDWIRE_BUS).await.unwrap_or(false);
+            let has_supergfx = if has_cardwire {
+                false
+            } else {
+                self.name_has_owner(SUPERGFX_BUS).await.unwrap_or(false)
+            };
+            match select_gpu_backend(has_cardwire, has_supergfx) {
+                Some(GpuBackend::Cardwire) => {
+                    let raw = mode.to_cardwire_u32().ok_or_else(|| {
+                        AsusiusError::Validation(format!(
+                            "GPU mode '{}' is not supported by cardwire",
+                            mode.as_str()
+                        ))
+                    })?;
+                    let mode_proxy = self
+                        .nocache_proxy(CARDWIRE_BUS, CARDWIRE_PATH, CARDWIRE_MODE_IFACE)
+                        .await?;
+                    mode_proxy
+                        .set_property("Mode", raw)
+                        .await
+                        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                    Ok(GpuAction::Nothing)
+                }
+                Some(GpuBackend::Supergfxd) => {
+                    let raw = mode.to_supergfx_u32().ok_or_else(|| {
+                        AsusiusError::Validation(format!(
+                            "GPU mode '{}' is not supported by legacy supergfxd",
+                            mode.as_str()
+                        ))
+                    })?;
+                    let proxy = self
+                        .nocache_proxy(SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
+                        .await?;
+                    let act: u32 = proxy
+                        .call("SetMode", &(raw,))
+                        .await
+                        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+                    GpuAction::from_u32(act)
+                }
+                None => Err(AsusiusError::BackendUnavailable(
+                    "neither cardwire nor supergfxd is running".into(),
+                )),
             }
-            let proxy = self
-                .nocache_proxy(SUPERGFX_BUS, SUPERGFX_PATH, SUPERGFX_IFACE)
-                .await?;
-            let act: u32 = proxy
-                .call("SetMode", &(mode as u32,))
-                .await
-                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-            GpuAction::from_u32(act)
         })
     }
 
@@ -1358,6 +1457,7 @@ impl Default for MockDbusTransport {
                 pending_mode: None,
                 pending_action: None,
                 dgpu_power: Some("suspended".into()),
+                backend: GpuBackend::Supergfxd,
             }),
             metered: Mutex::new(false),
             kbd_effects: Mutex::new(Vec::new()),
@@ -1377,6 +1477,25 @@ impl Default for MockDbusTransport {
                 shutdown: false,
             }]),
         }
+    }
+}
+
+impl MockDbusTransport {
+    /// Mock transport configured with `cardwire` as the active GPU mode backend.
+    pub fn with_cardwire() -> Self {
+        let mock = Self::default();
+        if let Ok(mut owners) = mock.owners.lock() {
+            owners.insert(CARDWIRE_BUS.into(), true);
+            owners.insert(SUPERGFX_BUS.into(), false);
+        }
+        if let Ok(mut st) = mock.gpu_status.lock() {
+            st.mode = GpuMode::Hybrid;
+            st.supported = vec![GpuMode::Integrated, GpuMode::Hybrid, GpuMode::Smart];
+            st.pending_mode = None;
+            st.pending_action = None;
+            st.backend = GpuBackend::Cardwire;
+        }
+        mock
     }
 }
 
@@ -1434,28 +1553,84 @@ impl DbusTransport for MockDbusTransport {
 
     fn get_gpu_status<'a>(&'a self) -> BoxFuture<'a, Result<GpuStatus>> {
         Box::pin(async move {
-            Ok(self
+            let (has_cardwire, has_supergfx) = {
+                let owners = self
+                    .owners
+                    .lock()
+                    .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+                (
+                    *owners.get(CARDWIRE_BUS).unwrap_or(&false),
+                    *owners.get(SUPERGFX_BUS).unwrap_or(&false),
+                )
+            };
+            let backend = select_gpu_backend(has_cardwire, has_supergfx).ok_or_else(|| {
+                AsusiusError::BackendUnavailable("neither cardwire nor supergfxd is running".into())
+            })?;
+            let mut st = self
                 .gpu_status
                 .lock()
                 .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?
-                .clone())
+                .clone();
+            st.backend = backend;
+            if backend == GpuBackend::Cardwire {
+                st.pending_mode = None;
+                st.pending_action = None;
+            }
+            Ok(st)
         })
     }
 
     fn set_gpu_mode<'a>(&'a self, mode: GpuMode) -> BoxFuture<'a, Result<GpuAction>> {
         Box::pin(async move {
+            let (has_cardwire, has_supergfx) = {
+                let owners = self
+                    .owners
+                    .lock()
+                    .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
+                (
+                    *owners.get(CARDWIRE_BUS).unwrap_or(&false),
+                    *owners.get(SUPERGFX_BUS).unwrap_or(&false),
+                )
+            };
+            let backend = select_gpu_backend(has_cardwire, has_supergfx).ok_or_else(|| {
+                AsusiusError::BackendUnavailable("neither cardwire nor supergfxd is running".into())
+            })?;
             let mut st = self
                 .gpu_status
                 .lock()
                 .map_err(|_| AsusiusError::Backend("lock poisoned".into()))?;
-            st.pending_mode = Some(mode);
-            let act = if mode == GpuMode::AsusMuxDgpu {
-                GpuAction::Reboot
-            } else {
-                GpuAction::Logout
-            };
-            st.pending_action = Some(act);
-            Ok(act)
+            match backend {
+                GpuBackend::Cardwire => {
+                    mode.to_cardwire_u32().ok_or_else(|| {
+                        AsusiusError::Validation(format!(
+                            "GPU mode '{}' is not supported by cardwire",
+                            mode.as_str()
+                        ))
+                    })?;
+                    st.mode = mode;
+                    st.pending_mode = None;
+                    st.pending_action = None;
+                    st.backend = GpuBackend::Cardwire;
+                    Ok(GpuAction::Nothing)
+                }
+                GpuBackend::Supergfxd => {
+                    mode.to_supergfx_u32().ok_or_else(|| {
+                        AsusiusError::Validation(format!(
+                            "GPU mode '{}' is not supported by legacy supergfxd",
+                            mode.as_str()
+                        ))
+                    })?;
+                    st.pending_mode = Some(mode);
+                    let act = if mode == GpuMode::AsusMuxDgpu {
+                        GpuAction::Reboot
+                    } else {
+                        GpuAction::Logout
+                    };
+                    st.pending_action = Some(act);
+                    st.backend = GpuBackend::Supergfxd;
+                    Ok(act)
+                }
+            }
         })
     }
 
