@@ -17,7 +17,7 @@ optdepends=('asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd'
 makedepends=('cargo' 'glib2' 'pkgconf')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('2286da7c534ca76728327a688a22a0672d4ed6a0ed8d5f4f1f175956e9ea138c')
 
 prepare() {
   cd "$pkgname-$pkgver"
