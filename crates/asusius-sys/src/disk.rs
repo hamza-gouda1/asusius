@@ -435,23 +435,30 @@ struct PendingHog {
 
 impl PendingHog {
     #[inline]
-    fn key(&self) -> u64 {
-        self.size.max(self.apparent_size)
+    fn key(&self) -> (u64, u64, u64) {
+        (
+            self.size.max(self.apparent_size),
+            self.apparent_size,
+            self.size,
+        )
     }
 }
 
-fn trim_pending_hogs(pending: &mut Vec<PendingHog>) -> u64 {
+fn trim_pending_hogs(pending: &mut Vec<PendingHog>) -> (u64, u64, u64) {
     if pending.len() > MAX_RETAINED_HOGS {
         let mid = MAX_RETAINED_HOGS;
         pending.select_nth_unstable_by(mid, |a, b| {
             b.key()
                 .cmp(&a.key())
-                .then_with(|| b.size.cmp(&a.size))
                 .then_with(|| a.dir_idx.cmp(&b.dir_idx))
         });
         pending.truncate(MAX_RETAINED_HOGS);
     }
-    pending.iter().map(PendingHog::key).min().unwrap_or(0)
+    pending
+        .iter()
+        .map(PendingHog::key)
+        .min()
+        .unwrap_or((0, 0, 0))
 }
 
 pub fn scan_disk(root: &Path, cancel: Option<&AtomicBool>) -> std::io::Result<DiskScanResult> {
@@ -484,7 +491,7 @@ where
     let mut seen_inodes: HashSet<u64> = HashSet::new();
     let mut bucket_totals = [0u64; 6];
     let mut pending_hogs: Vec<PendingHog> = Vec::new();
-    let mut min_hog_key = 0u64;
+    let mut min_hog_key = (0u64, 0u64, 0u64);
 
     let mut skipped_count = 0u64;
     let mut mounts_crossed = 0u64;
@@ -605,7 +612,7 @@ where
                     node.mtime = mtime;
                 }
 
-                let hog_key = alloc_bytes.max(apparent_bytes);
+                let hog_key = (alloc_bytes.max(apparent_bytes), apparent_bytes, alloc_bytes);
                 if pending_hogs.len() < MAX_RETAINED_HOGS || hog_key > min_hog_key {
                     pending_hogs.push(PendingHog {
                         dir_idx: my_idx,
