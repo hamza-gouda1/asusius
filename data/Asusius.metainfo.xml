@@ -47,6 +47,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.6" date="2026-12-19">
+      <description>
+        <p>Added the OpenGamingCollective cardwire D-Bus GPU-mode backend for instant,
+        rebootless Integrated, Hybrid, Manual, and Smart switching across the GUI, CLI, MCP
+        server, and GNOME Quick Settings extension, falling back to legacy supergfxd when
+        cardwire is absent. Added attested prebuilt .deb packages to the Release archives
+        workflow, improved disk-scanner hog-pruning tie-breaking, and tightened README
+        onboarding for laptop owners.</p>
+      </description>
+    </release>
     <release version="1.5.5" date="2026-12-19">
       <description>
         <p>Added a passive read-only evdev touchpad gesture observer in asusiusd for instant

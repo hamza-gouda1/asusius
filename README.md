@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <strong>Armoury Crate / G-Helper alternative for ASUS TUF &amp; ROG on Linux — pure Rust, 5.7 MiB daemon, rebootless GPU switching with <a href="https://github.com/OpenGamingCollective/cardwire">cardwire</a>.</strong>
+  <strong>Armoury Crate / G-Helper alternative for ASUS TUF &amp; ROG on Linux — pure Rust, 6.0 MiB daemon, rebootless GPU switching with <a href="https://github.com/OpenGamingCollective/cardwire">cardwire</a>.</strong>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.5.5</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
+  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.5.6</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
 </p>
 
 ## Install
@@ -34,7 +34,7 @@
 **Debian / Ubuntu (`.deb` from GitHub Releases):**
 
 ```sh
-curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.5.5/asusius_1.5.5_amd64.deb && sudo apt install ./asusius_1.5.5_amd64.deb
+curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.5.6/asusius_1.5.6_amd64.deb && sudo apt install ./asusius_1.5.6_amd64.deb
 ```
 
 **From source (user-level under `~/.local`, zero root):**
@@ -149,7 +149,7 @@ drop-in replacement. "Partial" means present but narrower than the original.
 | Display refresh & VRR | yes | yes | yes (auto AC/battery refresh rate + GNOME VRR) |
 | Keyboard RGB effects | yes (Aura Sync) | yes | partial: single-zone hardware + 10 daemon effects; no per-key RGB |
 | Automation | Scenario profiles (model dependent) | AC/battery profile, GPU and display rules | AC/battery, battery %, app/game & time rules + simulator (`asusiusd`) |
-| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`5.70 MiB` settled RSS, skip with `--no-daemon`) |
+| Background operation | ASUS services | Single executable | Optional `asusiusd` user service (`5.97 MiB` settled RSS, skip with `--no-daemon`) |
 | Open source | no | yes | yes (GPL-3.0-or-later) |
 | Runs on Linux | no | no | yes |
 
@@ -187,18 +187,18 @@ Development without hardware: `ASUSIUS_FAKE_WORLD=1 asusius-gui` or
 - Real `fwupd` firmware flashing is never executed automatically in tests; verified `fwupd` updates
   display restart/confirmation states distinctly from confirmed version bumps.
 
-## Measured Footprint (`v1.5.5`)
+## Measured Footprint (`v1.5.6`)
 
 Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer;
 [PERFORMANCE.md](docs/PERFORMANCE.md)):
 
 | Component | Binary Size | Memory / Runtime Footprint | Notes |
 | --- | --- | --- | --- |
-| `asusius-gui` | `6.23 MiB` | `105/105` Mutter QA (`0` stderr bytes); full `/` scan `93.4 MiB` peak RSS → `75.0 MiB` parked (`v1.5.4`) | `NoopNvml` isolation (`0` NVIDIA library mappings), 20 gesture bindings / 23 actions |
-| `asusiusd` | `3.74 MiB` | `5.70 MiB` settled `VmRSS` (`3.51 MiB` PSS, `0.62 MiB` `Pss_Anon`, `0 kB` swap) | `0` `/dev/nvidia*` FDs idle, `3` threads, passive `/dev/input/event12` FD, NDJSON v1 IPC |
+| `asusius-gui` | `6.23 MiB` | `105/105` Mutter QA (`0` stderr bytes); full `/` scan `93.4 MiB` peak RSS → `75.0 MiB` parked (`v1.5.4`) | `NoopNvml` isolation (`0` NVIDIA library mappings), `cardwire` instant GPU switching |
+| `asusiusd` | `3.74 MiB` | `5.97 MiB` settled `VmRSS` (`3.70 MiB` PSS, `0.63 MiB` `Pss_Anon`, `0 kB` swap) | `0` `/dev/nvidia*` FDs idle, `3` threads, passive `/dev/input/event12` FD, NDJSON v1 IPC |
 | `asusius` CLI / MCP | `4.48 MiB` | `< 1 ms` `--version` / `~5 ms` `status` | 24 read/dry-run/write MCP tools, `--json` & `--dry-run` everywhere |
 | `asusius-helper` | `311 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, `openat`/`O_NOFOLLOW`, zero shell |
-| **QA Verification** | — | **`3,476` automated checks passing** | `2,591` Rust tests (`2,527` workspace + `64` QA), `780` GJS checks, `105/105` Mutter UI QA |
+| **QA Verification** | — | **`3,494` automated checks passing** | `2,601` Rust tests (`2,537` workspace + `64` QA), `788` GJS checks, `105/105` Mutter UI QA |
 
 ## Agent access
 

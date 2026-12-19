@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.5
+Version:        1.5.6
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -90,6 +90,9 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Sat Dec 19 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.6-1
+- Add OpenGamingCollective/cardwire D-Bus GPU mode backend (org.opengamingcollective.cardwire) with instant rebootless Integrated/Hybrid/Manual/Smart switching across core, sys, CLI/MCP, GUI, and Quick Settings, keeping supergfxd as legacy fallback; protect cardwired.service; break disk-scanner hog-pruning ties by apparent size; build attested .deb packages in Release archives workflow; and tighten README for laptop owners
+
 * Sat Dec 19 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.5-1
 - Add passive evdev touchpad gesture observer in asusiusd for instant 4-finger tap, 4-finger double-tap, and 5-finger tap/swipe/pinch gestures, expand GNOME Shell extension with MPRIS-aware pause-or-mute, brightness, profile cycling, and stepped 15-degree rotation dials, and expose all 20 gestures and 23 actions in GesturesPage
 

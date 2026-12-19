@@ -4,6 +4,17 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-19
+
+### Added
+- **`cardwire` GPU-Mode Backend (`asusius-core`, `asusius-sys`, `asusius-cli`, `asusius-gui`, `extension`)**: Added `GpuBackend` (`Cardwire` primary, `Supergfxd` legacy fallback) and `GpuMode::Manual`/`GpuMode::Smart` with `org.opengamingcollective.cardwire` (`Mode.AvailableModes()`, read/write `Mode`, tolerant `Manager.Status()`) D-Bus support. Probes `cardwire` first for instant, rebootless GPU switching (`GpuAction::Nothing`), falls back cleanly to legacy `supergfxd` only when `cardwire` is absent with explicit legacy labels across CLI diagnostics, MCP, GUI, and GNOME Quick Settings, and protects `cardwired.service` from destructive service actions.
+
+### Changed
+- **Release Packaging & `.deb` Distribution (`.github/workflows/release.yml`, `README.md`, `docs/`)**: Added attested Debian `.deb` builds to the `Release archives` workflow, updated Flatpak/Debian/RPM/Arch packaging metadata with `cardwire` (and legacy `supergfxctl` fallback), documented `cardwire` vs. legacy `supergfxd` requirements across `docs/`, and tightened the top of `README.md` around the one-line promise, hero screenshots, `.deb` install command, and honest hardware compatibility notes.
+
+### Fixed
+- **Disk-Scanner Hog-Pruning Tie-Breaking (`asusius-sys`)**: Broke ties by apparent size when pruning the capped `CompactHog` table.
+
 ## [1.5.5] - 2026-12-19
 
 ### Added
