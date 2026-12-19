@@ -4,15 +4,15 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 
-//! GPU mode page (`supergfxd`): pending-switch Banner, canonical GPU_UI_ORDER
-//! CheckButton selector with Current/After restart/Pending log out pills,
-//! pending-switch cancellation, destructive reboot vs logout confirmation,
-//! and Discrete GPU D3cold-safe telemetry + Wake culprits.
+//! GPU mode page (`cardwire` primary, legacy `supergfxd` fallback): pending-switch Banner,
+//! canonical GPU_UI_ORDER CheckButton selector with Current/Instant/After restart/Pending log out
+//! pills, instant rebootless switching on cardwire, destructive reboot vs logout confirmation on
+//! legacy supergfxd, and Discrete GPU D3cold-safe telemetry + Wake culprits.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use asusius_core::models::{GpuAction, GpuMode, GpuStatus, Profile};
+use asusius_core::models::{GpuAction, GpuBackend, GpuMode, GpuStatus, Profile};
 use asusius_sys::sampler::TelemetrySnapshot;
 use gtk4::glib;
 use gtk4::pango;
@@ -28,9 +28,11 @@ use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{classify_dgpu_culprits, fmt_temp, fmt_watts};
 
-const GPU_UI_ORDER: [GpuMode; 6] = [
+const GPU_UI_ORDER: [GpuMode; 8] = [
     GpuMode::Integrated,
     GpuMode::Hybrid,
+    GpuMode::Smart,
+    GpuMode::Manual,
     GpuMode::AsusMuxDgpu,
     GpuMode::Vfio,
     GpuMode::AsusEgpu,
@@ -47,6 +49,14 @@ fn gpu_mode_info(m: GpuMode) -> (&'static str, &'static str) {
             "Dedicated GPU powered off for longest battery life",
         ),
         GpuMode::Hybrid => ("Hybrid", "Dedicated GPU wakes on demand (recommended)"),
+        GpuMode::Smart => (
+            "Smart",
+            "Automatically keeps desktop apps on the iGPU and lets games use the dGPU",
+        ),
+        GpuMode::Manual => (
+            "Manual",
+            "Control per-application GPU access rules manually",
+        ),
         GpuMode::AsusMuxDgpu => (
             "Ultimate",
             "Dedicated GPU drives the display directly for lowest latency",
@@ -58,16 +68,19 @@ fn gpu_mode_info(m: GpuMode) -> (&'static str, &'static str) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SwitchNeed {
+    Instant,
     Reboot,
     Logout,
     CancelPending,
 }
 
-fn gpu_switch_requirement(current: GpuMode, target: GpuMode) -> SwitchNeed {
+fn gpu_switch_requirement(backend: GpuBackend, current: GpuMode, target: GpuMode) -> SwitchNeed {
     if current == target {
         SwitchNeed::CancelPending
+    } else if backend == GpuBackend::Cardwire {
+        SwitchNeed::Instant
     } else if current == GpuMode::AsusMuxDgpu || target == GpuMode::AsusMuxDgpu {
         SwitchNeed::Reboot
     } else {
@@ -170,7 +183,7 @@ impl GpuPage {
         let modes_grp = adw::PreferencesGroup::new();
         modes_grp.set_title("GPU mode");
         modes_grp.set_description(Some(
-            "Select a mode below. Changes take effect after logging out or restarting, depending on the mode.",
+            "Select a mode below. cardwire applies changes immediately; legacy supergfxd requires logging out or restarting.",
         ));
         let switch_btn = action_button("Switch…", "suggested-action", None);
         switch_btn.set_sensitive(false);
@@ -287,9 +300,14 @@ fn trigger_switch(ui: &Rc<UiRefs>) {
     let Some(target) = selected_target_mode(ui) else {
         return;
     };
-    let need = gpu_switch_requirement(st.mode, target);
+    let need = gpu_switch_requirement(st.backend, st.mode, target);
     let name = gpu_mode_info(target).0;
     let body = match need {
+        SwitchNeed::Instant => {
+            format!(
+                "Switch to {name} now? cardwire applies this change immediately with no logout or restart required."
+            )
+        }
         SwitchNeed::Reboot => {
             let mut msg = format!(
                 "{name} changes the display wiring (MUX). It takes effect only after a restart. Save your work first."
@@ -309,6 +327,7 @@ fn trigger_switch(ui: &Rc<UiRefs>) {
         }
     };
     let confirm_lbl = match need {
+        SwitchNeed::Instant => "Switch now",
         SwitchNeed::Reboot => "Switch and restart later",
         SwitchNeed::Logout => "Switch",
         SwitchNeed::CancelPending => "Keep current mode",
@@ -405,6 +424,15 @@ impl PageWidget for GpuPage {
                 match res {
                     Ok(st) => {
                         *self.ui.status.borrow_mut() = Some(st.clone());
+                        let desc = match st.backend {
+                            GpuBackend::Cardwire => {
+                                "Managed by cardwire (eBPF LSM). Changes take effect immediately without logging out or restarting."
+                            }
+                            GpuBackend::Supergfxd => {
+                                "Managed by supergfxd (legacy fallback). Changes take effect after logging out or restarting, depending on the mode."
+                            }
+                        };
+                        self.ui.modes_grp.set_description(Some(desc));
                         self.ui.unavail_row.set_visible(false);
                         self.ui.unavail_row.set_tooltip_text(None);
                         {
@@ -464,11 +492,13 @@ impl PageWidget for GpuPage {
                                 };
                                 row.add_suffix(&pill_label(pill_txt, "gold"));
                             } else {
-                                let consequence = match gpu_switch_requirement(st.mode, mode) {
-                                    SwitchNeed::Reboot => Some("Requires restart"),
-                                    SwitchNeed::Logout => Some("Requires log out"),
-                                    SwitchNeed::CancelPending => None,
-                                };
+                                let consequence =
+                                    match gpu_switch_requirement(st.backend, st.mode, mode) {
+                                        SwitchNeed::Instant => Some("Instant"),
+                                        SwitchNeed::Reboot => Some("Requires restart"),
+                                        SwitchNeed::Logout => Some("Requires log out"),
+                                        SwitchNeed::CancelPending => None,
+                                    };
                                 if let Some(pill_txt) = consequence {
                                     row.add_suffix(&pill_label(pill_txt, ""));
                                 }
@@ -511,7 +541,7 @@ impl PageWidget for GpuPage {
                         *self.ui.status.borrow_mut() = None;
                         self.ui.banner.set_revealed(false);
                         self.ui.unavail_row.set_subtitle(&esc(
-                            "Not available right now: GPU switching could not be read. Check that the supergfxd service is running, then restart Asusius.",
+                            "Not available right now: GPU switching could not be read. Check that cardwired (or legacy supergfxd) is running, then restart Asusius.",
                         ));
                         self.ui.unavail_row.set_tooltip_text(Some(e));
                         self.ui.unavail_row.set_visible(true);
@@ -613,5 +643,36 @@ impl PageWidget for GpuPage {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cardwire_switches_are_instant_and_legacy_supergfxd_preserves_requirements() {
+        assert_eq!(
+            gpu_switch_requirement(GpuBackend::Cardwire, GpuMode::Hybrid, GpuMode::Integrated),
+            SwitchNeed::Instant
+        );
+        assert_eq!(
+            gpu_switch_requirement(GpuBackend::Cardwire, GpuMode::Hybrid, GpuMode::Smart),
+            SwitchNeed::Instant
+        );
+        assert_eq!(
+            gpu_switch_requirement(GpuBackend::Cardwire, GpuMode::Smart, GpuMode::Smart),
+            SwitchNeed::CancelPending
+        );
+        assert_eq!(
+            gpu_switch_requirement(GpuBackend::Supergfxd, GpuMode::Hybrid, GpuMode::Integrated),
+            SwitchNeed::Logout
+        );
+        assert_eq!(
+            gpu_switch_requirement(GpuBackend::Supergfxd, GpuMode::Hybrid, GpuMode::AsusMuxDgpu),
+            SwitchNeed::Reboot
+        );
+        assert_eq!(gpu_mode_info(GpuMode::Smart).0, "Smart");
+        assert_eq!(gpu_mode_info(GpuMode::Manual).0, "Manual");
     }
 }

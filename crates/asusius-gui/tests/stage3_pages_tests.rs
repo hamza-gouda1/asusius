@@ -875,6 +875,8 @@ mode_and_profile_matrix! {
     mp_06 => ("asus-egpu", "asus_egpu"),
     mp_07 => ("nvidia_no_modeset", "nvidia_no_modeset"),
     mp_08 => ("none", "none"),
+    mp_09 => ("smart", "smart"),
+    mp_10 => ("manual", "manual"),
 }
 
 macro_rules! app_filter_extra_matrix {

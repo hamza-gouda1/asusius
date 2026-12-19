@@ -956,6 +956,8 @@ impl PageWidget for DgpuPage {
             let mode_txt = match st.mode {
                 GpuMode::Hybrid => "Hybrid (switchable)",
                 GpuMode::Integrated => "Integrated only",
+                GpuMode::Smart => "Smart (auto dGPU routing)",
+                GpuMode::Manual => "Manual (per-app rules)",
                 GpuMode::NvidiaNoModeset => "No-modeset NVIDIA",
                 GpuMode::Vfio => "VFIO passthrough",
                 GpuMode::AsusEgpu => "External GPU",

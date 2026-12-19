@@ -554,6 +554,8 @@ fn gpu_mode_pill_label(mode: GpuMode) -> &'static str {
     match mode {
         GpuMode::Hybrid => "Hybrid graphics",
         GpuMode::Integrated => "Integrated graphics",
+        GpuMode::Smart => "Smart graphics",
+        GpuMode::Manual => "Manual graphics",
         GpuMode::NvidiaNoModeset => "No-modeset graphics",
         GpuMode::Vfio => "VFIO graphics",
         GpuMode::AsusEgpu => "eGPU graphics",

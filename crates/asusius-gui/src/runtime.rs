@@ -21,7 +21,8 @@ use asusius_core::config::{
 };
 use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
-    CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuMode, GpuStatus,
+    CapStatus, Capability, ChangelogEntry, FanCurve, FirmwareAttribute, GpuBackend, GpuMode,
+    GpuStatus,
     KbdEffect, KbdPowerZoneState, KbdRgbState, PowerLimit, PpdStatus, Profile, RepoProbeResult,
     UpdateItem,
 };
@@ -1115,10 +1116,11 @@ async fn run_bg_loop(
         updates_cancel,
         fake_gpu_status: std::sync::Mutex::new(GpuStatus {
             mode: GpuMode::Hybrid,
-            supported: vec![GpuMode::Integrated, GpuMode::Hybrid, GpuMode::AsusMuxDgpu],
+            supported: vec![GpuMode::Integrated, GpuMode::Hybrid, GpuMode::Smart],
             pending_mode: None,
             pending_action: None,
             dgpu_power: Some("suspended".into()),
+            backend: GpuBackend::Cardwire,
         }),
         in_flight_updates: AtomicBool::new(false),
         in_flight_services: AtomicBool::new(false),
@@ -2180,7 +2182,7 @@ async fn handle_command(
             } else if let Some(d) = ctx.dbus().await {
                 d.get_gpu_status().await.map_err(|e| e.to_string())
             } else {
-                Err("supergfxd unavailable".into())
+                Err("GPU mode service unavailable (cardwire / supergfxd)".into())
             };
             let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(res)).await;
         }
@@ -2189,12 +2191,12 @@ async fn handle_command(
                 if let Ok(mut g) = ctx.fake_gpu_status.lock() {
                     let prev = g.mode;
                     g.mode = mode;
-                    if prev != mode {
-                        g.pending_mode = Some(mode);
-                        g.pending_action = Some(asusius_core::models::GpuAction::Logout);
-                    } else {
+                    if g.backend == GpuBackend::Cardwire || prev == mode {
                         g.pending_mode = None;
                         g.pending_action = None;
+                    } else {
+                        g.pending_mode = Some(mode);
+                        g.pending_action = Some(asusius_core::models::GpuAction::Logout);
                     }
                 }
                 Ok(format!("GPU mode set to {} (fake world)", mode.as_str()))
@@ -2204,7 +2206,7 @@ async fn handle_command(
                     .map(|act| format!("GPU mode set to {} ({act:?})", mode.as_str()))
                     .map_err(|e| e.to_string())
             } else {
-                Err("supergfxd unavailable".into())
+                Err("GPU mode service unavailable (cardwire / supergfxd)".into())
             };
             notify_res(ev_tx, res).await;
             if ctx.use_fake_world {
@@ -3118,6 +3120,7 @@ mod tests {
                 pending_mode: None,
                 pending_action: None,
                 dgpu_power: Some("suspended".into()),
+                backend: GpuBackend::Cardwire,
             }),
             in_flight_updates: AtomicBool::new(false),
             in_flight_services: AtomicBool::new(false),
