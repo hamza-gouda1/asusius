@@ -816,6 +816,11 @@ ipc_event_case!(
     IpcEventKind::DaemonStopping,
     "daemon_stopping"
 );
+ipc_event_case!(
+    ipc_ev_touchpad_gesture,
+    IpcEventKind::TouchpadGesture,
+    "touchpad_gesture"
+);
 
 macro_rules! pii_scrub_case {
     ($fn_name:ident, $raw:literal, $forbidden:literal, $expected_tok:literal) => {

@@ -1595,7 +1595,8 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                 IpcEventKind::EffectsChanged
                 | IpcEventKind::StateUpdated
                 | IpcEventKind::DaemonStopping
-                | IpcEventKind::SubscriptionLagged => {}
+                | IpcEventKind::SubscriptionLagged
+                | IpcEventKind::TouchpadGesture => {}
             }
             for p in st.pages.values_mut() {
                 p.on_event(&ev);

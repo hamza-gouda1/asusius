@@ -18,5 +18,6 @@ pub mod services;
 pub mod snapd;
 pub mod subproc;
 pub mod sysfs;
+pub mod touchpad_evdev;
 pub mod updates_runner;
 pub mod upower;

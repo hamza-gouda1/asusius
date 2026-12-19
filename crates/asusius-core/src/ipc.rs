@@ -142,6 +142,7 @@ pub enum IpcEventKind {
     EffectsChanged,
     DaemonStopping,
     SubscriptionLagged,
+    TouchpadGesture,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1152,6 +1152,31 @@ pub async fn run_daemon(
         None
     };
 
+    let evdev_gesture_task = if !sysfs.is_fake() {
+        let evdev_hub = hub.clone();
+        let (g_tx, mut g_rx) =
+            tokio::sync::mpsc::channel::<asusius_sys::touchpad_evdev::EvdevGesture>(16);
+        let reader = tokio::spawn(asusius_sys::touchpad_evdev::run_touchpad_observer(
+            move |g| {
+                let _ = g_tx.try_send(g);
+            },
+        ));
+        let forwarder = tokio::spawn(async move {
+            while let Some(g) = g_rx.recv().await {
+                evdev_hub
+                    .broadcast(&IpcEvent::new(
+                        IpcEventKind::TouchpadGesture,
+                        now_unix_s(),
+                        json!({"gesture": g.as_str(), "fingers": g.fingers()}),
+                    ))
+                    .await;
+            }
+        });
+        Some((reader, forwarder))
+    } else {
+        None
+    };
+
     let mut sigterm = signal(SignalKind::terminate()).ok();
     let mut sigint = signal(SignalKind::interrupt()).ok();
     let mut sighup = signal(SignalKind::hangup()).ok();
@@ -1643,6 +1668,10 @@ pub async fn run_daemon(
     accept_task.abort();
     if let Some(t) = sys_signal_task {
         t.abort();
+    }
+    if let Some((reader, forwarder)) = evdev_gesture_task {
+        reader.abort();
+        forwarder.abort();
     }
     hub.broadcast(&IpcEvent::new(
         IpcEventKind::DaemonStopping,
