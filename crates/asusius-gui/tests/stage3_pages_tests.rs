@@ -317,7 +317,7 @@ service_filter_matrix! {
     sf_none => (ServiceFilter::Failed, "dbus", 100, 0),
 }
 
-// 4. Gestures session classification matrix (20 cases + 10 gestures + 15 actions)
+// 4. Gestures session classification matrix (12 cases + 20 gestures + 23 actions)
 macro_rules! session_banner_matrix {
     ($($fn_name:ident => ($desktop:expr, $gnome:expr, $other:expr, $stype:expr, $inst:expr, $comp:expr, $en:expr, $schema:expr, $exp_lbl:expr, $exp_gest:expr, $exp_err:expr)),+ $(,)?) => {
         $(
@@ -373,6 +373,8 @@ macro_rules! gesture_row_matrix {
 gesture_row_matrix! {
     gr_0 => 0, gr_1 => 1, gr_2 => 2, gr_3 => 3, gr_4 => 4,
     gr_5 => 5, gr_6 => 6, gr_7 => 7, gr_8 => 8, gr_9 => 9,
+    gr_10 => 10, gr_11 => 11, gr_12 => 12, gr_13 => 13, gr_14 => 14,
+    gr_15 => 15, gr_16 => 16, gr_17 => 17, gr_18 => 18, gr_19 => 19,
 }
 
 macro_rules! gesture_action_matrix {
@@ -392,6 +394,8 @@ gesture_action_matrix! {
     ga_00 => 0, ga_01 => 1, ga_02 => 2, ga_03 => 3, ga_04 => 4,
     ga_05 => 5, ga_06 => 6, ga_07 => 7, ga_08 => 8, ga_09 => 9,
     ga_10 => 10, ga_11 => 11, ga_12 => 12, ga_13 => 13, ga_14 => 14,
+    ga_15 => 15, ga_16 => 16, ga_17 => 17, ga_18 => 18, ga_19 => 19,
+    ga_20 => 20, ga_21 => 21, ga_22 => 22,
 }
 
 // 5. Automation rule summary & preset tests
@@ -602,8 +606,8 @@ fn stage3_global_contracts_and_defaults() {
     assert_eq!(TOUCHPAD_SCHEMA, "org.gnome.desktop.peripherals.touchpad");
     assert_eq!(EXTENSION_SCHEMA, "org.gnome.shell.extensions.asusius-quick");
     assert_eq!(SPEED_DEBOUNCE_MS, 700);
-    assert_eq!(GESTURE_ROWS.len(), 10);
-    assert_eq!(ACTION_LABELS.len(), 15);
+    assert_eq!(GESTURE_ROWS.len(), 20);
+    assert_eq!(ACTION_LABELS.len(), 23);
     assert_eq!(preset_rule_suggestions().len(), 3);
     assert_eq!(NAV_ENTRIES.len(), 21);
 

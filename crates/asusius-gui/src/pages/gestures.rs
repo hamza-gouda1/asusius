@@ -32,7 +32,7 @@ pub const TOUCHPAD_SCHEMA: &str = "org.gnome.desktop.peripherals.touchpad";
 pub const EXTENSION_SCHEMA: &str = "org.gnome.shell.extensions.asusius-quick";
 pub const EXTENSION_UUID: &str = "asusius-quick@hamza-gouda";
 
-pub const ACTION_LABELS: [(&str, &str); 15] = [
+pub const ACTION_LABELS: [(&str, &str); 23] = [
     ("none", "None"),
     ("overview", "Overview"),
     ("app-grid", "App grid"),
@@ -45,12 +45,20 @@ pub const ACTION_LABELS: [(&str, &str); 15] = [
     ("next-window", "Next app"),
     ("volume-up", "Volume up"),
     ("volume-down", "Volume down"),
+    ("volume-mute", "Mute or unmute"),
+    ("pause-or-mute", "Pause media, or mute"),
+    ("mic-mute", "Mute microphone"),
+    ("brightness-up", "Brightness up"),
+    ("brightness-down", "Brightness down"),
+    ("kbd-brightness-up", "Keyboard brightness up"),
+    ("kbd-brightness-down", "Keyboard brightness down"),
+    ("cycle-profile", "Cycle power profile"),
     ("play-pause", "Play or pause"),
     ("media-next", "Next song"),
     ("media-prev", "Previous song"),
 ];
 
-pub const GESTURE_ROWS: [(&str, &str, Option<&str>); 10] = [
+pub const GESTURE_ROWS: [(&str, &str, Option<&str>); 20] = [
     (
         "gesture-swipe3-down",
         "Three-finger swipe down",
@@ -61,7 +69,12 @@ pub const GESTURE_ROWS: [(&str, &str, Option<&str>); 10] = [
     (
         "gesture-hold4",
         "Four-finger tap",
-        Some("Tap the touchpad with four fingers to run the action"),
+        Some("Instant via asusiusd evdev when available, or Mutter hold fallback"),
+    ),
+    (
+        "gesture-tap4-double",
+        "Four-finger double-tap",
+        Some("Requires asusiusd touchpad access; adds a brief tap window when bound"),
     ),
     ("gesture-swipe4-up", "Four-finger swipe up", None),
     ("gesture-swipe4-down", "Four-finger swipe down", None),
@@ -76,6 +89,35 @@ pub const GESTURE_ROWS: [(&str, &str, Option<&str>); 10] = [
         "gesture-pinch-out",
         "Pinch out",
         Some("Fingers spread apart, the pinch growing"),
+    ),
+    (
+        "gesture-rotate-cw",
+        "Rotate clockwise",
+        Some("Twist fingers clockwise; supports stepped volume or brightness"),
+    ),
+    (
+        "gesture-rotate-ccw",
+        "Rotate counter-clockwise",
+        Some("Twist fingers counter-clockwise; supports stepped volume or brightness"),
+    ),
+    (
+        "gesture-tap5",
+        "Five-finger tap",
+        Some("Requires asusiusd touchpad access"),
+    ),
+    ("gesture-swipe5-up", "Five-finger swipe up", None),
+    ("gesture-swipe5-down", "Five-finger swipe down", None),
+    ("gesture-swipe5-left", "Five-finger swipe left", None),
+    ("gesture-swipe5-right", "Five-finger swipe right", None),
+    (
+        "gesture-pinch5-in",
+        "Five-finger pinch in",
+        Some("Draw five fingers together; requires asusiusd touchpad access"),
+    ),
+    (
+        "gesture-pinch5-out",
+        "Five-finger pinch out",
+        Some("Spread five fingers apart; requires asusiusd touchpad access"),
     ),
 ];
 
@@ -600,7 +642,7 @@ impl GesturesPage {
 
         let bindings_exp = adw::ExpanderRow::new();
         bindings_exp.set_title("Gesture bindings");
-        bindings_exp.set_subtitle("Swipes, pinches, and four-finger tap");
+        bindings_exp.set_subtitle("Swipes, pinches, rotation, and 4/5-finger taps");
         bindings_exp.set_expanded(false);
         gest_panel.add(&bindings_exp);
 
@@ -1272,6 +1314,24 @@ fn refresh_all(ui: &Rc<UiRefs>) {
     }
 
     // Hydrate Extension banner + gestures + QS group
+    if env::var_os("ASUSIUS_FAKE_WORLD").is_none() {
+        let evdev_sub = match asusius_sys::touchpad_evdev::discover_touchpad(
+            Path::new("/sys"),
+            Path::new("/dev"),
+        ) {
+            Some(info) if info.readable => {
+                format!(
+                    "Swipes, pinches, rotation, and instant 4/5-finger gestures ({})",
+                    info.name
+                )
+            }
+            Some(_) => {
+                "Add user to the input group for instant 4-finger tap and 5-finger gestures".into()
+            }
+            None => "Swipes, pinches, rotation, and four-finger tap".into(),
+        };
+        ui.bindings_exp.set_subtitle(&esc(&evdev_sub));
+    }
     set_pill_tone(&ui.ext_pill, ext_label, ext_tone);
     ui.enable_btn.set_visible(show_enable);
     ui.gest_err.set_visible(err_vis);
