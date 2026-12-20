@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.6
+Version:        1.5.7
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -90,6 +90,9 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Sun Dec 20 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.7-1
+- Make asusd strictly optional on modern Linux kernels (6.12+) by routing performance profiles (platform_profile class and throttle_thermal_policy fallback), 8-point custom fan curves (platform asus_custom_fan_curve hwmon), TUF keyboard RGB and brightness, battery charge limit, and asus-armoury firmware attributes (including reboot GPU MUX) directly through asusius-sys and asusius-helper with boot/resume persistence in asusiusd; harden helper canonical path and sibling validation; keep cardwire (primary) and legacy supergfxd (fallback) for runtime GPU switching
+
 * Sat Dec 19 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.6-1
 - Add OpenGamingCollective/cardwire D-Bus GPU mode backend (org.opengamingcollective.cardwire) with instant rebootless Integrated/Hybrid/Manual/Smart switching across core, sys, CLI/MCP, GUI, and Quick Settings, keeping supergfxd as legacy fallback; protect cardwired.service; break disk-scanner hog-pruning ties by apparent size; build attested .deb packages in Release archives workflow; and tighten README for laptop owners
 

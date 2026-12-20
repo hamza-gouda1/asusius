@@ -4,6 +4,18 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.5.7] - 2026-12-20
+
+### Added
+- **Direct `/sys` Standalone Phase 1 (`asusius-helper`, `asusius-core`, `asusius-sys`, `asusiusd`, `asusius-cli`, `asusius-gui`, `extension`)**: Made `asusd` strictly optional on modern Linux kernels (6.12+) by routing performance profiles (`/sys/firmware/acpi/platform_profile`, `/sys/devices/platform/asus-nb-wmi/platform-profile/platform-profile-*/profile`, and `throttle_thermal_policy` fallback), 8-point custom fan curves (platform `asus_custom_fan_curve` hwmon paths), TUF keyboard RGB and brightness (`kbd_rgb_mode`, `kbd_rgb_state`, `brightness`), battery charge limits (`BAT*/charge_control_end_threshold`), and `asus-armoury` firmware attributes (including reboot GPU MUX `gpu_mux_mode` and `dgpu_disable`) directly through `asusius-sys` and `asusius-helper` (`#![forbid(unsafe_code)]`). Added `ASUSIUS_DISABLE_ASUSD=1`, `HardwareState` boot/resume persistence in `asusiusd` (never fighting an active `asusd`), direct-sysfs guards and honest backend badges in CLI/MCP/GUI/Quick Settings, and `cardwire` (primary) + legacy `supergfxd` (fallback) retained for runtime GPU switching.
+
+### Fixed
+- **Helper Canonical Path & Sibling Validation (`asusius-helper`)**: Matched canonical `/sys/devices/platform/<drv>/hwmon/hwmon*/<leaf>` (verifying `asus_custom_fan_curve` / `asus` driver siblings), restricted `platform-profile-<N>` to ASUS drivers with sibling `choices` validation, enforced strict `0|1|2` on `throttle_thermal_policy`, rejected leading zeros and literal `..` segments, failed closed on oversized sibling reads, and checked `BAT*` `type == "Battery"`.
+- **Restore Atomicity & Bounds Enforcement (`asusius-sys`, `asusiusd`, `asusius-cli`, `asusius-gui`)**: Failed closed on incomplete `asus-armoury` integer bounds, validated CPU EPP writes, grouped fan-curve restores atomically in `asusiusd` (skipping `pwm*_enable` when curve writes fail or defer under `NoNewPrivileges=yes`), skipped missing live `asus-armoury` nodes, guarded GUI direct-sysfs fan curve edits to the active profile, cleared `one-shot-charge.json` only after threshold writes succeed, and isolated `McpServer::with_dirs` history/analytics paths.
+
+### Changed
+- **Optional `asusd`/`asusctl` Packaging & Docs (`packaging/`, `install.sh`, `README.md`, `docs/`)**: Moved `asusctl`/`asusd` to `Suggests`/`optdepends` across Debian, RPM, Arch, Flatpak comments, and installer notes; updated docs to lead with direct `/sys` + `asusius-helper` and document optional `asusd` fallback for older kernels and USB HID lighting.
+
 ## [1.5.6] - 2026-12-19
 
 ### Added

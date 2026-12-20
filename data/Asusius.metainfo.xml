@@ -47,6 +47,19 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.7" date="2026-12-20">
+      <description>
+        <p>Made asusd strictly optional on modern Linux kernels (6.12+) by routing performance
+        profiles (platform_profile class and throttle_thermal_policy fallback), 8-point custom
+        fan curves on platform asus_custom_fan_curve hwmon paths, TUF keyboard RGB and
+        brightness, battery charge limits, and asus-armoury firmware attributes (including
+        reboot GPU MUX switching) directly through asusius-sys and the static polkit helper
+        asusius-helper. Added boot and resume state persistence in asusiusd when asusd is
+        absent, hardened helper canonical path and sibling validation, moved asusd and asusctl
+        to optional package suggestions, and kept cardwire (primary) with legacy supergfxd
+        (fallback) for runtime GPU switching.</p>
+      </description>
+    </release>
     <release version="1.5.6" date="2026-12-19">
       <description>
         <p>Added the OpenGamingCollective cardwire D-Bus GPU-mode backend for instant,

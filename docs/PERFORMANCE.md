@@ -7,6 +7,15 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 - **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 - **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
 
+### v1.5.7 Verified Footprint & QA (2026-12-20)
+
+Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer, `--release --locked`):
+
+- **Production binaries (without `qa` feature):** `asusius-gui` `6.31 MiB` (`6,613,552` B), `asusius` `4.63 MiB` (`4,854,920` B), `asusiusd` `3.81 MiB` (`3,992,672` B), `asusius-helper` `314 KiB` (`321,632` B, static `#![forbid(unsafe_code)]`).
+- **Headless Mutter UI QA (`--qa-audit`):** `105/105` page/viewport/scale checks passed across all 21 pages (`0` collisions, `0` horizontal overflows, `0` missing accessible names, `0` NVIDIA mappings, `0` stderr bytes).
+- **1-sweep `--measure`:** Peak RSS `73.15 MiB`, Peak PSS `45.44 MiB`, Peak `Pss_Anon` `20.11 MiB`, `SwapPss` `0.00 MiB`, drift `0.00 MiB`, `1` live page, `0` violations, `0` stderr bytes.
+- **Automated test suite:** `2,551` workspace Rust tests (`1` ignored hardware test, `0` failed) + `64` `--features qa` `stage4_qa_tests` (`1` ignored live `/` benchmark) = `2,615` passing Rust tests, `788` GNOME Shell GJS assertions across 6 test scripts, and `105` headless Mutter UI QA checks (`3,508` total passing checks).
+
 ### v1.5.6 Verified Footprint & QA (2026-12-19)
 
 Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer, `--release --locked`):
