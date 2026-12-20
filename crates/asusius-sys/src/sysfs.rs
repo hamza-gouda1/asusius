@@ -33,6 +33,56 @@ pub struct CpuTuningState {
     pub epp_choices: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileSource {
+    AcpiPlatformProfile {
+        rel_profile: String,
+        rel_choices: String,
+    },
+    PlatformProfileClass {
+        rel_profile: String,
+        rel_choices: String,
+    },
+    ThrottleThermalPolicy {
+        rel_policy: String,
+    },
+}
+
+impl ProfileSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AcpiPlatformProfile { .. } => "platform_profile",
+            Self::PlatformProfileClass { .. } => "platform-profile",
+            Self::ThrottleThermalPolicy { .. } => "throttle_thermal_policy",
+        }
+    }
+}
+
+fn validate_space_uints_sysfs(raw: &str, expected: usize, max_val: u64, what: &str) -> Result<()> {
+    let parts: Vec<&str> = raw.split(' ').collect();
+    if parts.len() != expected {
+        return Err(AsusiusError::Validation(format!(
+            "{what}: expected {expected} integers"
+        )));
+    }
+    for tok in parts {
+        if tok.is_empty() || tok.len() > 3 || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AsusiusError::Validation(format!(
+                "{what}: invalid integer token {tok:?}"
+            )));
+        }
+        let val = tok
+            .parse::<u64>()
+            .map_err(|_| AsusiusError::Validation(format!("{what}: invalid integer {tok:?}")))?;
+        if val > max_val {
+            return Err(AsusiusError::Validation(format!(
+                "{what}: value {val} exceeds {max_val}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 const KNOWN_EPP_CHOICES: [&str; 5] = [
     "default",
     "performance",
@@ -103,8 +153,63 @@ impl SysfsBackend {
         }
     }
 
+    pub fn profile_source(&self) -> Option<ProfileSource> {
+        let acpi = "sys/firmware/acpi/platform_profile";
+        if self.p(acpi).exists() {
+            return Some(ProfileSource::AcpiPlatformProfile {
+                rel_profile: acpi.to_string(),
+                rel_choices: "sys/firmware/acpi/platform_profile_choices".to_string(),
+            });
+        }
+        let plat_dir = self.p("sys/devices/platform");
+        if let Ok(rd) = fs::read_dir(&plat_dir) {
+            let mut drvs: Vec<String> = rd
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect();
+            drvs.sort_by_key(|d| (d != "asus-nb-wmi", d.clone()));
+            for drv in drvs {
+                let pp_dir = plat_dir.join(&drv).join("platform-profile");
+                let Ok(prd) = fs::read_dir(&pp_dir) else {
+                    continue;
+                };
+                let mut profs: Vec<String> = prd
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|n| {
+                        n.strip_prefix("platform-profile-")
+                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                    .collect();
+                profs.sort();
+                for prof in profs {
+                    let rel_profile =
+                        format!("sys/devices/platform/{drv}/platform-profile/{prof}/profile");
+                    if self.p(&rel_profile).exists() {
+                        return Some(ProfileSource::PlatformProfileClass {
+                            rel_profile,
+                            rel_choices: format!(
+                                "sys/devices/platform/{drv}/platform-profile/{prof}/choices"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let ttp = "sys/devices/platform/asus-nb-wmi/throttle_thermal_policy";
+        if self.p(ttp).exists() {
+            return Some(ProfileSource::ThrottleThermalPolicy {
+                rel_policy: ttp.to_string(),
+            });
+        }
+        None
+    }
+
     pub fn profile_path(&self) -> PathBuf {
-        self.p("sys/firmware/acpi/platform_profile")
+        match self.profile_source() {
+            Some(ProfileSource::AcpiPlatformProfile { rel_profile, .. })
+            | Some(ProfileSource::PlatformProfileClass { rel_profile, .. }) => self.p(&rel_profile),
+            Some(ProfileSource::ThrottleThermalPolicy { rel_policy }) => self.p(&rel_policy),
+            None => self.p("sys/firmware/acpi/platform_profile"),
+        }
     }
 
     pub fn armoury_dir(&self) -> PathBuf {
@@ -191,15 +296,110 @@ impl SysfsBackend {
         pref
     }
 
+    pub fn canonical_kbd_rel(&self) -> String {
+        let dir = self.kbd_dir();
+        if let Ok(real) = fs::canonicalize(&dir) {
+            if let Ok(base) = fs::canonicalize(&self.root) {
+                if let Ok(rel) = real.strip_prefix(&base) {
+                    if let Some(s) = rel.to_str() {
+                        if s.starts_with("sys/devices/platform/") {
+                            return s.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let led_name = dir.file_name().unwrap_or_default().to_string_lossy();
+        format!("sys/class/leds/{led_name}")
+    }
+
+    pub fn has_kbd_rgb_sysfs(&self) -> bool {
+        self.kbd_dir().join("kbd_rgb_mode").exists()
+    }
+
+    pub fn has_kbd_rgb_state_sysfs(&self) -> bool {
+        self.kbd_dir().join("kbd_rgb_state").exists()
+    }
+
+    pub fn fan_curve_hwmon_path(&self) -> Option<(PathBuf, String)> {
+        let plat_dir = self.p("sys/devices/platform");
+        if let Ok(rd) = fs::read_dir(&plat_dir) {
+            let mut drvs: Vec<String> = rd
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect();
+            drvs.sort_by_key(|d| (d != "asus-nb-wmi", d.clone()));
+            for drv in drvs {
+                let hw_root = plat_dir.join(&drv).join("hwmon");
+                let Ok(hrd) = fs::read_dir(&hw_root) else {
+                    continue;
+                };
+                let mut hwmons: Vec<String> = hrd
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|n| {
+                        n.strip_prefix("hwmon")
+                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                    .collect();
+                hwmons.sort();
+                for hw in hwmons {
+                    let cand = hw_root.join(&hw);
+                    if read_trimmed(&cand.join("name")).as_deref() == Some("asus_custom_fan_curve")
+                    {
+                        return Some((cand, format!("sys/devices/platform/{drv}/hwmon/{hw}")));
+                    }
+                }
+            }
+        }
+        let hw = self.hwmon_by_name("asus_custom_fan_curve")?;
+        if let (Ok(real), Ok(base)) = (fs::canonicalize(&hw), fs::canonicalize(&self.root)) {
+            if let Ok(rel) = real.strip_prefix(&base) {
+                if let Some(s) = rel.to_str() {
+                    if s.starts_with("sys/devices/platform/")
+                        || s.starts_with("sys/devices/virtual/hwmon/")
+                        || s.starts_with("sys/class/hwmon/")
+                    {
+                        return Some((hw, s.to_string()));
+                    }
+                }
+            }
+        }
+        let name = hw.file_name().unwrap_or_default().to_string_lossy();
+        Some((hw.clone(), format!("sys/class/hwmon/{name}")))
+    }
+
     pub fn hwmon_by_name(&self, want: &str) -> Option<PathBuf> {
         let base = self.p("sys/class/hwmon");
-        let mut dirs: Vec<PathBuf> = fs::read_dir(base)
-            .ok()?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .collect();
-        dirs.sort();
-        dirs.into_iter()
-            .find(|d| read_trimmed(&d.join("name")).as_deref() == Some(want))
+        if let Ok(rd) = fs::read_dir(base) {
+            let mut dirs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+            dirs.sort();
+            if let Some(found) = dirs
+                .into_iter()
+                .find(|d| read_trimmed(&d.join("name")).as_deref() == Some(want))
+            {
+                return Some(found);
+            }
+        }
+        let plat_dir = self.p("sys/devices/platform");
+        if let Ok(rd) = fs::read_dir(&plat_dir) {
+            let mut drvs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+            drvs.sort();
+            for drv in drvs {
+                let hw_root = drv.join("hwmon");
+                let Ok(hrd) = fs::read_dir(&hw_root) else {
+                    continue;
+                };
+                let mut hwmons: Vec<PathBuf> =
+                    hrd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                hwmons.sort();
+                if let Some(found) = hwmons
+                    .into_iter()
+                    .find(|d| read_trimmed(&d.join("name")).as_deref() == Some(want))
+                {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     pub fn read_dmi_safe(&self) -> DmiInfo {
@@ -266,7 +466,7 @@ impl SysfsBackend {
         let mut st = BTreeMap::new();
         st.insert(
             Capability::Profile,
-            if self.profile_path().exists() {
+            if self.profile_source().is_some() {
                 CapStatus::ok()
             } else {
                 CapStatus::unavailable("platform_profile not present")
@@ -343,11 +543,18 @@ impl SysfsBackend {
         );
         st.insert(
             Capability::KbdRgb,
-            CapStatus::unavailable("kbd_rgb_* files are write-only and root-only; use D-Bus"),
+            if self.has_kbd_rgb_sysfs() {
+                CapStatus {
+                    available: true,
+                    reason: "TUF kbd_rgb_mode via asusius-helper (write-only)".into(),
+                }
+            } else {
+                CapStatus::unavailable("kbd_rgb_* not present; use optional asusd D-Bus")
+            },
         );
         st.insert(
             Capability::FanCurves,
-            if self.hwmon_by_name("asus_custom_fan_curve").is_some() {
+            if self.fan_curve_hwmon_path().is_some() {
                 CapStatus::ok()
             } else {
                 CapStatus::unavailable("asus_custom_fan_curve hwmon not present")
@@ -358,8 +565,22 @@ impl SysfsBackend {
     }
 
     pub fn profile_choices(&self) -> Vec<(Profile, String)> {
-        let raw =
-            read_trimmed(&self.p("sys/firmware/acpi/platform_profile_choices")).unwrap_or_default();
+        let Some(src) = self.profile_source() else {
+            return Vec::new();
+        };
+        let raw = match src {
+            ProfileSource::AcpiPlatformProfile { rel_choices, .. }
+            | ProfileSource::PlatformProfileClass { rel_choices, .. } => {
+                read_trimmed(&self.p(&rel_choices)).unwrap_or_default()
+            }
+            ProfileSource::ThrottleThermalPolicy { .. } => {
+                return vec![
+                    (Profile::Balanced, "0".to_string()),
+                    (Profile::Performance, "1".to_string()),
+                    (Profile::Quiet, "2".to_string()),
+                ];
+            }
+        };
         let mut out = Vec::new();
         for tok in raw.split_whitespace() {
             if let Ok(p) = Profile::parse(tok) {
@@ -371,26 +592,57 @@ impl SysfsBackend {
         out
     }
 
+    pub fn profile_write_pair(&self, profile: Profile) -> Result<(String, String)> {
+        let src = self.profile_source().ok_or_else(|| {
+            AsusiusError::BackendUnavailable("platform_profile unavailable".into())
+        })?;
+        match src {
+            ProfileSource::AcpiPlatformProfile { rel_profile, .. }
+            | ProfileSource::PlatformProfileClass { rel_profile, .. } => {
+                let choices = self.profile_choices();
+                let raw = if choices.is_empty() {
+                    profile.as_str().to_string()
+                } else if let Some((_, tok)) = choices.iter().find(|(p, _)| *p == profile) {
+                    tok.clone()
+                } else {
+                    return Err(AsusiusError::Validation(format!(
+                        "profile {} not offered by firmware",
+                        profile.as_str()
+                    )));
+                };
+                Ok((format!("/{rel_profile}"), raw))
+            }
+            ProfileSource::ThrottleThermalPolicy { rel_policy } => Ok((
+                format!("/{rel_policy}"),
+                profile.throttle_policy_id().to_string(),
+            )),
+        }
+    }
+
     pub fn get_profile(&self) -> Result<Profile> {
-        let raw = read_trimmed(&self.profile_path()).ok_or_else(|| {
+        let src = self.profile_source().ok_or_else(|| {
             AsusiusError::BackendUnavailable("platform_profile unreadable".into())
         })?;
-        Profile::parse(&raw)
+        match src {
+            ProfileSource::AcpiPlatformProfile { rel_profile, .. }
+            | ProfileSource::PlatformProfileClass { rel_profile, .. } => {
+                let raw = read_trimmed(&self.p(&rel_profile)).ok_or_else(|| {
+                    AsusiusError::BackendUnavailable("platform_profile unreadable".into())
+                })?;
+                Profile::parse(&raw)
+            }
+            ProfileSource::ThrottleThermalPolicy { rel_policy } => {
+                let id = read_i64(&self.p(&rel_policy)).ok_or_else(|| {
+                    AsusiusError::BackendUnavailable("throttle_thermal_policy unreadable".into())
+                })?;
+                Profile::from_throttle_policy_id(id)
+            }
+        }
     }
 
     pub fn set_profile(&self, profile: Profile) -> Result<()> {
-        let choices = self.profile_choices();
-        let raw = if choices.is_empty() {
-            profile.as_str().to_string()
-        } else if let Some((_, tok)) = choices.iter().find(|(p, _)| *p == profile) {
-            tok.clone()
-        } else {
-            return Err(AsusiusError::Validation(format!(
-                "profile {} not offered by firmware",
-                profile.as_str()
-            )));
-        };
-        self.write_sysfs("sys/firmware/acpi/platform_profile", &raw)
+        let (abs, val) = self.profile_write_pair(profile)?;
+        self.write_sysfs(&abs, &val)
     }
 
     pub fn get_attributes(&self) -> Result<Vec<FirmwareAttribute>> {
@@ -496,7 +748,7 @@ impl SysfsBackend {
         self.write_sysfs(&rel, &value.to_string())
     }
 
-    pub fn set_attribute(&self, name: &str, value: i64) -> Result<()> {
+    fn validate_armoury_attr_value(&self, name: &str, value: i64) -> Result<()> {
         if name.is_empty()
             || !name
                 .bytes()
@@ -506,9 +758,96 @@ impl SysfsBackend {
                 "bad attribute name {name:?}"
             )));
         }
+        let dir = self.armoury_dir().join(name);
+        if !dir.is_dir() {
+            return Err(AsusiusError::BackendUnavailable(format!(
+                "armoury attribute {name:?} not present"
+            )));
+        }
+        match read_trimmed(&dir.join("type")).as_deref() {
+            Some("integer") => {
+                if dir.join("min_value").exists() {
+                    let lim = PowerLimit {
+                        name: name.to_string(),
+                        current: read_i64(&dir.join("current_value")),
+                        min: read_i64(&dir.join("min_value")),
+                        max: read_i64(&dir.join("max_value")),
+                        default: read_i64(&dir.join("default_value")),
+                        increment: read_i64(&dir.join("scalar_increment"))
+                            .filter(|&v| v > 0)
+                            .unwrap_or(1),
+                        display_name: read_trimmed(&dir.join("display_name")).unwrap_or_default(),
+                    };
+                    lim.validate(value)?;
+                }
+                Ok(())
+            }
+            Some("enumeration") => {
+                let poss = read_trimmed(&dir.join("possible_values")).unwrap_or_default();
+                let want = value.to_string();
+                if !poss.split(';').filter(|s| !s.is_empty()).any(|s| s == want) {
+                    return Err(AsusiusError::Validation(format!(
+                        "{name}: value {value} not in possible_values ({poss})"
+                    )));
+                }
+                Ok(())
+            }
+            Some(other) => Err(AsusiusError::Validation(format!(
+                "{name}: unsupported attribute type {other:?}"
+            ))),
+            None => {
+                // Fall back to possible_values if present on older/minimal fixtures.
+                if let Some(poss) = read_trimmed(&dir.join("possible_values")) {
+                    let want = value.to_string();
+                    if !poss.split(';').filter(|s| !s.is_empty()).any(|s| s == want) {
+                        return Err(AsusiusError::Validation(format!(
+                            "{name}: value {value} not in possible_values ({poss})"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn armoury_attr_write_pair(&self, name: &str, value: i64) -> Result<(String, String)> {
+        self.validate_armoury_attr_value(name, value)?;
         let rel =
             format!("sys/class/firmware-attributes/asus-armoury/attributes/{name}/current_value");
-        self.write_sysfs(&rel, &value.to_string())
+        let abs = if let (Ok(real), Ok(base)) =
+            (fs::canonicalize(self.p(&rel)), fs::canonicalize(&self.root))
+        {
+            if let Ok(stripped) = real.strip_prefix(&base) {
+                format!("/{}", stripped.to_string_lossy())
+            } else {
+                format!("/{rel}")
+            }
+        } else {
+            format!("/{rel}")
+        };
+        Ok((abs, value.to_string()))
+    }
+
+    pub fn set_attribute(&self, name: &str, value: i64) -> Result<()> {
+        let (abs, val) = self.armoury_attr_write_pair(name, value)?;
+        self.write_sysfs(&abs, &val)
+    }
+
+    pub fn get_armoury_attr_i64(&self, name: &str) -> Option<i64> {
+        read_i64(&self.armoury_dir().join(name).join("current_value"))
+    }
+
+    pub fn get_gpu_mux_mode(&self) -> Option<i64> {
+        self.get_armoury_attr_i64("gpu_mux_mode")
+    }
+
+    pub fn get_dgpu_disable(&self) -> Option<i64> {
+        self.get_armoury_attr_i64("dgpu_disable")
+    }
+
+    pub fn armoury_pending_reboot(&self) -> Option<bool> {
+        read_i64(&self.p("sys/class/firmware-attributes/asus-armoury/attributes/pending_reboot"))
+            .map(|v| v != 0)
     }
 
     pub fn get_battery_threshold(&self) -> Result<i64> {
@@ -520,14 +859,21 @@ impl SysfsBackend {
         })
     }
 
-    pub fn set_battery_threshold(&self, percent: i64) -> Result<()> {
+    pub fn battery_threshold_write_pair(&self, percent: i64) -> Result<(String, String)> {
         validate_charge_limit(percent)?;
         let bat = self
             .battery_dir()
             .ok_or_else(|| AsusiusError::BackendUnavailable("no battery".into()))?;
         let name = bat.file_name().unwrap_or_default().to_string_lossy();
-        let rel = format!("sys/class/power_supply/{name}/charge_control_end_threshold");
-        self.write_sysfs(&rel, &percent.to_string())
+        Ok((
+            format!("/sys/class/power_supply/{name}/charge_control_end_threshold"),
+            percent.to_string(),
+        ))
+    }
+
+    pub fn set_battery_threshold(&self, percent: i64) -> Result<()> {
+        let (abs, val) = self.battery_threshold_write_pair(percent)?;
+        self.write_sysfs(&abs, &val)
     }
 
     pub fn get_battery_health(&self) -> Result<BatteryHealth> {
@@ -648,17 +994,63 @@ impl SysfsBackend {
         Ok((cur.max(0) as u32, max as u32))
     }
 
-    pub fn set_kbd_brightness(&self, level: u32) -> Result<()> {
+    pub fn kbd_brightness_write_pair(&self, level: u32) -> Result<(String, String)> {
         let dir = self.kbd_dir();
+        if !dir.join("brightness").exists() {
+            return Err(AsusiusError::BackendUnavailable(
+                "keyboard backlight not present".into(),
+            ));
+        }
         let max = read_i64(&dir.join("max_brightness")).unwrap_or(3).max(1) as u32;
         if level > max {
             return Err(AsusiusError::Validation(format!(
                 "keyboard brightness {level} exceeds max {max}"
             )));
         }
-        let led_name = dir.file_name().unwrap_or_default().to_string_lossy();
-        let rel = format!("sys/class/leds/{led_name}/brightness");
-        self.write_sysfs(&rel, &level.to_string())
+        let rel = self.canonical_kbd_rel();
+        Ok((format!("/{rel}/brightness"), level.to_string()))
+    }
+
+    pub fn set_kbd_brightness(&self, level: u32) -> Result<()> {
+        let (abs, val) = self.kbd_brightness_write_pair(level)?;
+        self.write_sysfs(&abs, &val)
+    }
+
+    pub fn kbd_rgb_mode_write_pair(&self, value: &str) -> Result<(String, String)> {
+        if !self.has_kbd_rgb_sysfs() {
+            return Err(AsusiusError::BackendUnavailable(
+                "kbd_rgb_mode not present".into(),
+            ));
+        }
+        validate_space_uints_sysfs(value, 6, 255, "kbd_rgb_mode")?;
+        let rel = self.canonical_kbd_rel();
+        Ok((format!("/{rel}/kbd_rgb_mode"), value.to_string()))
+    }
+
+    pub fn kbd_rgb_state_write_pair(&self, value: &str) -> Result<(String, String)> {
+        if !self.has_kbd_rgb_state_sysfs() {
+            return Err(AsusiusError::BackendUnavailable(
+                "kbd_rgb_state not present".into(),
+            ));
+        }
+        validate_space_uints_sysfs(value, 5, 1, "kbd_rgb_state")?;
+        let rel = self.canonical_kbd_rel();
+        Ok((format!("/{rel}/kbd_rgb_state"), value.to_string()))
+    }
+
+    pub fn set_kbd_effect_sysfs(
+        &self,
+        effect: &asusius_core::models::KbdEffect,
+        save: bool,
+    ) -> Result<()> {
+        let payload = effect.to_tuf_rgb_mode(save)?;
+        let (abs, val) = self.kbd_rgb_mode_write_pair(&payload)?;
+        self.write_sysfs(&abs, &val)
+    }
+
+    pub fn set_kbd_rgb_state_sysfs(&self, value: &str) -> Result<()> {
+        let (abs, val) = self.kbd_rgb_state_write_pair(value)?;
+        self.write_sysfs(&abs, &val)
     }
 
     pub fn available_cpu_epp(&self) -> Vec<String> {
@@ -804,8 +1196,8 @@ impl SysfsBackend {
     }
 
     pub fn get_fan_curves(&self) -> Result<Vec<FanCurve>> {
-        let hw = self
-            .hwmon_by_name("asus_custom_fan_curve")
+        let (hw, _) = self
+            .fan_curve_hwmon_path()
             .ok_or_else(|| AsusiusError::BackendUnavailable("fan curves hwmon absent".into()))?;
         let mut out = Vec::new();
         for (ch, fan_name) in [(1, "cpu"), (2, "gpu"), (3, "mid")] {
@@ -831,6 +1223,80 @@ impl SysfsBackend {
             }
         }
         Ok(out)
+    }
+
+    pub fn fan_curve_write_pairs(&self, curve: &FanCurve) -> Result<Vec<(String, String)>> {
+        curve.validate()?;
+        let ch = match curve.fan.trim().to_ascii_lowercase().as_str() {
+            "cpu" => 1,
+            "gpu" => 2,
+            "mid" => 3,
+            other => {
+                return Err(AsusiusError::Validation(format!(
+                    "unknown fan channel {other:?} (expected cpu, gpu, or mid)"
+                )));
+            }
+        };
+        let (hw, rel) = self
+            .fan_curve_hwmon_path()
+            .ok_or_else(|| AsusiusError::BackendUnavailable("fan curves hwmon absent".into()))?;
+        if !hw.join(format!("pwm{ch}_enable")).exists() {
+            return Err(AsusiusError::BackendUnavailable(format!(
+                "fan channel {} (pwm{ch}) not exposed by firmware",
+                curve.fan
+            )));
+        }
+        let mut pairs = Vec::with_capacity(FanCurve::N_POINTS * 2 + 1);
+        for (idx, pt) in curve.points.iter().enumerate() {
+            let n = idx + 1;
+            pairs.push((
+                format!("/{rel}/pwm{ch}_auto_point{n}_temp"),
+                pt.temp.to_string(),
+            ));
+            pairs.push((
+                format!("/{rel}/pwm{ch}_auto_point{n}_pwm"),
+                pt.pwm.to_string(),
+            ));
+        }
+        pairs.push((
+            format!("/{rel}/pwm{ch}_enable"),
+            if curve.enabled { "1" } else { "2" }.to_string(),
+        ));
+        Ok(pairs)
+    }
+
+    pub fn set_fan_curve(&self, curve: &FanCurve) -> Result<()> {
+        let pairs = self.fan_curve_write_pairs(curve)?;
+        for (abs, val) in pairs {
+            self.write_sysfs(&abs, &val)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_fan_curves_write_pairs(&self) -> Result<Vec<(String, String)>> {
+        let (hw, rel) = self
+            .fan_curve_hwmon_path()
+            .ok_or_else(|| AsusiusError::BackendUnavailable("fan curves hwmon absent".into()))?;
+        let mut pairs = Vec::new();
+        for ch in [1, 2, 3] {
+            if hw.join(format!("pwm{ch}_enable")).exists() {
+                pairs.push((format!("/{rel}/pwm{ch}_enable"), "2".to_string()));
+            }
+        }
+        if pairs.is_empty() {
+            return Err(AsusiusError::BackendUnavailable(
+                "no fan curve channels exposed".into(),
+            ));
+        }
+        Ok(pairs)
+    }
+
+    pub fn reset_fan_curves(&self) -> Result<()> {
+        let pairs = self.reset_fan_curves_write_pairs()?;
+        for (abs, val) in pairs {
+            self.write_sysfs(&abs, &val)?;
+        }
+        Ok(())
     }
 
     pub fn read_cpu_temp_c(&self) -> Option<f64> {
@@ -1241,15 +1707,75 @@ pub fn populate_fake_world_root(root: &Path) -> Result<()> {
     write_rel("sys/class/power_supply/AC0/online", "1\n")?;
     write_rel("sys/class/leds/asus::kbd_backlight/brightness", "3\n")?;
     write_rel("sys/class/leds/asus::kbd_backlight/max_brightness", "3\n")?;
+    write_rel(
+        "sys/class/leds/asus::kbd_backlight/kbd_rgb_mode",
+        "1 0 158 42 71 1\n",
+    )?;
+    write_rel(
+        "sys/class/leds/asus::kbd_backlight/kbd_rgb_state",
+        "1 1 1 0 1\n",
+    )?;
     write_rel("sys/class/dmi/id/sys_vendor", "ASUSTeK COMPUTER INC.\n")?;
     write_rel("sys/class/dmi/id/product_name", "ASUS TUF Gaming F16\n")?;
     write_rel("sys/class/dmi/id/board_name", "FX608JHR\n")?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/type",
+        "enumeration\n",
+    )?;
     write_rel(
         "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/current_value",
         "1\n",
     )?;
     write_rel(
         "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/possible_values",
+        "0;1\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode/type",
+        "enumeration\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode/current_value",
+        "1\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode/possible_values",
+        "0;1\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable/type",
+        "enumeration\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable/current_value",
+        "0\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable/possible_values",
+        "0;1\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/charge_mode/type",
+        "enumeration\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/charge_mode/current_value",
+        "1\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/charge_mode/possible_values",
+        "0;1;2\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/screen_auto_brightness/type",
+        "enumeration\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/screen_auto_brightness/current_value",
+        "0\n",
+    )?;
+    write_rel(
+        "sys/class/firmware-attributes/asus-armoury/attributes/screen_auto_brightness/possible_values",
         "0;1\n",
     )?;
     write_rel("sys/devices/system/cpu/intel_pstate/no_turbo", "0\n")?;

@@ -56,6 +56,31 @@ pub fn select_gpu_backend(has_cardwire: bool, has_supergfxd: bool) -> Option<Gpu
     }
 }
 
+/// Choose the platform control backend: direct `sysfs` first, then optional `asusd`, then `ppd`.
+pub fn select_control_backend(
+    has_sysfs: bool,
+    has_asusd: bool,
+    has_ppd: bool,
+) -> Option<&'static str> {
+    if has_sysfs {
+        Some("sysfs")
+    } else if has_asusd {
+        Some("asusd (optional)")
+    } else if has_ppd {
+        Some("ppd")
+    } else {
+        None
+    }
+}
+
+/// Check whether `asusd` is both permitted (not disabled by `ASUSIUS_DISABLE_ASUSD`) and owned.
+pub async fn asusd_is_running(dbus: &dyn DbusTransport) -> bool {
+    if asusius_core::config::asusd_disabled_by_env() {
+        return false;
+    }
+    dbus.name_has_owner(ASUSD_BUS).await.unwrap_or(false)
+}
+
 /// Decode `org.opengamingcollective.cardwire.Mode` state into a `GpuStatus`.
 pub fn decode_cardwire_status(
     mode_u: u32,
@@ -326,6 +351,7 @@ pub trait DbusTransport: Send + Sync {
 pub struct ZbusTransport {
     conn: zbus::Connection,
     aura_path_cache: tokio::sync::RwLock<Option<String>>,
+    allow_asusd: bool,
 }
 
 impl ZbusTransport {
@@ -345,11 +371,21 @@ impl ZbusTransport {
         Self {
             conn,
             aura_path_cache: tokio::sync::RwLock::new(None),
+            allow_asusd: !asusius_core::config::asusd_disabled_by_env(),
         }
+    }
+
+    pub fn with_asusd_enabled(mut self, enabled: bool) -> Self {
+        self.allow_asusd = enabled;
+        self
     }
 
     pub fn connection(&self) -> &zbus::Connection {
         &self.conn
+    }
+
+    pub async fn asusd_available(&self) -> bool {
+        self.allow_asusd && self.name_has_owner(ASUSD_BUS).await.unwrap_or(false)
     }
 
     async fn ppd_endpoint(&self) -> Option<(&'static str, &'static str)> {
@@ -382,8 +418,10 @@ impl ZbusTransport {
         if let Some(cached) = self.aura_path_cache.read().await.clone() {
             return Ok(cached);
         }
-        if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
-            return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
+        if !self.asusd_available().await {
+            return Err(AsusiusError::BackendUnavailable(
+                "optional asusd not running or disabled".into(),
+            ));
         }
         let intro = self
             .conn
@@ -784,7 +822,7 @@ impl DbusTransport for ZbusTransport {
 
     fn get_profile<'a>(&'a self) -> BoxFuture<'a, Result<(Profile, String)>> {
         Box::pin(async move {
-            if self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if self.asusd_available().await {
                 let proxy = self
                     .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
                     .await?;
@@ -803,14 +841,14 @@ impl DbusTransport for ZbusTransport {
                 return Ok((Profile::parse(&raw)?, "ppd".into()));
             }
             Err(AsusiusError::BackendUnavailable(
-                "neither asusd nor power-profiles-daemon on system bus".into(),
+                "neither optional asusd nor power-profiles-daemon on system bus".into(),
             ))
         })
     }
 
     fn set_profile<'a>(&'a self, profile: Profile) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
-            if self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if self.asusd_available().await {
                 let proxy = self
                     .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
                     .await?;
@@ -829,14 +867,14 @@ impl DbusTransport for ZbusTransport {
                 return Ok("ppd".into());
             }
             Err(AsusiusError::BackendUnavailable(
-                "neither asusd nor power-profiles-daemon on system bus".into(),
+                "neither optional asusd nor power-profiles-daemon on system bus".into(),
             ))
         })
     }
 
     fn get_battery_threshold<'a>(&'a self) -> BoxFuture<'a, Result<i64>> {
         Box::pin(async move {
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let proxy = self
@@ -853,7 +891,7 @@ impl DbusTransport for ZbusTransport {
     fn set_battery_threshold<'a>(&'a self, percent: i64) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             asusius_core::validate_charge_limit(percent)?;
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let proxy = self
@@ -1125,7 +1163,7 @@ impl DbusTransport for ZbusTransport {
 
     fn get_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<Vec<FanCurve>>> {
         Box::pin(async move {
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let proxy = self
@@ -1152,7 +1190,7 @@ impl DbusTransport for ZbusTransport {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             curve.validate()?;
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let mut pwms = [0u8; 8];
@@ -1177,7 +1215,7 @@ impl DbusTransport for ZbusTransport {
 
     fn reset_fan_curves(&self, profile: Profile) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let proxy = self
@@ -1193,7 +1231,7 @@ impl DbusTransport for ZbusTransport {
     fn get_platform_attr<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<i64>> {
         Box::pin(async move {
             valid_attr_name(name)?;
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let path = format!("{ARMOURY_PATH}/{name}");
@@ -1209,7 +1247,7 @@ impl DbusTransport for ZbusTransport {
     fn set_platform_attr<'a>(&'a self, name: &'a str, value: i64) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             valid_attr_name(name)?;
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let path = format!("{ARMOURY_PATH}/{name}");
@@ -1226,7 +1264,7 @@ impl DbusTransport for ZbusTransport {
 
     fn one_shot_full_charge(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            if !self.name_has_owner(ASUSD_BUS).await.unwrap_or(false) {
+            if !self.asusd_available().await {
                 return Err(AsusiusError::BackendUnavailable("asusd not running".into()));
             }
             let proxy = self
