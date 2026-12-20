@@ -18,7 +18,7 @@ optdepends=('asusctl: optional fallback for older kernels, ROG per-key RGB, AniM
 makedepends=('cargo' 'glib2' 'pkgconf')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('dac3579be599cdfdcca1525c69d492983659f26088ad8ec273eb211f122e05bb')
+sha256sums=('d210ee3943394fded856abf097a07f812ef6261a63062a31978ce822cc72edfd')
 
 prepare() {
   cd "$pkgname-$pkgver"
