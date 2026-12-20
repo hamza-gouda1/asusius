@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Hamza Gouda
 //
-// Asusius Quick Settings: a "Performance" menu toggle with a Quiet /
-// Balanced / Performance submenu, an OSD naming the new profile whenever
-// it changes outside the menu too (Fn+F5 cycles it in asusd), and optional
-// touchpad gestures bound in the settings. The look is the shell theme's own;
-// nothing here sets colours.
+// Performance profile toggle (Quiet / Balanced / Performance) in Quick Settings,
+// an OSD naming the new profile whenever it changes outside the menu too
+// (e.g. Fn+F5), and optional touchpad gestures bound in the settings. Uses
+// power-profiles-daemon (kernel platform_profile) with optional asusd fallback.
 
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -260,7 +259,7 @@ class AsusiusProfileToggle extends QuickMenuToggle {
         this.menu.setHeader(
             Gio.ThemedIcon.new_from_names([APP_SYMBOLIC_ICON, this.iconName]),
             this.title,
-            this._model.backend === 'ppd' ? 'Power Profiles Daemon' : 'ASUS platform profile');
+            this._model.backend === 'asusd' ? 'Optional asusd fallback' : 'Power Profiles Daemon (platform_profile)');
         for (const [name, item] of this._items) {
             item.visible = choices.includes(name);
             item.setOrnament(known && name === profile
@@ -316,10 +315,10 @@ export default class AsusiusQuickExtension extends Extension {
                 {name: 'supergfxd', source: new GpuModeSource(), labelFn: gpuModeName},
             ]);
             this._model = new ProfileModel([
-                {name: 'asusd', source: this._asusd},
                 {name: 'ppd', source: this._ppd},
+                {name: 'asusd', source: this._asusd},
             ]);
-            // GNOME shows nothing when Fn+F5 (asusd) or another app switches the
+            // GNOME shows nothing when Fn+F5 or another app switches the
             // profile: show the new one in an OSD, like the volume keys do.
             this._announcer = new ProfileAnnouncer(this._model, {
                 schedule: (ms, fn) => {
@@ -377,7 +376,7 @@ export default class AsusiusQuickExtension extends Extension {
             this._gestures.enable();
 
             // One Power Mode selector is enough: hide GNOME's stock tile only while
-            // Asusius has an active backend (asusd or ppd) to replace it.
+            // Asusius has an active backend (ppd or optional asusd) to replace it.
             this._hider = new QuickTileHider({
                 settings,
                 key: 'hide-power-mode',

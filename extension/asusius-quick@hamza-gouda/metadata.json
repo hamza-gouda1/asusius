@@ -1,7 +1,7 @@
 {
   "uuid": "asusius-quick@hamza-gouda",
   "name": "Asusius Quick Settings",
-  "description": "Performance profile toggle (Quiet / Balanced / Performance) in Quick Settings for ASUS TUF and ROG laptops. Shows the new profile in an on-screen display when it changes, e.g. with Fn+F5. Talks to asusd, falls back to power-profiles-daemon.",
+  "description": "Performance profile toggle (Quiet / Balanced / Performance) in Quick Settings for ASUS TUF and ROG laptops. Shows the new profile in an on-screen display when it changes, e.g. with Fn+F5. Uses power-profiles-daemon (kernel platform_profile) with optional asusd fallback.",
   "shell-version": [
     "45",
     "46",

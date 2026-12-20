@@ -615,7 +615,7 @@
     <key name="hide-power-mode" type="b">
       <default>true</default>
       <summary>Hide GNOME's built-in Power Mode tile</summary>
-      <description>Our Power Mode tile covers the same platform profile (through asusd, with power-profiles-daemon as fallback), so the shell's own Power Mode toggle is redundant while this extension runs. Hiding is cosmetic: the profile itself keeps working for everything else.</description>
+      <description>Our Power Mode tile covers the same platform profile (through power-profiles-daemon / kernel platform_profile, with optional asusd fallback), so the shell's own Power Mode toggle is redundant while this extension runs. Hiding is cosmetic: the profile itself keeps working for everything else.</description>
     </key>
     <key name="hide-night-light" type="b">
       <default>false</default>

@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: 2026 Hamza Gouda
 //
 // Pure helpers (no gi imports): profile names, ids, labels and the model that
-// picks between asusd and power-profiles-daemon. Tested with gjs -m.
+// picks between power-profiles-daemon (kernel platform_profile) and optional asusd. Tested with gjs -m.
 
 export const PROFILES = ['quiet', 'balanced', 'performance'];
 
@@ -111,7 +111,7 @@ export class Emitter {
 }
 
 /**
- * Chooses the first available source (asusd before power-profiles-daemon) and
+ * Chooses the first available source (power-profiles-daemon or optional asusd) and
  * re-emits whenever the active source, its profile or its choices change.
  *
  * A source is {available, profile, choices, connect(cb), disconnect(id),
