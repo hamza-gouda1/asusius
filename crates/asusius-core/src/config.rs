@@ -18,11 +18,39 @@ use crate::error::{AsusiusError, Result};
 use crate::scenarios::{builtin_scenarios, GameModeConfig, PowerScenario};
 
 pub const CONFIG_VERSION: u32 = 1;
+pub const HARDWARE_STATE_VERSION: u32 = 1;
 pub const FAKE_ROOT_ENV: &str = "ASUSIUS_FAKE_ROOT";
 pub const CONFIG_DIR_ENV: &str = "ASUSIUS_CONFIG_DIR";
 pub const RUNTIME_DIR_ENV: &str = "ASUSIUS_RUNTIME_DIR";
 pub const STATE_DIR_ENV: &str = "ASUSIUS_STATE_DIR";
 pub const CACHE_DIR_ENV: &str = "ASUSIUS_CACHE_DIR";
+pub const DISABLE_ASUSD_ENV: &str = "ASUSIUS_DISABLE_ASUSD";
+
+pub const KNOWN_ARMOURY_ATTRS: &[&str] = &[
+    "ppt_pl1_spl",
+    "ppt_pl2_sppt",
+    "nv_tgp",
+    "nv_base_tgp",
+    "nv_dynamic_boost",
+    "nv_temp_target",
+    "panel_overdrive",
+    "dgpu_disable",
+    "gpu_mux_mode",
+    "charge_mode",
+    "screen_auto_brightness",
+];
+
+pub fn asusd_disabled_by_env() -> bool {
+    env::var(DISABLE_ASUSD_ENV)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
 
 fn fake_root() -> Option<PathBuf> {
     env::var_os(FAKE_ROOT_ENV)
@@ -751,6 +779,181 @@ pub fn clear_one_shot_charge_state(st_dir: &Path) {
     }
 }
 
+fn validate_space_uints(raw: &str, expected: usize, max_val: u64, what: &str) -> Result<()> {
+    let parts: Vec<&str> = raw.split(' ').collect();
+    if parts.len() != expected {
+        return Err(AsusiusError::Validation(format!(
+            "{what}: expected {expected} integers"
+        )));
+    }
+    for tok in parts {
+        if tok.is_empty() || tok.len() > 3 || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AsusiusError::Validation(format!(
+                "{what}: invalid integer token {tok:?}"
+            )));
+        }
+        let val = tok
+            .parse::<u64>()
+            .map_err(|_| AsusiusError::Validation(format!("{what}: invalid integer {tok:?}")))?;
+        if val > max_val {
+            return Err(AsusiusError::Validation(format!(
+                "{what}: value {val} exceeds {max_val}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Persisted standalone hardware state restored by `asusiusd` on boot/resume when `asusd` is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareState {
+    #[serde(default = "default_hw_state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub profile: Option<crate::models::Profile>,
+    #[serde(default)]
+    pub fan_curves: BTreeMap<String, Vec<crate::models::FanCurve>>,
+    #[serde(default)]
+    pub battery_limit: Option<i64>,
+    #[serde(default)]
+    pub kbd_brightness: Option<u32>,
+    #[serde(default)]
+    pub kbd_rgb_mode: Option<String>,
+    #[serde(default)]
+    pub kbd_rgb_state: Option<String>,
+    #[serde(default)]
+    pub armoury_attrs: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub updated_ts: i64,
+}
+
+fn default_hw_state_version() -> u32 {
+    HARDWARE_STATE_VERSION
+}
+
+impl Default for HardwareState {
+    fn default() -> Self {
+        Self {
+            version: HARDWARE_STATE_VERSION,
+            profile: None,
+            fan_curves: BTreeMap::new(),
+            battery_limit: None,
+            kbd_brightness: None,
+            kbd_rgb_mode: None,
+            kbd_rgb_state: None,
+            armoury_attrs: BTreeMap::new(),
+            updated_ts: 0,
+        }
+    }
+}
+
+impl HardwareState {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.fan_curves.is_empty()
+            && self.battery_limit.is_none()
+            && self.kbd_brightness.is_none()
+            && self.kbd_rgb_mode.is_none()
+            && self.kbd_rgb_state.is_none()
+            && self.armoury_attrs.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.version != HARDWARE_STATE_VERSION {
+            return Err(AsusiusError::Validation(format!(
+                "hardware-state version {} unsupported (expected {HARDWARE_STATE_VERSION})",
+                self.version
+            )));
+        }
+        if let Some(lim) = self.battery_limit {
+            crate::models::validate_charge_limit(lim)?;
+        }
+        if let Some(bri) = self.kbd_brightness {
+            if bri > 255 {
+                return Err(AsusiusError::Validation(format!(
+                    "kbd_brightness {bri} exceeds 255"
+                )));
+            }
+        }
+        if let Some(ref mode) = self.kbd_rgb_mode {
+            validate_space_uints(mode, 6, 255, "kbd_rgb_mode")?;
+        }
+        if let Some(ref state) = self.kbd_rgb_state {
+            validate_space_uints(state, 5, 1, "kbd_rgb_state")?;
+        }
+        for (prof_key, curves) in &self.fan_curves {
+            crate::models::Profile::parse(prof_key)?;
+            for curve in curves {
+                curve.validate()?;
+            }
+        }
+        for attr in self.armoury_attrs.keys() {
+            if !KNOWN_ARMOURY_ATTRS.contains(&attr.as_str()) {
+                return Err(AsusiusError::Validation(format!(
+                    "unknown armoury attribute {attr:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upsert_fan_curve(
+        &mut self,
+        profile: crate::models::Profile,
+        curve: crate::models::FanCurve,
+    ) {
+        let entry = self
+            .fan_curves
+            .entry(profile.as_str().to_string())
+            .or_default();
+        if let Some(existing) = entry
+            .iter_mut()
+            .find(|c| c.fan.eq_ignore_ascii_case(&curve.fan))
+        {
+            *existing = curve;
+        } else {
+            entry.push(curve);
+        }
+    }
+}
+
+pub fn hardware_state_path(st_dir: &Path) -> PathBuf {
+    st_dir.join("hardware-state.json")
+}
+
+pub fn load_hardware_state(st_dir: &Path) -> HardwareState {
+    let raw = match fs::read_to_string(hardware_state_path(st_dir)) {
+        Ok(r) => r,
+        Err(_) => return HardwareState::default(),
+    };
+    match serde_json::from_str::<HardwareState>(&raw) {
+        Ok(st) if st.validate().is_ok() => st,
+        _ => HardwareState::default(),
+    }
+}
+
+pub fn save_hardware_state(st_dir: &Path, state: &HardwareState) -> Result<()> {
+    state.validate()?;
+    write_json_atomic(&hardware_state_path(st_dir), state, true)
+}
+
+pub fn update_hardware_state<F: FnOnce(&mut HardwareState)>(
+    st_dir: &Path,
+    f: F,
+) -> Result<HardwareState> {
+    let path = hardware_state_path(st_dir);
+    let _guard = acquire_private_lock_blocking(&st_dir.join(".hardware-state.lock"))?;
+    let mut state = load_hardware_state(st_dir);
+    f(&mut state);
+    state.updated_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    state.validate()?;
+    write_json_atomic(&path, &state, true)?;
+    Ok(state)
+}
+
 pub fn acquire_private_lock(path: &Path) -> Result<Option<File>> {
     if let Some(parent) = path.parent() {
         prepare_private_dir(parent)?;
@@ -848,6 +1051,58 @@ mod tests {
 
         clear_one_shot_charge_state(&dir);
         assert_eq!(load_one_shot_charge_state(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardware_state_roundtrips_and_rejects_invalid_fields() {
+        let dir = std::env::temp_dir().join(format!("asusius-core-hwstate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let curve = crate::models::FanCurve::from_lists(
+            "cpu",
+            &[35, 45, 55, 65, 75, 85, 92, 98],
+            &[20, 40, 75, 115, 155, 195, 230, 255],
+            true,
+        )
+        .unwrap();
+        let updated = update_hardware_state(&dir, |st| {
+            st.profile = Some(crate::models::Profile::Performance);
+            st.battery_limit = Some(80);
+            st.kbd_brightness = Some(2);
+            st.kbd_rgb_mode = Some("1 0 158 42 71 1".into());
+            st.kbd_rgb_state = Some("1 1 1 0 1".into());
+            st.armoury_attrs.insert("panel_overdrive".into(), 1);
+            st.armoury_attrs.insert("gpu_mux_mode".into(), 1);
+            st.upsert_fan_curve(crate::models::Profile::Performance, curve.clone());
+        })
+        .unwrap();
+        assert_eq!(load_hardware_state(&dir), updated);
+
+        let mut bad_attr = updated.clone();
+        bad_attr.armoury_attrs.insert("not_allowed".into(), 1);
+        assert!(save_hardware_state(&dir, &bad_attr).is_err());
+
+        let mut bad_rgb = updated.clone();
+        bad_rgb.kbd_rgb_mode = Some("1 0 256 0 0 0".into());
+        assert!(save_hardware_state(&dir, &bad_rgb).is_err());
+
+        let mut bad_state = updated.clone();
+        bad_state.kbd_rgb_state = Some("1 1 2 0 1".into());
+        assert!(save_hardware_state(&dir, &bad_state).is_err());
+
+        assert_eq!(
+            crate::models::Profile::from_throttle_policy_id(
+                crate::models::Profile::Quiet.throttle_policy_id() as i64
+            )
+            .unwrap(),
+            crate::models::Profile::Quiet
+        );
+        assert_eq!(
+            crate::models::KbdEffect::default()
+                .to_tuf_rgb_mode(true)
+                .unwrap(),
+            "1 0 142 42 68 1"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

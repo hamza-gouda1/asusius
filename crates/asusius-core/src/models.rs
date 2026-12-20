@@ -128,6 +128,26 @@ impl Profile {
         }
     }
 
+    /// Linux `asus-nb-wmi/throttle_thermal_policy` encoding: 0 balanced, 1 performance, 2 quiet.
+    pub fn throttle_policy_id(self) -> u8 {
+        match self {
+            Self::Balanced => 0,
+            Self::Performance => 1,
+            Self::Quiet => 2,
+        }
+    }
+
+    pub fn from_throttle_policy_id(id: i64) -> Result<Self> {
+        match id {
+            0 => Ok(Self::Balanced),
+            1 => Ok(Self::Performance),
+            2 => Ok(Self::Quiet),
+            _ => Err(AsusiusError::Validation(format!(
+                "unknown throttle_thermal_policy id {id}"
+            ))),
+        }
+    }
+
     pub fn ppd_name(self) -> &'static str {
         match self {
             Self::Quiet => "power-saver",
@@ -678,6 +698,20 @@ impl KbdEffect {
         }
         Ok(self)
     }
+
+    /// Format for `/sys/class/leds/*kbd_backlight*/kbd_rgb_mode` (`cmd mode r g b speed`).
+    pub fn to_tuf_rgb_mode(&self, save: bool) -> Result<String> {
+        self.validate()?;
+        Ok(format!(
+            "{} {} {} {} {} {}",
+            u8::from(save),
+            self.mode,
+            self.colour1[0],
+            self.colour1[1],
+            self.colour1[2],
+            self.speed,
+        ))
+    }
 }
 
 pub fn aura_mode_name(id: u32) -> Option<&'static str> {
@@ -1025,4 +1059,18 @@ pub struct KbdPowerZoneState {
     pub awake: bool,
     pub sleep: bool,
     pub shutdown: bool,
+}
+
+impl KbdPowerZoneState {
+    /// Format for `/sys/class/leds/*kbd_backlight*/kbd_rgb_state` (`cmd boot awake sleep keyboard`).
+    pub fn to_tuf_rgb_state(&self, save: bool) -> String {
+        format!(
+            "{} {} {} {} {}",
+            u8::from(save),
+            u8::from(self.boot),
+            u8::from(self.awake),
+            u8::from(self.sleep),
+            u8::from(self.shutdown),
+        )
+    }
 }
