@@ -55,15 +55,32 @@ fn cap_backends(c: Capability, fake_world: bool) -> (&'static str, &'static str)
         return ("Simulated hardware", "");
     }
     match c {
-        Capability::Profile => ("asusd / platform_profile", "power-profiles-daemon, sysfs"),
-        Capability::PowerLimits => ("asus-armoury", "sysfs"),
-        Capability::FirmwareAttributes => ("asus-armoury", "asusd D-Bus"),
-        Capability::BatteryThreshold => ("asusd / sysfs", "charge_control_end_threshold"),
-        Capability::BatteryHealth => ("sysfs power_supply", ""),
-        Capability::GpuMode => ("supergfxd", ""),
-        Capability::KbdBrightness => ("asusd / sysfs leds", "asus::kbd_backlight"),
-        Capability::KbdRgb => ("asusd Aura", ""),
-        Capability::FanCurves => ("asusd / hwmon", "asus_custom_fan_curve"),
+        Capability::Profile => (
+            "Direct sysfs",
+            "platform_profile, throttle_thermal_policy, optional asusd/PPD",
+        ),
+        Capability::PowerLimits => ("Direct sysfs", "asus-armoury"),
+        Capability::FirmwareAttributes => {
+            ("Direct sysfs", "asus-armoury (optional asusd fallback)")
+        }
+        Capability::BatteryThreshold => (
+            "Direct sysfs",
+            "charge_control_end_threshold (optional asusd fallback)",
+        ),
+        Capability::BatteryHealth => ("Direct sysfs", "power_supply"),
+        Capability::GpuMode => ("cardwire", "legacy supergfxd fallback / asus-armoury MUX"),
+        Capability::KbdBrightness => (
+            "Direct sysfs",
+            "asus::kbd_backlight (optional asusd fallback)",
+        ),
+        Capability::KbdRgb => (
+            "Direct sysfs (asusius-helper)",
+            "TUF kbd_rgb_mode; optional asusd for ROG per-key",
+        ),
+        Capability::FanCurves => (
+            "Direct sysfs (asusius-helper)",
+            "asus_custom_fan_curve (optional asusd fallback)",
+        ),
         Capability::Telemetry => ("procfs / sysfs / NVML", ""),
     }
 }

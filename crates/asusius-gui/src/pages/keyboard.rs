@@ -304,7 +304,7 @@ fn effect_note(id: &str) -> Option<(&'static str, &'static str)> {
         )),
         "gradient" => Some((
             "Note",
-            "Runs through asusd like the other software effects, so it also gives a single-colour keyboard (TUF) a real two-colour breathe.",
+            "Runs in software for two-colour breathe on single-zone keyboards (TUF); uses direct kbd_rgb_mode via asusius-helper or optional asusd.",
         )),
         _ => None,
     }
@@ -1830,7 +1830,7 @@ impl PageWidget for KeyboardPage {
                 self.ui.hw_err_active.set(true);
                 set_hw_rows_sensitive(&self.ui, false);
                 self.ui.fx_err.set_subtitle(
-                    "Not available right now: the asusd service did not answer, so hardware keyboard effects cannot be read.",
+                    "Not available right now: neither kbd_rgb_mode sysfs nor optional asusd responded, so hardware keyboard effects cannot be read.",
                 );
                 self.ui.preview.widget().set_opacity(0.4);
                 show_hw_preview(&self.ui, false);

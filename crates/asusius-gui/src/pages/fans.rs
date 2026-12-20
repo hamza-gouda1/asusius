@@ -1178,7 +1178,7 @@ impl PageWidget for FansPage {
                         } else {
                             (
                                 "Fan curves unavailable",
-                                "Not available right now: the fan curves could not be read. Check that the asusd service is running, then click Retry.",
+                                "Not available right now: asus_custom_fan_curve hwmon could not be read (optional asusd fallback unavailable). Click Retry.",
                             )
                         };
                         self.ui.status.set_title(&esc(title));

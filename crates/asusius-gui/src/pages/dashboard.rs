@@ -1333,7 +1333,7 @@ impl DashboardPage {
                 self.setup_title
                     .set_text("ASUS hardware controls unavailable");
                 self.setup_body.set_text(
-                    "No ASUS firmware features responded (check that asusd is running if you are on a supported ASUS laptop). Monitoring, display, and updates still work normally.",
+                    "No ASUS sysfs firmware controls responded (on older kernels, optional asusd may help). Monitoring, display, and updates still work normally.",
                 );
                 self.setup_btn.set_label("View support matrix");
                 self.setup_btn.set_sensitive(true);

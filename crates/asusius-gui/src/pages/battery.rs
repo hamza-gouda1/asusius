@@ -1535,7 +1535,7 @@ fn update_limit_availability(ui: &UiRefs, cap: Option<&CapStatus>) {
             ui.presets_box.set_sensitive(false);
             ui.oneshot_row.set_sensitive(false);
             let msg = if c.reason.is_empty() {
-                "Not available right now: the charge limit could not be read. Check that the asusd service is running, then press Refresh."
+                "Not available right now: charge_control_end_threshold could not be read (optional asusd fallback unavailable). Press Refresh."
             } else {
                 &c.reason
             };

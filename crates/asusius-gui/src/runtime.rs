@@ -16,8 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use asusius_core::analytics::{summarize_samples, AnalyticsSummary};
 use asusius_core::automation::{parse_rules_from_values, AutomationRule};
 use asusius_core::config::{
-    clear_one_shot_charge_state, config_path, load_one_shot_charge_state, runtime_dir,
-    save_one_shot_charge_state, state_dir, AppConfig, ConfigPatch, OneShotChargeState,
+    clear_one_shot_charge_state, config_path, load_hardware_state, load_one_shot_charge_state,
+    runtime_dir, save_one_shot_charge_state, state_dir, update_hardware_state, AppConfig,
+    ConfigPatch, OneShotChargeState, KNOWN_ARMOURY_ATTRS,
 };
 use asusius_core::ipc::{IpcEvent, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::{
@@ -31,7 +32,8 @@ use asusius_sys::apt_preflight::{
 };
 use asusius_sys::culprits::{detect_dgpu_culprits_with, DgpuCulpritReport};
 use asusius_sys::dbus::{
-    new_shared_bus, DbusTransport, MockDbusTransport, SharedBusCell, ZbusTransport,
+    asusd_is_running, new_shared_bus, DbusTransport, MockDbusTransport, SharedBusCell,
+    ZbusTransport,
 };
 use asusius_sys::disk::{scan_disk, DiskScanResult};
 use asusius_sys::display::{
@@ -1347,22 +1349,102 @@ async fn notify_res(ev_tx: &async_channel::Sender<GuiEvent>, res: Result<String,
 }
 
 async fn write_armoury_attr(ctx: &BackendCtx, name: &str, value: i64) -> Result<(), String> {
+    let (abs, val_str) = ctx
+        .sysfs
+        .armoury_attr_write_pair(name, value)
+        .map_err(|e| e.to_string())?;
+    let st_dir = ctx.effective_state_dir();
     if ctx.sysfs.is_fake() {
-        return ctx
-            .sysfs
+        ctx.sysfs
             .set_attribute(name, value)
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        if KNOWN_ARMOURY_ATTRS.contains(&name) {
+            let _ = update_hardware_state(&st_dir, |st| {
+                st.armoury_attrs.insert(name.to_string(), value);
+            });
+        }
+        return Ok(());
+    }
+    match ctx.sysfs.set_attribute(name, value) {
+        Ok(()) => {
+            if KNOWN_ARMOURY_ATTRS.contains(&name) {
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.armoury_attrs.insert(name.to_string(), value);
+                });
+            }
+            return Ok(());
+        }
+        Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {}
+        Err(e) => return Err(e.to_string()),
     }
     if let Some(d) = ctx.dbus().await {
-        if d.set_platform_attr(name, value).await.is_ok() {
+        if asusd_is_running(d).await && d.set_platform_attr(name, value).await.is_ok() {
+            if KNOWN_ARMOURY_ATTRS.contains(&name) {
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.armoury_attrs.insert(name.to_string(), value);
+                });
+            }
             return Ok(());
         }
     }
-    let full =
-        format!("/sys/class/firmware-attributes/asus-armoury/attributes/{name}/current_value");
-    write_via_helper_async(&[(full, value.to_string())], None, true)
+    write_via_helper_async(&[(abs, val_str)], None, true)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if KNOWN_ARMOURY_ATTRS.contains(&name) {
+        let _ = update_hardware_state(&st_dir, |st| {
+            st.armoury_attrs.insert(name.to_string(), value);
+        });
+    }
+    Ok(())
+}
+
+async fn write_kbd_effect_sysfs(
+    ctx: &BackendCtx,
+    st_dir: &Path,
+    fx: &KbdEffect,
+) -> Result<(), String> {
+    let mode_str = fx.to_tuf_rgb_mode(true).map_err(|e| e.to_string())?;
+    match ctx.sysfs.set_kbd_effect_sysfs(fx, true) {
+        Ok(()) => {
+            let _ = update_hardware_state(st_dir, |st| {
+                st.kbd_rgb_mode = Some(mode_str);
+            });
+            Ok(())
+        }
+        Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+            let pair = ctx
+                .sysfs
+                .kbd_rgb_mode_write_pair(&mode_str)
+                .map_err(|e| e.to_string())?;
+            write_via_helper_async(&[pair], None, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = update_hardware_state(st_dir, |st| {
+                st.kbd_rgb_mode = Some(mode_str);
+            });
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+async fn write_kbd_state_sysfs(
+    ctx: &BackendCtx,
+    st_dir: &Path,
+    first: &KbdPowerZoneState,
+) -> Result<(), String> {
+    let raw = first.to_tuf_rgb_state(true);
+    let pair = ctx
+        .sysfs
+        .kbd_rgb_state_write_pair(&raw)
+        .map_err(|e| e.to_string())?;
+    write_via_helper_async(&[pair], None, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = update_hardware_state(st_dir, |st| {
+        st.kbd_rgb_state = Some(raw);
+    });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1508,6 +1590,7 @@ async fn handle_command(
 ) {
     match cmd {
         GuiCommand::SetProfile(p) => {
+            let st_dir = ctx.effective_state_dir();
             let mut dbus_used = false;
             let res = if ctx.is_simulated() {
                 let r = ctx.sysfs.set_profile(p);
@@ -1515,12 +1598,37 @@ async fn handle_command(
                     let _ = d.set_profile(p).await;
                 }
                 r
-            } else if let Some(d) = ctx.dbus().await {
-                dbus_used = true;
-                d.set_profile(p).await.map(|_| ())
             } else {
-                ctx.sysfs.set_profile(p)
+                match ctx.sysfs.set_profile(p) {
+                    Ok(()) => Ok(()),
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+                        let asusd_ok = if let Some(d) = ctx.dbus().await {
+                            if asusd_is_running(d).await {
+                                dbus_used = true;
+                                d.set_profile(p).await.map(|_| ()).is_ok()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if asusd_ok {
+                            Ok(())
+                        } else {
+                            match ctx.sysfs.profile_write_pair(p) {
+                                Ok(pair) => write_via_helper_async(&[pair], None, true).await,
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             };
+            if res.is_ok() {
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.profile = Some(p);
+                });
+            }
             if res.is_ok() && !ctx.is_simulated() && ctx.sock_path.exists() {
                 if !dbus_used {
                     let _ = send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
@@ -1547,15 +1655,37 @@ async fn handle_command(
                     let _ = d.set_battery_threshold(pct).await;
                 }
                 r
-            } else if let Some(d) = ctx.dbus().await {
-                dbus_used = true;
-                match d.set_battery_threshold(pct).await {
-                    Ok(()) => Ok(()),
-                    Err(_) => ctx.sysfs.set_battery_threshold(pct),
-                }
             } else {
-                ctx.sysfs.set_battery_threshold(pct)
+                match ctx.sysfs.set_battery_threshold(pct) {
+                    Ok(()) => Ok(()),
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+                        let asusd_ok = if let Some(d) = ctx.dbus().await {
+                            if asusd_is_running(d).await {
+                                dbus_used = true;
+                                d.set_battery_threshold(pct).await.is_ok()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if asusd_ok {
+                            Ok(())
+                        } else {
+                            match ctx.sysfs.battery_threshold_write_pair(pct) {
+                                Ok(pair) => write_via_helper_async(&[pair], None, true).await,
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             };
+            if res.is_ok() {
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.battery_limit = Some(pct);
+                });
+            }
             if res.is_ok() && !ctx.is_simulated() && ctx.sock_path.exists() && !dbus_used {
                 let _ = send_ipc_op(&ctx.sock_path, IpcOp::Reload, serde_json::json!({})).await;
             }
@@ -1573,20 +1703,27 @@ async fn handle_command(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let existing = load_one_shot_charge_state(&st_dir);
-            let hw_cur = if let Some(d) = ctx.dbus_transport().await {
-                d.get_battery_threshold()
-                    .await
-                    .ok()
-                    .or_else(|| ctx.sysfs.get_battery_threshold().ok())
+            let asusd_on = if let Some(d) = ctx.dbus().await {
+                asusd_is_running(d).await
             } else {
-                ctx.sysfs.get_battery_threshold().ok()
+                false
+            };
+            let hw_cur = ctx.sysfs.get_battery_threshold().ok();
+            let hw_cur = if hw_cur.is_some() {
+                hw_cur
+            } else if let Some(d) = ctx.dbus_transport().await {
+                d.get_battery_threshold().await.ok()
+            } else {
+                None
             };
             let prev_baseline = hw_cur.filter(|&v| v < 100);
             let mut saved_new = false;
             if let Some(prev) = prev_baseline {
-                if let Some(d) = ctx.dbus().await {
-                    // Sync asusd's own base threshold to the active custom limit before OneShotFullCharge.
-                    let _ = d.set_battery_threshold(prev).await;
+                if asusd_on {
+                    if let Some(d) = ctx.dbus().await {
+                        // Sync optional asusd base threshold before OneShotFullCharge.
+                        let _ = d.set_battery_threshold(prev).await;
+                    }
                 }
                 if save_one_shot_charge_state(
                     &st_dir,
@@ -1604,16 +1741,37 @@ async fn handle_command(
             }
             let restore_target =
                 prev_baseline.or_else(|| existing.as_ref().map(|e| e.restore_limit));
-            let res = if let Some(d) = ctx.dbus_transport().await {
-                let r = d.one_shot_full_charge().await.map_err(|e| e.to_string());
-                if r.is_ok() && ctx.is_simulated() {
-                    let _ = ctx.sysfs.set_battery_threshold(100);
+            let res = if ctx.is_simulated() {
+                if let Some(d) = ctx.dbus_transport().await {
+                    let r = d.one_shot_full_charge().await.map_err(|e| e.to_string());
+                    if r.is_ok() {
+                        let _ = ctx.sysfs.set_battery_threshold(100);
+                    }
+                    r
+                } else {
+                    ctx.sysfs
+                        .set_battery_threshold(100)
+                        .map_err(|e| e.to_string())
                 }
-                r
+            } else if asusd_on {
+                if let Some(d) = ctx.dbus().await {
+                    d.one_shot_full_charge().await.map_err(|e| e.to_string())
+                } else {
+                    Err("optional asusd disconnected".into())
+                }
             } else {
-                ctx.sysfs
-                    .set_battery_threshold(100)
-                    .map_err(|e| e.to_string())
+                match ctx.sysfs.set_battery_threshold(100) {
+                    Ok(()) => Ok(()),
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+                        match ctx.sysfs.battery_threshold_write_pair(100) {
+                            Ok(pair) => write_via_helper_async(&[pair], None, true)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             };
             if res.is_err() && saved_new && existing.is_none() {
                 clear_one_shot_charge_state(&st_dir);
@@ -1630,17 +1788,39 @@ async fn handle_command(
             notify_res(ev_tx, res.map(|()| ok_msg)).await;
         }
         GuiCommand::SetKbdBrightness(lvl) => {
+            let st_dir = ctx.effective_state_dir();
             let res = if ctx.is_simulated() {
                 let r = ctx.sysfs.set_kbd_brightness(lvl);
                 if let Some(d) = ctx.dbus_transport().await {
                     let _ = d.set_kbd_brightness(lvl).await;
                 }
                 r
-            } else if let Some(d) = ctx.dbus().await {
-                d.set_kbd_brightness(lvl).await
             } else {
-                ctx.sysfs.set_kbd_brightness(lvl)
+                match ctx.sysfs.set_kbd_brightness(lvl) {
+                    Ok(()) => Ok(()),
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+                        let asusd_ok = if let Some(d) = ctx.dbus().await {
+                            asusd_is_running(d).await && d.set_kbd_brightness(lvl).await.is_ok()
+                        } else {
+                            false
+                        };
+                        if asusd_ok {
+                            Ok(())
+                        } else {
+                            match ctx.sysfs.kbd_brightness_write_pair(lvl) {
+                                Ok(pair) => write_via_helper_async(&[pair], None, true).await,
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             };
+            if res.is_ok() {
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.kbd_brightness = Some(lvl);
+                });
+            }
             notify_res(
                 ev_tx,
                 res.map(|()| format!("Keyboard brightness set to {lvl}"))
@@ -1649,10 +1829,30 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetKbdEffect(fx) => {
-            let res = if let Some(d) = ctx.dbus_transport().await {
-                d.set_kbd_effect(&fx).await.map_err(|e| e.to_string())
+            let st_dir = ctx.effective_state_dir();
+            let res = if ctx.is_simulated() {
+                if let Some(d) = ctx.dbus_transport().await {
+                    d.set_kbd_effect(&fx).await.map_err(|e| e.to_string())
+                } else {
+                    ctx.sysfs
+                        .set_kbd_effect_sysfs(&fx, true)
+                        .map_err(|e| e.to_string())
+                }
+            } else if let Some(d) = ctx.dbus().await {
+                if asusd_is_running(d).await {
+                    d.set_kbd_effect(&fx).await.map_err(|e| e.to_string())
+                } else if ctx.sysfs.has_kbd_rgb_sysfs() {
+                    write_kbd_effect_sysfs(ctx, &st_dir, &fx).await
+                } else {
+                    Err(
+                        "kbd_rgb_mode sysfs not present and optional asusd is not running"
+                            .to_string(),
+                    )
+                }
+            } else if ctx.sysfs.has_kbd_rgb_sysfs() {
+                write_kbd_effect_sysfs(ctx, &st_dir, &fx).await
             } else {
-                Err("asusd Aura interface unavailable".to_string())
+                Err("kbd_rgb_mode sysfs not present and optional asusd is not running".to_string())
             };
             notify_res(
                 ev_tx,
@@ -1661,12 +1861,34 @@ async fn handle_command(
             .await;
         }
         GuiCommand::SetKbdPowerStates(states) => {
-            let res = if let Some(d) = ctx.dbus_transport().await {
-                d.set_kbd_power_states(&states)
-                    .await
-                    .map_err(|e| e.to_string())
+            let st_dir = ctx.effective_state_dir();
+            let res = if ctx.is_simulated() {
+                if let Some(d) = ctx.dbus_transport().await {
+                    d.set_kbd_power_states(&states)
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("no keyboard power-state backend in simulation".into())
+                }
+            } else if let Some(d) = ctx.dbus().await {
+                if asusd_is_running(d).await {
+                    d.set_kbd_power_states(&states)
+                        .await
+                        .map_err(|e| e.to_string())
+                } else if ctx.sysfs.has_kbd_rgb_state_sysfs() {
+                    if let Some(first) = states.first() {
+                        write_kbd_state_sysfs(ctx, &st_dir, first).await
+                    } else {
+                        Err("no keyboard power-state entries supplied".into())
+                    }
+                } else {
+                    Err(
+                        "kbd_rgb_state sysfs not present and optional asusd is not running"
+                            .to_string(),
+                    )
+                }
             } else {
-                Err("asusd Aura interface unavailable".to_string())
+                Err("kbd_rgb_state sysfs not present and optional asusd is not running".to_string())
             };
             notify_res(
                 ev_tx,
@@ -1707,12 +1929,61 @@ async fn handle_command(
                 };
                 (rgb, ps)
             } else {
-                match ctx.dbus().await {
-                    Some(d) => (
+                let asusd_state = match ctx.dbus().await {
+                    Some(d) if asusd_is_running(d).await => (
                         d.get_kbd_rgb().await.ok(),
                         d.get_kbd_power_states().await.ok(),
                     ),
-                    None => (None, None),
+                    _ => (None, None),
+                };
+                if asusd_state.0.is_some() {
+                    asusd_state
+                } else if ctx.sysfs.has_kbd_rgb_sysfs() {
+                    let saved = load_hardware_state(&ctx.effective_state_dir());
+                    let fx = saved
+                        .kbd_rgb_mode
+                        .as_deref()
+                        .and_then(|s| {
+                            let toks: Vec<u32> =
+                                s.split(' ').filter_map(|t| t.parse::<u32>().ok()).collect();
+                            if toks.len() == 6 {
+                                Some(KbdEffect {
+                                    mode: toks[1],
+                                    zone: 0,
+                                    colour1: [toks[2] as u8, toks[3] as u8, toks[4] as u8],
+                                    colour2: [0, 0, 0],
+                                    speed: toks[5],
+                                    direction: 0,
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default();
+                    let supported_modes = vec![0, 1, 2, 10];
+                    let mut builtins = BTreeMap::new();
+                    for &m in &supported_modes {
+                        builtins.insert(
+                            m,
+                            KbdEffect {
+                                mode: m,
+                                ..fx.clone()
+                            },
+                        );
+                    }
+                    let supported_brightness: Vec<u32> = (0..=bri.1).collect();
+                    let rgb = Some(KbdRgbState {
+                        mode: fx.mode,
+                        mode_data: fx,
+                        supported_modes,
+                        device_type: asusius_core::models::TUF_DEVICE_TYPE,
+                        brightness: bri.0,
+                        supported_brightness,
+                        builtins,
+                    });
+                    (rgb, asusd_state.1)
+                } else {
+                    asusd_state
                 }
             };
             let cfg = AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default();
@@ -2234,10 +2505,26 @@ async fn handle_command(
                 let Some((prof, req_id)) = next else {
                     break;
                 };
-                let res = if let Some(d) = ctx.dbus_transport().await {
-                    d.get_fan_curves(prof).await.map_err(|e| e.to_string())
+                let res = if ctx.is_simulated() {
+                    if let Some(d) = ctx.dbus_transport().await {
+                        d.get_fan_curves(prof).await.map_err(|e| e.to_string())
+                    } else {
+                        ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+                    }
                 } else {
-                    ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+                    let sys_res = ctx.sysfs.get_fan_curves();
+                    if let Some(d) = ctx.dbus().await {
+                        if asusd_is_running(d).await {
+                            match d.get_fan_curves(prof).await {
+                                Ok(v) => Ok(v),
+                                Err(_) => sys_res.map_err(|e| e.to_string()),
+                            }
+                        } else {
+                            sys_res.map_err(|e| e.to_string())
+                        }
+                    } else {
+                        sys_res.map_err(|e| e.to_string())
+                    }
                 };
                 let _ = ev_tx
                     .send(GuiEvent::FanCurvesLoaded {
@@ -2254,31 +2541,125 @@ async fn handle_command(
             revision,
             curve,
         } => {
-            let apply_res: Result<FanCurve, String> = if let Some(d) = ctx.dbus_transport().await {
-                match d.set_fan_curve(profile, &curve).await {
-                    Ok(()) => match d.get_fan_curves(profile).await {
-                        Ok(curves) => curves
-                            .into_iter()
-                            .find(|c| {
-                                c.fan.trim().eq_ignore_ascii_case(&fan_key)
-                                    || c.fan.trim().eq_ignore_ascii_case(curve.fan.trim())
-                            })
-                            .ok_or_else(|| {
-                                format!(
-                                    "{} fan curve missing from backend readback after write",
-                                    curve.fan
-                                )
+            let st_dir = ctx.effective_state_dir();
+            let apply_res: Result<FanCurve, String> = if ctx.is_simulated() {
+                if let Some(d) = ctx.dbus_transport().await {
+                    match d.set_fan_curve(profile, &curve).await {
+                        Ok(()) => d
+                            .get_fan_curves(profile)
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|curves| {
+                                curves
+                                    .into_iter()
+                                    .find(|c| {
+                                        c.fan.trim().eq_ignore_ascii_case(&fan_key)
+                                            || c.fan.trim().eq_ignore_ascii_case(curve.fan.trim())
+                                    })
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "{} fan curve missing from backend readback after write",
+                                            curve.fan
+                                        )
+                                    })
                             }),
-                        Err(e) => Err(format!(
-                            "Applied {} fan curve but readback failed: {e}",
-                            curve.fan
-                        )),
-                    },
-                    Err(e) => Err(e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    ctx.sysfs
+                        .set_fan_curve(&curve)
+                        .and_then(|()| ctx.sysfs.get_fan_curves())
+                        .map_err(|e| e.to_string())
+                        .and_then(|curves| {
+                            curves
+                                .into_iter()
+                                .find(|c| {
+                                    c.fan.trim().eq_ignore_ascii_case(&fan_key)
+                                        || c.fan.trim().eq_ignore_ascii_case(curve.fan.trim())
+                                })
+                                .ok_or_else(|| {
+                                    format!(
+                                        "{} fan curve missing from sysfs readback after write",
+                                        curve.fan
+                                    )
+                                })
+                        })
                 }
             } else {
-                Err("asusd FanCurves interface unavailable".into())
+                let use_asusd = if let Some(d) = ctx.dbus().await {
+                    asusd_is_running(d).await
+                } else {
+                    false
+                };
+                if use_asusd {
+                    if let Some(d) = ctx.dbus().await {
+                        match d.set_fan_curve(profile, &curve).await {
+                            Ok(()) => match d.get_fan_curves(profile).await {
+                                Ok(curves) => curves
+                                    .into_iter()
+                                    .find(|c| {
+                                        c.fan.trim().eq_ignore_ascii_case(&fan_key)
+                                            || c.fan.trim().eq_ignore_ascii_case(curve.fan.trim())
+                                    })
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "{} fan curve missing from backend readback after write",
+                                            curve.fan
+                                        )
+                                    }),
+                                Err(e) => Err(format!(
+                                    "Applied {} fan curve but readback failed: {e}",
+                                    curve.fan
+                                )),
+                            },
+                            Err(e) => Err(e.to_string()),
+                        }
+                    } else {
+                        Err("optional asusd disconnected".into())
+                    }
+                } else {
+                    let write_res = match ctx.sysfs.set_fan_curve(&curve) {
+                        Ok(()) => Ok(()),
+                        Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+                            match ctx.sysfs.fan_curve_write_pairs(&curve) {
+                                Ok(pairs) => write_via_helper_async(&pairs, None, true)
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    match write_res {
+                        Ok(()) => ctx
+                            .sysfs
+                            .get_fan_curves()
+                            .map_err(|e| {
+                                format!("Applied {} fan curve but readback failed: {e}", curve.fan)
+                            })
+                            .and_then(|curves| {
+                                curves
+                                    .into_iter()
+                                    .find(|c| {
+                                        c.fan.trim().eq_ignore_ascii_case(&fan_key)
+                                            || c.fan.trim().eq_ignore_ascii_case(curve.fan.trim())
+                                    })
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "{} fan curve missing from sysfs readback after write",
+                                            curve.fan
+                                        )
+                                    })
+                            }),
+                        Err(e) => Err(e),
+                    }
+                }
             };
+            if let Ok(ref verified) = apply_res {
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.upsert_fan_curve(profile, verified.clone());
+                });
+            }
             let _ = ev_tx
                 .send(GuiEvent::FanCurveApplied {
                     profile,
@@ -2297,25 +2678,72 @@ async fn handle_command(
             notify_res(ev_tx, toast_res).await;
         }
         GuiCommand::ResetFanCurves(profile) => {
-            let res = if let Some(d) = ctx.dbus_transport().await {
-                d.reset_fan_curves(profile)
-                    .await
-                    .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
-                    .map_err(|e| e.to_string())
+            let st_dir = ctx.effective_state_dir();
+            let use_asusd = if ctx.is_simulated() {
+                false
+            } else if let Some(d) = ctx.dbus().await {
+                asusd_is_running(d).await
             } else {
-                Err("asusd FanCurves interface unavailable".into())
+                false
             };
-            notify_res(ev_tx, res).await;
-            if let Some(d) = ctx.dbus_transport().await {
-                let refreshed = d.get_fan_curves(profile).await.map_err(|e| e.to_string());
-                let _ = ev_tx
-                    .send(GuiEvent::FanCurvesLoaded {
-                        profile,
-                        request_id: 0,
-                        curves: refreshed,
-                    })
-                    .await;
+            let res = if ctx.is_simulated() {
+                if let Some(d) = ctx.dbus_transport().await {
+                    d.reset_fan_curves(profile)
+                        .await
+                        .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
+                        .map_err(|e| e.to_string())
+                } else {
+                    ctx.sysfs
+                        .reset_fan_curves()
+                        .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
+                        .map_err(|e| e.to_string())
+                }
+            } else if use_asusd {
+                if let Some(d) = ctx.dbus().await {
+                    d.reset_fan_curves(profile)
+                        .await
+                        .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("optional asusd disconnected".into())
+                }
+            } else {
+                match ctx.sysfs.reset_fan_curves() {
+                    Ok(()) => Ok(format!("Reset fan curves for {}", profile.cli_name())),
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+                        match ctx.sysfs.reset_fan_curves_write_pairs() {
+                            Ok(pairs) => write_via_helper_async(&pairs, None, true)
+                                .await
+                                .map(|()| format!("Reset fan curves for {}", profile.cli_name()))
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            if res.is_ok() {
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.fan_curves.remove(profile.as_str());
+                });
             }
+            notify_res(ev_tx, res).await;
+            let refreshed = if ctx.is_simulated() || use_asusd {
+                if let Some(d) = ctx.dbus_transport().await {
+                    d.get_fan_curves(profile).await.map_err(|e| e.to_string())
+                } else {
+                    ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+                }
+            } else {
+                ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+            };
+            let _ = ev_tx
+                .send(GuiEvent::FanCurvesLoaded {
+                    profile,
+                    request_id: 0,
+                    curves: refreshed,
+                })
+                .await;
         }
         GuiCommand::FetchPowerAndFirmware => {
             let Some(_g) = try_enter(&ctx.in_flight_power_fw) else {
