@@ -93,26 +93,29 @@ run `./install.sh --hotkey=<that name>`. Keysyms already bound by GNOME itself a
 
 ## Background service permissions
 
-The user service keeps `NoNewPrivileges=yes`. Automation cannot elevate through the
-polkit sysfs helper, even when it is installed. Use asusd or power-profiles-daemon for
-protected background changes; otherwise they are unavailable with a permission reason.
-The interactive GUI and CLI can use the optional helper below.
+The user service keeps `NoNewPrivileges=yes`. Direct sysfs writes work whenever writable;
+root-only changes cannot elevate through the polkit sysfs helper inside the daemon and are
+reported as deferred (apply them from the interactive GUI/CLI below, or use optional `asusd` /
+`power-profiles-daemon`).
 
-## Root-only writes (optional, polkit)
+## Root-only writes (polkit helper)
 
-Most settings go through `asusd`, which already holds the privileges. Direct sysfs writes
-(for example without `asusd`) may be refused with EACCES; an allow-listed helper can then be
-used through `pkexec`. `./install.sh --system` prints the exact commands, it never runs them:
+On modern kernels (6.12+), Asusius writes directly to `/sys` and uses the allow-listed
+`asusius-helper` through `pkexec` when a sysfs node returns `EACCES`. Optional `asusd` is only
+needed for older kernels or USB HID lighting (ROG per-key RGB, AniMe Matrix, Slash Lighting).
+`./install.sh --system` prints the exact commands, it never runs them:
 
     sudo install -Dm0755 ~/.local/share/asusius/bin/asusius-helper /usr/libexec/asusius-helper
     sudo install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
         /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
 
-The helper accepts only `write <path> <value>` for: `platform_profile`, asus-armoury
-`attributes/*/current_value` (checked against the attribute's own min/max/possible_values),
-`charge_control_end_threshold` (20-100), `asus::kbd_backlight` brightness and `kbd_rgb_*`, and
-`asus_custom_fan_curve` hwmon points. Paths are resolved with `realpath` and must stay under
-`/sys`. Authorisation is `auth_admin_keep`.
+The helper accepts only `write <path> <value>` (or `write-batch`) for: `platform_profile`,
+`platform-profile-<N>/profile` (ASUS drivers), `throttle_thermal_policy` (`0|1|2`),
+asus-armoury `attributes/*/current_value` (checked against `min_value`/`max_value`/`possible_values`/
+`scalar_increment`), `charge_control_end_threshold` (`20–100`), `asus::kbd_backlight` brightness
+and `kbd_rgb_*`, and `asus_custom_fan_curve` / `asus` enable hwmon nodes (including canonical
+`/sys/devices/platform/...` paths). Paths are resolved with `realpath` and must stay under
+`/sys` with `O_NOFOLLOW` traversal. Authorisation is `auth_admin_keep`.
 
 ## Uninstall
 

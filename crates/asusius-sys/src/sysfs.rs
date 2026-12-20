@@ -766,20 +766,23 @@ impl SysfsBackend {
         }
         match read_trimmed(&dir.join("type")).as_deref() {
             Some("integer") => {
-                if dir.join("min_value").exists() {
-                    let lim = PowerLimit {
-                        name: name.to_string(),
-                        current: read_i64(&dir.join("current_value")),
-                        min: read_i64(&dir.join("min_value")),
-                        max: read_i64(&dir.join("max_value")),
-                        default: read_i64(&dir.join("default_value")),
-                        increment: read_i64(&dir.join("scalar_increment"))
-                            .filter(|&v| v > 0)
-                            .unwrap_or(1),
-                        display_name: read_trimmed(&dir.join("display_name")).unwrap_or_default(),
-                    };
-                    lim.validate(value)?;
+                if !dir.join("min_value").exists() || !dir.join("max_value").exists() {
+                    return Err(AsusiusError::Validation(format!(
+                        "{name}: firmware integer bounds missing"
+                    )));
                 }
+                let lim = PowerLimit {
+                    name: name.to_string(),
+                    current: read_i64(&dir.join("current_value")),
+                    min: read_i64(&dir.join("min_value")),
+                    max: read_i64(&dir.join("max_value")),
+                    default: read_i64(&dir.join("default_value")),
+                    increment: read_i64(&dir.join("scalar_increment"))
+                        .filter(|&v| v > 0)
+                        .unwrap_or(1),
+                    display_name: read_trimmed(&dir.join("display_name")).unwrap_or_default(),
+                };
+                lim.validate(value)?;
                 Ok(())
             }
             Some("enumeration") => {
@@ -796,14 +799,17 @@ impl SysfsBackend {
                 "{name}: unsupported attribute type {other:?}"
             ))),
             None => {
-                // Fall back to possible_values if present on older/minimal fixtures.
-                if let Some(poss) = read_trimmed(&dir.join("possible_values")) {
-                    let want = value.to_string();
-                    if !poss.split(';').filter(|s| !s.is_empty()).any(|s| s == want) {
-                        return Err(AsusiusError::Validation(format!(
-                            "{name}: value {value} not in possible_values ({poss})"
-                        )));
-                    }
+                // Fall back to possible_values on minimal fixtures; fail closed otherwise.
+                let poss = read_trimmed(&dir.join("possible_values")).ok_or_else(|| {
+                    AsusiusError::Validation(format!(
+                        "{name}: attribute type and bounds unreadable"
+                    ))
+                })?;
+                let want = value.to_string();
+                if !poss.split(';').filter(|s| !s.is_empty()).any(|s| s == want) {
+                    return Err(AsusiusError::Validation(format!(
+                        "{name}: value {value} not in possible_values ({poss})"
+                    )));
                 }
                 Ok(())
             }
@@ -1143,6 +1149,15 @@ impl SysfsBackend {
     }
 
     pub fn set_cpu_epp(&self, epp: &str) -> Result<()> {
+        if !KNOWN_EPP_CHOICES.contains(&epp) {
+            return Err(AsusiusError::Validation(format!("unknown cpu_epp {epp:?}")));
+        }
+        let avail = self.available_cpu_epp();
+        if !avail.is_empty() && !avail.iter().any(|c| c == epp) {
+            return Err(AsusiusError::Validation(format!(
+                "cpu_epp {epp:?} not offered by firmware"
+            )));
+        }
         let base = self.p("sys/devices/system/cpu/cpufreq");
         let mut policies: Vec<PathBuf> = fs::read_dir(&base)
             .map_err(|e| AsusiusError::BackendUnavailable(format!("cpufreq unavailable: {e}")))?
@@ -1160,13 +1175,20 @@ impl SysfsBackend {
                 "no cpufreq policy directories".into(),
             ));
         }
+        let mut wrote = false;
         for pol in policies {
             let name = pol.file_name().unwrap_or_default().to_string_lossy();
             let rel =
                 format!("sys/devices/system/cpu/cpufreq/{name}/energy_performance_preference");
             if self.p(&rel).exists() {
                 self.write_sysfs(&rel, epp)?;
+                wrote = true;
             }
+        }
+        if !wrote {
+            return Err(AsusiusError::BackendUnavailable(
+                "energy_performance_preference not exposed".into(),
+            ));
         }
         Ok(())
     }
@@ -1249,14 +1271,15 @@ impl SysfsBackend {
         let mut pairs = Vec::with_capacity(FanCurve::N_POINTS * 2 + 1);
         for (idx, pt) in curve.points.iter().enumerate() {
             let n = idx + 1;
-            pairs.push((
-                format!("/{rel}/pwm{ch}_auto_point{n}_temp"),
-                pt.temp.to_string(),
-            ));
-            pairs.push((
-                format!("/{rel}/pwm{ch}_auto_point{n}_pwm"),
-                pt.pwm.to_string(),
-            ));
+            let t_rel = format!("{rel}/pwm{ch}_auto_point{n}_temp");
+            let p_rel = format!("{rel}/pwm{ch}_auto_point{n}_pwm");
+            if !self.p(&t_rel).exists() || !self.p(&p_rel).exists() {
+                return Err(AsusiusError::BackendUnavailable(format!(
+                    "fan curve point {n} missing on pwm{ch}"
+                )));
+            }
+            pairs.push((format!("/{t_rel}"), pt.temp.to_string()));
+            pairs.push((format!("/{p_rel}"), pt.pwm.to_string()));
         }
         pairs.push((
             format!("/{rel}/pwm{ch}_enable"),

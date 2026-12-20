@@ -188,6 +188,26 @@ fn platform_profile_class_validates_dir_name_and_required_choices() {
     );
     mk(r, &format!("{pp_bad}/profile"), "balanced\n");
 
+    // Non-ASUS platform driver -> must reject
+    let pp_other = "sys/devices/platform/other-drv/platform-profile/platform-profile-0";
+    mk(r, &format!("{pp_other}/name"), "other-drv\n");
+    mk(
+        r,
+        &format!("{pp_other}/choices"),
+        "quiet balanced performance\n",
+    );
+    mk(r, &format!("{pp_other}/profile"), "balanced\n");
+
+    // ASUS path whose name sibling is non-ASUS -> must reject
+    let pp_badname = "sys/devices/platform/asus-nb-wmi/platform-profile/platform-profile-2";
+    mk(r, &format!("{pp_badname}/name"), "thinkpad_acpi\n");
+    mk(
+        r,
+        &format!("{pp_badname}/choices"),
+        "quiet balanced performance\n",
+    );
+    mk(r, &format!("{pp_badname}/profile"), "balanced\n");
+
     // Valid writes via canonical path and class symlink
     write_batch_at(
         r,
@@ -234,8 +254,29 @@ fn platform_profile_class_validates_dir_name_and_required_choices() {
         "/sys/devices/platform/asus-nb-wmi/platform-profile/platform-profile-abc/profile",
         "balanced",
     );
+    // Reject non-ASUS platform driver and non-ASUS name sibling
+    assert_rejected(
+        r,
+        "/sys/devices/platform/other-drv/platform-profile/platform-profile-0/profile",
+        "balanced",
+    );
+    assert_rejected(
+        r,
+        "/sys/devices/platform/asus-nb-wmi/platform-profile/platform-profile-2/profile",
+        "balanced",
+    );
+    // Reject leading zero and .. traversal
+    assert_rejected(
+        r,
+        "/sys/devices/platform/asus-nb-wmi/hwmon/hwmon8/pwm1_enable",
+        "01",
+    );
+    assert_rejected(
+        r,
+        "/sys/devices/platform/evil/../asus-nb-wmi/platform-profile/platform-profile-0/profile",
+        "balanced",
+    );
     // Reject wrong leaf
-    mk(r, &format!("{pp}/name"), "asus-wmi\n");
     assert_rejected(
         r,
         "/sys/devices/platform/asus-nb-wmi/platform-profile/platform-profile-0/name",

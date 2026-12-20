@@ -8,9 +8,9 @@ Settings GJS extension (zero Python runtime dependency).
 1. `crates/asusius-core`: pure domain models (`Profile`, `PowerLimit`, `FanCurve`, `GpuMode`,
    `BatteryHealth`, `PowerScenario`, `AnalyticsStore`, `DmiQuirks` from `data/quirks/models.json`),
    firmware bounds validation, sanitization, v1 NDJSON IPC frames, and the 24-tool MCP schema catalog.
-2. `crates/asusius-sys`: `zbus` system D-Bus client (`asusd`, `cardwire` primary / legacy
-   `supergfxd` fallback, `power-profiles-daemon`, `systemd1`, `UPower`, `PackageKit`, `fwupd`),
-   `/sys`/`ASUSIUS_FAKE_ROOT` sysfs backend, D3cold-safe `libloading` NVML sampler + `NoopNvml`
+2. `crates/asusius-sys`: direct `/sys`/`ASUSIUS_FAKE_ROOT` sysfs backend (primary on 6.12+
+   kernels) plus `zbus` system D-Bus client (`cardwire` primary / legacy `supergfxd` fallback,
+   `power-profiles-daemon`, `systemd1`, `UPower`, `PackageKit`, `fwupd`, and optional `asusd`), D3cold-safe `libloading` NVML sampler + `NoopNvml`
    isolation + dGPU wake-culprit detector, parallel `/proc` `ProcessWalker`, zero-thread
    arena-backed disk scanner, passive read-only `evdev` touchpad gesture observer, and
    `snapd`/APT pre-flight readers.

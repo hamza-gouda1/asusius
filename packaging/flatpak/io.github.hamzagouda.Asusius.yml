@@ -13,6 +13,7 @@ finish-args:
   - --filesystem=/sys:ro
   - --filesystem=/proc:ro
   - --filesystem=xdg-run/asusius:create
+  # Optional fallback D-Bus access (asusd is not required on 6.12+ kernels).
   - --talk-name=xyz.ljones.Asusd
   - --talk-name=org.opengamingcollective.cardwire
   - --talk-name=org.supergfxctl.Daemon

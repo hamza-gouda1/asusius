@@ -67,9 +67,13 @@ fn is_valid_value_chars(value: &str) -> bool {
 }
 
 fn parse_ascii_uint(value: &str, lo: u64, hi: u64, what: &str) -> Result<u64, HelperError> {
-    if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty()
+        || value.len() > 10
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
         return Err(HelperError::Rejected(format!(
-            "{what}: not a non-negative integer"
+            "{what}: not a canonical non-negative integer"
         )));
     }
     let n: u64 = value
@@ -183,12 +187,16 @@ fn is_fan_leaf(s: &str) -> bool {
     suffix == "_temp" || suffix == "_pwm"
 }
 
+fn is_asus_platform_drv(s: &str) -> bool {
+    is_platform_drv(s) && s.to_ascii_lowercase().starts_with("asus")
+}
+
 fn match_rule(rel: &str) -> Option<RuleKind> {
     let parts: Vec<&str> = rel.split('/').collect();
     match parts.as_slice() {
         ["sys", "firmware", "acpi", "platform_profile"] => Some(RuleKind::Profile),
         ["sys", "devices", "platform", drv, "platform-profile", prof, "profile"]
-            if is_platform_drv(drv) && is_platform_profile_dir(prof) =>
+            if is_asus_platform_drv(drv) && is_platform_profile_dir(prof) =>
         {
             Some(RuleKind::PlatformProfileClass)
         }
@@ -292,8 +300,11 @@ fn read_sibling(parent_fd: impl AsFd, name: &str) -> Option<String> {
         return None;
     }
     let mut file = File::from(fd);
-    let mut buf = [0u8; MAX_SIBLING_BYTES];
+    let mut buf = [0u8; MAX_SIBLING_BYTES + 1];
     let n = file.read(&mut buf).ok()?;
+    if n > MAX_SIBLING_BYTES {
+        return None;
+    }
     let text = std::str::from_utf8(&buf[..n]).ok()?;
     Some(text.trim().to_string())
 }
@@ -321,6 +332,13 @@ fn validate_by_rule(
         RuleKind::PlatformProfileClass => {
             if !PROFILES.contains(&value) {
                 return Err(HelperError::Rejected("unknown platform profile".into()));
+            }
+            if let Some(name) = read_sibling(&parent_fd, "name") {
+                if !name.to_ascii_lowercase().starts_with("asus") {
+                    return Err(HelperError::Rejected(
+                        "not an ASUS platform-profile driver".into(),
+                    ));
+                }
             }
             let choices = read_sibling(parent_fd, "choices").ok_or_else(|| {
                 HelperError::Rejected("platform-profile choices unreadable".into())
@@ -390,6 +408,11 @@ fn validate_by_rule(
             }
         }
         RuleKind::Battery => {
+            if let Some(typ) = read_sibling(parent_fd, "type") {
+                if typ != "Battery" {
+                    return Err(HelperError::Rejected("not a Battery power supply".into()));
+                }
+            }
             parse_ascii_uint(value, 20, 100, "charge threshold")?;
             Ok(())
         }
@@ -475,6 +498,9 @@ struct ValidatedTarget {
 fn validate_target(root: &Path, path: &str, value: &str) -> Result<ValidatedTarget, HelperError> {
     if path.as_bytes().contains(&0) || value.as_bytes().contains(&0) || !path.starts_with('/') {
         return Err(HelperError::Rejected("path must be absolute".into()));
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return Err(HelperError::Rejected("path traversal not allowed".into()));
     }
     if !is_valid_value_chars(value) {
         return Err(HelperError::Rejected(

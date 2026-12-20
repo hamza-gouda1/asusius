@@ -57,21 +57,19 @@ fn cap_backends(c: Capability, fake_world: bool) -> (&'static str, &'static str)
     match c {
         Capability::Profile => (
             "Direct sysfs",
-            "platform_profile, throttle_thermal_policy, optional asusd/PPD",
+            "platform_profile, throttle_thermal_policy, optional asusd",
         ),
         Capability::PowerLimits => ("Direct sysfs", "asus-armoury"),
-        Capability::FirmwareAttributes => {
-            ("Direct sysfs", "asus-armoury (optional asusd fallback)")
-        }
+        Capability::FirmwareAttributes => ("Direct sysfs", "asus-armoury; optional asusd fallback"),
         Capability::BatteryThreshold => (
             "Direct sysfs",
-            "charge_control_end_threshold (optional asusd fallback)",
+            "charge_control_end_threshold; optional asusd fallback",
         ),
         Capability::BatteryHealth => ("Direct sysfs", "power_supply"),
-        Capability::GpuMode => ("cardwire", "legacy supergfxd fallback / asus-armoury MUX"),
+        Capability::GpuMode => ("cardwire / legacy supergfxd", "asus-armoury reboot MUX"),
         Capability::KbdBrightness => (
             "Direct sysfs",
-            "asus::kbd_backlight (optional asusd fallback)",
+            "asus::kbd_backlight; optional asusd fallback",
         ),
         Capability::KbdRgb => (
             "Direct sysfs (asusius-helper)",
@@ -79,7 +77,7 @@ fn cap_backends(c: Capability, fake_world: bool) -> (&'static str, &'static str)
         ),
         Capability::FanCurves => (
             "Direct sysfs (asusius-helper)",
-            "asus_custom_fan_curve (optional asusd fallback)",
+            "asus_custom_fan_curve; optional asusd fallback",
         ),
         Capability::Telemetry => ("procfs / sysfs / NVML", ""),
     }
@@ -876,7 +874,7 @@ impl PageWidget for AboutPage {
                 let (sub, badge, tooltip) = if st.available {
                     let (backend, fallbacks) = cap_backends(c, fake_mode);
                     let sub = format!("Managed by {backend}");
-                    let tip = (!fallbacks.is_empty()).then(|| format!("Fallback: {fallbacks}"));
+                    let tip = (!fallbacks.is_empty()).then(|| format!("Details: {fallbacks}"));
                     (sub, pill_label("Available", "accent"), tip)
                 } else {
                     let reason = st.reason.trim();

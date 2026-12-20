@@ -449,12 +449,12 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                 }
                 let mut backend = "sysfs";
                 if !dry_run {
-                    if percent < 100 {
-                        clear_one_shot_charge_state(&state_dir());
-                    }
                     match set_battery_threshold_preferred(&sysfs, percent) {
                         Ok(b) => {
                             backend = b;
+                            if percent < 100 {
+                                clear_one_shot_charge_state(&state_dir());
+                            }
                             let _ = update_hardware_state(&state_dir(), |st| {
                                 st.battery_limit = Some(percent);
                             });
@@ -1607,7 +1607,10 @@ pub(crate) fn set_profile_preferred(
 ) -> Result<&'static str, String> {
     match sysfs.set_profile(profile) {
         Ok(()) => return Ok("sysfs"),
-        Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !sysfs.is_fake() => {}
+        Err(
+            asusius_core::AsusiusError::PrivilegeRequired(_)
+            | asusius_core::AsusiusError::BackendUnavailable(_),
+        ) if !sysfs.is_fake() => {}
         Err(e) => return Err(e.to_string()),
     }
     if let Ok(rt) = tokio::runtime::Builder::new_current_thread()

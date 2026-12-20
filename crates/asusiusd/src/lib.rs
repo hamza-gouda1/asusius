@@ -890,13 +890,9 @@ impl KbdIdleController {
         if idle >= threshold_ms {
             if !self.dimmed {
                 if let Some(lvl) = cur.filter(|&l| l > 0) {
-                    let ok = if !asusd_on && sysfs.set_kbd_brightness(0).is_ok() {
-                        true
-                    } else if dbus.set_kbd_brightness(0).await.is_ok() {
-                        true
-                    } else {
-                        sysfs.set_kbd_brightness(0).is_ok()
-                    };
+                    let ok = (!asusd_on && sysfs.set_kbd_brightness(0).is_ok())
+                        || dbus.set_kbd_brightness(0).await.is_ok()
+                        || (asusd_on && sysfs.set_kbd_brightness(0).is_ok());
                     if ok {
                         self.saved_brightness = Some(lvl);
                         self.dimmed = true;
@@ -1962,13 +1958,9 @@ pub async fn step_one_shot_charge(
         return None;
     }
 
-    let ok = if !asusd_on && sysfs.set_battery_threshold(st.restore_limit).is_ok() {
-        true
-    } else if asusd_on && dbus.set_battery_threshold(st.restore_limit).await.is_ok() {
-        true
-    } else {
-        sysfs.set_battery_threshold(st.restore_limit).is_ok()
-    };
+    let ok = (!asusd_on && sysfs.set_battery_threshold(st.restore_limit).is_ok())
+        || (asusd_on && dbus.set_battery_threshold(st.restore_limit).await.is_ok())
+        || (asusd_on && sysfs.set_battery_threshold(st.restore_limit).is_ok());
     if ok {
         clear_one_shot_charge_state(st_dir);
         Some(st.restore_limit)
@@ -2007,32 +1999,51 @@ pub async fn restore_saved_hardware_state(
         return report;
     }
 
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    // Keep each logical operation (single knob or full 17-pair fan curve) atomic across chunks
+    // and never write `pwm{ch}_enable` when an `auto_point*` write failed or needed elevation.
+    let mut groups: Vec<Vec<(String, String)>> = Vec::new();
+    let mut profile_switched = true;
 
     if let Some(prof) = state.profile {
         if sysfs.get_profile().ok() == Some(prof) {
             report.skipped_unchanged += 1;
         } else {
             match sysfs.profile_write_pair(prof) {
-                Ok(p) => pairs.push(p),
-                Err(e) => report.errors.push(format!("profile: {e}")),
+                Ok(p) => groups.push(vec![p]),
+                Err(e) => {
+                    profile_switched = false;
+                    report.errors.push(format!("profile: {e}"));
+                }
             }
         }
     }
 
-    let active_prof = state.profile.or_else(|| sysfs.get_profile().ok());
+    let active_prof = if profile_switched {
+        state.profile.or_else(|| sysfs.get_profile().ok())
+    } else {
+        sysfs.get_profile().ok()
+    };
+    let switching_profile = state
+        .profile
+        .is_some_and(|p| sysfs.get_profile().ok() != Some(p))
+        && profile_switched;
     if let Some(prof) = active_prof {
         if let Some(saved_curves) = state.fan_curves.get(prof.as_str()) {
-            let live_curves = sysfs.get_fan_curves().unwrap_or_default();
+            let live_curves = if switching_profile {
+                Vec::new()
+            } else {
+                sysfs.get_fan_curves().unwrap_or_default()
+            };
             for curve in saved_curves {
-                if live_curves
-                    .iter()
-                    .any(|lc| lc.fan.eq_ignore_ascii_case(&curve.fan) && lc == curve)
+                if !switching_profile
+                    && live_curves
+                        .iter()
+                        .any(|lc| lc.fan.eq_ignore_ascii_case(&curve.fan) && lc == curve)
                 {
                     report.skipped_unchanged += 1;
                 } else {
                     match sysfs.fan_curve_write_pairs(curve) {
-                        Ok(mut cp) => pairs.append(&mut cp),
+                        Ok(cp) => groups.push(cp),
                         Err(e) => report.errors.push(format!("fan curve {}: {e}", curve.fan)),
                     }
                 }
@@ -2047,7 +2058,7 @@ pub async fn restore_saved_hardware_state(
                 report.skipped_unchanged += 1;
             } else {
                 match sysfs.battery_threshold_write_pair(lim) {
-                    Ok(p) => pairs.push(p),
+                    Ok(p) => groups.push(vec![p]),
                     Err(e) => report.errors.push(format!("battery_limit: {e}")),
                 }
             }
@@ -2059,7 +2070,7 @@ pub async fn restore_saved_hardware_state(
             report.skipped_unchanged += 1;
         } else {
             match sysfs.kbd_brightness_write_pair(bri) {
-                Ok(p) => pairs.push(p),
+                Ok(p) => groups.push(vec![p]),
                 Err(e) => report.errors.push(format!("kbd_brightness: {e}")),
             }
         }
@@ -2068,7 +2079,7 @@ pub async fn restore_saved_hardware_state(
     if let Some(ref mode) = state.kbd_rgb_mode {
         if sysfs.has_kbd_rgb_sysfs() {
             match sysfs.kbd_rgb_mode_write_pair(mode) {
-                Ok(p) => pairs.push(p),
+                Ok(p) => groups.push(vec![p]),
                 Err(e) => report.errors.push(format!("kbd_rgb_mode: {e}")),
             }
         }
@@ -2077,51 +2088,88 @@ pub async fn restore_saved_hardware_state(
     if let Some(ref rgb_state) = state.kbd_rgb_state {
         if sysfs.has_kbd_rgb_state_sysfs() {
             match sysfs.kbd_rgb_state_write_pair(rgb_state) {
-                Ok(p) => pairs.push(p),
+                Ok(p) => groups.push(vec![p]),
                 Err(e) => report.errors.push(format!("kbd_rgb_state: {e}")),
             }
         }
     }
 
     for (name, &val) in &state.armoury_attrs {
-        if sysfs.get_armoury_attr_i64(name) == Some(val) {
+        // Never rewrite an armoury attribute (especially gpu_mux_mode / dgpu_disable)
+        // unless its live value was positively read and differs from the saved value.
+        let Some(cur) = sysfs.get_armoury_attr_i64(name) else {
+            continue;
+        };
+        if cur == val {
             report.skipped_unchanged += 1;
             continue;
         }
         match sysfs.armoury_attr_write_pair(name, val) {
-            Ok(p) => pairs.push(p),
+            Ok(p) => groups.push(vec![p]),
             Err(e) => report.errors.push(format!("armoury {name}: {e}")),
         }
     }
 
-    let mut helper_pairs: Vec<(String, String)> = Vec::new();
-    for (abs, val) in pairs {
-        let target = sysfs.root().join(abs.trim_start_matches('/'));
-        match std::fs::write(&target, &val) {
-            Ok(()) => report.applied_direct.push(abs),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                helper_pairs.push((abs, val));
+    let mut helper_groups: Vec<Vec<(String, String)>> = Vec::new();
+    for group in groups {
+        let mut group_needs_helper = false;
+        let mut group_failed = false;
+        for (idx, (abs, val)) in group.iter().enumerate() {
+            let target = sysfs.root().join(abs.trim_start_matches('/'));
+            match std::fs::write(&target, val) {
+                Ok(()) => report.applied_direct.push(abs.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if idx == 0 {
+                        group_needs_helper = true;
+                    } else {
+                        // Queue the entire remaining group (or full curve) together.
+                        group_needs_helper = true;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    report.errors.push(format!("{abs}: {e}"));
+                    group_failed = true;
+                    break;
+                }
             }
-            Err(e) => report.errors.push(format!("{abs}: {e}")),
+        }
+        if group_needs_helper && !group_failed {
+            helper_groups.push(group);
         }
     }
 
-    if !helper_pairs.is_empty() {
+    if !helper_groups.is_empty() {
         let can_invoke_helper = if use_pkexec {
             !no_new_privs
         } else {
-            helper_bin.is_some() || !no_new_privs
+            helper_bin.is_some()
         };
         if !can_invoke_helper {
-            report
-                .deferred_privilege
-                .extend(helper_pairs.into_iter().map(|(p, _)| p));
+            for grp in helper_groups {
+                report
+                    .deferred_privilege
+                    .extend(grp.into_iter().map(|(p, _)| p));
+            }
         } else {
-            for chunk in helper_pairs.chunks(64) {
-                match write_via_helper_async(chunk, helper_bin, use_pkexec).await {
+            let mut batch: Vec<(String, String)> = Vec::new();
+            for grp in helper_groups {
+                if !batch.is_empty() && batch.len() + grp.len() > 64 {
+                    if let Err(e) = write_via_helper_async(&batch, helper_bin, use_pkexec).await {
+                        report.errors.push(format!("helper: {e}"));
+                        return report;
+                    }
+                    report
+                        .applied_helper
+                        .extend(batch.drain(..).map(|(p, _)| p));
+                }
+                batch.extend(grp);
+            }
+            if !batch.is_empty() {
+                match write_via_helper_async(&batch, helper_bin, use_pkexec).await {
                     Ok(()) => report
                         .applied_helper
-                        .extend(chunk.iter().map(|(p, _)| p.clone())),
+                        .extend(batch.into_iter().map(|(p, _)| p)),
                     Err(e) => report.errors.push(format!("helper: {e}")),
                 }
             }

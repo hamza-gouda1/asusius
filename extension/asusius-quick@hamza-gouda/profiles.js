@@ -213,8 +213,8 @@ export class GpuModeModel extends Emitter {
 }
 
 /**
- * Announces profile changes that happen after startup (Fn+F5 cycles them in
- * asusd, other apps may set them too) through `show(profile)`, typically an
+ * Announces profile changes that happen after startup (Fn+F5 or other apps
+ * may switch them too) through `show(profile)`, typically an OSD. The first
  * OSD. The first profile a backend reports is only a baseline, and so is any
  * switch of backend; a burst of changes within `delay` ms shows only the last.
  *

@@ -939,7 +939,12 @@ impl McpServer {
                 (res, false, "allowed")
             }
             "get_update_history" => {
-                let path = state_dir().join("updates-history.jsonl");
+                let st_dir = self
+                    .approvals_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(state_dir);
+                let path = st_dir.join("updates-history.jsonl");
                 let text = fs::read_to_string(path).unwrap_or_default();
                 let runs: Vec<Value> = text
                     .lines()
@@ -958,7 +963,12 @@ impl McpServer {
                 )
             }
             "get_power_analytics" => {
-                let store = AnalyticsStore::new(state_dir().join("power_analytics.jsonl"));
+                let st_dir = self
+                    .approvals_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(state_dir);
+                let store = AnalyticsStore::new(st_dir.join("power_analytics.jsonl"));
                 let samples = store.read_since(None, 2000).unwrap_or_default();
                 let summary = summarize_samples(&samples, None, None);
                 (
@@ -1106,10 +1116,10 @@ impl McpServer {
             }
             "set_charge_limit" => {
                 let pct = args.get("percent").and_then(|v| v.as_i64()).unwrap_or(80);
+                let backend = crate::set_battery_threshold_preferred(&self.sysfs, pct)?;
                 if pct < 100 {
                     clear_one_shot_charge_state(&st_dir);
                 }
-                let backend = crate::set_battery_threshold_preferred(&self.sysfs, pct)?;
                 let _ = update_hardware_state(&st_dir, |st| {
                     st.battery_limit = Some(pct);
                 });

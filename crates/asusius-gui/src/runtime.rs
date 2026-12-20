@@ -1434,17 +1434,28 @@ async fn write_kbd_state_sysfs(
     first: &KbdPowerZoneState,
 ) -> Result<(), String> {
     let raw = first.to_tuf_rgb_state(true);
-    let pair = ctx
-        .sysfs
-        .kbd_rgb_state_write_pair(&raw)
-        .map_err(|e| e.to_string())?;
-    write_via_helper_async(&[pair], None, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = update_hardware_state(st_dir, |st| {
-        st.kbd_rgb_state = Some(raw);
-    });
-    Ok(())
+    match ctx.sysfs.set_kbd_rgb_state_sysfs(&raw) {
+        Ok(()) => {
+            let _ = update_hardware_state(st_dir, |st| {
+                st.kbd_rgb_state = Some(raw);
+            });
+            Ok(())
+        }
+        Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+            let pair = ctx
+                .sysfs
+                .kbd_rgb_state_write_pair(&raw)
+                .map_err(|e| e.to_string())?;
+            write_via_helper_async(&[pair], None, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = update_hardware_state(st_dir, |st| {
+                st.kbd_rgb_state = Some(raw);
+            });
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1603,9 +1614,9 @@ async fn handle_command(
                     Ok(()) => Ok(()),
                     Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
                         let asusd_ok = if let Some(d) = ctx.dbus().await {
-                            if asusd_is_running(d).await {
+                            if asusd_is_running(d).await && d.set_profile(p).await.is_ok() {
                                 dbus_used = true;
-                                d.set_profile(p).await.map(|_| ()).is_ok()
+                                true
                             } else {
                                 false
                             }
@@ -1660,9 +1671,11 @@ async fn handle_command(
                     Ok(()) => Ok(()),
                     Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
                         let asusd_ok = if let Some(d) = ctx.dbus().await {
-                            if asusd_is_running(d).await {
+                            if asusd_is_running(d).await
+                                && d.set_battery_threshold(pct).await.is_ok()
+                            {
                                 dbus_used = true;
-                                d.set_battery_threshold(pct).await.is_ok()
+                                true
                             } else {
                                 false
                             }
@@ -1887,6 +1900,12 @@ async fn handle_command(
                             .to_string(),
                     )
                 }
+            } else if ctx.sysfs.has_kbd_rgb_state_sysfs() {
+                if let Some(first) = states.first() {
+                    write_kbd_state_sysfs(ctx, &st_dir, first).await
+                } else {
+                    Err("no keyboard power-state entries supplied".into())
+                }
             } else {
                 Err("kbd_rgb_state sysfs not present and optional asusd is not running".to_string())
             };
@@ -1981,7 +2000,39 @@ async fn handle_command(
                         supported_brightness,
                         builtins,
                     });
-                    (rgb, asusd_state.1)
+                    let ps = if asusd_state.1.is_some() {
+                        asusd_state.1
+                    } else if ctx.sysfs.has_kbd_rgb_state_sysfs() {
+                        let parsed = saved
+                            .kbd_rgb_state
+                            .as_deref()
+                            .and_then(|s| {
+                                let toks: Vec<u8> =
+                                    s.split(' ').filter_map(|t| t.parse::<u8>().ok()).collect();
+                                if toks.len() == 5 {
+                                    Some(KbdPowerZoneState {
+                                        zone: 0,
+                                        boot: toks[1] != 0,
+                                        awake: toks[2] != 0,
+                                        sleep: toks[3] != 0,
+                                        shutdown: toks[4] != 0,
+                                    })
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(KbdPowerZoneState {
+                                zone: 0,
+                                boot: true,
+                                awake: true,
+                                sleep: true,
+                                shutdown: true,
+                            });
+                        Some(vec![parsed])
+                    } else {
+                        None
+                    };
+                    (rgb, ps)
                 } else {
                     asusd_state
                 }
@@ -2512,18 +2563,26 @@ async fn handle_command(
                         ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
                     }
                 } else {
-                    let sys_res = ctx.sysfs.get_fan_curves();
+                    let active_matches = ctx.sysfs.get_profile().ok().is_none_or(|cur| cur == prof);
+                    let sys_res = if active_matches {
+                        ctx.sysfs.get_fan_curves().map_err(|e| e.to_string())
+                    } else {
+                        Err(
+                            "Only the active profile's curve is readable via direct sysfs."
+                                .to_string(),
+                        )
+                    };
                     if let Some(d) = ctx.dbus().await {
                         if asusd_is_running(d).await {
                             match d.get_fan_curves(prof).await {
                                 Ok(v) => Ok(v),
-                                Err(_) => sys_res.map_err(|e| e.to_string()),
+                                Err(_) => sys_res,
                             }
                         } else {
-                            sys_res.map_err(|e| e.to_string())
+                            sys_res
                         }
                     } else {
-                        sys_res.map_err(|e| e.to_string())
+                        sys_res
                     }
                 };
                 let _ = ev_tx
@@ -2617,6 +2676,16 @@ async fn handle_command(
                     } else {
                         Err("optional asusd disconnected".into())
                     }
+                } else if ctx
+                    .sysfs
+                    .get_profile()
+                    .ok()
+                    .is_some_and(|cur| cur != profile)
+                {
+                    Err(
+                        "Only the active profile's curve is editable via direct sysfs. Switch to this profile first."
+                            .to_string(),
+                    )
                 } else {
                     let write_res = match ctx.sysfs.set_fan_curve(&curve) {
                         Ok(()) => Ok(()),
@@ -2707,6 +2776,16 @@ async fn handle_command(
                 } else {
                     Err("optional asusd disconnected".into())
                 }
+            } else if ctx
+                .sysfs
+                .get_profile()
+                .ok()
+                .is_some_and(|cur| cur != profile)
+            {
+                Err(
+                    "Only the active profile's curve can be reset via direct sysfs. Switch to this profile first."
+                        .to_string(),
+                )
             } else {
                 match ctx.sysfs.reset_fan_curves() {
                     Ok(()) => Ok(format!("Reset fan curves for {}", profile.cli_name())),

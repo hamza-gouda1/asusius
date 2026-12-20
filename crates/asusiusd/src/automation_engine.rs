@@ -269,8 +269,14 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                     if dry_run {
                         return Ok(format!("dry run: would set keyboard mode {}", eff.mode));
                     }
-                    self.dbus.set_kbd_effect(&eff).await?;
                     let eff_mode = eff.mode;
+                    if self.sysfs.set_kbd_effect_sysfs(&eff, false).is_ok() {
+                        if let Ok(mut g) = self.updated_kbd.lock() {
+                            *g = Some(eff);
+                        }
+                        return Ok(format!("keyboard mode -> {eff_mode} via sysfs"));
+                    }
+                    self.dbus.set_kbd_effect(&eff).await?;
                     if let Ok(mut g) = self.updated_kbd.lock() {
                         *g = Some(eff);
                     }

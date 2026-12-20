@@ -142,14 +142,16 @@ fn mcp_read_and_write_tools_work_cleanly_without_asusd() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs_f64();
-    let mut acc = AgentAccess::default();
-    acc.enabled = true;
-    acc.level = AccessLevel::ControlBasic;
-    acc.standing_grant = Some(asusius_core::mcp::StandingGrant {
+    let acc = AgentAccess {
+        enabled: true,
         level: AccessLevel::ControlBasic,
-        granted_at: now - 10.0,
-        expires_at: now + 3600.0,
-    });
+        standing_grant: Some(asusius_core::mcp::StandingGrant {
+            level: AccessLevel::ControlBasic,
+            granted_at: now - 10.0,
+            expires_at: now + 3600.0,
+        }),
+        ..Default::default()
+    };
     acc.save(&cfg_dir.join("agent.json")).unwrap();
 
     let sysfs = SysfsBackend::with_root(&sys_root);

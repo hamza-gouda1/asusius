@@ -1023,6 +1023,7 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                         }
                     }
                 } else {
+                    let mode_str_opt = eff.to_tuf_rgb_mode(true).ok();
                     let used_asusd = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -1043,12 +1044,24 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             })
                         });
                     match used_asusd {
-                        Some(Ok(())) => backend = "asusd (optional)",
-                        Some(Err(e)) => return (1, format!("error: {e}")),
-                        None if sysfs.has_kbd_rgb_sysfs() => {
-                            let mode_str = match eff.to_tuf_rgb_mode(true) {
-                                Ok(s) => s,
-                                Err(e) => return (1, format!("error: {e}")),
+                        Some(Ok(())) => {
+                            if let Some(mode_str) = mode_str_opt {
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.kbd_rgb_mode = Some(mode_str);
+                                });
+                            }
+                            backend = "asusd (optional)";
+                        }
+                        Some(Err(e)) if !sysfs.has_kbd_rgb_sysfs() => {
+                            return (1, format!("error: {e}"));
+                        }
+                        _ if sysfs.has_kbd_rgb_sysfs() => {
+                            let mode_str = match mode_str_opt {
+                                Some(s) => s,
+                                None => match eff.to_tuf_rgb_mode(true) {
+                                    Ok(s) => s,
+                                    Err(e) => return (1, format!("error: {e}")),
+                                },
                             };
                             let pair = match sysfs.kbd_rgb_mode_write_pair(&mode_str) {
                                 Ok(p) => p,
@@ -1070,7 +1083,7 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             });
                             backend = "sysfs (asusius-helper)";
                         }
-                        None => {
+                        _ => {
                             return (
                                 1,
                                 "error: kbd_rgb_mode sysfs not present and optional asusd is not running".into(),
