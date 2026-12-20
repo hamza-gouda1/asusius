@@ -16,7 +16,7 @@ KillSignal=SIGTERM
 TimeoutStopSec=10
 Restart=on-failure
 RestartSec=5
-# A user daemon: protected writes require asusd/PPD; pkexec cannot elevate here.
+# A user daemon: direct sysfs writes work when writable; root-only writes use asusius-helper (via GUI/CLI pkexec) or optional asusd.
 # Resource caps apply where the user manager delegates them; avoid swap thrashing on updates.
 NoNewPrivileges=yes
 MemoryHigh=256M

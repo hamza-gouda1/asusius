@@ -18,7 +18,7 @@ use asusius_core::scenarios::{
     ScenarioFieldConflict, ScenarioFieldStatus, ScenarioOwner, ScenarioPlan, ScenarioRestoreReport,
     ScenarioSnapshot,
 };
-use asusius_sys::dbus::DbusTransport;
+use asusius_sys::dbus::{asusd_is_running, DbusTransport};
 use asusius_sys::procs::ProcEntry;
 use asusius_sys::sysfs::SysfsBackend;
 
@@ -519,6 +519,9 @@ impl GameModeController {
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) -> bool {
+        if !asusd_is_running(dbus).await && sysfs.set_profile(profile).is_ok() {
+            return true;
+        }
         if dbus.set_profile(profile).await.is_ok() {
             if sysfs.is_fake() {
                 let _ = sysfs.set_profile(profile);
@@ -544,6 +547,9 @@ impl GameModeController {
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
     ) -> std::result::Result<(), String> {
+        if !asusd_is_running(dbus).await && sysfs.set_battery_threshold(limit).is_ok() {
+            return Ok(());
+        }
         let dbus_res = dbus.set_battery_threshold(limit).await;
         if dbus_res.is_ok() {
             if sysfs.is_fake() {

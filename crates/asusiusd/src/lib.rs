@@ -22,20 +22,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use asusius_core::analytics::summarize_samples;
 use asusius_core::automation::{parse_rules_from_values, AutomationRule};
 use asusius_core::config::{
-    clear_one_shot_charge_state, config_dir, load_one_shot_charge_state, runtime_dir,
-    save_one_shot_charge_state, state_dir, write_json_atomic, AppConfig, EffectsConfig,
+    clear_one_shot_charge_state, config_dir, load_hardware_state, load_one_shot_charge_state,
+    runtime_dir, save_one_shot_charge_state, state_dir, update_hardware_state, write_json_atomic,
+    AppConfig, EffectsConfig,
 };
 use asusius_core::ipc::{IpcEvent, IpcEventKind, IpcOp, IpcRequest, IpcResponse};
 use asusius_core::models::Profile;
 use asusius_core::scenarios::ScenarioOwner;
 use asusius_sys::culprits::detect_dgpu_culprits_with;
 use asusius_sys::dbus::{
-    DbusTransport, MockDbusTransport, ReconnectingZbusTransport, UnavailableDbusTransport,
+    asusd_is_running, DbusTransport, MockDbusTransport, ReconnectingZbusTransport,
+    UnavailableDbusTransport,
 };
 use asusius_sys::nvml::{DgpuStateMachine, DgpuStateOutput, NvmlProvider, NvmlSnapshot};
 use asusius_sys::procs::{ProcEntry, ProcessWalker};
 use asusius_sys::subproc::{local_minutes_of_day, local_weekday_and_minutes};
-use asusius_sys::sysfs::{read_trimmed, SysfsBackend};
+use asusius_sys::sysfs::{read_trimmed, write_via_helper_async, SysfsBackend};
 use asusius_sys::updates_runner::{write_updates_cache, SystemUpdatesRunner, UpdatesReport};
 use asusius_sys::upower::{upower_state_text, LocalVoltageStore, VoltageSample};
 use serde::{Deserialize, Serialize};
@@ -548,6 +550,9 @@ impl IpcCommandHandler for DaemonRouter {
                     if let Err(e) = self.sysfs.set_profile(prof) {
                         return IpcResponse::err(req.id, "backend", e.to_string());
                     }
+                    let _ = update_hardware_state(&self.st_dir, |st| {
+                        st.profile = Some(prof);
+                    });
                     self.wake_notify.notify_one();
                     let ev = IpcEvent::new(
                         IpcEventKind::ProfileChanged,
@@ -849,13 +854,19 @@ impl KbdIdleController {
         if timeout_s == 0 {
             if self.dimmed {
                 if let Some(saved) = self.saved_brightness.take() {
-                    let cur = if let Ok((lvl, _)) = dbus.get_kbd_brightness().await {
+                    let asusd_on = asusd_is_running(dbus).await;
+                    let cur = if let Ok((lvl, _)) = sysfs.get_kbd_brightness() {
                         Some(lvl)
+                    } else if asusd_on {
+                        dbus.get_kbd_brightness().await.ok().map(|(lvl, _)| lvl)
                     } else {
-                        sysfs.get_kbd_brightness().ok().map(|(lvl, _)| lvl)
+                        None
                     };
-                    if cur == Some(0) && dbus.set_kbd_brightness(saved).await.is_err() {
-                        let _ = sysfs.set_kbd_brightness(saved);
+                    if cur == Some(0) {
+                        let wrote_sysfs = !asusd_on && sysfs.set_kbd_brightness(saved).is_ok();
+                        if !wrote_sysfs && dbus.set_kbd_brightness(saved).await.is_err() {
+                            let _ = sysfs.set_kbd_brightness(saved);
+                        }
                     }
                 }
                 self.dimmed = false;
@@ -867,16 +878,21 @@ impl KbdIdleController {
             return;
         };
         let threshold_ms = u64::from(timeout_s) * 1000;
-        let cur = if let Ok((lvl, _)) = dbus.get_kbd_brightness().await {
+        let asusd_on = asusd_is_running(dbus).await;
+        let cur = if let Ok((lvl, _)) = sysfs.get_kbd_brightness() {
             Some(lvl)
+        } else if asusd_on {
+            dbus.get_kbd_brightness().await.ok().map(|(lvl, _)| lvl)
         } else {
-            sysfs.get_kbd_brightness().ok().map(|(lvl, _)| lvl)
+            None
         };
 
         if idle >= threshold_ms {
             if !self.dimmed {
                 if let Some(lvl) = cur.filter(|&l| l > 0) {
-                    let ok = if dbus.set_kbd_brightness(0).await.is_ok() {
+                    let ok = if !asusd_on && sysfs.set_kbd_brightness(0).is_ok() {
+                        true
+                    } else if dbus.set_kbd_brightness(0).await.is_ok() {
                         true
                     } else {
                         sysfs.set_kbd_brightness(0).is_ok()
@@ -890,8 +906,11 @@ impl KbdIdleController {
         } else if self.dimmed {
             if let Some(saved) = self.saved_brightness.take() {
                 // Only restore if still dimmed at 0 so manual edits made while idle are preserved.
-                if cur == Some(0) && dbus.set_kbd_brightness(saved).await.is_err() {
-                    let _ = sysfs.set_kbd_brightness(saved);
+                if cur == Some(0) {
+                    let wrote_sysfs = !asusd_on && sysfs.set_kbd_brightness(saved).is_ok();
+                    if !wrote_sysfs && dbus.set_kbd_brightness(saved).await.is_err() {
+                        let _ = sysfs.set_kbd_brightness(saved);
+                    }
                 }
             }
             self.dimmed = false;
@@ -1009,6 +1028,21 @@ pub async fn run_daemon(
 
     let mut rgb = RgbRunner::new_with_wake(st_dir, Some(wake_notify.clone()));
     let _ = rgb.recover_if_dirty(dbus.as_ref()).await;
+    let boot_restore =
+        restore_saved_hardware_state(st_dir, &sysfs, dbus.as_ref(), no_new_privs, None, false)
+            .await;
+    if !boot_restore.deferred_privilege.is_empty() {
+        eprintln!(
+            "asusiusd: {} saved sysfs setting(s) require privileged asusius-helper (apply from GUI/CLI or configure helper)",
+            boot_restore.deferred_privilege.len()
+        );
+    }
+    if !boot_restore.errors.is_empty() {
+        eprintln!(
+            "asusiusd: hardware restore notes: {}",
+            boot_restore.errors.join("; ")
+        );
+    }
     if step_one_shot_charge(st_dir, &sysfs, dbus.as_ref(), now_unix_s() as i64, true)
         .await
         .is_some()
@@ -1215,6 +1249,21 @@ pub async fn run_daemon(
                     }
                 } else {
                     rgb.invalidate_cache();
+                    let resume_restore = restore_saved_hardware_state(
+                        st_dir,
+                        &sysfs,
+                        dbus.as_ref(),
+                        no_new_privs,
+                        None,
+                        false,
+                    )
+                    .await;
+                    if !resume_restore.errors.is_empty() {
+                        eprintln!(
+                            "asusiusd: resume hardware restore notes: {}",
+                            resume_restore.errors.join("; ")
+                        );
+                    }
                     let _ = step_one_shot_charge(
                         st_dir,
                         &sysfs,
@@ -1868,9 +1917,17 @@ pub async fn step_one_shot_charge(
     after_startup_or_resume: bool,
 ) -> Option<i64> {
     let mut st = load_one_shot_charge_state(st_dir)?;
-    let cur = match dbus.get_battery_threshold().await {
-        Ok(v) => Some(v),
-        Err(_) => sysfs.get_battery_threshold().ok(),
+    let asusd_on = asusd_is_running(dbus).await;
+    let cur = if let Ok(v) = sysfs.get_battery_threshold() {
+        if asusd_on {
+            dbus.get_battery_threshold().await.ok().or(Some(v))
+        } else {
+            Some(v)
+        }
+    } else if asusd_on {
+        dbus.get_battery_threshold().await.ok()
+    } else {
+        None
     };
     if cur == Some(100) && !st.saw_hundred {
         st.saw_hundred = true;
@@ -1905,7 +1962,9 @@ pub async fn step_one_shot_charge(
         return None;
     }
 
-    let ok = if dbus.set_battery_threshold(st.restore_limit).await.is_ok() {
+    let ok = if !asusd_on && sysfs.set_battery_threshold(st.restore_limit).is_ok() {
+        true
+    } else if asusd_on && dbus.set_battery_threshold(st.restore_limit).await.is_ok() {
         true
     } else {
         sysfs.set_battery_threshold(st.restore_limit).is_ok()
@@ -1916,6 +1975,160 @@ pub async fn step_one_shot_charge(
     } else {
         None
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareRestoreReport {
+    pub skipped_asusd_active: bool,
+    pub applied_direct: Vec<String>,
+    pub applied_helper: Vec<String>,
+    pub deferred_privilege: Vec<String>,
+    pub skipped_unchanged: usize,
+    pub errors: Vec<String>,
+}
+
+/// Restore saved standalone hardware state on boot or resume when `asusd` is absent (or disabled
+/// via `ASUSIUS_DISABLE_ASUSD`). Never overwrites unchanged knobs (preserving rebootless MUX state).
+pub async fn restore_saved_hardware_state(
+    st_dir: &Path,
+    sysfs: &SysfsBackend,
+    dbus: &dyn DbusTransport,
+    no_new_privs: bool,
+    helper_bin: Option<&Path>,
+    use_pkexec: bool,
+) -> HardwareRestoreReport {
+    let mut report = HardwareRestoreReport::default();
+    if asusd_is_running(dbus).await {
+        report.skipped_asusd_active = true;
+        return report;
+    }
+    let state = load_hardware_state(st_dir);
+    if state.is_empty() {
+        return report;
+    }
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+
+    if let Some(prof) = state.profile {
+        if sysfs.get_profile().ok() == Some(prof) {
+            report.skipped_unchanged += 1;
+        } else {
+            match sysfs.profile_write_pair(prof) {
+                Ok(p) => pairs.push(p),
+                Err(e) => report.errors.push(format!("profile: {e}")),
+            }
+        }
+    }
+
+    let active_prof = state.profile.or_else(|| sysfs.get_profile().ok());
+    if let Some(prof) = active_prof {
+        if let Some(saved_curves) = state.fan_curves.get(prof.as_str()) {
+            let live_curves = sysfs.get_fan_curves().unwrap_or_default();
+            for curve in saved_curves {
+                if live_curves
+                    .iter()
+                    .any(|lc| lc.fan.eq_ignore_ascii_case(&curve.fan) && lc == curve)
+                {
+                    report.skipped_unchanged += 1;
+                } else {
+                    match sysfs.fan_curve_write_pairs(curve) {
+                        Ok(mut cp) => pairs.append(&mut cp),
+                        Err(e) => report.errors.push(format!("fan curve {}: {e}", curve.fan)),
+                    }
+                }
+            }
+        }
+    }
+
+    // Never clobber an active one-shot 100% charge window.
+    if load_one_shot_charge_state(st_dir).is_none() {
+        if let Some(lim) = state.battery_limit {
+            if sysfs.get_battery_threshold().ok() == Some(lim) {
+                report.skipped_unchanged += 1;
+            } else {
+                match sysfs.battery_threshold_write_pair(lim) {
+                    Ok(p) => pairs.push(p),
+                    Err(e) => report.errors.push(format!("battery_limit: {e}")),
+                }
+            }
+        }
+    }
+
+    if let Some(bri) = state.kbd_brightness {
+        if sysfs.get_kbd_brightness().ok().map(|b| b.0) == Some(bri) {
+            report.skipped_unchanged += 1;
+        } else {
+            match sysfs.kbd_brightness_write_pair(bri) {
+                Ok(p) => pairs.push(p),
+                Err(e) => report.errors.push(format!("kbd_brightness: {e}")),
+            }
+        }
+    }
+
+    if let Some(ref mode) = state.kbd_rgb_mode {
+        if sysfs.has_kbd_rgb_sysfs() {
+            match sysfs.kbd_rgb_mode_write_pair(mode) {
+                Ok(p) => pairs.push(p),
+                Err(e) => report.errors.push(format!("kbd_rgb_mode: {e}")),
+            }
+        }
+    }
+
+    if let Some(ref rgb_state) = state.kbd_rgb_state {
+        if sysfs.has_kbd_rgb_state_sysfs() {
+            match sysfs.kbd_rgb_state_write_pair(rgb_state) {
+                Ok(p) => pairs.push(p),
+                Err(e) => report.errors.push(format!("kbd_rgb_state: {e}")),
+            }
+        }
+    }
+
+    for (name, &val) in &state.armoury_attrs {
+        if sysfs.get_armoury_attr_i64(name) == Some(val) {
+            report.skipped_unchanged += 1;
+            continue;
+        }
+        match sysfs.armoury_attr_write_pair(name, val) {
+            Ok(p) => pairs.push(p),
+            Err(e) => report.errors.push(format!("armoury {name}: {e}")),
+        }
+    }
+
+    let mut helper_pairs: Vec<(String, String)> = Vec::new();
+    for (abs, val) in pairs {
+        let target = sysfs.root().join(abs.trim_start_matches('/'));
+        match std::fs::write(&target, &val) {
+            Ok(()) => report.applied_direct.push(abs),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                helper_pairs.push((abs, val));
+            }
+            Err(e) => report.errors.push(format!("{abs}: {e}")),
+        }
+    }
+
+    if !helper_pairs.is_empty() {
+        let can_invoke_helper = if use_pkexec {
+            !no_new_privs
+        } else {
+            helper_bin.is_some() || !no_new_privs
+        };
+        if !can_invoke_helper {
+            report
+                .deferred_privilege
+                .extend(helper_pairs.into_iter().map(|(p, _)| p));
+        } else {
+            for chunk in helper_pairs.chunks(64) {
+                match write_via_helper_async(chunk, helper_bin, use_pkexec).await {
+                    Ok(()) => report
+                        .applied_helper
+                        .extend(chunk.iter().map(|(p, _)| p.clone())),
+                    Err(e) => report.errors.push(format!("helper: {e}")),
+                }
+            }
+        }
+    }
+
+    report
 }
 
 pub fn default_paths() -> (PathBuf, PathBuf, PathBuf) {

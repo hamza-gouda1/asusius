@@ -151,10 +151,10 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
         Box::pin(async move {
             match key {
                 "profile" => {
-                    let prof = if let Ok((p, _)) = self.dbus.get_profile().await {
+                    let prof = if let Ok(p) = self.sysfs.get_profile() {
                         p
                     } else {
-                        self.sysfs.get_profile()?
+                        self.dbus.get_profile().await?.0
                     };
                     Ok(Value::String(prof.as_str().to_string()))
                 }
@@ -168,36 +168,27 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                         .map_err(|e| AsusiusError::Backend(e.to_string()))
                 }
                 "kbd_brightness" => {
-                    let lvl = if let Ok((cur, _)) = self.dbus.get_kbd_brightness().await {
+                    let lvl = if let Ok((cur, _)) = self.sysfs.get_kbd_brightness() {
                         cur
                     } else {
-                        self.sysfs.get_kbd_brightness()?.0
+                        self.dbus.get_kbd_brightness().await?.0
                     };
                     Ok(json!(lvl))
                 }
                 "charge_limit" => {
-                    let lim = if let Ok(v) = self.dbus.get_battery_threshold().await {
+                    let lim = if let Ok(v) = self.sysfs.get_battery_threshold() {
                         v
                     } else {
-                        self.sysfs.get_battery_threshold()?
+                        self.dbus.get_battery_threshold().await?
                     };
                     Ok(json!(lim))
                 }
                 "panel_overdrive" => {
-                    if let Ok(v) = self.dbus.get_platform_attr("panel_overdrive").await {
+                    if let Some(v) = self.sysfs.get_armoury_attr_i64("panel_overdrive") {
                         return Ok(json!(v != 0));
                     }
-                    let attrs = self.sysfs.get_attributes()?;
-                    let found = attrs
-                        .into_iter()
-                        .find(|a| a.name == "panel_overdrive")
-                        .and_then(|a| a.current)
-                        .ok_or_else(|| {
-                            AsusiusError::BackendUnavailable(
-                                "panel_overdrive attribute not present".into(),
-                            )
-                        })?;
-                    Ok(json!(found != 0))
+                    let v = self.dbus.get_platform_attr("panel_overdrive").await?;
+                    Ok(json!(v != 0))
                 }
                 "ppd" => {
                     if let Some(p) = self.read_fake_ppd() {
@@ -264,8 +255,11 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                     if dry_run {
                         return Ok(format!("dry run: would set profile to {}", prof.as_str()));
                     }
+                    if self.sysfs.set_profile(prof).is_ok() {
+                        return Ok(format!("profile -> {} via sysfs", prof.as_str()));
+                    }
                     if self.dbus.set_profile(prof).await.is_ok() {
-                        return Ok(format!("profile -> {} via asusd", prof.as_str()));
+                        return Ok(format!("profile -> {} via asusd (optional)", prof.as_str()));
                     }
                     self.sysfs.set_profile(prof)?;
                     Ok(format!("profile -> {} via sysfs", prof.as_str()))
@@ -294,8 +288,11 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                     if dry_run {
                         return Ok(format!("dry run: would set keyboard brightness to {lvl}"));
                     }
+                    if self.sysfs.set_kbd_brightness(lvl).is_ok() {
+                        return Ok(format!("keyboard brightness -> {lvl} via sysfs"));
+                    }
                     if self.dbus.set_kbd_brightness(lvl).await.is_ok() {
-                        return Ok(format!("keyboard brightness -> {lvl} via dbus"));
+                        return Ok(format!("keyboard brightness -> {lvl} via asusd (optional)"));
                     }
                     self.sysfs.set_kbd_brightness(lvl)?;
                     Ok(format!("keyboard brightness -> {lvl} via sysfs"))
@@ -308,8 +305,11 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                     if dry_run {
                         return Ok(format!("dry run: would set charge limit to {pct}%"));
                     }
+                    if self.sysfs.set_battery_threshold(pct).is_ok() {
+                        return Ok(format!("charge limit -> {pct}% via sysfs"));
+                    }
                     if self.dbus.set_battery_threshold(pct).await.is_ok() {
-                        return Ok(format!("charge limit -> {pct}% via dbus"));
+                        return Ok(format!("charge limit -> {pct}% via asusd (optional)"));
                     }
                     self.sysfs.set_battery_threshold(pct)?;
                     Ok(format!("charge limit -> {pct}% via sysfs"))
@@ -322,13 +322,16 @@ impl<'a> AutomationSink for LiveAutomationSink<'a> {
                     if dry_run {
                         return Ok(format!("dry run: would set panel_overdrive to {want}"));
                     }
+                    if self.sysfs.set_attribute("panel_overdrive", want).is_ok() {
+                        return Ok(format!("panel_overdrive -> {want} via sysfs"));
+                    }
                     if self
                         .dbus
                         .set_platform_attr("panel_overdrive", want)
                         .await
                         .is_ok()
                     {
-                        return Ok(format!("panel_overdrive -> {want} via dbus"));
+                        return Ok(format!("panel_overdrive -> {want} via asusd (optional)"));
                     }
                     self.sysfs.set_attribute("panel_overdrive", want)?;
                     Ok(format!("panel_overdrive -> {want} via sysfs"))
