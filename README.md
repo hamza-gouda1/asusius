@@ -59,8 +59,8 @@ Hardware-tested by the author on **ASUS TUF Gaming F16 (`FX608JHR`)**, Ubuntu 24
 | Model | Status | Notes |
 | :--- | :--- | :--- |
 | TUF Gaming F16 FX608JHR | Tested | Power limits unavailable (missing kernel table entry); everything else verified |
-| Other TUF / ROG laptops with `asusd` | Community-reported | Expected to work where `asusd` and `cardwire` (or legacy `supergfxd`) expose the same D-Bus interfaces |
-| ASUS laptops via kernel sysfs (without `asusd`) | Partial (experimental) | `platform_profile`, battery charge threshold, and supported `asus-armoury`/`asus::kbd_backlight` controls can work directly or via the optional polkit helper; full multi-point fan curves and Aura modes rely on `asusd` |
+| Other TUF / ROG laptops (kernel 6.12+, standalone) | Supported via `/sys` | Performance profiles (`platform_profile` / `platform-profile-<N>` / `throttle_thermal_policy`), 8-point `asus_custom_fan_curve`, TUF `kbd_rgb_*` + brightness, `charge_control_end_threshold`, and `asus-armoury` (including reboot GPU MUX `gpu_mux_mode` and `dgpu_disable`) work directly via `/sys` and `asusius-helper` without `asusd` |
+| Older kernels or ROG per-key RGB / AniMe / Slash (`asusd` optional) | Optional fallback | Keep `asusd` installed only if your kernel lacks sysfs interfaces or you need USB HID lighting (ROG per-key RGB, AniMe Matrix, Slash Lighting); set `ASUSIUS_DISABLE_ASUSD=1` to force standalone `/sys` mode |
 | Generic Linux laptops (non-ASUS / no `asusd`) | Partial (Monitor, Updates, Services, Gestures) | CPU/memory/GPU/storage/network monitoring, process control, system/user services, updates, and GNOME touchpad gestures work without ASUS hardware; ASUS profile/fan/RGB/charge-limit controls remain unavailable or fall back to standard `platform_profile`/PPD |
 
 ## Features
@@ -241,8 +241,8 @@ Six-crate Rust workspace (`asusius-core`, `asusius-sys`, `asusius-helper`, `asus
                             asusius-sys / asusiusd
                                        |
      +---------------------------------+---------------------------------+
- D-Bus (asusd, cardwire /         sysfs / proc / disk              asusctl / pkcon /
- legacy supergfxd, PPD, UPower)   (+ writer)                       apt / fwupdmgr
+ sysfs / proc / disk              D-Bus (cardwire / legacy         Optional asusd (older kernels,
+ (primary on 6.12+ kernels)       supergfxd, PPD, UPower)          ROG per-key / AniMe / Slash)
                                        |
                   direct write -> EACCES -> pkexec asusius-helper (0-unsafe static Rust)
 ```

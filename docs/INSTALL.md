@@ -1,7 +1,7 @@
 # Install
 
 Requirements: Linux, GTK 4, Libadwaita 1.5, Cairo/Pango, and `glib-compile-schemas` (for the GNOME Shell extension), plus a Rust toolchain (`cargo` / `rustc >= 1.89`) when building from source.
-For ASUS hardware controls (fan curves, Aura RGB, GPU switching, charge limits): an ASUS TUF/ROG laptop with `asusd` (asusctl 6.x), [`cardwire`](https://github.com/OpenGamingCollective/cardwire) (recommended for instant, rebootless GPU mode switching via eBPF LSM) or legacy `supergfxd` as a fallback, and/or supported kernel sysfs drivers (`asus-nb-wmi`, `asus-armoury`). On non-ASUS machines or without `asusd`, system monitoring, process/service management, updates, and GNOME gestures remain available.
+For ASUS hardware controls on modern kernels (6.12+): no `asusd` daemon is required. Performance profiles, 8-point `asus_custom_fan_curve` fan curves, TUF `kbd_rgb_*` lighting & brightness, battery charge limits, and `asus-armoury` attributes (including reboot GPU MUX `gpu_mux_mode` and `dgpu_disable`) work directly via kernel `/sys` and the zero-`unsafe` `asusius-helper` polkit helper. [`cardwire`](https://github.com/OpenGamingCollective/cardwire) (recommended for instant, rebootless GPU mode switching via eBPF LSM) or legacy `supergfxd` handles runtime GPU switching. Keep `asusd` (asusctl 6.x) only as an optional fallback for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting. Set `ASUSIUS_DISABLE_ASUSD=1` to force standalone mode even when `asusd` is running. On non-ASUS machines, system monitoring, process/service management, updates, and GNOME gestures remain available.
 Nothing is downloaded by the installer; `./install.sh` verifies GTK 4 / Libadwaita / Cargo dependencies upfront and prints exact distro install commands if anything is missing:
 
 - **Ubuntu / Debian**: `sudo apt install cargo rustc pkg-config libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev libglib2.0-bin`
@@ -32,10 +32,9 @@ tests. `XDG_CONFIG_HOME` is respected for the user unit.
     gnome-extensions enable asusius-quick@hamza-gouda
 
 Targets GNOME Shell 45–49 (hardware-tested on GNOME Shell 46). On Wayland, a newly copied
-extension appears only after you log out and back in; if GNOME Shell already lists it, `./install.sh` enables it for you. It talks to `xyz.ljones.Asusd` and falls back to power-profiles-daemon. It never sets colours: it follows the shell theme.
+extension appears only after you log out and back in; if GNOME Shell already lists it, `./install.sh` enables it for you. It talks to `power-profiles-daemon` (kernel `platform_profile`) first and keeps `xyz.ljones.Asusd` as an optional fallback. It never sets colours: it follows the shell theme.
 
-When the profile changes outside its menu, for example with **Fn+F5** (asusd cycles the platform
-profile and announces it with `PropertiesChanged`) or from another app, it shows the new profile
+When the profile changes outside its menu, for example with **Fn+F5** or from another app, it shows the new profile
 (Quiet, Balanced or Performance) in an on-screen display like the volume keys do. The value it
 reads at startup is not announced, and several presses within 300 ms show only the last one.
 

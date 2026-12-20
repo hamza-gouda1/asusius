@@ -15,8 +15,10 @@ Settings GJS extension (zero Python runtime dependency).
    arena-backed disk scanner, passive read-only `evdev` touchpad gesture observer, and
    `snapd`/APT pre-flight readers.
 3. `crates/asusius-helper`: zero-`unsafe` (`#![forbid(unsafe_code)]`) static polkit root
-   helper using `openat`/`O_NOFOLLOW`, leaf-name equality, canonicalized platform LED support,
-   parent-dirfd sibling limit checks, and strict ASCII digit parsing.
+   helper using `openat`/`O_NOFOLLOW`, leaf-name equality, canonicalized platform hwmon
+   (`asus_custom_fan_curve` / `asus` enable), `platform-profile-<N>` class,
+   `throttle_thermal_policy`, platform LED, virtual `asus-armoury`, and ACPI `BAT*` validation,
+   parent-dirfd sibling bounds checks, and strict ASCII digit parsing.
 4. `crates/asusius-cli`: `<1 ms` `--version` CLI + `doctor --hardware-report` + JSON-RPC stdio
    MCP server (`asusius mcp` / `asusius-mcp` alias).
 5. `crates/asusiusd`: async Tokio daemon running Smart Game Mode (atomic persistent snapshot
@@ -32,22 +34,34 @@ Settings GJS extension (zero Python runtime dependency).
 
 For GPU mode switching, Asusius probes `org.opengamingcollective.cardwire` first (instant
 rebootless switching via eBPF LSM) and falls back to legacy `org.supergfxctl.Daemon`
-(`supergfxd`) only when `cardwire` is absent. For other capabilities, D-Bus comes first,
-then sysfs, then `asusctl` CLI (allow-listed args, no shell). A capability is served by the
-first backend whose probe reports it available. Reads fall through to the next backend if one
-fails; writes only fall through on "unsupported/unavailable", never after a validation error.
+(`supergfxd`) only when `cardwire` is absent. Reboot-time GPU MUX (`gpu_mux_mode`) and
+`dgpu_disable` are controlled directly via `asus-armoury` in `/sys`.
+
+For all kernel-exposed ASUS controls (performance profiles via `platform_profile` /
+`platform-profile-<N>` / `throttle_thermal_policy`, 8-point `asus_custom_fan_curve` fan curves,
+TUF `kbd_rgb_*` lighting & brightness, battery `charge_control_end_threshold`, and `asus-armoury`
+attributes), **direct `/sys` (plus `asusius-helper` on `EACCES`) is primary**. `asusd` is strictly
+optional as a fallback for older kernels or USB HID hardware (ROG per-key RGB, AniMe Matrix,
+Slash Lighting), and can be bypassed explicitly with `ASUSIUS_DISABLE_ASUSD=1`.
+
+When `asusd` is absent (or disabled via `ASUSIUS_DISABLE_ASUSD=1`), `asusiusd` restores persisted
+hardware settings from `$XDG_STATE_HOME/asusius/hardware-state.json` on startup and
+`PrepareForSleep(false)` resume, skipping unchanged knobs (avoiding spurious `pending_reboot`
+flags) and skipping restoration whenever `asusd` is active so the two never fight.
+
 When `ASUSIUS_FAKE_ROOT` or `ASUSIUS_FAKE_WORLD=1` is set only the fake backend is constructed, so
-real hardware, D-Bus and `asusctl` are never touched.
+real hardware, D-Bus, and `asusctl` are never touched.
 
 ## Privilege model
 
-Reads need no privileges. Writes go through the `SysfsWriter`; direct writes handle user-writable
-sysfs nodes and report `PrivilegeRequired` on `EACCES`. Interactive GUI and CLI flows invoke
-`/usr/libexec/asusius-helper` through `pkexec` (`auth_admin_keep`). D-Bus writes go through
-`asusd`, which holds system privileges itself.
+Reads need no privileges. Writes try direct `/sys` writes first (handling user-writable nodes
+with zero elevation) and report `PrivilegeRequired` on `EACCES`. Interactive GUI and CLI flows
+invoke `/usr/libexec/asusius-helper` through `pkexec` (`auth_admin_keep`) when `asusd` is absent
+or disabled; when the user explicitly opts into `asusd`, optional D-Bus writes remain available.
 
-The shipped `asusiusd` user unit keeps `NoNewPrivileges=yes`. It cannot invoke the privileged
-sysfs fallback: those changes report `PrivilegeRequired` with an explicit capability reason.
+The shipped `asusiusd` user unit keeps `NoNewPrivileges=yes`. Direct sysfs writes succeed when
+writable; root-only writes that cannot elevate under `NoNewPrivileges=yes` are recorded cleanly
+as deferred without failing startup or calling `pkexec`.
 
 ### Unix socket IPC (`ipc.sock`, `v: 1`)
 
