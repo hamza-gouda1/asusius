@@ -16,7 +16,8 @@ use asusius_core::automation::{
     evaluate_rules_preview, parse_hhmm, parse_rules_from_values, WorldState, DAYS,
 };
 use asusius_core::config::{
-    clear_one_shot_charge_state, config_dir, state_dir, write_json_atomic, AppConfig,
+    clear_one_shot_charge_state, config_dir, state_dir, update_hardware_state, write_json_atomic,
+    AppConfig, KNOWN_ARMOURY_ATTRS,
 };
 use asusius_core::mcp::{
     params_hash, AgentAccess, ApprovalEntry, ApprovalQueueFile, RateLimiter, ToolTier,
@@ -1085,6 +1086,11 @@ impl McpServer {
     }
 
     fn apply_write(&self, tool: &str, args: &Value) -> Result<Value, String> {
+        let st_dir = self
+            .approvals_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(state_dir);
         match tool {
             "set_platform_profile" => {
                 let raw = args
@@ -1093,14 +1099,20 @@ impl McpServer {
                     .unwrap_or("balanced");
                 let p = Profile::parse(raw).map_err(|e| e.to_string())?;
                 self.sysfs.set_profile(p).map_err(|e| e.to_string())?;
-                Ok(json!({"ok": true, "profile": p.as_str()}))
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.profile = Some(p);
+                });
+                Ok(json!({"ok": true, "profile": p.as_str(), "backend": "sysfs"}))
             }
             "set_charge_limit" => {
                 let pct = args.get("percent").and_then(|v| v.as_i64()).unwrap_or(80);
                 if pct < 100 {
-                    clear_one_shot_charge_state(&state_dir());
+                    clear_one_shot_charge_state(&st_dir);
                 }
                 let backend = crate::set_battery_threshold_preferred(&self.sysfs, pct)?;
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.battery_limit = Some(pct);
+                });
                 Ok(json!({"ok": true, "percent": pct, "backend": backend}))
             }
             "set_keyboard_brightness" => {
@@ -1108,13 +1120,21 @@ impl McpServer {
                 self.sysfs
                     .set_kbd_brightness(level)
                     .map_err(|e| e.to_string())?;
-                Ok(json!({"ok": true, "level": level}))
+                let _ = update_hardware_state(&st_dir, |st| {
+                    st.kbd_brightness = Some(level);
+                });
+                Ok(json!({"ok": true, "level": level, "backend": "sysfs"}))
             }
             "set_power_limit" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let val = args.get("value").and_then(|v| v.as_i64()).unwrap_or(0);
                 self.sysfs.set_limit(name, val).map_err(|e| e.to_string())?;
-                Ok(json!({"ok": true, "name": name, "value": val}))
+                if KNOWN_ARMOURY_ATTRS.contains(&name) {
+                    let _ = update_hardware_state(&st_dir, |st| {
+                        st.armoury_attrs.insert(name.to_string(), val);
+                    });
+                }
+                Ok(json!({"ok": true, "name": name, "value": val, "backend": "sysfs"}))
             }
             _ => Err("requested hardware write requires D-Bus daemon or interactive helper".into()),
         }

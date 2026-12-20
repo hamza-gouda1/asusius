@@ -16,16 +16,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::{summarize_samples, AnalyticsStore};
 use asusius_core::config::{
-    clear_one_shot_charge_state, config_dir, runtime_dir, state_dir, AppConfig,
+    clear_one_shot_charge_state, config_dir, runtime_dir, state_dir, update_hardware_state,
+    AppConfig,
 };
 use asusius_core::ipc::{IpcOp, IpcRequest};
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::QuirkRegistry;
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
 use asusius_sys::culprits::detect_dgpu_culprits;
-use asusius_sys::dbus::{DbusTransport, ZbusTransport};
+use asusius_sys::dbus::{asusd_is_running, DbusTransport, ZbusTransport};
 use asusius_sys::nvml::DgpuStateMachine;
-use asusius_sys::sysfs::SysfsBackend;
+use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 
@@ -56,6 +57,8 @@ pub enum Command {
     Capabilities,
     /// Sanitized diagnostic bundle and hardware quirk reports
     Doctor(DoctorArgs),
+    /// Sanitized hardware report and active backend summary
+    Hardware,
     /// Platform profile (get / set)
     Profile(ProfileArgs),
     /// Battery charge limit
@@ -380,6 +383,16 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             (0, out)
         }
         Command::Doctor(dargs) => run_doctor(dargs, &sysfs, as_json),
+        Command::Hardware => run_doctor(
+            DoctorArgs {
+                hardware_report: true,
+                format: if as_json { "json" } else { "markdown" }.into(),
+                reset_quirks: false,
+                dry_run: false,
+            },
+            &sysfs,
+            as_json,
+        ),
         Command::Profile(pargs) => match pargs.sub {
             ProfileSub::Get => match sysfs.get_profile() {
                 Ok(p) => {
@@ -397,22 +410,29 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             },
             ProfileSub::Set { name, dry_run } => match Profile::parse(&name) {
                 Ok(p) => {
+                    let mut backend = "sysfs";
                     if !dry_run {
-                        if let Err(e) = sysfs.set_profile(p) {
-                            return (1, format!("error: {e}"));
+                        match set_profile_preferred(&sysfs, p) {
+                            Ok(b) => {
+                                backend = b;
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.profile = Some(p);
+                                });
+                            }
+                            Err(e) => return (1, format!("error: {e}")),
                         }
                     }
                     let res = json!({
                         "ok": true,
                         "dry_run": dry_run,
-                        "backend": "sysfs",
+                        "backend": backend,
                         "detail": format!("profile -> {}", p.as_str())
                     });
                     let out = if as_json {
                         serde_json::to_string_pretty(&res).unwrap_or_default()
                     } else {
                         format!(
-                            "profile -> {} via sysfs{}",
+                            "profile -> {} via {backend}{}",
                             p.as_str(),
                             if dry_run { " (dry run)" } else { "" }
                         )
@@ -433,7 +453,12 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                         clear_one_shot_charge_state(&state_dir());
                     }
                     match set_battery_threshold_preferred(&sysfs, percent) {
-                        Ok(b) => backend = b,
+                        Ok(b) => {
+                            backend = b;
+                            let _ = update_hardware_state(&state_dir(), |st| {
+                                st.battery_limit = Some(percent);
+                            });
+                        }
                         Err(e) => return (1, format!("error: {e}")),
                     }
                 }
@@ -1110,7 +1135,14 @@ pub fn probe_capabilities_live(
     let mut backends: BTreeMap<Capability, String> = caps
         .iter()
         .filter(|(_, v)| v.available)
-        .map(|(k, _)| (*k, "sysfs".to_string()))
+        .map(|(k, _)| {
+            let label = if *k == Capability::KbdRgb && sysfs.has_kbd_rgb_sysfs() {
+                "sysfs (asusius-helper)"
+            } else {
+                "sysfs"
+            };
+            (*k, label.to_string())
+        })
         .collect();
     if sysfs.is_fake() {
         return (caps, backends);
@@ -1127,17 +1159,37 @@ pub fn probe_capabilities_live(
                     caps.insert(Capability::GpuMode, CapStatus::ok());
                     backends.insert(Capability::GpuMode, gs.backend.display_name().into());
                 }
-                if d.get_kbd_rgb().await.is_ok() {
-                    caps.insert(Capability::KbdRgb, CapStatus::ok());
-                    backends.insert(Capability::KbdRgb, "asusd".into());
-                }
-                if d.get_fan_curves(Profile::Balanced).await.is_ok() {
-                    caps.insert(Capability::FanCurves, CapStatus::ok());
-                    backends.insert(Capability::FanCurves, "asusd".into());
-                }
-                if d.get_platform_attr("panel_overdrive").await.is_ok() {
-                    caps.insert(Capability::FirmwareAttributes, CapStatus::ok());
-                    backends.insert(Capability::FirmwareAttributes, "asusd".into());
+                // Direct sysfs stays primary whenever supported; optional asusd fills gaps
+                // (older kernels, ROG per-key RGB, AniMe Matrix, Slash Lighting).
+                if d.asusd_available().await {
+                    if !caps.get(&Capability::KbdRgb).is_some_and(|c| c.available)
+                        && d.get_kbd_rgb().await.is_ok()
+                    {
+                        caps.insert(Capability::KbdRgb, CapStatus::ok());
+                        backends.insert(Capability::KbdRgb, "asusd (optional)".into());
+                    }
+                    if !caps
+                        .get(&Capability::FanCurves)
+                        .is_some_and(|c| c.available)
+                        && d.get_fan_curves(Profile::Balanced).await.is_ok()
+                    {
+                        caps.insert(Capability::FanCurves, CapStatus::ok());
+                        backends.insert(Capability::FanCurves, "asusd (optional)".into());
+                    }
+                    if !caps
+                        .get(&Capability::FirmwareAttributes)
+                        .is_some_and(|c| c.available)
+                        && d.get_platform_attr("panel_overdrive").await.is_ok()
+                    {
+                        caps.insert(Capability::FirmwareAttributes, CapStatus::ok());
+                        backends.insert(Capability::FirmwareAttributes, "asusd (optional)".into());
+                    }
+                    if !caps.get(&Capability::Profile).is_some_and(|c| c.available)
+                        && d.get_profile().await.is_ok()
+                    {
+                        caps.insert(Capability::Profile, CapStatus::ok());
+                        backends.insert(Capability::Profile, "asusd (optional)".into());
+                    }
                 }
             }
         });
@@ -1386,7 +1438,7 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
         let opt_s =
             |k: &str| -> &str { tools.get(k).and_then(|v| v.as_str()).unwrap_or("missing") };
         lines.push(format!(
-            "Tools: asusctl={} | cardwire={} | supergfxctl(legacy)={} | gnome-shell={}",
+            "Tools: asusctl(optional)={} | cardwire={} | supergfxctl(legacy)={} | gnome-shell={}",
             opt_s("asusctl"),
             opt_s("cardwire"),
             opt_s("supergfxctl"),
@@ -1395,7 +1447,7 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
         if let Some(svcs) = tools.get("services").and_then(|v| v.as_object()) {
             let s_opt = |k: &str| -> &str { svcs.get(k).and_then(|v| v.as_str()).unwrap_or("?") };
             lines.push(format!(
-                "Services: asusd={} | cardwired={} | supergfxd(legacy)={} | ppd={} | asusiusd={}",
+                "Services: asusd(optional)={} | cardwired={} | supergfxd(legacy)={} | ppd={} | asusiusd={}",
                 s_opt("asusd"),
                 s_opt("cardwired"),
                 s_opt("supergfxd"),
@@ -1539,36 +1591,79 @@ pub fn scenario_capabilities_from_sysfs(
     }
 }
 
+fn write_pair_via_helper_sync(pair: (String, String)) -> Result<&'static str, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(write_via_helper_async(&[pair], None, true))
+        .map(|()| "sysfs (asusius-helper)")
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn set_profile_preferred(
+    sysfs: &SysfsBackend,
+    profile: Profile,
+) -> Result<&'static str, String> {
+    match sysfs.set_profile(profile) {
+        Ok(()) => return Ok("sysfs"),
+        Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !sysfs.is_fake() => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        if let Some(Ok(_)) = rt.block_on(async {
+            let tr = tokio::time::timeout(Duration::from_millis(900), ZbusTransport::system())
+                .await
+                .ok()?
+                .ok()?;
+            if !asusd_is_running(&tr).await {
+                return None;
+            }
+            Some(tr.set_profile(profile).await)
+        }) {
+            return Ok("asusd (optional)");
+        }
+    }
+    let pair = sysfs
+        .profile_write_pair(profile)
+        .map_err(|e| e.to_string())?;
+    write_pair_via_helper_sync(pair)
+}
+
 pub(crate) fn set_battery_threshold_preferred(
     sysfs: &SysfsBackend,
     percent: i64,
 ) -> Result<&'static str, String> {
     asusius_core::validate_charge_limit(percent).map_err(|e| e.to_string())?;
-    if !sysfs.is_fake() {
-        let dbus_res = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()
-            .and_then(|rt| {
-                rt.block_on(async {
-                    let tr = tokio::time::timeout(
-                        std::time::Duration::from_millis(900),
-                        ZbusTransport::system(),
-                    )
-                    .await
-                    .ok()?
-                    .ok()?;
-                    Some(tr.set_battery_threshold(percent).await)
-                })
-            });
-        if let Some(Ok(())) = dbus_res {
-            return Ok("asusd");
+    match sysfs.set_battery_threshold(percent) {
+        Ok(()) => return Ok("sysfs"),
+        Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !sysfs.is_fake() => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        if let Some(Ok(())) = rt.block_on(async {
+            let tr = tokio::time::timeout(Duration::from_millis(900), ZbusTransport::system())
+                .await
+                .ok()?
+                .ok()?;
+            if !asusd_is_running(&tr).await {
+                return None;
+            }
+            Some(tr.set_battery_threshold(percent).await)
+        }) {
+            return Ok("asusd (optional)");
         }
     }
-    sysfs
-        .set_battery_threshold(percent)
-        .map(|()| "sysfs")
-        .map_err(|e| e.to_string())
+    let pair = sysfs
+        .battery_threshold_write_pair(percent)
+        .map_err(|e| e.to_string())?;
+    write_pair_via_helper_sync(pair)
 }
 
 pub fn try_delegate_scenario_ipc(

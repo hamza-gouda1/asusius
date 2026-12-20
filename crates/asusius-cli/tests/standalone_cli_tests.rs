@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use asusius_cli::mcp_server::McpServer;
+use asusius_cli::{run_with_sysfs, Cli};
+use asusius_core::config::load_hardware_state;
+use asusius_core::mcp::{AccessLevel, AgentAccess};
+use asusius_core::models::Profile;
+use asusius_sys::sysfs::SysfsBackend;
+use clap::Parser;
+use serde_json::{json, Value};
+use tempfile::tempdir;
+
+fn mk(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(p, text).unwrap();
+}
+
+fn setup_standalone_fx608jhr(root: &Path) {
+    let pp = "sys/devices/platform/asus-nb-wmi/platform-profile/platform-profile-0";
+    mk(root, &format!("{pp}/name"), "asus-wmi\n");
+    mk(
+        root,
+        &format!("{pp}/choices"),
+        "quiet balanced performance\n",
+    );
+    mk(root, &format!("{pp}/profile"), "balanced\n");
+
+    let hw8 = "sys/devices/platform/asus-nb-wmi/hwmon/hwmon8";
+    mk(root, &format!("{hw8}/name"), "asus_custom_fan_curve\n");
+    for ch in [1, 2] {
+        mk(root, &format!("{hw8}/pwm{ch}_enable"), "2\n");
+        for pt in 1..=8 {
+            mk(root, &format!("{hw8}/pwm{ch}_auto_point{pt}_temp"), "40\n");
+            mk(root, &format!("{hw8}/pwm{ch}_auto_point{pt}_pwm"), "60\n");
+        }
+    }
+
+    mk(root, "sys/class/power_supply/BAT0/type", "Battery\n");
+    mk(
+        root,
+        "sys/class/power_supply/BAT0/charge_control_end_threshold",
+        "80\n",
+    );
+    mk(
+        root,
+        "sys/class/power_supply/BAT0/energy_full",
+        "75000000\n",
+    );
+    mk(
+        root,
+        "sys/class/power_supply/BAT0/energy_full_design",
+        "90000000\n",
+    );
+
+    let led = "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight";
+    mk(root, &format!("{led}/brightness"), "2\n");
+    mk(root, &format!("{led}/max_brightness"), "3\n");
+    mk(root, &format!("{led}/kbd_rgb_mode"), "0\n");
+    mk(root, &format!("{led}/kbd_rgb_state"), "0\n");
+    fs::create_dir_all(root.join("sys/class/leds")).unwrap();
+    symlink(
+        "../../devices/platform/asus-nb-wmi/leds/asus::kbd_backlight",
+        root.join("sys/class/leds/asus::kbd_backlight"),
+    )
+    .unwrap();
+
+    mk(
+        root,
+        "sys/class/dmi/id/sys_vendor",
+        "ASUSTeK COMPUTER INC.\n",
+    );
+    mk(
+        root,
+        "sys/class/dmi/id/product_name",
+        "ASUS TUF Gaming F16\n",
+    );
+    mk(root, "sys/class/dmi/id/board_name", "FX608JHR\n");
+    mk(
+        root,
+        "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/type",
+        "enumeration\n",
+    );
+    mk(
+        root,
+        "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/current_value",
+        "1\n",
+    );
+    mk(
+        root,
+        "sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/possible_values",
+        "0;1\n",
+    );
+}
+
+#[test]
+fn hardware_subcommand_and_doctor_report_sysfs_backends_without_asusd() {
+    let td = tempdir().unwrap();
+    setup_standalone_fx608jhr(td.path());
+    let sysfs = SysfsBackend::with_root(td.path());
+
+    let cli = Cli::try_parse_from(["asusius", "hardware", "--json"]).unwrap();
+    let (code, out) = run_with_sysfs(cli, sysfs.clone());
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["capabilities"]["profile"]["backend"], "sysfs");
+    assert_eq!(v["capabilities"]["fan_curves"]["backend"], "sysfs");
+    assert_eq!(v["capabilities"]["battery_threshold"]["backend"], "sysfs");
+    assert_eq!(v["capabilities"]["firmware_attributes"]["backend"], "sysfs");
+    assert_eq!(
+        v["capabilities"]["kbd_rgb"]["backend"],
+        "sysfs (asusius-helper)"
+    );
+
+    let cli_caps = Cli::try_parse_from(["asusius", "capabilities", "--json"]).unwrap();
+    let (code2, out2) = run_with_sysfs(cli_caps, sysfs);
+    assert_eq!(code2, 0);
+    let v2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(v2["profile"]["backend"], "sysfs");
+    assert_eq!(v2["fan_curves"]["backend"], "sysfs");
+    assert_eq!(v2["kbd_rgb"]["backend"], "sysfs (asusius-helper)");
+}
+
+#[test]
+fn mcp_read_and_write_tools_work_cleanly_without_asusd() {
+    let td = tempdir().unwrap();
+    let sys_root = td.path().join("sysroot");
+    let cfg_dir = td.path().join("cfg");
+    let st_dir = td.path().join("state");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    setup_standalone_fx608jhr(&sys_root);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let mut acc = AgentAccess::default();
+    acc.enabled = true;
+    acc.level = AccessLevel::ControlBasic;
+    acc.standing_grant = Some(asusius_core::mcp::StandingGrant {
+        level: AccessLevel::ControlBasic,
+        granted_at: now - 10.0,
+        expires_at: now + 3600.0,
+    });
+    acc.save(&cfg_dir.join("agent.json")).unwrap();
+
+    let sysfs = SysfsBackend::with_root(&sys_root);
+    let mut srv = McpServer::with_dirs(sysfs.clone(), &cfg_dir, &st_dir);
+
+    let init = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1.0"}
+            }
+        }))
+        .unwrap();
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let cap_resp = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "get_capabilities", "arguments": {}}
+        }))
+        .unwrap();
+    let cap_text = cap_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let caps: Value = serde_json::from_str(cap_text).unwrap();
+    assert_eq!(caps["profile"]["available"], true);
+    assert_eq!(caps["fan_curves"]["available"], true);
+    assert_eq!(caps["battery_threshold"]["available"], true);
+    assert_eq!(caps["kbd_rgb"]["available"], true);
+
+    let fan_resp = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "get_fan_curves", "arguments": {}}
+        }))
+        .unwrap();
+    let fan_text = fan_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let fans: Value = serde_json::from_str(fan_text).unwrap();
+    assert_eq!(fans["available"], true);
+    assert_eq!(fans["curves"].as_array().unwrap().len(), 2);
+
+    let set_resp = srv
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "set_platform_profile",
+                "arguments": {"profile": "performance", "dry_run": false}
+            }
+        }))
+        .unwrap();
+    assert_eq!(set_resp["result"]["isError"], false);
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Performance);
+
+    assert_eq!(
+        load_hardware_state(&st_dir).profile,
+        Some(Profile::Performance)
+    );
+}

@@ -8,14 +8,16 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::automation::{slugify_rule_id, AutomationRule, RuleAction, RuleTrigger};
-use asusius_core::config::{config_path, runtime_dir, state_dir, write_json_atomic, AppConfig};
+use asusius_core::config::{
+    config_path, runtime_dir, state_dir, update_hardware_state, write_json_atomic, AppConfig,
+};
 use asusius_core::ipc::IpcOp;
 use asusius_core::models::{
     aura_direction_from_name, aura_speed_from_name, find_aura_mood, KbdEffect, PowerLimit, Profile,
     AURA_MOODS,
 };
-use asusius_sys::dbus::{DbusTransport, ZbusTransport};
-use asusius_sys::sysfs::SysfsBackend;
+use asusius_sys::dbus::{asusd_is_running, DbusTransport, ZbusTransport};
+use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
 use clap::{Args, Subcommand};
 use serde_json::{json, Map, Value};
 
@@ -229,9 +231,34 @@ pub fn run_limit(args: LimitArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
                 Ok(v) => v,
                 Err(e) => return (1, format!("error: {e}")),
             };
+            let mut backend = "sysfs";
             if !dry_run {
-                if let Err(e) = sysfs.set_limit(&found.name, target) {
-                    return (1, format!("error: {e}"));
+                match sysfs.set_limit(&found.name, target) {
+                    Ok(()) => {}
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !sysfs.is_fake() => {
+                        let pair = match sysfs.armoury_attr_write_pair(&found.name, target) {
+                            Ok(p) => p,
+                            Err(e) => return (1, format!("error: {e}")),
+                        };
+                        let ok = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| e.to_string())
+                            .and_then(|rt| {
+                                rt.block_on(write_via_helper_async(&[pair], None, true))
+                                    .map_err(|e| e.to_string())
+                            });
+                        if let Err(e) = ok {
+                            return (1, format!("error: {e}"));
+                        }
+                        backend = "sysfs (asusius-helper)";
+                    }
+                    Err(e) => return (1, format!("error: {e}")),
+                }
+                if asusius_core::config::KNOWN_ARMOURY_ATTRS.contains(&found.name.as_str()) {
+                    let _ = update_hardware_state(&state_dir(), |st| {
+                        st.armoury_attrs.insert(found.name.clone(), target);
+                    });
                 }
             }
             let payload = json!({
@@ -240,7 +267,7 @@ pub fn run_limit(args: LimitArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
                 "name": found.name,
                 "value": target,
                 "clamped": clamp && target != value,
-                "backend": "sysfs",
+                "backend": backend,
             });
             let out = if as_json {
                 serde_json::to_string_pretty(&payload).unwrap_or_default()
@@ -901,12 +928,36 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
             if level > 3 {
                 return (1, "error: keyboard brightness must be 0..=3".into());
             }
+            let mut backend = "sysfs";
             if !dry_run {
-                if let Err(e) = sysfs.set_kbd_brightness(level) {
-                    return (1, format!("error: {e}"));
+                match sysfs.set_kbd_brightness(level) {
+                    Ok(()) => {}
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !sysfs.is_fake() => {
+                        let pair = match sysfs.kbd_brightness_write_pair(level) {
+                            Ok(p) => p,
+                            Err(e) => return (1, format!("error: {e}")),
+                        };
+                        let ok = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| e.to_string())
+                            .and_then(|rt| {
+                                rt.block_on(write_via_helper_async(&[pair], None, true))
+                                    .map_err(|e| e.to_string())
+                            });
+                        if let Err(e) = ok {
+                            return (1, format!("error: {e}"));
+                        }
+                        backend = "sysfs (asusius-helper)";
+                    }
+                    Err(e) => return (1, format!("error: {e}")),
                 }
+                let _ = update_hardware_state(&state_dir(), |st| {
+                    st.kbd_brightness = Some(level);
+                });
             }
-            let payload = json!({"ok": true, "dry_run": dry_run, "brightness": level});
+            let payload =
+                json!({"ok": true, "dry_run": dry_run, "brightness": level, "backend": backend});
             (
                 0,
                 if as_json {
@@ -958,28 +1009,78 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
             if let Err(e) = eff.validate() {
                 return (1, format!("error: {e}"));
             }
-            if !dry_run && !sysfs.is_fake() {
-                let res = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()
-                    .and_then(|rt| {
-                        rt.block_on(async {
-                            let tr = tokio::time::timeout(
-                                Duration::from_millis(900),
-                                ZbusTransport::system(),
-                            )
-                            .await
-                            .ok()?
-                            .ok()?;
-                            Some(tr.set_kbd_effect(&eff).await)
-                        })
-                    });
-                if let Some(Err(e)) = res {
-                    return (1, format!("error: {e}"));
+            let mut backend = "sysfs";
+            if !dry_run {
+                if sysfs.is_fake() {
+                    if sysfs.has_kbd_rgb_sysfs() {
+                        if let Err(e) = sysfs.set_kbd_effect_sysfs(&eff, true) {
+                            return (1, format!("error: {e}"));
+                        }
+                        if let Ok(mode_str) = eff.to_tuf_rgb_mode(true) {
+                            let _ = update_hardware_state(&state_dir(), |st| {
+                                st.kbd_rgb_mode = Some(mode_str);
+                            });
+                        }
+                    }
+                } else {
+                    let used_asusd = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()
+                        .and_then(|rt| {
+                            rt.block_on(async {
+                                let tr = tokio::time::timeout(
+                                    Duration::from_millis(900),
+                                    ZbusTransport::system(),
+                                )
+                                .await
+                                .ok()?
+                                .ok()?;
+                                if !asusd_is_running(&tr).await {
+                                    return None;
+                                }
+                                Some(tr.set_kbd_effect(&eff).await)
+                            })
+                        });
+                    match used_asusd {
+                        Some(Ok(())) => backend = "asusd (optional)",
+                        Some(Err(e)) => return (1, format!("error: {e}")),
+                        None if sysfs.has_kbd_rgb_sysfs() => {
+                            let mode_str = match eff.to_tuf_rgb_mode(true) {
+                                Ok(s) => s,
+                                Err(e) => return (1, format!("error: {e}")),
+                            };
+                            let pair = match sysfs.kbd_rgb_mode_write_pair(&mode_str) {
+                                Ok(p) => p,
+                                Err(e) => return (1, format!("error: {e}")),
+                            };
+                            let res = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| e.to_string())
+                                .and_then(|rt| {
+                                    rt.block_on(write_via_helper_async(&[pair], None, true))
+                                        .map_err(|e| e.to_string())
+                                });
+                            if let Err(e) = res {
+                                return (1, format!("error: {e}"));
+                            }
+                            let _ = update_hardware_state(&state_dir(), |st| {
+                                st.kbd_rgb_mode = Some(mode_str);
+                            });
+                            backend = "sysfs (asusius-helper)";
+                        }
+                        None => {
+                            return (
+                                1,
+                                "error: kbd_rgb_mode sysfs not present and optional asusd is not running".into(),
+                            );
+                        }
+                    }
                 }
             }
-            let payload = json!({"ok": true, "dry_run": dry_run, "effect": eff});
+            let payload =
+                json!({"ok": true, "dry_run": dry_run, "backend": backend, "effect": eff});
             (
                 0,
                 if as_json {
