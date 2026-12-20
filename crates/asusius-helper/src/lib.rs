@@ -46,6 +46,8 @@ impl std::error::Error for HelperError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuleKind {
     Profile,
+    PlatformProfileClass,
+    ThrottleThermalPolicy,
     Armoury,
     Battery,
     KbdBrightness,
@@ -143,6 +145,13 @@ fn is_hwmon_dir(s: &str) -> bool {
     s.starts_with("hwmon") && s.len() > 5 && s[5..].bytes().all(|b| b.is_ascii_digit())
 }
 
+fn is_platform_profile_dir(s: &str) -> bool {
+    const PREFIX: &str = "platform-profile-";
+    s.starts_with(PREFIX)
+        && s.len() > PREFIX.len()
+        && s[PREFIX.len()..].bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_policy_dir(s: &str) -> bool {
     s.starts_with("policy") && s.len() > 6 && s[6..].bytes().all(|b| b.is_ascii_digit())
 }
@@ -178,12 +187,26 @@ fn match_rule(rel: &str) -> Option<RuleKind> {
     let parts: Vec<&str> = rel.split('/').collect();
     match parts.as_slice() {
         ["sys", "firmware", "acpi", "platform_profile"] => Some(RuleKind::Profile),
+        ["sys", "devices", "platform", drv, "platform-profile", prof, "profile"]
+            if is_platform_drv(drv) && is_platform_profile_dir(prof) =>
+        {
+            Some(RuleKind::PlatformProfileClass)
+        }
+        ["sys", "devices", "platform", "asus-nb-wmi", "throttle_thermal_policy"] => {
+            Some(RuleKind::ThrottleThermalPolicy)
+        }
         ["sys", "class", "firmware-attributes", "asus-armoury", "attributes", attr, "current_value"]
+        | ["sys", "devices", "virtual", "firmware-attributes", "asus-armoury", "attributes", attr, "current_value"]
             if is_armoury_name(attr) =>
         {
             Some(RuleKind::Armoury)
         }
         ["sys", "class", "power_supply", bat, "charge_control_end_threshold"]
+            if is_bat_dir(bat) =>
+        {
+            Some(RuleKind::Battery)
+        }
+        ["sys", "devices", .., "power_supply", bat, "charge_control_end_threshold"]
             if is_bat_dir(bat) =>
         {
             Some(RuleKind::Battery)
@@ -214,6 +237,11 @@ fn match_rule(rel: &str) -> Option<RuleKind> {
         }
         ["sys", "devices", "virtual", "hwmon", hwmon, leaf]
             if is_hwmon_dir(hwmon) && is_fan_leaf(leaf) =>
+        {
+            Some(RuleKind::Fan)
+        }
+        ["sys", "devices", "platform", drv, "hwmon", hwmon, leaf]
+            if is_platform_drv(drv) && is_hwmon_dir(hwmon) && is_fan_leaf(leaf) =>
         {
             Some(RuleKind::Fan)
         }
@@ -290,6 +318,28 @@ fn validate_by_rule(
             }
             Ok(())
         }
+        RuleKind::PlatformProfileClass => {
+            if !PROFILES.contains(&value) {
+                return Err(HelperError::Rejected("unknown platform profile".into()));
+            }
+            let choices = read_sibling(parent_fd, "choices").ok_or_else(|| {
+                HelperError::Rejected("platform-profile choices unreadable".into())
+            })?;
+            if !choices.split_whitespace().any(|c| c == value) {
+                return Err(HelperError::Rejected(
+                    "profile not offered by firmware".into(),
+                ));
+            }
+            Ok(())
+        }
+        RuleKind::ThrottleThermalPolicy => {
+            if !matches!(value, "0" | "1" | "2") {
+                return Err(HelperError::Rejected(
+                    "throttle_thermal_policy must be 0, 1, or 2".into(),
+                ));
+            }
+            Ok(())
+        }
         RuleKind::Armoury => {
             let typ = read_sibling(&parent_fd, "type");
             match typ.as_deref() {
@@ -359,9 +409,15 @@ fn validate_by_rule(
         RuleKind::KbdRgbMode => validate_space_ints(value, 6, 255),
         RuleKind::KbdRgbState => validate_space_ints(value, 5, 1),
         RuleKind::Fan => {
-            if read_sibling(parent_fd, "name").as_deref() != Some("asus_custom_fan_curve") {
+            let drv = read_sibling(parent_fd, "name");
+            let allowed = match drv.as_deref() {
+                Some("asus_custom_fan_curve") => true,
+                Some("asus") => leaf.ends_with("_enable"),
+                _ => false,
+            };
+            if !allowed {
                 return Err(HelperError::Rejected(
-                    "not the asus_custom_fan_curve hwmon".into(),
+                    "not an allowed ASUS fan hwmon node".into(),
                 ));
             }
             if leaf.ends_with("_enable") {
@@ -445,7 +501,6 @@ fn validate_target(root: &Path, path: &str, value: &str) -> Result<ValidatedTarg
         .to_str()
         .ok_or_else(|| HelperError::Rejected("non-UTF8 resolved path".into()))?;
     let rule = match_rule(rel_str)
-        .or_else(|| match_rule(&lexical))
         .ok_or_else(|| HelperError::Rejected("path is not on the allow-list".into()))?;
 
     // Leaf-name equality safeguard prevents symlink aliasing across differently named attributes.
