@@ -10,11 +10,11 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/hamza-gouda1/asusius'
 license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'cairo' 'pango' 'hicolor-icon-theme' 'polkit')
-optdepends=('asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd'
+optdepends=('asusctl: optional fallback for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting via asusd'
             'cardwire: instant rebootless GPU mode switching via cardwired'
             'supergfxctl: legacy GPU mode switching fallback through supergfxd'
             'gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures'
-            'power-profiles-daemon: fallback power profile switching when asusd is unavailable')
+            'power-profiles-daemon: Quick Settings profile switching over kernel platform_profile')
 makedepends=('cargo' 'glib2' 'pkgconf')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")

@@ -16,11 +16,11 @@ pkgbase = asusius
 	depends = pango
 	depends = hicolor-icon-theme
 	depends = polkit
-	optdepends = asusctl: ASUS fan curves, Aura RGB, and charge limits via asusd
+	optdepends = asusctl: optional fallback for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting via asusd
 	optdepends = cardwire: instant rebootless GPU mode switching via cardwired
 	optdepends = supergfxctl: legacy GPU mode switching fallback through supergfxd
 	optdepends = gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures
-	optdepends = power-profiles-daemon: fallback power profile switching when asusd is unavailable
+	optdepends = power-profiles-daemon: Quick Settings profile switching over kernel platform_profile
 	source = https://github.com/hamza-gouda1/asusius/releases/download/v1.5.6/asusius-1.5.6.tar.gz
 	sha256sums = dac3579be599cdfdcca1525c69d492983659f26088ad8ec273eb211f122e05bb
 

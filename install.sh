@@ -342,7 +342,7 @@ check_deps() {
     fi
 
     if ! command -v asusd >/dev/null 2>&1 && ! command -v asusctl >/dev/null 2>&1; then
-        say "note: asusd/asusctl not found; generic sensors, battery and updates still work, while ASUS fan curves and Aura lighting require asusd."
+        say "note: optional asusd/asusctl not found; modern kernels (6.12+) expose profiles, fan curves, TUF RGB, battery limits, and asus-armoury directly via /sys and asusius-helper."
     fi
     if ! command -v supergfxd >/dev/null 2>&1 && ! command -v supergfxctl >/dev/null 2>&1; then
         say "note: supergfxd/supergfxctl not found; GPU mode switching requires supergfxd."

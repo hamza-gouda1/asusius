@@ -22,7 +22,7 @@ Requires:       pango
 Requires:       hicolor-icon-theme
 Requires:       polkit
 
-Recommends:     asusctl
+Suggests:       asusctl
 Suggests:       cardwire
 Suggests:       supergfxctl
 

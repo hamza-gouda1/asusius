@@ -6,7 +6,9 @@ post_install() {
   echo "   Enable the GNOME Quick Settings / touchpad gestures extension:"
   echo "     gnome-extensions enable asusius-quick@hamza-gouda"
   echo "   (On Wayland, log out and back in first if GNOME Shell was already running.)"
-  echo "   For ASUS hardware controls (fans, RGB, charge limit), install and enable asusd:"
+  echo "   Modern kernels (6.12+) expose profiles, fan curves, TUF RGB, battery limit,"
+  echo "   and asus-armoury controls directly via /sys and asusius-helper (no asusd needed)."
+  echo "   Optional: for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting:"
   echo "     sudo systemctl enable --now asusd"
 }
 
