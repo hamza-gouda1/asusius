@@ -665,3 +665,37 @@ fn d4_partial_batch_write_reports_written_failed_and_skipped_targets() {
     );
     assert!(!summary.to_ascii_lowercase().contains("rolled back"));
 }
+
+#[test]
+fn cli_supports_version_flag() {
+    let dir = setup_fake_sysfs();
+    let r = dir.path();
+    assert_eq!(run_cli(&["--version".into()], r), 0);
+    assert_eq!(run_cli(&["-V".into()], r), 0);
+    assert_eq!(run_cli(&["--version".into(), "extra".into()], r), 2);
+}
+
+#[test]
+fn armoury_without_type_falls_back_to_possible_values() {
+    let dir = setup_fake_sysfs();
+    let r = dir.path();
+    let a = "sys/class/firmware-attributes/asus-armoury/attributes/minimal_enum";
+    mk(r, &format!("{a}/possible_values"), "0;1;\n");
+    mk(r, &format!("{a}/current_value"), "0\n");
+
+    let path = "/sys/class/firmware-attributes/asus-armoury/attributes/minimal_enum/current_value";
+    assert!(write_batch_at(r, &[(path, "1")]).is_ok());
+    assert!(matches!(
+        write_batch_at(r, &[(path, "2")]),
+        Err(HelperError::Rejected(_))
+    ));
+
+    let no_meta = "sys/class/firmware-attributes/asus-armoury/attributes/no_meta";
+    mk(r, &format!("{no_meta}/current_value"), "0\n");
+    let no_meta_path =
+        "/sys/class/firmware-attributes/asus-armoury/attributes/no_meta/current_value";
+    assert!(matches!(
+        write_batch_at(r, &[(no_meta_path, "0")]),
+        Err(HelperError::Rejected(_))
+    ));
+}

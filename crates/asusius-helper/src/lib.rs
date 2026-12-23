@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{fstat, openat, statat, AtFlags, FileType, Mode, OFlags};
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_BATCH: usize = 64;
 const MAX_VALUE_LEN: usize = 64;
 const MAX_SIBLING_BYTES: usize = 4096;
@@ -404,6 +405,20 @@ fn validate_by_rule(
                     }
                     Ok(())
                 }
+                None => {
+                    // Fall back to possible_values on minimal fixtures; fail closed otherwise.
+                    let poss = read_sibling(&parent_fd, "possible_values").ok_or_else(|| {
+                        HelperError::Rejected("attribute type and bounds unreadable".into())
+                    })?;
+                    if !poss
+                        .split(';')
+                        .filter(|p| !p.is_empty())
+                        .any(|p| p == value)
+                    {
+                        return Err(HelperError::Rejected("value not in possible_values".into()));
+                    }
+                    Ok(())
+                }
                 _ => Err(HelperError::Rejected("unsupported attribute type".into())),
             }
         }
@@ -729,6 +744,13 @@ pub fn write_batch_at(root: &Path, pairs: &[(&str, &str)]) -> Result<(), HelperE
 }
 
 pub fn run_cli(args: &[String], root: &Path) -> i32 {
+    if matches!(
+        args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["--version"] | ["-V"]
+    ) {
+        println!("asusius-helper {VERSION}");
+        return 0;
+    }
     let pairs_owned: Vec<(&str, &str)> = match args {
         [cmd, path, value] if cmd == "write" => vec![(path.as_str(), value.as_str())],
         [cmd, rest @ ..]
@@ -741,7 +763,7 @@ pub fn run_cli(args: &[String], root: &Path) -> i32 {
                 .collect()
         }
         _ => {
-            eprintln!("usage: asusius-helper write <sysfs path> <value>");
+            eprintln!("usage: asusius-helper [--version] write <sysfs path> <value> | write-batch <path> <value> ...");
             return 2;
         }
     };
