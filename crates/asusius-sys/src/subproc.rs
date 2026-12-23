@@ -191,7 +191,7 @@ struct SharedAudio {
 
 pub struct AudioMonitor {
     shared: Arc<Mutex<SharedAudio>>,
-    child: Option<ManagedChild>,
+    child: Arc<Mutex<Option<ManagedChild>>>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -225,6 +225,8 @@ impl AudioMonitor {
             if let Ok(mut child) = ManagedChild::spawn(prog, args) {
                 if let Some(mut stdout) = child.take_stdout() {
                     let s_clone = Arc::clone(&shared);
+                    let child_slot = Arc::new(Mutex::new(Some(child)));
+                    let c_clone = Arc::clone(&child_slot);
                     let handle = tokio::spawn(async move {
                         let mut buf = [0u8; 736 * 2];
                         loop {
@@ -246,6 +248,13 @@ impl AudioMonitor {
                                     }
                                 }
                                 Err(_) => {
+                                    // Reap exited/broken audio child immediately to avoid zombie processes.
+                                    if let Ok(mut cg) = c_clone.lock() {
+                                        if let Some(mut ch) = cg.take() {
+                                            ch.terminate();
+                                            let _ = ch.try_wait();
+                                        }
+                                    }
                                     if let Ok(mut guard) = s_clone.lock() {
                                         guard.waiting = Some("waiting for audio stream".into());
                                     }
@@ -256,7 +265,7 @@ impl AudioMonitor {
                     });
                     return Self {
                         shared,
-                        child: Some(child),
+                        child: child_slot,
                         reader_task: Some(handle),
                     };
                 }
@@ -268,7 +277,7 @@ impl AudioMonitor {
         }
         Self {
             shared,
-            child: None,
+            child: Arc::new(Mutex::new(None)),
             reader_task: None,
         }
     }
@@ -287,7 +296,9 @@ impl Drop for AudioMonitor {
             h.abort();
         }
         // `ManagedChild::drop` terminates and kills the process group once.
-        self.child = None;
+        if let Ok(mut cg) = self.child.lock() {
+            *cg = None;
+        }
     }
 }
 
@@ -299,7 +310,7 @@ struct SharedAmbient {
 
 pub struct AmbientMonitor {
     shared: Arc<Mutex<SharedAmbient>>,
-    child: Option<ManagedChild>,
+    child: Arc<Mutex<Option<ManagedChild>>>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -334,7 +345,7 @@ impl AmbientMonitor {
             }
             return Self {
                 shared,
-                child: None,
+                child: Arc::new(Mutex::new(None)),
                 reader_task: None,
             };
         };
@@ -358,6 +369,8 @@ impl AmbientMonitor {
         if let Ok(mut child) = ManagedChild::spawn("gst-launch-1.0", &args) {
             if let Some(mut stdout) = child.take_stdout() {
                 let s_clone = Arc::clone(&shared);
+                let child_slot = Arc::new(Mutex::new(Some(child)));
+                let c_clone = Arc::clone(&child_slot);
                 let handle = tokio::spawn(async move {
                     let mut frame = [0u8; 16 * 9 * 3];
                     loop {
@@ -370,6 +383,13 @@ impl AmbientMonitor {
                                 }
                             }
                             Err(_) => {
+                                // Reap exited/broken gst-launch-1.0 immediately to avoid zombies.
+                                if let Ok(mut cg) = c_clone.lock() {
+                                    if let Some(mut ch) = cg.take() {
+                                        ch.terminate();
+                                        let _ = ch.try_wait();
+                                    }
+                                }
                                 if let Ok(mut g) = s_clone.lock() {
                                     g.waiting = Some("screencast stream ended".into());
                                 }
@@ -380,7 +400,7 @@ impl AmbientMonitor {
                 });
                 return Self {
                     shared,
-                    child: Some(child),
+                    child: child_slot,
                     reader_task: Some(handle),
                 };
             }
@@ -390,7 +410,7 @@ impl AmbientMonitor {
         }
         Self {
             shared,
-            child: None,
+            child: Arc::new(Mutex::new(None)),
             reader_task: None,
         }
     }
@@ -409,7 +429,9 @@ impl Drop for AmbientMonitor {
             h.abort();
         }
         // `ManagedChild::drop` terminates and kills the process group once.
-        self.child = None;
+        if let Ok(mut cg) = self.child.lock() {
+            *cg = None;
+        }
     }
 }
 

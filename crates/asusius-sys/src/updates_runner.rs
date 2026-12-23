@@ -46,6 +46,23 @@ const PK_REFRESH_TIMEOUT_UNREACHABLE: Duration = Duration::from_secs(20);
 const PK_REFRESH_CANCEL_GRACE: Duration = Duration::from_secs(2);
 const FWUPD_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const FLATPAK_REMOTE_LS_TIMEOUT: Duration = Duration::from_secs(25);
+const APT_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const FLATPAK_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const FWUPD_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn run_cmd_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("command timed out after {}s", timeout.as_secs()),
+        )),
+    }
+}
 
 pub type UpdatesFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -1872,6 +1889,29 @@ impl SystemUpdatesRunner {
         skip_unreachable: bool,
         interactive: bool,
     ) -> Result<UpdatesReport> {
+        self.check_with_sources_and_mode(
+            sys_root,
+            refresh_metadata,
+            skip_unreachable,
+            interactive,
+            None,
+        )
+        .await
+    }
+
+    pub async fn check_with_sources_and_mode(
+        &self,
+        sys_root: &Path,
+        refresh_metadata: bool,
+        skip_unreachable: bool,
+        interactive: bool,
+        enabled_sources: Option<&BTreeMap<String, bool>>,
+    ) -> Result<UpdatesReport> {
+        let want_src = |key: &str| -> bool {
+            enabled_sources
+                .and_then(|m| m.get(key).copied())
+                .unwrap_or(true)
+        };
         let root = sys_root.to_path_buf();
         let is_fake = root != Path::new("/");
 
@@ -1896,25 +1936,93 @@ impl SystemUpdatesRunner {
                 metadata_refreshed = ok;
                 metadata_refresh_note = note;
             }
-            let (apt_res, snap_res, flatpak_res, fwupd_res) = tokio::join!(
-                self.check_apt_or_distro(&root),
-                self.snapd.check(),
-                self.check_flatpak(refresh_metadata),
-                self.check_fwupd(),
-            );
-            sources.push(apt_res);
-            if snap_res.available || !snap_res.error.is_empty() {
-                sources.push(snap_res);
+            let (apt_res, snap_res, flatpak_res, fwupd_res) = if interactive {
+                tokio::join!(
+                    async {
+                        if want_src("apt") {
+                            Some(self.check_apt_or_distro(&root).await)
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if want_src("snap") {
+                            Some(self.snapd.check().await)
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if want_src("flatpak") {
+                            Some(self.check_flatpak(refresh_metadata).await)
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if want_src("firmware") {
+                            Some(self.check_fwupd().await)
+                        } else {
+                            None
+                        }
+                    },
+                )
+            } else {
+                // In background daemon mode, serialize package manager probes and trim heap
+                // between steps so peak cgroup memory stays well below oomd thresholds.
+                let apt = if want_src("apt") {
+                    let r = self.check_apt_or_distro(&root).await;
+                    crate::mem::trim_heap();
+                    Some(r)
+                } else {
+                    None
+                };
+                let snap = if want_src("snap") {
+                    let r = self.snapd.check().await;
+                    crate::mem::trim_heap();
+                    Some(r)
+                } else {
+                    None
+                };
+                let flatpak = if want_src("flatpak") {
+                    let r = self.check_flatpak(refresh_metadata).await;
+                    crate::mem::trim_heap();
+                    Some(r)
+                } else {
+                    None
+                };
+                let fwupd = if want_src("firmware") {
+                    let r = self.check_fwupd().await;
+                    crate::mem::trim_heap();
+                    Some(r)
+                } else {
+                    None
+                };
+                (apt, snap, flatpak, fwupd)
+            };
+            if let Some(r) = apt_res {
+                sources.push(r);
             }
-            if flatpak_res.available || !flatpak_res.error.is_empty() {
-                sources.push(flatpak_res);
+            if let Some(r) = snap_res {
+                if r.available || !r.error.is_empty() {
+                    sources.push(r);
+                }
             }
-            if fwupd_res.available || !fwupd_res.error.is_empty() {
-                sources.push(fwupd_res);
+            if let Some(r) = flatpak_res {
+                if r.available || !r.error.is_empty() {
+                    sources.push(r);
+                }
+            }
+            if let Some(r) = fwupd_res {
+                if r.available || !r.error.is_empty() {
+                    sources.push(r);
+                }
             }
         }
-        let sys_res = check_system_source(&root, None);
-        sources.push(sys_res);
+        if want_src("system") {
+            let sys_res = check_system_source(&root, None);
+            sources.push(sys_res);
+        }
 
         let mut reboot_reasons = Vec::new();
         let reboot_required = root.join("var/run/reboot-required").exists()
@@ -2033,13 +2141,12 @@ impl SystemUpdatesRunner {
             let holds = parse_dpkg_holds_file(&root.join("var/lib/dpkg/status"));
 
             let mut safe_names = BTreeSet::new();
-            if let Ok(s) = Command::new("apt-get")
+            let mut safe_cmd = Command::new("apt-get");
+            safe_cmd
                 .args(["-s", "-o", "Debug::NoLocking=1", "upgrade"])
                 .env("LC_ALL", "C.UTF-8")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await
-            {
+                .stdin(std::process::Stdio::null());
+            if let Ok(s) = run_cmd_bounded(safe_cmd, APT_CMD_TIMEOUT).await {
                 if s.status.success() {
                     let stxt = String::from_utf8_lossy(&s.stdout);
                     for it in parse_apt_sim_output(&stxt, &holds, None) {
@@ -2047,12 +2154,12 @@ impl SystemUpdatesRunner {
                     }
                 }
             }
-            let dist_out = Command::new("apt-get")
+            let mut dist_cmd = Command::new("apt-get");
+            dist_cmd
                 .args(["-s", "-o", "Debug::NoLocking=1", "dist-upgrade"])
                 .env("LC_ALL", "C.UTF-8")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await;
+                .stdin(std::process::Stdio::null());
+            let dist_out = run_cmd_bounded(dist_cmd, APT_CMD_TIMEOUT).await;
 
             let mut res = SourceResult {
                 source: "apt".into(),
@@ -2090,7 +2197,7 @@ impl SystemUpdatesRunner {
                         policy_cmd
                             .env("LC_ALL", "C.UTF-8")
                             .stdin(std::process::Stdio::null());
-                        if let Ok(pol) = policy_cmd.output().await {
+                        if let Ok(pol) = run_cmd_bounded(policy_cmd, APT_CMD_TIMEOUT).await {
                             if pol.status.success() {
                                 annotate_apt_items_from_policy(
                                     &mut items,
@@ -2104,7 +2211,7 @@ impl SystemUpdatesRunner {
                         show_cmd
                             .env("LC_ALL", "C.UTF-8")
                             .stdin(std::process::Stdio::null());
-                        if let Ok(sh) = show_cmd.output().await {
+                        if let Ok(sh) = run_cmd_bounded(show_cmd, APT_CMD_TIMEOUT).await {
                             if sh.status.success() {
                                 let meta_map =
                                     parse_apt_show_meta(&String::from_utf8_lossy(&sh.stdout));
@@ -2144,11 +2251,9 @@ impl SystemUpdatesRunner {
             } else {
                 "check-update"
             };
-            let out = Command::new(&cmd)
-                .args([sub, "-q"])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await;
+            let mut dnf_cmd = Command::new(&cmd);
+            dnf_cmd.args([sub, "-q"]).stdin(std::process::Stdio::null());
+            let out = run_cmd_bounded(dnf_cmd, APT_CMD_TIMEOUT).await;
             let mut res = SourceResult {
                 source: "apt".into(),
                 available: true,
@@ -2172,11 +2277,9 @@ impl SystemUpdatesRunner {
         }
 
         if which_bin("pacman").is_some() {
-            let out = Command::new("pacman")
-                .args(["-Qu"])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await;
+            let mut pac_cmd = Command::new("pacman");
+            pac_cmd.args(["-Qu"]).stdin(std::process::Stdio::null());
+            let out = run_cmd_bounded(pac_cmd, APT_CMD_TIMEOUT).await;
             let mut res = SourceResult {
                 source: "apt".into(),
                 available: true,
@@ -2218,16 +2321,15 @@ impl SystemUpdatesRunner {
         }
         let mut installed = HashMap::new();
         let mut errors = Vec::new();
-        if let Ok(o) = Command::new("flatpak")
+        let mut list_cmd = Command::new("flatpak");
+        list_cmd
             .args([
                 "list",
                 "--columns=application,version,branch,arch,installation",
             ])
             .env("LC_ALL", "C.UTF-8")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-        {
+            .stdin(std::process::Stdio::null());
+        if let Ok(o) = run_cmd_bounded(list_cmd, FLATPAK_CMD_TIMEOUT).await {
             if o.status.success() {
                 installed = parse_flatpak_list(&String::from_utf8_lossy(&o.stdout));
             } else {
@@ -2270,7 +2372,8 @@ impl SystemUpdatesRunner {
                 ));
                 continue;
             }
-            if let Ok(o) = Command::new("flatpak")
+            let mut cached_cmd = Command::new("flatpak");
+            cached_cmd
                 .args([
                     "remote-ls",
                     &inst_flag,
@@ -2279,10 +2382,8 @@ impl SystemUpdatesRunner {
                     "--columns=application,version,branch,arch,origin,download-size",
                 ])
                 .env("LC_ALL", "C.UTF-8")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await
-            {
+                .stdin(std::process::Stdio::null());
+            if let Ok(o) = run_cmd_bounded(cached_cmd, FLATPAK_CMD_TIMEOUT).await {
                 if o.status.success() {
                     items.extend(parse_flatpak_remote_ls(
                         &String::from_utf8_lossy(&o.stdout),
@@ -2329,12 +2430,12 @@ impl SystemUpdatesRunner {
                 duration_s: t0.elapsed().as_secs_f64(),
             };
         }
-        let out = Command::new("fwupdmgr")
+        let mut fw_cmd = Command::new("fwupdmgr");
+        fw_cmd
             .args(["get-updates", "--json"])
             .env("LC_ALL", "C.UTF-8")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await;
+            .stdin(std::process::Stdio::null());
+        let out = run_cmd_bounded(fw_cmd, FWUPD_CMD_TIMEOUT).await;
         let mut res = SourceResult {
             source: "fwupd".into(),
             available: true,

@@ -459,6 +459,37 @@ fn c5_nvidia_smi_fallback_refuses_to_wake_suspended_pci_device() {
 }
 
 #[test]
+fn nvidia_smi_fallback_invalidates_cache_when_pci_suspends() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    let pci = r.join("sys/bus/pci/devices/0000:01:00.0/power");
+    fs::create_dir_all(&pci).unwrap();
+    fs::write(pci.join("runtime_status"), "active\n").unwrap();
+
+    let fake_smi = r.join("fake-nvidia-smi");
+    fs::write(
+        &fake_smi,
+        "#!/bin/sh\necho 'Fake GPU, 570.00, 12, 5, 100, 8192, 48, 15.0, 100.0, 1200, P4, 6000, 2400, 0, 4, 8'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_smi, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prov = NvidiaSmiFallbackProvider::with_config(
+        fake_smi.to_string_lossy().into_owned(),
+        r,
+        Duration::from_millis(500),
+        10.0,
+    );
+    assert!(prov.query_active("0000:01:00.0").is_some());
+
+    // Even inside the 10s cache window, suspending the dGPU must immediately drop the cached snapshot.
+    fs::write(pci.join("runtime_status"), "suspended\n").unwrap();
+    assert!(prov.query_active("0000:01:00.0").is_none());
+}
+
+#[test]
 fn c5_ipc_nvml_provider_is_nonblocking_on_stalled_socket_and_avoids_duplicate_workers() {
     let td = tempdir().unwrap();
     let sock_path = td.path().join("stalled.sock");

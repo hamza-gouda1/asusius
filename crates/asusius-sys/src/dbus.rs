@@ -351,6 +351,7 @@ pub trait DbusTransport: Send + Sync {
 pub struct ZbusTransport {
     conn: zbus::Connection,
     aura_path_cache: tokio::sync::RwLock<Option<String>>,
+    last_aura_mode: tokio::sync::RwLock<Option<u32>>,
     allow_asusd: bool,
 }
 
@@ -371,6 +372,7 @@ impl ZbusTransport {
         Self {
             conn,
             aura_path_cache: tokio::sync::RwLock::new(None),
+            last_aura_mode: tokio::sync::RwLock::new(None),
             allow_asusd: !asusius_core::config::asusd_disabled_by_env(),
         }
     }
@@ -449,6 +451,7 @@ impl ZbusTransport {
 
     async fn clear_aura_cache(&self) {
         *self.aura_path_cache.write().await = None;
+        *self.last_aura_mode.write().await = None;
     }
 }
 
@@ -848,6 +851,19 @@ impl DbusTransport for ZbusTransport {
 
     fn set_profile<'a>(&'a self, profile: Profile) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
+            // Prefer passwordless power-profiles-daemon first: fast (~10-20ms) and avoids
+            // blocking on optional asusd's synchronous fan-curve / armoury updates.
+            if let Some((bus, path)) = self.ppd_endpoint().await {
+                if let Ok(proxy) = self.nocache_proxy(bus, path, bus).await {
+                    if proxy
+                        .set_property("ActiveProfile", profile.ppd_name())
+                        .await
+                        .is_ok()
+                    {
+                        return Ok("ppd".into());
+                    }
+                }
+            }
             if self.asusd_available().await {
                 let proxy = self
                     .nocache_proxy(ASUSD_BUS, PLATFORM_PATH, PLATFORM_IFACE)
@@ -858,16 +874,8 @@ impl DbusTransport for ZbusTransport {
                     .map_err(|e| AsusiusError::Backend(e.to_string()))?;
                 return Ok("asusd".into());
             }
-            if let Some((bus, path)) = self.ppd_endpoint().await {
-                let proxy = self.nocache_proxy(bus, path, bus).await?;
-                proxy
-                    .set_property("ActiveProfile", profile.ppd_name())
-                    .await
-                    .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-                return Ok("ppd".into());
-            }
             Err(AsusiusError::BackendUnavailable(
-                "neither optional asusd nor power-profiles-daemon on system bus".into(),
+                "neither power-profiles-daemon nor optional asusd on system bus".into(),
             ))
         })
     }
@@ -1079,6 +1087,7 @@ impl DbusTransport for ZbusTransport {
                 .map(|(k, v)| (aura_mode_from_dbus(k), tuple_to_kbd_effect(v)))
                 .collect();
 
+            *self.last_aura_mode.write().await = Some(mode);
             Ok(KbdRgbState {
                 mode,
                 mode_data,
@@ -1109,6 +1118,11 @@ impl DbusTransport for ZbusTransport {
             if let Err(e) = proxy.set_property("LedModeData", payload).await {
                 self.clear_aura_cache().await;
                 return Err(AsusiusError::Backend(e.to_string()));
+            }
+            let cached_mode = *self.last_aura_mode.read().await;
+            if cached_mode != Some(effect.mode) {
+                let _ = proxy.set_property("LedMode", effect.mode).await;
+                *self.last_aura_mode.write().await = Some(effect.mode);
             }
             Ok(())
         })

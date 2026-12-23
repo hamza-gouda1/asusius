@@ -594,6 +594,10 @@ impl LocalVoltageStore {
             }
         }
         out.sort_by(|a, b| a.ts.partial_cmp(&b.ts).unwrap_or(std::cmp::Ordering::Equal));
+        if out.len() > self.max_samples {
+            let drop_n = out.len() - self.max_samples;
+            out.drain(..drop_n);
+        }
         out
     }
 
@@ -605,6 +609,20 @@ impl LocalVoltageStore {
         }
         if let Some(parent) = self.path.parent() {
             prepare_private_dir(parent)?;
+        }
+        let cur_len = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let compact_threshold = (self.max_samples as u64).saturating_mul(110);
+        if cur_len < compact_threshold {
+            let line =
+                serde_json::to_string(&sample).map_err(|e| AsusiusError::Io(e.to_string()))?;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .mode(0o600)
+                .open(&self.path)?;
+            writeln!(f, "{line}")?;
+            return Ok(());
         }
         let mut existing = self.read_all(None, Some(sample.ts));
         existing.push(sample);

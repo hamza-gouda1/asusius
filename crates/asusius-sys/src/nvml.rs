@@ -850,6 +850,12 @@ pub fn parse_nvidia_smi_csv(csv_line: &str) -> Option<NvmlSnapshot> {
 
 impl NvmlProvider for NvidiaSmiFallbackProvider {
     fn query_active(&self, pci_addr: &str) -> Option<NvmlSnapshot> {
+        if pci_runtime_is_active(&self.sysfs_root, pci_addr) != Some(true) {
+            if let Ok(mut guard) = self.last_call.lock() {
+                *guard = None;
+            }
+            return None;
+        }
         let now = std::time::Instant::now();
         if let Ok(guard) = self.last_call.lock() {
             if let Some((prev_t, ref cached)) = *guard {
@@ -862,9 +868,6 @@ impl NvmlProvider for NvidiaSmiFallbackProvider {
                     return c;
                 }
             }
-        }
-        if pci_runtime_is_active(&self.sysfs_root, pci_addr) == Some(false) {
-            return None;
         }
         let out = run_cmd_with_timeout(
             &self.smi_bin,

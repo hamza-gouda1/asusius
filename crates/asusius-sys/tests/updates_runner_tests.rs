@@ -1253,3 +1253,20 @@ fn pk_refresh_timeout_bounds_unreachable_repo_wait() {
     });
     assert_eq!(pk_refresh_timeout(&with_bad), Duration::from_secs(20));
 }
+
+#[tokio::test]
+async fn check_with_sources_and_mode_honors_disabled_system_source() {
+    let td = tempdir().unwrap();
+    let runner = SystemUpdatesRunner::default();
+    let mut sources = BTreeMap::new();
+    sources.insert("system".into(), false);
+    sources.insert("apt".into(), false);
+    sources.insert("snap".into(), false);
+    sources.insert("flatpak".into(), false);
+    sources.insert("firmware".into(), false);
+    let rep = runner
+        .check_with_sources_and_mode(td.path(), false, true, false, Some(&sources))
+        .await
+        .unwrap();
+    assert!(rep.sources.is_empty());
+}
