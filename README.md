@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.5.7</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
+  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.5.8</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
 </p>
 
 ## Install
@@ -34,7 +34,7 @@
 **Debian / Ubuntu (`.deb` from GitHub Releases):**
 
 ```sh
-curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.5.7/asusius_1.5.7_amd64.deb && sudo apt install ./asusius_1.5.7_amd64.deb
+curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.5.8/asusius_1.5.8_amd64.deb && sudo apt install ./asusius_1.5.8_amd64.deb
 ```
 
 **From source (user-level under `~/.local`, zero root):**
@@ -187,18 +187,18 @@ Development without hardware: `ASUSIUS_FAKE_WORLD=1 asusius-gui` or
 - Real `fwupd` firmware flashing is never executed automatically in tests; verified `fwupd` updates
   display restart/confirmation states distinctly from confirmed version bumps.
 
-## Measured Footprint (`v1.5.7`)
+## Measured Footprint (`v1.5.8`)
 
-Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer;
+Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, Cairo renderer;
 [PERFORMANCE.md](docs/PERFORMANCE.md)):
 
 | Component | Binary Size | Memory / Runtime Footprint | Notes |
 | --- | --- | --- | --- |
-| `asusius-gui` | `6.31 MiB` | `105/105` Mutter QA (`0` stderr bytes); 1-sweep `--measure` `73.15 MiB` peak RSS / `45.44 MiB` PSS / `20.11 MiB` `Pss_Anon` / `0.00 MiB` swap | `NoopNvml` isolation (`0` NVIDIA library mappings), direct `/sys` + optional `asusd`, `cardwire` instant GPU switching |
-| `asusiusd` | `3.81 MiB` | Pre-upgrade `v1.5.6` host baseline: `5.14 MiB` `VmRSS` (`2.92 MiB` PSS, `0.72 MiB` `Pss_Anon`, `0 kB` swap) | `0` `/dev/nvidia*` FDs idle, `3` threads, boot/resume state restore without `asusd`, NDJSON v1 IPC |
-| `asusius` CLI / MCP | `4.63 MiB` | `< 1 ms` `--version` / `~5 ms` `status` | 24 read/dry-run/write MCP tools, `--json` & `--dry-run` everywhere, `ASUSIUS_DISABLE_ASUSD=1` |
-| `asusius-helper` | `314 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, `openat`/`O_NOFOLLOW`, canonical platform hwmon & `platform-profile` checks, zero shell |
-| **QA Verification** | — | **`3,508` automated checks passing** | `2,615` Rust tests (`2,551` workspace + `64` QA), `788` GJS checks, `105/105` Mutter UI QA |
+| `asusius-gui` | `6.35 MiB` | `105/105` Mutter QA (`0` collisions, `0` overflows, `0` missing a11y, `0` NVIDIA maps) | `NoopNvml` isolation, `spawn_blocking` samplers, passwordless PPD profile switching |
+| `asusiusd` | `3.85 MiB` | `5.97 MiB` `VmRSS` (`3.64 MiB` PSS, `0.56 MiB` `Pss_Anon`, `0 kB` swap, `1.3M` cgroup) | `0` `/dev/nvidia*` FDs, `4` threads (`POLLPRI` watcher), `30.9–46.2 ms` RGB switch, `ManagedOOMPreference=omit` |
+| `asusius` CLI / MCP | `4.66 MiB` | `14.6–34.4 ms` live `profile set` via PPD | 24 read/dry-run/write MCP tools, helper drift & daemon health checks in `doctor` |
+| `asusius-helper` | `319 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, `--version`, `openat`/`O_NOFOLLOW`, canonical platform hwmon checks |
+| **QA Verification** | — | **`3,459` verified checks passing** | `2,563` workspace Rust tests, `791` GJS checks, `105/105` Mutter UI QA |
 
 ## Agent access
 

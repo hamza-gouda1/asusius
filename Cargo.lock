@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "asusius-cli"
-version = "1.5.7"
+version = "1.5.8"
 dependencies = [
  "asusius-core",
  "asusius-sys",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "asusius-core"
-version = "1.5.7"
+version = "1.5.8"
 dependencies = [
  "hex",
  "proptest",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "asusius-gui"
-version = "1.5.7"
+version = "1.5.8"
 dependencies = [
  "asusius-core",
  "asusius-sys",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "asusius-helper"
-version = "1.5.7"
+version = "1.5.8"
 dependencies = [
  "proptest",
  "rustix",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "asusius-sys"
-version = "1.5.7"
+version = "1.5.8"
 dependencies = [
  "asusius-core",
  "futures-util",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "asusiusd"
-version = "1.5.7"
+version = "1.5.8"
 dependencies = [
  "asusius-core",
  "asusius-sys",

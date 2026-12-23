@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.7
+Version:        1.5.8
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -90,6 +90,9 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Wed Dec 23 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.8-1
+- Eliminate 6-hourly systemd-oomd kills in asusiusd by serializing background update checks with timeouts and kill_on_drop, removing MemorySwapMax=0, raising CPUQuota=40%, and adding ManagedOOMPreference=omit; add event-driven platform_profile POLLPRI and legacy PPD D-Bus wakeup; prefer passwordless PPD profile switching across sys, CLI, and GUI (FX608JHR CLI switch 98-108 ms -> 14.6-34.4 ms, end-to-end hardware RGB 30.9-46.2 ms); fix RGB retry backoff, writable sysfs fallback, LedMode cache, and manual kbd hw reload coordination; reconcile stale manual scenarios; offload blocking GUI samplers to spawn_blocking and fix keyboard/fans/performance/automation/updates page bugs; add async IPC writes and lazy daemon fallback in Quick Settings; add --version, helper drift, and daemon health checks to helper, install.sh, and doctor
+
 * Sun Dec 20 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.7-1
 - Make asusd strictly optional on modern Linux kernels (6.12+) by routing performance profiles (platform_profile class and throttle_thermal_policy fallback), 8-point custom fan curves (platform asus_custom_fan_curve hwmon), TUF keyboard RGB and brightness, battery charge limit, and asus-armoury firmware attributes (including reboot GPU MUX) directly through asusius-sys and asusius-helper with boot/resume persistence in asusiusd; harden helper canonical path and sibling validation; keep cardwire (primary) and legacy supergfxd (fallback) for runtime GPU switching
 

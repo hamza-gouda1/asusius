@@ -7,6 +7,19 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 - **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 - **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
 
+### v1.5.8 Verified Footprint & QA (2026-12-23)
+
+Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, kernel `7.0.13-3-liquorix-amd64`, Cairo renderer, `--release`):
+
+- **Production binaries (without `qa` feature):** `asusius-gui` `6.35 MiB` (`6,662,832` B), `asusius` `4.66 MiB` (`4,891,312` B), `asusiusd` `3.85 MiB` (`4,040,952` B), `asusius-helper` `319 KiB` (`326,296` B, static `#![forbid(unsafe_code)]`).
+- **Live `asusiusd` service:** `5.97 MiB` settled `VmRSS` (`6,112 kB`), `3.64 MiB` `Pss` (`3,725 kB`), `0.56 MiB` `Pss_Anon` (`576 kB`), `0 kB` `SwapPss`, `4` threads (`asusius-prof` `POLLPRI` watcher), `1` process in cgroup (`1.3M` current, `17.6M` peak, `512.0M` max), `0` restarts, `0` `/dev/nvidia*` file descriptors.
+- **Live profile-switch & keyboard RGB latency (before -> after):**
+  - `asusius profile set quiet`: `26 ms` -> **`19.4 ms`** (`backend: ppd`), hardware `LedModeData` RGB **`35.4 ms`**, `status.json` **`35.5 ms`**.
+  - `asusius profile set performance`: `98 ms` -> **`14.6 ms`** (`backend: ppd`), hardware `LedModeData` RGB **`30.9 ms`**, `status.json` **`31.0 ms`**.
+  - `asusius profile set balanced`: `108 ms` -> **`34.4 ms`** (`backend: ppd`), hardware `LedModeData` RGB **`46.2 ms`** (vs. `154.5 ms` baseline), `status.json` **`46.3 ms`**.
+- **Headless Mutter UI QA (`--qa-audit`):** `105/105` page/viewport/scale checks passed across all 21 pages (`0` collisions, `0` horizontal overflows, `0` missing accessible names, `0` NVIDIA mappings).
+- **Automated test suite:** `2,563` workspace Rust tests (`1` ignored hardware test, `0` failed), `791` GNOME Shell GJS assertions across 6 test scripts, and `105` headless Mutter UI QA checks (`3,459` verified checks passing).
+
 ### v1.5.7 Verified Footprint & QA (2026-12-20)
 
 Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04 Wayland, Cairo renderer, `--release --locked`):

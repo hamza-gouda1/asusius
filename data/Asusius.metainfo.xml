@@ -47,6 +47,18 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.5.8" date="2026-12-23">
+      <description>
+        <p>Fixed profile-switching lag, keyboard RGB update reliability, and 6-hourly
+        systemd-oomd kills in asusiusd. Background update checks now run sequentially with
+        strict timeouts and kill_on_drop under updated cgroup limits; asusiusd reacts
+        immediately via platform_profile POLLPRI and Power Profiles Daemon D-Bus signals;
+        CLI and GUI prefer passwordless PPD switching (30.9-46.2 ms end-to-end hardware RGB
+        on FX608JHR); manual RGB changes coordinate cleanly with daemon software effects;
+        stale manual scenarios reconcile on external profile changes; and doctor/install.sh
+        flag stale privileged helper drift.</p>
+      </description>
+    </release>
     <release version="1.5.7" date="2026-12-20">
       <description>
         <p>Made asusd strictly optional on modern Linux kernels (6.12+) by routing performance
