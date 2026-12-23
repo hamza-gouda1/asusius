@@ -22,6 +22,6 @@ pkgbase = asusius
 	optdepends = gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures
 	optdepends = power-profiles-daemon: Quick Settings profile switching over kernel platform_profile
 	source = https://github.com/hamza-gouda1/asusius/releases/download/v1.5.8/asusius-1.5.8.tar.gz
-	sha256sums = SKIP
+	sha256sums = 104ee54f25cd2e6033fd8e73d195c95f45539ad4925e88c82669df6bd9135539
 
 pkgname = asusius
