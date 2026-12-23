@@ -1445,7 +1445,9 @@ pub fn inspect_helper_parity(
 ) -> Value {
     let sys_exists = sys_helper.is_file();
     let sys_sha = sys_exists.then(|| sha256_file(sys_helper)).flatten();
-    let sys_ver = sys_exists.then(|| probe_helper_version(sys_helper)).flatten();
+    let sys_ver = sys_exists
+        .then(|| probe_helper_version(sys_helper))
+        .flatten();
     let local_sha = local_helper.and_then(sha256_file);
     let local_ver = local_helper.and_then(probe_helper_version);
 
@@ -1528,8 +1530,8 @@ fn probe_daemon_health() -> Value {
         }
     }
     let rt = runtime_dir();
-    let ipc_reachable = rt.join("ipc.sock").exists()
-        && UnixStream::connect(rt.join("ipc.sock")).is_ok();
+    let ipc_reachable =
+        rt.join("ipc.sock").exists() && UnixStream::connect(rt.join("ipc.sock")).is_ok();
     let status_val: Option<Value> = fs::read_to_string(rt.join("status.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -1674,9 +1676,15 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
             let in_sync = hs.get("in_sync").and_then(|v| v.as_bool()).unwrap_or(false);
             if !in_sync {
                 let sys_p = hs.get("path").and_then(|v| v.as_str()).unwrap_or("missing");
-                let sys_v = hs.get("version").and_then(|v| v.as_str()).unwrap_or("unversioned");
+                let sys_v = hs
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unversioned");
                 let loc_p = hs.get("local_path").and_then(|v| v.as_str()).unwrap_or("?");
-                let loc_v = hs.get("local_version").and_then(|v| v.as_str()).unwrap_or("?");
+                let loc_v = hs
+                    .get("local_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
                 let fix = hs
                     .get("fix_cmd")
                     .and_then(|v| v.as_str())
@@ -1705,7 +1713,10 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
             }
         }
         if let Some(dh) = tools.get("daemon_health").and_then(|v| v.as_object()) {
-            let state = dh.get("active_state").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let state = dh
+                .get("active_state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
             let res = dh.get("result").and_then(|v| v.as_str()).unwrap_or("?");
             let restarts = dh.get("n_restarts").and_then(|v| v.as_u64()).unwrap_or(0);
             let mem_mb = dh
@@ -1713,7 +1724,10 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
                 .and_then(|v| v.as_u64())
                 .map(|b| format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)))
                 .unwrap_or_else(|| "?".into());
-            let ipc = dh.get("ipc_reachable").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ipc = dh
+                .get("ipc_reachable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             lines.push(format!(
                 "Daemon health: state={state} result={res} restarts={restarts} mem={mem_mb} ipc={}",
                 if ipc { "ok" } else { "unreachable" }
@@ -1908,10 +1922,8 @@ pub(crate) fn set_profile_preferred(
     }
     match sysfs.set_profile(profile) {
         Ok(()) => {
-            let _ = commands::send_ipc_sync(
-                IpcOp::SetProfile,
-                json!({"profile": profile.as_str()}),
-            );
+            let _ =
+                commands::send_ipc_sync(IpcOp::SetProfile, json!({"profile": profile.as_str()}));
             return Ok("sysfs");
         }
         Err(

@@ -745,7 +745,10 @@ pub fn write_batch_at(root: &Path, pairs: &[(&str, &str)]) -> Result<(), HelperE
 
 pub fn run_cli(args: &[String], root: &Path) -> i32 {
     if matches!(
-        args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        args.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
         ["--version"] | ["-V"]
     ) {
         println!("asusius-helper {VERSION}");

@@ -4257,7 +4257,11 @@ mod tests {
             "default performance balance_performance balance_power power\n",
         )
         .unwrap();
-        std::fs::write(epp.join("energy_performance_preference"), "balance_performance\n").unwrap();
+        std::fs::write(
+            epp.join("energy_performance_preference"),
+            "balance_performance\n",
+        )
+        .unwrap();
 
         let pstate = root.join("sys/devices/system/cpu/intel_pstate");
         std::fs::create_dir_all(&pstate).unwrap();

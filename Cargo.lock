@@ -68,9 +68,11 @@ dependencies = [
  "asusius-core",
  "asusius-sys",
  "clap",
+ "hex",
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

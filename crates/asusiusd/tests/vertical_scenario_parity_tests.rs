@@ -276,7 +276,8 @@ async fn manual_scenario_reconciles_when_profile_changes_externally() {
 
     // Diverging profile clears stale manual scenario and removes active-scenario.json.
     assert_eq!(
-        gm.reconcile_external_profile(Some(Profile::Balanced)).as_deref(),
+        gm.reconcile_external_profile(Some(Profile::Balanced))
+            .as_deref(),
         Some("quiet-study")
     );
     assert_eq!(gm.active_scenario_id(), None);

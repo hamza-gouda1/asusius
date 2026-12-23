@@ -460,10 +460,11 @@ impl GameModeController {
             return GameModeTransition::Failed(msg);
         }
         self.apply_scenario(sc, &mut snap, sysfs, dbus).await;
-        let any_applied = self
-            .last_apply_plan
-            .as_ref()
-            .is_some_and(|p| p.steps.iter().any(|s| s.status == ScenarioFieldStatus::Applied));
+        let any_applied = self.last_apply_plan.as_ref().is_some_and(|p| {
+            p.steps
+                .iter()
+                .any(|s| s.status == ScenarioFieldStatus::Applied)
+        });
         if !any_applied {
             let _ = fs::remove_file(&self.snapshot_path);
             let msg = format!("No settings could be applied for preset '{}'.", sc.name);

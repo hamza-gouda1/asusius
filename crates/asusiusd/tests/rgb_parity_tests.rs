@@ -778,7 +778,14 @@ async fn rgb_reports_explicit_error_when_asusd_unavailable_and_sysfs_readonly() 
     };
     let mut runner = RgbRunner::new(root);
     let wrote = runner
-        .step_with_inputs(&cfg, &dbus, Some(&sysfs), &RgbInputs::default(), 10.0, false)
+        .step_with_inputs(
+            &cfg,
+            &dbus,
+            Some(&sysfs),
+            &RgbInputs::default(),
+            10.0,
+            false,
+        )
         .await;
     // Restore write permission so tempdir cleans up reliably even under rootless containers.
     let _ = fs::set_permissions(&mode_path, fs::Permissions::from_mode(0o644));
