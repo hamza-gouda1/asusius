@@ -17,12 +17,11 @@ TimeoutStopSec=10
 Restart=on-failure
 RestartSec=5
 # A user daemon: direct sysfs writes work when writable; root-only writes use asusius-helper (via GUI/CLI pkexec) or optional asusd.
-# Resource caps apply where the user manager delegates them; avoid swap thrashing on updates.
+# Omit the daemon from systemd-oomd selection under desktop memory pressure.
 NoNewPrivileges=yes
-MemoryHigh=256M
 MemoryMax=512M
-MemorySwapMax=0
-CPUQuota=25%
+CPUQuota=40%
+ManagedOOMPreference=omit
 
 [Install]
 WantedBy=graphical-session.target

@@ -212,6 +212,22 @@ impl GameModeController {
         self.active.as_ref().map(|s| s.scenario_id.as_str())
     }
 
+    /// Clear a persisted Manual scenario snapshot if the hardware profile diverged externally.
+    pub fn reconcile_external_profile(&mut self, observed: Option<Profile>) -> Option<String> {
+        let obs = observed?;
+        let diverged = self.active.as_ref().is_some_and(|s| {
+            s.effective_owner() == ScenarioOwner::Manual
+                && s.applied_profile.is_some_and(|applied| applied != obs)
+        });
+        if diverged {
+            let id = self.active.take().map(|s| s.scenario_id);
+            let _ = fs::remove_file(&self.snapshot_path);
+            self.first_seen_game_ts = None;
+            return id;
+        }
+        None
+    }
+
     pub fn snapshot_path(&self) -> &Path {
         &self.snapshot_path
     }
@@ -281,6 +297,7 @@ impl GameModeController {
         };
         if snap.effective_owner() == ScenarioOwner::Manual {
             self.active = Some(snap);
+            let _ = self.reconcile_external_profile(sysfs.get_profile().ok());
             return GameModeTransition::Unchanged;
         }
         let rep = self.apply_restore(&snap, sysfs, dbus).await;
@@ -443,6 +460,16 @@ impl GameModeController {
             return GameModeTransition::Failed(msg);
         }
         self.apply_scenario(sc, &mut snap, sysfs, dbus).await;
+        let any_applied = self
+            .last_apply_plan
+            .as_ref()
+            .is_some_and(|p| p.steps.iter().any(|s| s.status == ScenarioFieldStatus::Applied));
+        if !any_applied {
+            let _ = fs::remove_file(&self.snapshot_path);
+            let msg = format!("No settings could be applied for preset '{}'.", sc.name);
+            self.last_degraded_reason = Some(msg.clone());
+            return GameModeTransition::Failed(msg);
+        }
         let _ = save_recovery_snapshot(&self.snapshot_path, &snap);
         self.active = Some(snap);
         GameModeTransition::Activated(sc.id.clone())

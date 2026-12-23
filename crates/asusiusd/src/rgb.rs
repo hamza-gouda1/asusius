@@ -723,6 +723,14 @@ impl RgbRunner {
         &self.status
     }
 
+    pub fn last_written_rgb(&self) -> Option<[u8; 3]> {
+        self.last_written_rgb
+    }
+
+    pub fn needs_retry(&self, now_s: f64) -> bool {
+        self.fail_count > 0 && now_s >= self.backoff_until
+    }
+
     pub fn saved_effect(&self) -> Option<&KbdEffect> {
         self.saved_effect.as_ref()
     }
@@ -917,11 +925,12 @@ impl RgbRunner {
         }
 
         // Check keyboard backlight every 2s so off-backlight stops needless Aura writes.
+        // Prefer local sysfs (~10µs) before falling back to D-Bus to avoid contending with asusd.
         if (now_s - self.last_bri_check_ts) >= 2.0 {
             self.last_bri_check_ts = now_s;
-            let bri = match dbus.get_kbd_brightness().await {
-                Ok((b, _)) => Some(b),
-                Err(_) => sysfs.and_then(|s| s.get_kbd_brightness().ok().map(|x| x.0)),
+            let bri = match sysfs.and_then(|s| s.get_kbd_brightness().ok().map(|x| x.0)) {
+                Some(b) => Some(b),
+                None => dbus.get_kbd_brightness().await.ok().map(|x| x.0),
             };
             let was_off = self.backlight_off;
             self.backlight_off = bri == Some(0);
@@ -937,6 +946,7 @@ impl RgbRunner {
             }
             self.status.running = true;
             self.status.effect = Some(active_name.to_string());
+            self.status.error = None;
             self.status.backlight_off = true;
             return None;
         }
@@ -1063,6 +1073,64 @@ impl RgbRunner {
             let live = match dbus.get_kbd_rgb().await {
                 Ok(l) => l,
                 Err(e) => {
+                    if let Some(s) = sysfs.filter(|s| s.has_kbd_rgb_sysfs()) {
+                        match s.set_kbd_effect_sysfs(&eff, false) {
+                            Ok(()) => {
+                                self.fail_count = 0;
+                                self.backoff_until = 0.0;
+                                self.writes += 1;
+                                self.last_written_rgb = Some(rgb);
+                                self.last_written_effect = Some(active_name.to_string());
+                                self.last_write_ts = now_s;
+                                self.flash_dirty = flash_active;
+                                self.status = EffectsStatus {
+                                    running: true,
+                                    effect: Some(active_name.to_string()),
+                                    rgb: Some(rgb_to_hex(rgb)),
+                                    error: None,
+                                    waiting: self.status.waiting.clone(),
+                                    is_override: false,
+                                    backlight_off: false,
+                                };
+                                return Some(rgb);
+                            }
+                            Err(asusius_core::AsusiusError::PrivilegeRequired(_)) => {
+                                self.fail_count = self.fail_count.saturating_add(1);
+                                let pause = (2.0 * self.fail_count as f64).min(30.0);
+                                self.backoff_until = now_s + pause;
+                                self.status = EffectsStatus {
+                                    running: true,
+                                    effect: Some(active_name.to_string()),
+                                    rgb: self.last_written_rgb.map(rgb_to_hex),
+                                    error: Some(
+                                        "Keyboard RGB requires asusd or writable kbd_rgb_mode (root-only sysfs under NoNewPrivileges)"
+                                            .into(),
+                                    ),
+                                    waiting: self.status.waiting.clone(),
+                                    is_override: false,
+                                    backlight_off: false,
+                                };
+                                return None;
+                            }
+                            Err(sys_err) => {
+                                self.fail_count = self.fail_count.saturating_add(1);
+                                let pause = (2.0 * self.fail_count as f64).min(30.0);
+                                self.backoff_until = now_s + pause;
+                                self.status = EffectsStatus {
+                                    running: true,
+                                    effect: Some(active_name.to_string()),
+                                    rgb: self.last_written_rgb.map(rgb_to_hex),
+                                    error: Some(format!(
+                                        "Couldn't apply keyboard RGB via sysfs: {sys_err}"
+                                    )),
+                                    waiting: self.status.waiting.clone(),
+                                    is_override: false,
+                                    backlight_off: false,
+                                };
+                                return None;
+                            }
+                        }
+                    }
                     self.fail_count = self.fail_count.saturating_add(1);
                     let pause = (2.0 * self.fail_count as f64).min(30.0);
                     self.backoff_until = now_s + pause;
@@ -1136,6 +1204,29 @@ impl RgbRunner {
                 Some(rgb)
             }
             Err(e) => {
+                if matches!(e, asusius_core::AsusiusError::BackendUnavailable(_)) {
+                    if let Some(s) = sysfs.filter(|s| s.has_kbd_rgb_sysfs()) {
+                        if s.set_kbd_effect_sysfs(&eff, false).is_ok() {
+                            self.fail_count = 0;
+                            self.backoff_until = 0.0;
+                            self.writes += 1;
+                            self.last_written_rgb = Some(rgb);
+                            self.last_written_effect = Some(active_name.to_string());
+                            self.last_write_ts = now_s;
+                            self.flash_dirty = flash_active;
+                            self.status = EffectsStatus {
+                                running: true,
+                                effect: Some(active_name.to_string()),
+                                rgb: Some(rgb_to_hex(rgb)),
+                                error: None,
+                                waiting: self.status.waiting.clone(),
+                                is_override: false,
+                                backlight_off: false,
+                            };
+                            return Some(rgb);
+                        }
+                    }
+                }
                 self.fail_count = self.fail_count.saturating_add(1);
                 let pause = (2.0 * self.fail_count as f64).min(30.0);
                 self.backoff_until = now_s + pause;

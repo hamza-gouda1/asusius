@@ -1316,3 +1316,46 @@ async fn d2_lagged_subscriber_receives_lag_notice_and_clean_disconnect() {
     drop(w);
     let _ = srv_task.await;
 }
+
+#[test]
+fn should_wake_on_legacy_hadess_ppd_and_status_tracker_tracks_rgb_changes() {
+    assert!(asusiusd::should_wake_on_props_changed(
+        "net.hadess.PowerProfiles",
+        ["ActiveProfile"]
+    ));
+
+    let td = tempdir().unwrap();
+    let path = td.path().join("status.json");
+    let mut tracker = StatusTracker::new(path, 30.0);
+    let mut st = DaemonStatus {
+        running: true,
+        pid: 1,
+        version: asusiusd::VERSION.to_string(),
+        profile: Some("balanced".into()),
+        effects: asusiusd::rgb::EffectsStatus {
+            running: true,
+            effect: Some("profile".into()),
+            rgb: Some("#ffffff".into()),
+            ..Default::default()
+        },
+        updated_ts: 100.0,
+        ..Default::default()
+    };
+    assert!(tracker.maybe_write(&st, false));
+    st.updated_ts = 100.1;
+    st.effects.rgb = Some("#2f6fdf".into());
+    assert!(
+        tracker.maybe_write(&st, false),
+        "profile RGB colour change must flush status.json immediately"
+    );
+
+    // Animated effect RGB-only change is throttled to >=1s.
+    st.effects.effect = Some("rainbow".into());
+    st.updated_ts = 100.2;
+    assert!(tracker.maybe_write(&st, false));
+    st.effects.rgb = Some("#ff0000".into());
+    st.updated_ts = 100.5;
+    assert!(!tracker.maybe_write(&st, false));
+    st.updated_ts = 101.3;
+    assert!(tracker.maybe_write(&st, false));
+}

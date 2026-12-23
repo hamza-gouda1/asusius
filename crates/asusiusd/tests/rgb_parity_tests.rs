@@ -652,3 +652,140 @@ async fn rapid_consecutive_profile_switches_apply_immediately_without_throttle()
         Some([47, 111, 223])
     );
 }
+
+#[tokio::test]
+async fn rgb_retries_after_backoff_and_invalidates_on_profile_switch() {
+    let td = tempdir().unwrap();
+    let dbus = MockDbusTransport::default();
+    let mut cfg = EffectsConfig {
+        active: Some("profile".into()),
+        ..Default::default()
+    };
+    cfg.params.insert(
+        "profile".into(),
+        json!({"quiet": "#2f6fdf", "balanced": "#ffffff", "performance": "#ee0a0a"}),
+    );
+
+    let mut runner = RgbRunner::new(td.path());
+    let mut inputs = RgbInputs {
+        profile: Some(Profile::Quiet),
+        ..Default::default()
+    };
+
+    // First write succeeds -> Quiet blue.
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 10.0, false)
+            .await,
+        Some([47, 111, 223])
+    );
+
+    // Transient write failure on Performance enters backoff.
+    *dbus.fail_kbd_writes.lock().unwrap() = true;
+    inputs.profile = Some(Profile::Performance);
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 11.0, false)
+            .await,
+        None
+    );
+    assert!(runner.status().error.is_some());
+    assert!(!runner.needs_retry(11.5));
+    assert!(runner.needs_retry(14.0));
+
+    // After backoff expires and writes recover, retry succeeds automatically.
+    *dbus.fail_kbd_writes.lock().unwrap() = false;
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 14.0, false)
+            .await,
+        Some([238, 10, 10])
+    );
+    assert!(runner.status().error.is_none());
+
+    // Failure again, then invalidate_cache (triggered on profile change) clears backoff immediately.
+    *dbus.fail_kbd_writes.lock().unwrap() = true;
+    inputs.profile = Some(Profile::Balanced);
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 15.0, false)
+            .await,
+        None
+    );
+    *dbus.fail_kbd_writes.lock().unwrap() = false;
+    runner.invalidate_cache();
+    assert_eq!(
+        runner
+            .step_with_inputs(&cfg, &dbus, None, &inputs, 15.1, false)
+            .await,
+        Some([255, 255, 255])
+    );
+}
+
+#[tokio::test]
+async fn rgb_falls_back_to_writable_sysfs_when_asusd_unavailable() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    let led_dir = root.join("sys/class/leds/asus::kbd_backlight");
+    fs::create_dir_all(&led_dir).unwrap();
+    fs::write(led_dir.join("brightness"), "3\n").unwrap();
+    fs::write(led_dir.join("max_brightness"), "3\n").unwrap();
+    fs::write(led_dir.join("kbd_rgb_mode"), "0\n").unwrap();
+
+    let sysfs = SysfsBackend::with_root(root);
+    let dbus = asusius_sys::dbus::UnavailableDbusTransport::new("asusd absent");
+    let mut cfg = EffectsConfig {
+        active: Some("profile".into()),
+        ..Default::default()
+    };
+    cfg.params.insert(
+        "profile".into(),
+        json!({"quiet": "#2f6fdf", "balanced": "#ffffff", "performance": "#ee0a0a"}),
+    );
+    let mut runner = RgbRunner::new(root);
+    let inputs = RgbInputs {
+        profile: Some(Profile::Quiet),
+        ..Default::default()
+    };
+    let wrote = runner
+        .step_with_inputs(&cfg, &dbus, Some(&sysfs), &inputs, 10.0, false)
+        .await;
+    assert_eq!(wrote, Some([47, 111, 223]));
+    assert!(runner.status().error.is_none());
+    let raw = fs::read_to_string(led_dir.join("kbd_rgb_mode")).unwrap();
+    assert!(raw.starts_with("0 0 47 111 223 "));
+}
+
+#[tokio::test]
+async fn rgb_reports_explicit_error_when_asusd_unavailable_and_sysfs_readonly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    let led_dir = root.join("sys/class/leds/asus::kbd_backlight");
+    fs::create_dir_all(&led_dir).unwrap();
+    fs::write(led_dir.join("brightness"), "3\n").unwrap();
+    fs::write(led_dir.join("max_brightness"), "3\n").unwrap();
+    let mode_path = led_dir.join("kbd_rgb_mode");
+    fs::write(&mode_path, "0\n").unwrap();
+    fs::set_permissions(&mode_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let sysfs = SysfsBackend::with_root(root);
+    let dbus = asusius_sys::dbus::UnavailableDbusTransport::new("asusd absent");
+    let cfg = EffectsConfig {
+        active: Some("profile".into()),
+        ..Default::default()
+    };
+    let mut runner = RgbRunner::new(root);
+    let wrote = runner
+        .step_with_inputs(&cfg, &dbus, Some(&sysfs), &RgbInputs::default(), 10.0, false)
+        .await;
+    // Restore write permission so tempdir cleans up reliably even under rootless containers.
+    let _ = fs::set_permissions(&mode_path, fs::Permissions::from_mode(0o644));
+    assert_eq!(wrote, None);
+    let err = runner.status().error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("kbd_rgb_mode") || err.contains("asusd"),
+        "expected actionable error, got: {err}"
+    );
+}

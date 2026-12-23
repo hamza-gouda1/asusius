@@ -20,7 +20,7 @@ asusius-core.workspace = true
 asusius-sys.workspace = true
 clap.workspace = true
 futures-util.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "net"] }
+rustix = { workspace = true, features = ["fs", "process", "net", "event"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -113,7 +113,10 @@ struct StatusSig {
     dgpu_active: bool,
     effects_running: bool,
     effects_effect: Option<String>,
+    effects_rgb: Option<String>,
     effects_error: Option<String>,
+    effects_waiting: Option<String>,
+    effects_override: bool,
     effects_backlight_off: bool,
     active_rules: Vec<String>,
     automation_holders: BTreeMap<String, String>,
@@ -130,11 +133,33 @@ fn status_sig(s: &DaemonStatus) -> StatusSig {
         dgpu_active: s.dgpu_active,
         effects_running: s.effects.running,
         effects_effect: s.effects.effect.clone(),
+        effects_rgb: s.effects.rgb.clone(),
         effects_error: s.effects.error.clone(),
+        effects_waiting: s.effects.waiting.clone(),
+        effects_override: s.effects.is_override,
         effects_backlight_off: s.effects.backlight_off,
         active_rules: s.active_rules.clone(),
         automation_holders: s.automation_holders.clone(),
     }
+}
+
+fn only_rgb_changed(prev: &StatusSig, next: &StatusSig) -> bool {
+    prev.running == next.running
+        && prev.profile == next.profile
+        && prev.active_scenario == next.active_scenario
+        && prev.active_scenario_owner == next.active_scenario_owner
+        && prev.game_mode_active == next.game_mode_active
+        && prev.battery_threshold == next.battery_threshold
+        && prev.dgpu_active == next.dgpu_active
+        && prev.effects_running == next.effects_running
+        && prev.effects_effect == next.effects_effect
+        && prev.effects_error == next.effects_error
+        && prev.effects_waiting == next.effects_waiting
+        && prev.effects_override == next.effects_override
+        && prev.effects_backlight_off == next.effects_backlight_off
+        && prev.active_rules == next.active_rules
+        && prev.automation_holders == next.automation_holders
+        && prev.effects_rgb != next.effects_rgb
 }
 
 /// Transition-driven writer updating `status.json` immediately on change or after `heartbeat_s`.
@@ -158,9 +183,22 @@ impl StatusTracker {
     pub fn maybe_write(&mut self, status: &DaemonStatus, force: bool) -> bool {
         let sig = status_sig(status);
         let due = (status.updated_ts - self.last_written_ts) >= self.heartbeat_s;
-        if (force || self.last_sig.as_ref() != Some(&sig) || due)
-            && write_json_atomic(&self.path, status, false).is_ok()
-        {
+        let should_write = if force || due {
+            true
+        } else {
+            match &self.last_sig {
+                None => true,
+                Some(prev) if prev == &sig => false,
+                Some(prev) if only_rgb_changed(prev, &sig) => {
+                    // Throttle animated RGB-only updates to >=1s while keeping profile/mode/error instant.
+                    (status.updated_ts - self.last_written_ts) >= 1.0
+                        || sig.effects_effect.as_deref() == Some("profile")
+                        || sig.effects_effect.as_deref() == Some("accent")
+                }
+                Some(_) => true,
+            }
+        };
+        if should_write && write_json_atomic(&self.path, status, false).is_ok() {
             self.last_sig = Some(sig);
             self.last_written_ts = status.updated_ts;
             return true;
@@ -547,13 +585,36 @@ impl IpcCommandHandler for DaemonRouter {
                             format!("unknown profile {name:?}"),
                         );
                     };
-                    if let Err(e) = self.sysfs.set_profile(prof) {
+                    let write_res = if self.sysfs.is_fake() {
+                        self.sysfs.set_profile(prof)
+                    } else {
+                        match self.dbus.set_profile(prof).await {
+                            Ok(_) => Ok(()),
+                            Err(_) => self.sysfs.set_profile(prof),
+                        }
+                    };
+                    if let Err(e) = write_res {
                         return IpcResponse::err(req.id, "backend", e.to_string());
                     }
+                    let cleared_sc = self.gm.lock().await.reconcile_external_profile(Some(prof));
                     let _ = update_hardware_state(&self.st_dir, |st| {
                         st.profile = Some(prof);
                     });
                     self.wake_notify.notify_one();
+                    if let Some(sc_id) = cleared_sc {
+                        self.hub
+                            .broadcast(&IpcEvent::new(
+                                IpcEventKind::ScenarioChanged,
+                                now_unix_s(),
+                                json!({
+                                    "active": false,
+                                    "scenario": serde_json::Value::Null,
+                                    "previous_scenario": sc_id,
+                                    "reason": "profile_changed"
+                                }),
+                            ))
+                            .await;
+                    }
                     let ev = IpcEvent::new(
                         IpcEventKind::ProfileChanged,
                         now_unix_s(),
@@ -819,7 +880,7 @@ where
             .into_iter()
             .any(|k| matches!(k, "PlatformProfile" | "ChargeControlEndThreshold")),
         "org.freedesktop.UPower" => changed_keys.into_iter().any(|k| k == "OnBattery"),
-        "org.freedesktop.UPower.PowerProfiles" => {
+        "org.freedesktop.UPower.PowerProfiles" | "net.hadess.PowerProfiles" => {
             changed_keys.into_iter().any(|k| k == "ActiveProfile")
         }
         "xyz.ljones.Aura" => changed_keys.into_iter().any(|k| k == "Brightness"),
@@ -1062,6 +1123,7 @@ pub async fn run_daemon(
     let mut session_bus: Option<zbus::Connection> = None;
     let mut idle_backoff_until: Option<std::time::Instant> = None;
     let mut last_auto_poll_mono = -1000.0_f64;
+    let mut last_metered_skip_mono: Option<f64> = None;
     let mut last_volt_ts = -1000.0_f64;
     let mono_start = std::time::Instant::now();
 
@@ -1139,6 +1201,7 @@ pub async fn run_daemon(
                     "type='signal',path='/xyz/ljones',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                     "type='signal',path='/org/freedesktop/UPower',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                     "type='signal',path='/org/freedesktop/UPower/PowerProfiles',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+                    "type='signal',path='/net/hadess/PowerProfiles',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                     "type='signal',path_namespace='/xyz/ljones/aura',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                 ] {
                     let _ = dbus_proxy.call::<_, _, ()>("AddMatch", &(rule,)).await;
@@ -1207,13 +1270,76 @@ pub async fn run_daemon(
         None
     };
 
+    let prof_watch_stop = Arc::new(AtomicBool::new(false));
+    let prof_watch_handle = if !sysfs.is_fake() {
+        let prof_path = sysfs.profile_path();
+        let wake_prof = wake_notify.clone();
+        let stop_flag = prof_watch_stop.clone();
+        std::thread::Builder::new()
+            .name("asusius-prof".into())
+            .spawn(move || {
+                use rustix::event::{poll, PollFd, PollFlags, Timespec};
+                use std::io::{Read, Seek, SeekFrom};
+                let Ok(mut file) = std::fs::File::open(&prof_path) else {
+                    return;
+                };
+                // Linux kernfs keeps POLLPRI asserted until seek(0)+read() runs on the same FD.
+                let read_fd = |f: &mut std::fs::File| -> Option<String> {
+                    f.seek(SeekFrom::Start(0)).ok()?;
+                    let mut buf = [0u8; 64];
+                    let n = f.read(&mut buf).ok()?;
+                    Some(String::from_utf8_lossy(&buf[..n]).trim().to_string())
+                };
+                let mut last_seen = read_fd(&mut file);
+                let timeout = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 500_000_000,
+                };
+                let mut err_streak: u32 = 0;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let mut fds = [PollFd::new(&file, PollFlags::PRI)];
+                    match poll(&mut fds, Some(&timeout)) {
+                        Ok(0) => {
+                            err_streak = 0;
+                        }
+                        Ok(_) => {
+                            let revents = fds[0].revents();
+                            if revents.contains(PollFlags::PRI) {
+                                err_streak = 0;
+                                let cur = read_fd(&mut file);
+                                if cur != last_seen {
+                                    last_seen = cur;
+                                    wake_prof.notify_one();
+                                }
+                            } else if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                                break;
+                            } else {
+                                err_streak = err_streak.saturating_add(1);
+                                if err_streak >= 3 {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
+
     let mut sigterm = signal(SignalKind::terminate()).ok();
     let mut sigint = signal(SignalKind::interrupt()).ok();
     let mut sighup = signal(SignalKind::hangup()).ok();
     let mut ext_rx = shutdown_rx;
+    let mut sleep_closed = false;
     let mut next_house_at = tokio::time::Instant::now() + Duration::from_secs(1);
     let mut last_fx_status = rgb.status().clone();
     let mut last_dgpu_active = shared_status.lock().await.dgpu_active;
+    let mut last_profile: Option<String> = shared_status.lock().await.profile.clone();
     let mut prev_cfg_snapshot = cfg.lock().await.clone();
     let mut last_rgb_profile: Option<String> = None;
     let mut last_rgb_cfg: Option<EffectsConfig> = None;
@@ -1233,7 +1359,11 @@ pub async fn run_daemon(
         };
 
         tokio::select! {
-            Some(going) = sleep_rx.recv() => {
+            res = sleep_rx.recv(), if !sleep_closed => {
+                let Some(going) = res else {
+                    sleep_closed = true;
+                    continue;
+                };
                 if going {
                     let tr = gm.lock().await.handle_prepare_for_sleep(true, &sysfs, dbus.as_ref()).await;
                     if matches!(tr, GameModeTransition::Restored(_)) {
@@ -1346,6 +1476,39 @@ pub async fn run_daemon(
                         .await;
                 }
 
+                if cur_st.profile != last_profile {
+                    last_profile = cur_st.profile.clone();
+                    rgb.invalidate_cache();
+                    let parsed_prof = cur_st
+                        .profile
+                        .as_deref()
+                        .and_then(|s| Profile::parse(s).ok());
+                    let cleared_sc = gm.lock().await.reconcile_external_profile(parsed_prof);
+                    if let Some(sc_id) = cleared_sc {
+                        cur_st.active_scenario = None;
+                        cur_st.active_scenario_owner = None;
+                        cur_st.game_mode_active = false;
+                        hub.broadcast(&IpcEvent::new(
+                            IpcEventKind::ScenarioChanged,
+                            now,
+                            json!({
+                                "active": false,
+                                "scenario": serde_json::Value::Null,
+                                "previous_scenario": sc_id,
+                                "reason": "external_profile_change"
+                            }),
+                        ))
+                        .await;
+                    }
+                    if let Some(ref p_str) = cur_st.profile {
+                        hub.broadcast(&IpcEvent::new(
+                            IpcEventKind::ProfileChanged,
+                            now,
+                            json!({"profile": p_str}),
+                        ))
+                        .await;
+                    }
+                }
                 let cur_on_ac = sysfs.on_ac();
                 if cur_on_ac != last_on_ac {
                     last_on_ac = cur_on_ac;
@@ -1358,11 +1521,16 @@ pub async fn run_daemon(
                 }
 
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
-                rgb.refresh_brightness_next_tick();
                 let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
                 let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
-                last_rgb_profile = cur_st.profile.clone();
-                last_rgb_cfg = Some(eff_cfg);
+                let settled = rgb.status().error.is_none()
+                    && !rgb.status().backlight_off
+                    && (rgb.last_written_rgb().is_some()
+                        || eff_cfg.active.as_deref().unwrap_or("off") == "off");
+                if settled {
+                    last_rgb_profile = cur_st.profile.clone();
+                    last_rgb_cfg = Some(eff_cfg);
+                }
                 let mut fx = rgb.status().clone();
                 fx.is_override = fx.is_override || is_ov;
                 if fx != last_fx_status {
@@ -1384,9 +1552,10 @@ pub async fn run_daemon(
                     .await;
                 }
                 let changed = tracker.maybe_write(&cur_st, false);
+                let state_prof = cur_st.profile.clone();
                 *shared_status.lock().await = cur_st;
                 if changed {
-                    hub.broadcast(&IpcEvent::new(IpcEventKind::StateUpdated, now, json!({"running": true}))).await;
+                    hub.broadcast(&IpcEvent::new(IpcEventKind::StateUpdated, now, json!({"running": true, "profile": state_prof}))).await;
                 }
             }
             _ = async {
@@ -1499,6 +1668,11 @@ pub async fn run_daemon(
                     if let Ok(Some(eff)) = updated_kbd.lock().map(|g| g.clone()) {
                         rgb.set_saved_effect(eff);
                     }
+                    if !step_out.log.is_empty() {
+                        if let Ok(p) = sysfs.get_profile() {
+                            cur_st.profile = Some(p.as_str().to_string());
+                        }
+                    }
                     let _ = append_automation_log(st_dir, &step_out.log);
                     cur_st.active_rules = step_out
                         .active
@@ -1577,6 +1751,40 @@ pub async fn run_daemon(
                     cur_st.battery_threshold = Some(restored_lim);
                 }
 
+                if cur_st.profile != last_profile {
+                    last_profile = cur_st.profile.clone();
+                    rgb.invalidate_cache();
+                    let parsed_prof = cur_st
+                        .profile
+                        .as_deref()
+                        .and_then(|s| Profile::parse(s).ok());
+                    let cleared_sc = gm.lock().await.reconcile_external_profile(parsed_prof);
+                    if let Some(sc_id) = cleared_sc {
+                        cur_st.active_scenario = None;
+                        cur_st.active_scenario_owner = None;
+                        cur_st.game_mode_active = false;
+                        hub.broadcast(&IpcEvent::new(
+                            IpcEventKind::ScenarioChanged,
+                            now,
+                            json!({
+                                "active": false,
+                                "scenario": serde_json::Value::Null,
+                                "previous_scenario": sc_id,
+                                "reason": "external_profile_change"
+                            }),
+                        ))
+                        .await;
+                    }
+                    if let Some(ref p_str) = cur_st.profile {
+                        hub.broadcast(&IpcEvent::new(
+                            IpcEventKind::ProfileChanged,
+                            now,
+                            json!({"profile": p_str}),
+                        ))
+                        .await;
+                    }
+                }
+
                 let cur_on_ac = sysfs.on_ac();
                 let ac_changed = cur_on_ac != last_on_ac;
                 if ac_changed {
@@ -1588,14 +1796,21 @@ pub async fn run_daemon(
                 let rgb_needs_tick = is_animated_effect(&eff_cfg)
                     || eff_cfg.active.as_deref() == Some("night")
                     || rgb.needs_flash_step(now)
+                    || rgb.needs_retry(now)
                     || ac_changed
                     || cur_st.profile != last_rgb_profile
                     || last_rgb_cfg.as_ref() != Some(&eff_cfg);
                 if rgb_needs_tick {
                     let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
                     let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
-                    last_rgb_profile = cur_st.profile.clone();
-                    last_rgb_cfg = Some(eff_cfg);
+                    let settled = rgb.status().error.is_none()
+                        && !rgb.status().backlight_off
+                        && (rgb.last_written_rgb().is_some()
+                            || eff_cfg.active.as_deref().unwrap_or("off") == "off");
+                    if settled {
+                        last_rgb_profile = cur_st.profile.clone();
+                        last_rgb_cfg = Some(eff_cfg);
+                    }
                 }
                 let mut fx = rgb.status().clone();
                 fx.is_override = fx.is_override || is_ov;
@@ -1615,28 +1830,39 @@ pub async fn run_daemon(
                 }
                 record_battery_voltage_if_due(&sysfs, st_dir, now, &mut last_volt_ts);
 
-                if scheduler.is_due_time_only(&cur_cfg.updates, now) {
-                    let metered = dbus.is_metered().await.unwrap_or(false);
-                    if scheduler.is_due(&cur_cfg.updates, now, metered)
+                let metered_cooldown_ok = last_metered_skip_mono
+                    .is_none_or(|t| (now_mono - t) >= 300.0);
+                if metered_cooldown_ok && scheduler.is_due_time_only(&cur_cfg.updates, now) {
+                    let metered = if cur_cfg.updates.respect_metered {
+                        dbus.is_metered().await.unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if metered {
+                        last_metered_skip_mono = Some(now_mono);
+                    } else if scheduler.is_due(&cur_cfg.updates, now, false)
                         && !sysfs.is_fake()
                         && updates_busy
                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
                     {
+                        last_metered_skip_mono = None;
                         scheduler.record_run(now, false);
                         let busy = updates_busy.clone();
                         let hub_bg = hub.clone();
                         let st_dir_bg = st_dir.to_path_buf();
                         let skip_unreach = cur_cfg.updates.skip_unreachable;
                         let notify_on = cur_cfg.updates.notify;
+                        let enabled_sources = cur_cfg.updates.sources.clone();
                         tokio::spawn(async move {
                             let runner = SystemUpdatesRunner::default();
                             if let Ok(rep) = runner
-                                .check_with_options_and_mode(
+                                .check_with_sources_and_mode(
                                     Path::new("/"),
                                     true,
                                     skip_unreach,
                                     false,
+                                    Some(&enabled_sources),
                                 )
                                 .await
                             {
@@ -1676,9 +1902,10 @@ pub async fn run_daemon(
                     .await;
                 }
                 let changed = tracker.maybe_write(&cur_st, false);
+                let state_prof = cur_st.profile.clone();
                 *shared_status.lock().await = cur_st;
                 if changed {
-                    hub.broadcast(&IpcEvent::new(IpcEventKind::StateUpdated, now, json!({"running": true}))).await;
+                    hub.broadcast(&IpcEvent::new(IpcEventKind::StateUpdated, now, json!({"running": true, "profile": state_prof}))).await;
                 }
             }
             _ = async {
@@ -1713,6 +1940,10 @@ pub async fn run_daemon(
     accept_task.abort();
     if let Some(t) = sys_signal_task {
         t.abort();
+    }
+    prof_watch_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = prof_watch_handle {
+        let _ = h.join();
     }
     if let Some((reader, forwarder)) = evdev_gesture_task {
         reader.abort();

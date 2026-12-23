@@ -246,3 +246,50 @@ async fn vertical_daemon_ipc_quiet_study_survives_idle_ticks_and_restores_confli
     let _ = sd_tx.send(true);
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn manual_scenario_reconciles_when_profile_changes_externally() {
+    let td = tempdir().unwrap();
+    let sys_dir = td.path().join("sys");
+    let st_dir = td.path().join("st");
+    setup_fx608jhr_fake_sys(&sys_dir);
+    fs::create_dir_all(&st_dir).unwrap();
+
+    let sysfs = SysfsBackend::with_root(&sys_dir);
+    let dbus = MockDbusTransport::default();
+    let quiet = builtin_scenarios()
+        .into_iter()
+        .find(|s| s.id == "quiet-study")
+        .unwrap();
+
+    let mut gm = GameModeController::new(&st_dir);
+    assert_eq!(
+        gm.apply_manual_scenario(&quiet, &sysfs, &dbus, 100.0).await,
+        GameModeTransition::Activated("quiet-study".into())
+    );
+    assert_eq!(gm.active_scenario_id(), Some("quiet-study"));
+    assert!(st_dir.join("active-scenario.json").exists());
+
+    // Matching profile keeps manual scenario active.
+    assert_eq!(gm.reconcile_external_profile(Some(Profile::Quiet)), None);
+    assert_eq!(gm.active_scenario_id(), Some("quiet-study"));
+
+    // Diverging profile clears stale manual scenario and removes active-scenario.json.
+    assert_eq!(
+        gm.reconcile_external_profile(Some(Profile::Balanced)).as_deref(),
+        Some("quiet-study")
+    );
+    assert_eq!(gm.active_scenario_id(), None);
+    assert!(!st_dir.join("active-scenario.json").exists());
+
+    // Startup recovery also clears a stale manual snapshot whose applied_profile disagrees with sysfs.
+    assert_eq!(
+        gm.apply_manual_scenario(&quiet, &sysfs, &dbus, 200.0).await,
+        GameModeTransition::Activated("quiet-study".into())
+    );
+    sysfs.set_profile(Profile::Balanced).unwrap();
+    let mut gm2 = GameModeController::new(&st_dir);
+    let _ = gm2.recover_on_startup(&sysfs, &dbus).await;
+    assert_eq!(gm2.active_scenario_id(), None);
+    assert!(!st_dir.join("active-scenario.json").exists());
+}
