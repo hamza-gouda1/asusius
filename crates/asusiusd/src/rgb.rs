@@ -912,6 +912,10 @@ impl RgbRunner {
                 self.restore_saved(dbus).await;
             } else {
                 self.status = EffectsStatus::default();
+                self.writes = 0;
+                self.last_written_rgb = None;
+                self.last_written_effect = None;
+                self.smoother.reset();
             }
             if !self.active_dirty {
                 self.flash_dirty = false;

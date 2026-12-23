@@ -1245,13 +1245,14 @@ async fn run_bg_loop(
                             .is_ok()
                         {
                             let s_arc = Arc::clone(&sampler);
-                            let in_fl = Arc::clone(&in_flight_sample);
+                            let _in_fl_guard = ResetFlag(Arc::clone(&in_flight_sample));
                             let ts_arc = Arc::clone(&telemetry_store);
                             let mh_arc = Arc::clone(&mem_history);
                             let lg_arc = Arc::clone(&last_gpu_snap);
                             let tx = ev_tx.clone();
                             let do_slow = tick_count % 4 == 2;
                             tokio::task::spawn_blocking(move || {
+                                let _guard = _in_fl_guard;
                                 let snap = s_arc
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -1280,7 +1281,6 @@ async fn run_bg_loop(
                                     );
                                 }
                                 let _ = tx.try_send(GuiEvent::Telemetry(Box::new(snap)));
-                                in_fl.store(false, Ordering::SeqCst);
                             });
                         }
                     }
@@ -1521,6 +1521,14 @@ async fn write_kbd_state_sysfs(
 type SharedGpuSnap =
     Arc<std::sync::Mutex<(Vec<NvmlProcessEntry>, Option<f64>, Vec<DrmClientEntry>)>>;
 
+struct ResetFlag(Arc<AtomicBool>);
+
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn spawn_collect_processes(
     ctx: Arc<BackendCtx>,
     proc_state: Arc<std::sync::Mutex<(ProcessWalker, AppMemoryTracker)>>,
@@ -1535,7 +1543,9 @@ fn spawn_collect_processes(
     {
         return;
     }
+    let _in_fl_guard = ResetFlag(in_flight);
     tokio::task::spawn_blocking(move || {
+        let _guard = _in_fl_guard;
         let (dgpu_procs, dgpu_util, igpu_clients) = last_gpu_snap
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1552,8 +1562,6 @@ fn spawn_collect_processes(
             &igpu_clients,
             &ev_tx,
         );
-        drop(ps);
-        in_flight.store(false, Ordering::SeqCst);
     });
 }
 

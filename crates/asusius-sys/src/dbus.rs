@@ -1120,8 +1120,9 @@ impl DbusTransport for ZbusTransport {
                 return Err(AsusiusError::Backend(e.to_string()));
             }
             let cached_mode = *self.last_aura_mode.read().await;
-            if cached_mode != Some(effect.mode) {
-                let _ = proxy.set_property("LedMode", effect.mode).await;
+            if cached_mode != Some(effect.mode)
+                && proxy.set_property("LedMode", effect.mode).await.is_ok()
+            {
                 *self.last_aura_mode.write().await = Some(effect.mode);
             }
             Ok(())

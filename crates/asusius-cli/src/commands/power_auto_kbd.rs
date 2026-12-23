@@ -1027,7 +1027,24 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             expected: None,
                         };
                         if AppConfig::apply_patch(Some(&cfg_p), &patch).is_ok() {
-                            let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                            if send_ipc_sync(IpcOp::Reload, json!({})).is_ok() {
+                                // Wait briefly for asusiusd to restore prior hardware state before
+                                // writing the new effect so restore_saved cannot race and overwrite it.
+                                for _ in 0..10 {
+                                    match send_ipc_sync(IpcOp::Status, json!({})) {
+                                        Ok(st)
+                                            if st
+                                                .pointer("/effects/running")
+                                                .and_then(|v| v.as_bool())
+                                                == Some(false) =>
+                                        {
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                        _ => std::thread::sleep(Duration::from_millis(25)),
+                                    }
+                                }
+                            }
                             cleared_effect = Some(prev_eff);
                         }
                     }
