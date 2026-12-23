@@ -1149,6 +1149,8 @@ impl PageWidget for FansPage {
                     Ok(_) => {
                         self.ui.status.set_visible(false);
                         self.ui.frame.set_sensitive(true);
+                        self.ui.presets_bar.set_sensitive(true);
+                        self.ui.point_controls.set_sensitive(true);
                         self.ui.enable_sw.set_sensitive(true);
                         let st = self.ui.state.borrow();
                         let cur_prof = st.requested_profile;
@@ -1164,9 +1166,15 @@ impl PageWidget for FansPage {
                         show_active_fan(&self.ui);
                     }
                     Err(e) => {
+                        // Keep toolbar_box (profile_dd) sensitive so the user can switch profiles!
                         self.ui.canvas.set_enabled(false);
-                        self.ui.frame.set_sensitive(false);
+                        self.ui.frame.set_sensitive(true);
+                        self.ui.presets_bar.set_sensitive(false);
+                        self.ui.point_controls.set_sensitive(false);
                         self.ui.enable_sw.set_sensitive(false);
+                        for btn in self.ui.fan_buttons.values() {
+                            btn.set_sensitive(false);
+                        }
                         self.ui.auto_cta.set_visible(false);
                         self.ui.temp_spin.set_sensitive(false);
                         self.ui.speed_spin.set_sensitive(false);
@@ -1203,8 +1211,13 @@ fn start_profile_fetch(ui: &Rc<UiRefs>, target: Profile) {
     let req_id = ui.state.borrow_mut().begin_fetch(target);
     ui.profile_dd.set_tooltip_text(Some(target.cli_name()));
     ui.canvas.set_enabled(false);
-    ui.frame.set_sensitive(false);
+    ui.frame.set_sensitive(true);
+    ui.presets_bar.set_sensitive(false);
+    ui.point_controls.set_sensitive(false);
     ui.enable_sw.set_sensitive(false);
+    for btn in ui.fan_buttons.values() {
+        btn.set_sensitive(false);
+    }
     ui.auto_cta.set_visible(false);
     ui.temp_spin.set_sensitive(false);
     ui.speed_spin.set_sensitive(false);

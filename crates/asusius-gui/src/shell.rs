@@ -1575,9 +1575,27 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
         }
         GuiEvent::IpcPush(ipc_ev) => {
             match ipc_ev.event {
-                IpcEventKind::ProfileChanged | IpcEventKind::ScenarioChanged => {
+                IpcEventKind::ProfileChanged => {
                     if let Some(p) = ipc_ev.data.get("profile").and_then(|v| v.as_str()) {
                         update_profile_chip_ui(&st, Some(p));
+                        if let Some(ref mut last) = st.last_status {
+                            last.profile = Some(p.to_string());
+                        }
+                    }
+                }
+                IpcEventKind::ScenarioChanged => {
+                    if let Some(p) = ipc_ev.data.get("profile").and_then(|v| v.as_str()) {
+                        update_profile_chip_ui(&st, Some(p));
+                        if let Some(ref mut last) = st.last_status {
+                            last.profile = Some(p.to_string());
+                        }
+                    }
+                    if let Some(ref mut last) = st.last_status {
+                        if let Some(sc_v) = ipc_ev.data.get("scenario") {
+                            last.active_scenario = sc_v.as_str().map(ToString::to_string);
+                        } else if let Some(id_v) = ipc_ev.data.get("id") {
+                            last.active_scenario = id_v.as_str().map(ToString::to_string);
+                        }
                     }
                 }
                 IpcEventKind::UpdatesChanged => {
@@ -1592,9 +1610,46 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                         st.hub.send(GuiCommand::FetchDgpuCulprits);
                     }
                 }
-                IpcEventKind::EffectsChanged
-                | IpcEventKind::StateUpdated
-                | IpcEventKind::DaemonStopping
+                IpcEventKind::EffectsChanged => {
+                    if let Some(ref mut last) = st.last_status {
+                        if let Some(r) = ipc_ev.data.get("running").and_then(|v| v.as_bool()) {
+                            last.effects.running = r;
+                        }
+                        if let Some(ev_eff) = ipc_ev.data.get("effect") {
+                            last.effects.effect = ev_eff.as_str().map(ToString::to_string);
+                        }
+                        if let Some(ev_rgb) = ipc_ev.data.get("rgb") {
+                            last.effects.rgb = ev_rgb.as_str().map(ToString::to_string);
+                        }
+                        if let Some(ev_err) = ipc_ev.data.get("error") {
+                            last.effects.error = ev_err.as_str().map(ToString::to_string);
+                        }
+                        if let Some(ev_w) = ipc_ev.data.get("waiting") {
+                            last.effects.waiting = ev_w.as_str().map(ToString::to_string);
+                        }
+                        if let Some(ov) = ipc_ev.data.get("override").and_then(|v| v.as_bool()) {
+                            last.effects.overridden = ov;
+                        }
+                        if let Some(bo) = ipc_ev.data.get("backlight_off").and_then(|v| v.as_bool())
+                        {
+                            last.effects.backlight_off = bo;
+                        }
+                    }
+                }
+                IpcEventKind::StateUpdated => {
+                    if let Some(p) = ipc_ev.data.get("profile").and_then(|v| v.as_str()) {
+                        update_profile_chip_ui(&st, Some(p));
+                        if let Some(ref mut last) = st.last_status {
+                            last.profile = Some(p.to_string());
+                        }
+                    }
+                    if let Some(ref mut last) = st.last_status {
+                        if let Some(sc_v) = ipc_ev.data.get("active_scenario") {
+                            last.active_scenario = sc_v.as_str().map(ToString::to_string);
+                        }
+                    }
+                }
+                IpcEventKind::DaemonStopping
                 | IpcEventKind::SubscriptionLagged
                 | IpcEventKind::TouchpadGesture => {}
             }

@@ -762,7 +762,7 @@ impl PageWidget for AutomationPage {
 
     fn on_event(&mut self, ev: &GuiEvent) {
         match ev {
-            GuiEvent::ActionOk(msg) if msg == "Configuration saved" => {
+            GuiEvent::ActionOk(msg) if msg == "Saved" || msg.starts_with("Saved ·") => {
                 rebuild_rules_and_suggestions(&self.ui);
                 self.ui.ctx.hub.send(GuiCommand::FetchDaemonActivity);
             }

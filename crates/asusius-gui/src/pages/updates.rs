@@ -837,7 +837,10 @@ impl UpdatesPage {
                         }
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    if err.matches(gtk4::DialogError::Dismissed) {
+                        return;
+                    }
                     let dir = asusius_core::config::state_dir().join("manifests");
                     let _ = std::fs::create_dir_all(&dir);
                     let fallback = dir.join(format!("available-updates-{ts}.json"));

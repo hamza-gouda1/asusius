@@ -711,6 +711,8 @@ struct UiRefs {
     source_hw_btn: gtk4::ToggleButton,
     source_soft_btn: gtk4::ToggleButton,
     hw_online: Cell<bool>,
+    pending_hw_write: Cell<bool>,
+    pending_soft_write: Cell<bool>,
     hw_err_active: Cell<bool>,
     mode_dd: adw::ComboRow,
     blend_row: adw::SwitchRow,
@@ -1183,6 +1185,8 @@ impl KeyboardPage {
             source_hw_btn: source_hw_btn.clone(),
             source_soft_btn: source_soft_btn.clone(),
             hw_online: Cell::new(true),
+            pending_hw_write: Cell::new(false),
+            pending_soft_write: Cell::new(false),
             hw_err_active: Cell::new(false),
             mode_dd: mode_dd.clone(),
             blend_row: blend_row.clone(),
@@ -1635,6 +1639,7 @@ impl PageWidget for KeyboardPage {
 
         if released {
             if let Some(eff) = hw_pending {
+                self.ui.pending_hw_write.set(true);
                 self.ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff));
             }
         }
@@ -1687,8 +1692,10 @@ impl PageWidget for KeyboardPage {
             && self.ui.form.borrow().blend
         {
             "Breathe with Two colours: asusiusd fades Colour 1 – Colour 2; the firmware Breathe returns when effects are Off."
+        } else if status.running && fx.running && fx.overridden {
+            "A rule currently overrides keyboard lighting; applying hardware mode clears the manual software effect, not the rule."
         } else if status.running && fx.running {
-            "Paused while a software effect runs; it returns when effects are Off."
+            "Paused while a software effect runs; it turns off the active effect when you click Apply."
         } else {
             HW_NOTE
         };
@@ -1697,6 +1704,36 @@ impl PageWidget for KeyboardPage {
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
+        if let GuiEvent::ActionOk(msg) = ev {
+            if msg == "Keyboard hardware effect applied" {
+                self.ui.pending_hw_write.set(false);
+            } else if msg == "Saved" || msg.starts_with("Saved ·") {
+                self.ui.pending_soft_write.set(false);
+            }
+            return;
+        }
+        if let GuiEvent::ActionErr(_) = ev {
+            let had_hw = self.ui.pending_hw_write.replace(false);
+            let had_soft = self.ui.pending_soft_write.replace(false);
+            if had_hw || had_soft {
+                // Roll back optimistic local state by re-reading actual hardware + config.
+                self.ui.ctx.hub.send(GuiCommand::FetchKbdState);
+            }
+            return;
+        }
+        if let GuiEvent::IpcPush(ipc_ev) = ev {
+            if ipc_ev.event == asusius_core::ipc::IpcEventKind::ProfileChanged {
+                if let Some(p) = ipc_ev
+                    .data
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Profile::parse(s).ok())
+                {
+                    self.ui.soft.borrow_mut().active_profile = Some(p);
+                }
+            }
+            return;
+        }
         if let GuiEvent::KbdStateLoaded {
             brightness,
             rgb,
@@ -2011,6 +2048,7 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
 
     if use_blend_soft {
         // TUF 2-colour Breathe software-gradient bridge: apply Breathe firmware + gradient effect
+        ui.pending_hw_write.set(true);
         ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff.clone()));
         let (prev_fx, next_fx, need_start) = {
             let mut s = ui.soft.borrow_mut();
@@ -2099,9 +2137,11 @@ fn apply_hardware(ui: &Rc<UiRefs>) {
                 });
             }
             if !wait_for_daemon {
+                ui.pending_hw_write.set(true);
                 ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff));
             }
         } else {
+            ui.pending_hw_write.set(true);
             ui.ctx.hub.send(GuiCommand::SetKbdEffect(eff));
         }
     }
@@ -2443,6 +2483,7 @@ fn apply_software(ui: &Rc<UiRefs>) {
     if ui.source_soft_btn.is_active() {
         ui.apply_effect_btn.set_sensitive(false);
     }
+    ui.pending_soft_write.set(true);
     ui.ctx.hub.send(GuiCommand::PatchAppConfig {
         patch: ConfigPatch::SetEffects {
             expected: Some(prev_fx),
@@ -2500,15 +2541,6 @@ fn apply_aura_mood(ui: &Rc<UiRefs>, mood: AuraMoodSpec) {
     ui.quiet_soft.set(false);
     rebuild_soft_param_rows(ui);
 
-    if mood.effect == Some("accent") {
-        let mut f = ui.form.borrow_mut();
-        f.current.mode = 0;
-        f.current.colour1 = rgb;
-        let hw_eff = f.current.clone();
-        drop(f);
-        ui.ctx.hub.send(GuiCommand::SetKbdEffect(hw_eff));
-    }
-
     ui.preview.set_rgb(rgb, bri);
     sync_hud_pill(
         ui,
@@ -2525,7 +2557,17 @@ fn apply_aura_mood(ui: &Rc<UiRefs>, mood: AuraMoodSpec) {
     } else {
         ui.source_hw_btn.set_active(true);
     }
+    // Patch config and reload daemon first so any running effect stops before hardware write.
     apply_software(ui);
+    if mood.effect == Some("accent") && !ui.soft.borrow().daemon_running {
+        let mut f = ui.form.borrow_mut();
+        f.current.mode = 0;
+        f.current.colour1 = rgb;
+        let hw_eff = f.current.clone();
+        drop(f);
+        ui.pending_hw_write.set(true);
+        ui.ctx.hub.send(GuiCommand::SetKbdEffect(hw_eff));
+    }
     (ui.ctx.toast)(&format!("Applied {} preset", mood.title));
 }
 

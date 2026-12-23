@@ -233,6 +233,7 @@ struct UiRefs {
     last_cpu_tuning: RefCell<CpuTuningState>,
     quiet_cpu_tuning: Cell<bool>,
     pending_limit_writes: Cell<usize>,
+    pending_limit_names: RefCell<BTreeSet<String>>,
 
     // Telemetry state for temp unit refresh
     last_snap: RefCell<Option<TelemetrySnapshot>>,
@@ -542,6 +543,7 @@ impl PerformancePage {
             last_cpu_tuning: RefCell::new(CpuTuningState::default()),
             quiet_cpu_tuning: Cell::new(false),
             pending_limit_writes: Cell::new(0),
+            pending_limit_names: RefCell::new(BTreeSet::new()),
             last_snap: RefCell::new(None),
             temp_unit: RefCell::new("C".into()),
         });
@@ -1982,6 +1984,13 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
                         return;
                     };
                     u2.pending_limit_writes.set(changes.len());
+                    {
+                        let mut names = u2.pending_limit_names.borrow_mut();
+                        names.clear();
+                        for (lr, _) in &changes {
+                            names.insert(lr.name.clone());
+                        }
+                    }
                     for (lr, v) in &changes {
                         u2.ctx.hub.send(GuiCommand::SetPowerLimit {
                             name: lr.name.clone(),
@@ -2262,14 +2271,35 @@ impl PageWidget for PerformancePage {
                 *self.ui.last_attrs.borrow_mut() = attrs.clone();
                 rebuild_limits_and_attrs(&self.ui);
             }
-            GuiEvent::ActionOk(_) | GuiEvent::ActionErr(_) => {
+            GuiEvent::ActionOk(msg) => {
+                let matched_name = self
+                    .ui
+                    .pending_limit_names
+                    .borrow()
+                    .iter()
+                    .find(|n| msg.starts_with(&format!("{n} set to ")))
+                    .cloned();
+                if let Some(name) = matched_name {
+                    self.ui.pending_limit_names.borrow_mut().remove(&name);
+                    let rem = self.ui.pending_limit_writes.get();
+                    if rem > 0 {
+                        let next = rem - 1;
+                        self.ui.pending_limit_writes.set(next);
+                        if next == 0 {
+                            self.ui.ctx.hub.send(GuiCommand::FetchPowerAndFirmware);
+                        }
+                    }
+                }
+            }
+            GuiEvent::ActionErr(_) => {
                 let rem = self.ui.pending_limit_writes.get();
                 if rem > 0 {
                     let next = rem - 1;
                     self.ui.pending_limit_writes.set(next);
                     if next == 0 {
-                        self.ui.ctx.hub.send(GuiCommand::FetchPowerAndFirmware);
+                        self.ui.pending_limit_names.borrow_mut().clear();
                     }
+                    self.ui.ctx.hub.send(GuiCommand::FetchPowerAndFirmware);
                 }
             }
             _ => {}
