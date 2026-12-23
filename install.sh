@@ -281,7 +281,7 @@ cargo_workspace_version() {
 }
 
 verify_prebuilt_binaries() {
-    local expected_ver ver_out gui_help
+    local expected_ver ver_out helper_ver gui_help
     have_prebuilt_binaries || {
         echo "Missing prebuilt Rust binaries in $BIN_SRC" >&2
         return 1
@@ -290,6 +290,11 @@ verify_prebuilt_binaries() {
     ver_out=$("$BIN_SRC/asusius" --version 2>&1 || true)
     if [ -n "$expected_ver" ] && [[ "$ver_out" != *"$expected_ver"* ]]; then
         echo "Prebuilt binary version mismatch in $BIN_SRC: expected $expected_ver, got '$ver_out'" >&2
+        return 1
+    fi
+    helper_ver=$("$BIN_SRC/asusius-helper" --version 2>&1 || true)
+    if [ -n "$expected_ver" ] && [[ "$helper_ver" != *"$expected_ver"* ]]; then
+        echo "Prebuilt helper version mismatch in $BIN_SRC: expected $expected_ver, got '$helper_ver'" >&2
         return 1
     fi
     gui_help=$("$BIN_SRC/asusius-gui" --help 2>&1 || true)
@@ -1116,8 +1121,20 @@ do_install() {
     if [ "${XDG_SESSION_TYPE:-}" = x11 ]; then
         say "note: X11 session detected; GNOME Wayland is recommended for native touchpad gesture handling."
     fi
-    for helper in /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper; do
-        if [ -e "$helper" ]; then helper_found=1; break; fi
+    local local_helper="$APP_DIR/bin/asusius-helper"
+    for helper in /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/local/libexec/asusius-helper; do
+        if [ -e "$helper" ]; then
+            helper_found=1
+            if [ -f "$local_helper" ] && ! cmp -s "$local_helper" "$helper"; then
+                if [ "$(id -u)" -eq 0 ] && [ "$DRY" = 0 ]; then
+                    act install -Dm0755 "$local_helper" "$helper"
+                    say "updated privileged helper: $helper"
+                else
+                    say "WARNING: stale privileged helper detected at $helper (differs from $local_helper)"
+                    say "  update it with: sudo install -Dm755 $local_helper $helper"
+                fi
+            fi
+        fi
     done
     if [ "$SYSTEM" = 0 ] && [ "$helper_found" = 0 ]; then
         say "note: optional root-only sysfs writes through pkexec need the helper (run ./install.sh --system to inspect sudo commands)."

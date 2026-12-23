@@ -431,6 +431,16 @@ if ASUSIUS_BIN_SRC="$T/b6-partial" ASUSIUS_SKIP_RUST_BUILD=1 \
     "$ROOT/install.sh" --no-hotkey --no-extension --no-daemon >/dev/null 2>&1; then
     fail "upgrade with missing helper unexpectedly succeeded"
 fi
+mkdir -p "$T/b6-stale-helper"
+for b in asusius asusius-gui asusiusd; do
+    cp -f "$T/b6-good/$b" "$T/b6-stale-helper/$b"
+done
+printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "asusius-helper 0.0.1"; fi\nexit 0\n' >"$T/b6-stale-helper/asusius-helper"
+chmod +x "$T/b6-stale-helper/asusius-helper"
+if ASUSIUS_BIN_SRC="$T/b6-stale-helper" ASUSIUS_SKIP_RUST_BUILD=1 \
+    "$ROOT/install.sh" --prebuilt --no-hotkey --no-extension --no-daemon >/dev/null 2>&1; then
+    fail "prebuilt install with mismatched helper version unexpectedly succeeded"
+fi
 for b in asusius asusius-gui asusiusd; do
     "$HOME/.local/bin/$b" >/dev/null || fail "previous $b launcher broke after failed upgrade"
 done
