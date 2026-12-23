@@ -218,3 +218,57 @@ fn mcp_read_and_write_tools_work_cleanly_without_asusd() {
         Some(Profile::Performance)
     );
 }
+
+#[test]
+fn inspect_helper_parity_detects_drift_and_policy_mismatch() {
+    let td = tempdir().unwrap();
+    let sys_helper = td.path().join("usr-asusius-helper");
+    let local_helper = td.path().join("local-asusius-helper");
+    let policy = td.path().join("io.github.hamzagouda.asusius.policy");
+
+    fs::write(&sys_helper, b"old-helper-binary").unwrap();
+    fs::write(&local_helper, b"new-helper-binary").unwrap();
+    fs::write(
+        &policy,
+        format!(
+            "<policyconfig><action id=\"test\"><defaults/><annotate key=\"org.freedesktop.policykit.exec.path\">{}</annotate></action></policyconfig>",
+            sys_helper.display()
+        ),
+    )
+    .unwrap();
+
+    let drifted = asusius_cli::inspect_helper_parity(&sys_helper, Some(&local_helper), &policy);
+    assert_eq!(drifted["in_sync"], false);
+    assert_eq!(drifted["polkit_policy_present"], true);
+    assert_eq!(drifted["polkit_policy_matches"], true);
+    let fix_cmd = drifted["fix_cmd"].as_str().unwrap();
+    assert!(fix_cmd.starts_with("sudo install -Dm755 "));
+    assert!(fix_cmd.contains(&local_helper.display().to_string()));
+    assert!(fix_cmd.contains(&sys_helper.display().to_string()));
+
+    // Sync binaries and verify in_sync flips to true with no fix_cmd.
+    fs::write(&sys_helper, b"new-helper-binary").unwrap();
+    let synced = asusius_cli::inspect_helper_parity(&sys_helper, Some(&local_helper), &policy);
+    assert_eq!(synced["in_sync"], true);
+    assert!(synced["fix_cmd"].is_null());
+
+    // Wrong exec.path in polkit policy is flagged.
+    fs::write(
+        &policy,
+        "<policyconfig><action id=\"test\"><annotate key=\"org.freedesktop.policykit.exec.path\">/opt/wrong-helper</annotate></action></policyconfig>",
+    )
+    .unwrap();
+    let bad_pol = asusius_cli::inspect_helper_parity(&sys_helper, Some(&local_helper), &policy);
+    assert_eq!(bad_pol["polkit_policy_present"], true);
+    assert_eq!(bad_pol["polkit_policy_matches"], false);
+    assert_eq!(bad_pol["polkit_policy_exec_path"], "/opt/wrong-helper");
+
+    // Missing polkit policy is flagged.
+    let missing_pol = asusius_cli::inspect_helper_parity(
+        &sys_helper,
+        Some(&local_helper),
+        &td.path().join("missing.policy"),
+    );
+    assert_eq!(missing_pol["polkit_policy_present"], false);
+    assert_eq!(missing_pol["polkit_policy_matches"], false);
+}

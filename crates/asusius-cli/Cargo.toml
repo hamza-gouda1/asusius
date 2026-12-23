@@ -19,8 +19,10 @@ path = "src/main.rs"
 asusius-core.workspace = true
 asusius-sys.workspace = true
 clap.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

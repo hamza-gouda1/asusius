@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use asusius_core::automation::{slugify_rule_id, AutomationRule, RuleAction, RuleTrigger};
 use asusius_core::config::{
     config_path, runtime_dir, state_dir, update_hardware_state, write_json_atomic, AppConfig,
+    ConfigPatch,
 };
 use asusius_core::ipc::IpcOp;
 use asusius_core::models::{
@@ -1010,7 +1011,27 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 return (1, format!("error: {e}"));
             }
             let mut backend = "sysfs";
+            let mut cleared_effect: Option<String> = None;
             if !dry_run {
+                // Pause/clear any active daemon software effect so it won't overwrite manual RGB.
+                let cfg_p = config_path();
+                if let Ok(mut cfg) = AppConfig::load(Some(&cfg_p)) {
+                    if let Some(prev_eff) = cfg
+                        .effects
+                        .active
+                        .take()
+                        .filter(|s| !s.is_empty() && s != "off")
+                    {
+                        let patch = ConfigPatch::SetEffects {
+                            value: cfg.effects,
+                            expected: None,
+                        };
+                        if AppConfig::apply_patch(Some(&cfg_p), &patch).is_ok() {
+                            let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                            cleared_effect = Some(prev_eff);
+                        }
+                    }
+                }
                 if sysfs.is_fake() {
                     if sysfs.has_kbd_rgb_sysfs() {
                         if let Err(e) = sysfs.set_kbd_effect_sysfs(&eff, true) {
@@ -1092,8 +1113,13 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                     }
                 }
             }
-            let payload =
-                json!({"ok": true, "dry_run": dry_run, "backend": backend, "effect": eff});
+            let payload = json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "backend": backend,
+                "cleared_effect": cleared_effect,
+                "effect": eff,
+            });
             (
                 0,
                 if as_json {

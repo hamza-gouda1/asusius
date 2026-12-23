@@ -23,9 +23,9 @@ use asusius_core::ipc::{IpcOp, IpcRequest};
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::QuirkRegistry;
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
-use asusius_sys::culprits::detect_dgpu_culprits;
+use asusius_sys::culprits::detect_dgpu_culprits_with;
 use asusius_sys::dbus::{asusd_is_running, DbusTransport, ZbusTransport};
-use asusius_sys::nvml::DgpuStateMachine;
+use asusius_sys::nvml::{DgpuStateMachine, NvidiaSmiFallbackProvider};
 use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
@@ -246,7 +246,8 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
         }
         Command::Telemetry => {
             let (pct, st, w) = sysfs.read_battery_snapshot();
-            let culprits = detect_dgpu_culprits(&sysfs);
+            let prov = NvidiaSmiFallbackProvider::default();
+            let culprits = detect_dgpu_culprits_with(&sysfs, &prov);
             let cpu_temp_c = sysfs.read_cpu_temp_c();
             let fan_rpm = sysfs.read_fan_rpms();
             let profile = sysfs.get_profile().ok().map(|p| p.as_str().to_string());
@@ -480,7 +481,8 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             }
         },
         Command::Culprits => {
-            let rep = detect_dgpu_culprits(&sysfs);
+            let prov = NvidiaSmiFallbackProvider::default();
+            let rep = detect_dgpu_culprits_with(&sysfs, &prov);
             let out = if as_json {
                 serde_json::to_string_pretty(&rep).unwrap_or_default()
             } else if !rep.present {
@@ -1231,6 +1233,30 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         let helper_path = resolved_helper
             .exists()
             .then(|| resolved_helper.display().to_string());
+        let local_helper = find_local_helper_bin(&resolved_helper);
+        let helper_status = inspect_helper_parity(
+            &resolved_helper,
+            local_helper.as_deref(),
+            Path::new("/usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy"),
+        );
+        let daemon_health = probe_daemon_health();
+        let kbd_mode_path = sysfs.kbd_dir().join("kbd_rgb_mode");
+        let kbd_rgb_mode_writable = kbd_mode_path.exists() && is_path_writable(&kbd_mode_path);
+        let prof_path = sysfs.profile_path();
+        let platform_profile_writable = prof_path.exists() && is_path_writable(&prof_path);
+        let dgpu_power = sysfs
+            .display_devices()
+            .into_iter()
+            .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"))
+            .map(|d| {
+                let (rt, ps) = asusius_sys::sysfs::SysfsBackend::runtime_state(&d.dir);
+                json!({
+                    "pci_addr": d.addr,
+                    "runtime_status": rt,
+                    "power_state": ps,
+                })
+            })
+            .unwrap_or(Value::Null);
 
         let ext_uuid = "asusius-quick@hamza-gouda";
         let mut ext_dirs = Vec::new();
@@ -1266,6 +1292,13 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "supergfxctl": probe_cmd_first_line("supergfxctl", &["--version"], ctx),
             "gnome_shell": probe_cmd_first_line("gnome-shell", &["--version"], ctx),
             "polkit_helper": helper_path,
+            "helper_status": helper_status,
+            "daemon_health": daemon_health,
+            "sysfs_perms": {
+                "platform_profile_writable": platform_profile_writable,
+                "kbd_rgb_mode_writable": kbd_rgb_mode_writable,
+            },
+            "dgpu_power": dgpu_power,
             "extension_installed": extension_installed,
             "services": {
                 "asusd": probe_systemctl_active("asusd.service", false),
@@ -1346,6 +1379,172 @@ fn probe_systemctl_active(unit: &str, user: bool) -> Option<String> {
         return Some(el.to_string());
     }
     Some(line.to_string())
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(hex::encode(digest))
+}
+
+fn probe_helper_version(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let out = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next()?.trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
+fn parse_policy_exec_path(xml: &str) -> Option<String> {
+    let key = "org.freedesktop.policykit.exec.path";
+    let pos = xml.find(key)?;
+    let rest = &xml[pos + key.len()..];
+    let gt = rest.find('>')?;
+    let after = &rest[gt + 1..];
+    let lt = after.find("</annotate>")?;
+    let val = after[..lt].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+fn find_local_helper_bin(system_helper: &Path) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            candidates.push(Path::new(&home).join(".local/share/asusius/bin/asusius-helper"));
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("asusius-helper"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file() && p != system_helper)
+}
+
+/// Compare the resolved system helper against any local user helper and polkit action policy.
+pub fn inspect_helper_parity(
+    sys_helper: &Path,
+    local_helper: Option<&Path>,
+    policy_path: &Path,
+) -> Value {
+    let sys_exists = sys_helper.is_file();
+    let sys_sha = sys_exists.then(|| sha256_file(sys_helper)).flatten();
+    let sys_ver = sys_exists.then(|| probe_helper_version(sys_helper)).flatten();
+    let local_sha = local_helper.and_then(sha256_file);
+    let local_ver = local_helper.and_then(probe_helper_version);
+
+    let in_sync = match (sys_sha.as_deref(), local_sha.as_deref()) {
+        (Some(s), Some(l)) => s == l,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let policy_xml = fs::read_to_string(policy_path).ok();
+    let policy_present = policy_xml.is_some();
+    let policy_exec_path = policy_xml.as_deref().and_then(parse_policy_exec_path);
+    let policy_matches = policy_exec_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p) == sys_helper);
+    let fix_cmd = (!in_sync)
+        .then(|| {
+            local_helper.map(|lp| {
+                format!(
+                    "sudo install -Dm755 {} {}",
+                    lp.display(),
+                    sys_helper.display()
+                )
+            })
+        })
+        .flatten();
+
+    json!({
+        "path": sys_exists.then(|| sys_helper.display().to_string()),
+        "version": sys_ver,
+        "sha256": sys_sha,
+        "local_path": local_helper.map(|p| p.display().to_string()),
+        "local_version": local_ver,
+        "local_sha256": local_sha,
+        "in_sync": in_sync,
+        "polkit_policy_present": policy_present,
+        "polkit_policy_exec_path": policy_exec_path,
+        "polkit_policy_matches": policy_matches,
+        "fix_cmd": fix_cmd,
+    })
+}
+
+fn is_path_writable(path: &Path) -> bool {
+    fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+fn probe_daemon_health() -> Value {
+    let mut active_state = None;
+    let mut result = None;
+    let mut n_restarts = None;
+    let mut memory_bytes = None;
+    if let Ok(out) = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "asusiusd.service",
+            "-p",
+            "ActiveState",
+            "-p",
+            "Result",
+            "-p",
+            "NRestarts",
+            "-p",
+            "MemoryCurrent",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim();
+                match k {
+                    "ActiveState" if !val.is_empty() => active_state = Some(val.to_string()),
+                    "Result" if !val.is_empty() => result = Some(val.to_string()),
+                    "NRestarts" => n_restarts = val.parse::<u64>().ok(),
+                    "MemoryCurrent" => memory_bytes = val.parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let rt = runtime_dir();
+    let ipc_reachable = rt.join("ipc.sock").exists()
+        && UnixStream::connect(rt.join("ipc.sock")).is_ok();
+    let status_val: Option<Value> = fs::read_to_string(rt.join("status.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let effects_error = status_val
+        .as_ref()
+        .and_then(|v| v["effects"]["error"].as_str())
+        .map(ToString::to_string);
+    json!({
+        "active_state": active_state,
+        "result": result,
+        "n_restarts": n_restarts,
+        "memory_bytes": memory_bytes,
+        "ipc_reachable": ipc_reachable,
+        "effects_error": effects_error,
+    })
 }
 
 fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
@@ -1471,6 +1670,83 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
                 "not installed"
             }
         ));
+        if let Some(hs) = tools.get("helper_status").and_then(|v| v.as_object()) {
+            let in_sync = hs.get("in_sync").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !in_sync {
+                let sys_p = hs.get("path").and_then(|v| v.as_str()).unwrap_or("missing");
+                let sys_v = hs.get("version").and_then(|v| v.as_str()).unwrap_or("unversioned");
+                let loc_p = hs.get("local_path").and_then(|v| v.as_str()).unwrap_or("?");
+                let loc_v = hs.get("local_version").and_then(|v| v.as_str()).unwrap_or("?");
+                let fix = hs
+                    .get("fix_cmd")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("reinstall asusius-helper");
+                lines.push(format!(
+                    "  [warn] helper drift: {sys_p} ({sys_v}) differs from {loc_p} ({loc_v}) -> run: {fix}"
+                ));
+            }
+            if !hs
+                .get("polkit_policy_present")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                lines.push("  [warn] polkit policy missing: /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy".into());
+            } else if !hs
+                .get("polkit_policy_matches")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                lines.push(format!(
+                    "  [warn] polkit policy exec.path mismatch: {:?}",
+                    hs.get("polkit_policy_exec_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("none")
+                ));
+            }
+        }
+        if let Some(dh) = tools.get("daemon_health").and_then(|v| v.as_object()) {
+            let state = dh.get("active_state").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let res = dh.get("result").and_then(|v| v.as_str()).unwrap_or("?");
+            let restarts = dh.get("n_restarts").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mem_mb = dh
+                .get("memory_bytes")
+                .and_then(|v| v.as_u64())
+                .map(|b| format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "?".into());
+            let ipc = dh.get("ipc_reachable").and_then(|v| v.as_bool()).unwrap_or(false);
+            lines.push(format!(
+                "Daemon health: state={state} result={res} restarts={restarts} mem={mem_mb} ipc={}",
+                if ipc { "ok" } else { "unreachable" }
+            ));
+            if let Some(err) = dh.get("effects_error").and_then(|v| v.as_str()) {
+                lines.push(format!("  [warn] effects error: {err}"));
+            }
+        }
+        if let Some(sp) = tools.get("sysfs_perms").and_then(|v| v.as_object()) {
+            let kbd_w = sp
+                .get("kbd_rgb_mode_writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let prof_w = sp
+                .get("platform_profile_writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dgpu_rt = tools
+                .get("dgpu_power")
+                .and_then(|v| v.get("runtime_status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("absent");
+            let dgpu_ps = tools
+                .get("dgpu_power")
+                .and_then(|v| v.get("power_state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("—");
+            lines.push(format!(
+                "Sysfs/GPU: platform_profile={} | kbd_rgb_mode={} | dgpu={dgpu_rt} ({dgpu_ps})",
+                if prof_w { "writable" } else { "root-only" },
+                if kbd_w { "writable" } else { "root-only" }
+            ));
+        }
     }
     lines.push("Capabilities:".into());
     if let Some(caps) = report["capabilities"].as_object() {
@@ -1605,35 +1881,51 @@ pub(crate) fn set_profile_preferred(
     sysfs: &SysfsBackend,
     profile: Profile,
 ) -> Result<&'static str, String> {
+    if sysfs.is_fake() {
+        return sysfs
+            .set_profile(profile)
+            .map(|()| "sysfs")
+            .map_err(|e| e.to_string());
+    }
+    // Single Tokio runtime for D-Bus (ppd -> asusd) and optional helper fallback.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let dbus_res = rt.block_on(async {
+        let tr = tokio::time::timeout(Duration::from_millis(900), ZbusTransport::system())
+            .await
+            .ok()?
+            .ok()?;
+        tr.set_profile(profile).await.ok()
+    });
+    if let Some(backend) = dbus_res {
+        return Ok(match backend.as_str() {
+            "ppd" => "ppd",
+            "asusd" => "asusd (optional)",
+            _ => "dbus",
+        });
+    }
     match sysfs.set_profile(profile) {
-        Ok(()) => return Ok("sysfs"),
+        Ok(()) => {
+            let _ = commands::send_ipc_sync(
+                IpcOp::SetProfile,
+                json!({"profile": profile.as_str()}),
+            );
+            return Ok("sysfs");
+        }
         Err(
             asusius_core::AsusiusError::PrivilegeRequired(_)
             | asusius_core::AsusiusError::BackendUnavailable(_),
-        ) if !sysfs.is_fake() => {}
+        ) => {}
         Err(e) => return Err(e.to_string()),
-    }
-    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        if let Some(Ok(_)) = rt.block_on(async {
-            let tr = tokio::time::timeout(Duration::from_millis(900), ZbusTransport::system())
-                .await
-                .ok()?
-                .ok()?;
-            if !asusd_is_running(&tr).await {
-                return None;
-            }
-            Some(tr.set_profile(profile).await)
-        }) {
-            return Ok("asusd (optional)");
-        }
     }
     let pair = sysfs
         .profile_write_pair(profile)
         .map_err(|e| e.to_string())?;
-    write_pair_via_helper_sync(pair)
+    rt.block_on(write_via_helper_async(&[pair], None, true))
+        .map(|()| "sysfs (asusius-helper)")
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn set_battery_threshold_preferred(
