@@ -164,7 +164,7 @@ class QuickTileHider {
 
 const ProfileToggle = GObject.registerClass(
 class AsusiusProfileToggle extends QuickMenuToggle {
-    _init(model, asusd, gpu, announcer) {
+    _init(model, asusd, gpu, announcer, daemonFallback = null) {
         super._init({
             title: 'Performance',
             iconName: ICONS.balanced,
@@ -174,6 +174,7 @@ class AsusiusProfileToggle extends QuickMenuToggle {
         this._asusd = asusd;
         this._gpu = gpu;
         this._announcer = announcer;
+        this._daemonFallback = daemonFallback;
         this._items = new Map();
 
         this.menu.setHeader(
@@ -215,6 +216,15 @@ class AsusiusProfileToggle extends QuickMenuToggle {
             [this._asusd, this._asusd.connect(() => this.sync())],
             [this._gpu, this._gpu.connect(() => this.sync())],
         ];
+        if (this._daemonFallback) {
+            this._ids.push([this._daemonFallback, this._daemonFallback.connect(() => this.sync())]);
+            this._menuOpenId = this.menu.connect('open-state-changed', (_m, open) => {
+                if (open && this._daemonFallback)
+                    this._daemonFallback.refreshFallback();
+            });
+        } else {
+            this._menuOpenId = 0;
+        }
         this.sync();
     }
 
@@ -259,7 +269,11 @@ class AsusiusProfileToggle extends QuickMenuToggle {
         this.menu.setHeader(
             Gio.ThemedIcon.new_from_names([APP_SYMBOLIC_ICON, this.iconName]),
             this.title,
-            this._model.backend === 'asusd' ? 'Optional asusd fallback' : 'Power Profiles Daemon (platform_profile)');
+            this._model.backend === 'asusd'
+                ? 'Optional asusd fallback'
+                : this._model.backend === 'daemon'
+                    ? 'Asusius Daemon (IPC fallback)'
+                    : 'Power Profiles Daemon (platform_profile)');
         for (const [name, item] of this._items) {
             item.visible = choices.includes(name);
             item.setOrnament(known && name === profile
@@ -269,13 +283,18 @@ class AsusiusProfileToggle extends QuickMenuToggle {
         const gpuSuffix = gpuName && this._gpu.legacy ? ' (legacy)' : '';
         this._gpuItem.visible = !!gpuName;
         this._gpuItem.label.text = gpuName ? `GPU mode: ${gpuName}${gpuSuffix}` : '';
-        const charge = chargeLabel(this._asusd.chargeLimit);
+        const chargeVal = this._asusd.chargeLimit ?? this._daemonFallback?.chargeLimit ?? null;
+        const charge = chargeLabel(chargeVal);
         this._chargeItem.visible = !!charge;
         this._chargeItem.label.text = charge ?? '';
         this._infoSeparator.visible = !!(gpuName || charge);
     }
 
     destroy() {
+        if (this._menuOpenId && this.menu) {
+            this.menu.disconnect(this._menuOpenId);
+            this._menuOpenId = 0;
+        }
         for (const [obj, id] of this._ids ?? [])
             obj.disconnect(id);
         this._ids = [];
@@ -287,9 +306,9 @@ class AsusiusProfileToggle extends QuickMenuToggle {
 
 const ProfileIndicator = GObject.registerClass(
 class AsusiusProfileIndicator extends SystemIndicator {
-    _init(model, asusd, gpu, announcer) {
+    _init(model, asusd, gpu, announcer, daemonFallback = null) {
         super._init();
-        this._toggle = new ProfileToggle(model, asusd, gpu, announcer);
+        this._toggle = new ProfileToggle(model, asusd, gpu, announcer, daemonFallback);
         this.quickSettingsItems.push(this._toggle);
     }
 
@@ -310,6 +329,9 @@ export default class AsusiusQuickExtension extends Extension {
 
             this._asusd = new AsusdProfileSource();
             this._ppd = new PpdProfileSource();
+            // Lazy fallback: read status.json without spinning an idle reconnect loop.
+            this._daemonFallback = createDaemonIpcSource({autoConnect: false});
+            this._daemonFallback.refreshFallback();
             this._gpu = new GpuModeModel([
                 {name: 'cardwire', source: new CardwireGpuSource(), labelFn: cardwireModeName},
                 {name: 'supergfxd', source: new GpuModeSource(), labelFn: gpuModeName},
@@ -317,6 +339,7 @@ export default class AsusiusQuickExtension extends Extension {
             this._model = new ProfileModel([
                 {name: 'ppd', source: this._ppd},
                 {name: 'asusd', source: this._asusd},
+                {name: 'daemon', source: this._daemonFallback},
             ]);
             // GNOME shows nothing when Fn+F5 or another app switches the
             // profile: show the new one in an OSD, like the volume keys do.
@@ -339,7 +362,8 @@ export default class AsusiusQuickExtension extends Extension {
                         Main.osdWindowManager.show(-1, icon, label, null);
                 },
             });
-            this._indicator = new ProfileIndicator(this._model, this._asusd, this._gpu, this._announcer);
+            this._indicator = new ProfileIndicator(
+                this._model, this._asusd, this._gpu, this._announcer, this._daemonFallback);
             Main.panel?.statusArea?.quickSettings?.addExternalIndicator(this._indicator);
 
             // Touchpad gestures, off until 'gesture-enabled' says otherwise. The
@@ -436,6 +460,8 @@ export default class AsusiusQuickExtension extends Extension {
         this._indicator = null;
         this._model?.destroy();
         this._model = null;
+        this._daemonFallback?.destroy();
+        this._daemonFallback = null;
         this._gpu?.destroy();
         this._gpu = null;
         this._asusd?.destroy();

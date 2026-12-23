@@ -58,6 +58,12 @@ eq([manualSrc.profile, manualSrc.activeScenario], ['quiet', 'night'], 'status re
 manualSrc._handleMessage({v: IPC_VERSION, event: 'profile_changed', ts: 1.0, data: {profile: 'performance'}});
 manualSrc._handleMessage({v: IPC_VERSION, event: 'scenario_changed', ts: 2.0, data: {id: 'gaming'}});
 eq([manualSrc.profile, manualSrc.activeScenario, updates], ['performance', 'gaming', 3], 'events update state');
+manualSrc._handleMessage({v: IPC_VERSION, event: 'scenario_changed', ts: 2.1, data: {scenario: 'quiet-study'}});
+eq(manualSrc.activeScenario, 'quiet-study', 'scenario_changed reads data.scenario');
+manualSrc._handleMessage({v: IPC_VERSION, event: 'scenario_changed', ts: 2.2, data: {scenario: null}});
+eq(manualSrc.activeScenario, null, 'scenario_changed clears on null scenario');
+manualSrc._handleMessage({v: IPC_VERSION, event: 'state_updated', ts: 2.3, data: {profile: 'quiet', battery_threshold: 80}});
+eq([manualSrc.profile, manualSrc.chargeLimit], ['quiet', 80], 'state_updated updates profile and chargeLimit');
 
 const missingStatusSrc = new DaemonIpcSource({
     sockPath: missingSock,

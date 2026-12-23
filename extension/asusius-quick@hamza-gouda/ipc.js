@@ -78,6 +78,8 @@ export class DaemonIpcSource extends Emitter {
         this.available = false;
         this.connected = false;
         this.profile = null;
+        this.choices = ['quiet', 'balanced', 'performance'];
+        this.chargeLimit = null;
         this.activeScenario = null;
         this.lastEvent = null;
 
@@ -116,6 +118,26 @@ export class DaemonIpcSource extends Emitter {
         });
     }
 
+    _writeAllAsync(stream, bytes, cancellable, cb) {
+        if (typeof stream.write_all_async === 'function') {
+            stream.write_all_async(bytes, GLib.PRIORITY_DEFAULT, cancellable, (s, res) => {
+                try {
+                    s.write_all_finish(res);
+                    cb(null);
+                } catch (e) {
+                    cb(e);
+                }
+            });
+        } else {
+            try {
+                stream.write_all(bytes, cancellable);
+                cb(null);
+            } catch (e) {
+                cb(e);
+            }
+        }
+    }
+
     _onConnected(conn, cancellable) {
         this._connection = conn;
         this._input = new Gio.DataInputStream({
@@ -130,13 +152,15 @@ export class DaemonIpcSource extends Emitter {
         const initFrames =
             `${JSON.stringify({v: IPC_VERSION, id: 'gjs-sub', op: 'subscribe', params: {}})}\n` +
             `${JSON.stringify({v: IPC_VERSION, id: 'gjs-st', op: 'status', params: {}})}\n`;
-        try {
-            const bytes = new TextEncoder().encode(initFrames);
-            this._output.write_all(bytes, cancellable);
+        const bytes = new TextEncoder().encode(initFrames);
+        this._writeAllAsync(this._output, bytes, cancellable, err => {
+            if (err) {
+                if (!this._destroyed && !cancellable.is_cancelled())
+                    this._handleDisconnect();
+                return;
+            }
             this._readNextLine(cancellable);
-        } catch {
-            this._handleDisconnect();
-        }
+        });
     }
 
     _readNextLine(cancellable) {
@@ -167,10 +191,15 @@ export class DaemonIpcSource extends Emitter {
             if (msg.event === 'profile_changed' && typeof msg.data?.profile === 'string')
                 this.profile = msg.data.profile;
             else if (msg.event === 'scenario_changed')
-                this.activeScenario = msg.data?.id ?? null;
-            else if (msg.event === 'state_updated' && typeof msg.data?.profile === 'string')
-                this.profile = msg.data.profile;
-            else if (msg.event === 'daemon_stopping') {
+                this.activeScenario = msg.data?.scenario ?? msg.data?.id ?? null;
+            else if (msg.event === 'state_updated') {
+                if (typeof msg.data?.profile === 'string')
+                    this.profile = msg.data.profile;
+                if (msg.data?.active_scenario !== undefined)
+                    this.activeScenario = msg.data.active_scenario ?? null;
+                if (typeof msg.data?.battery_threshold === 'number')
+                    this.chargeLimit = msg.data.battery_threshold;
+            } else if (msg.event === 'daemon_stopping') {
                 this._handleDisconnect();
                 return;
             }
@@ -181,9 +210,15 @@ export class DaemonIpcSource extends Emitter {
                 this.profile = msg.data.profile;
             if (msg.data.active_scenario !== undefined)
                 this.activeScenario = msg.data.active_scenario ?? null;
+            if (typeof msg.data.battery_threshold === 'number')
+                this.chargeLimit = msg.data.battery_threshold;
             this.available = true;
             this.emit();
         }
+    }
+
+    refreshFallback() {
+        this._refreshFallback();
     }
 
     _refreshFallback() {
@@ -191,11 +226,25 @@ export class DaemonIpcSource extends Emitter {
         if (st && st.running !== false) {
             if (typeof st.profile === 'string')
                 this.profile = st.profile;
+            if (st.active_scenario !== undefined)
+                this.activeScenario = st.active_scenario ?? null;
+            if (typeof st.battery_threshold === 'number')
+                this.chargeLimit = st.battery_threshold;
             this.available = true;
         } else {
             this.available = false;
         }
         this.emit();
+    }
+
+    set(profile, done = null) {
+        this.request('set_profile', {profile}, err => {
+            if (!err) {
+                this.profile = profile;
+                this.emit();
+            }
+            done?.(err ?? null);
+        });
     }
 
     _handleDisconnect() {
@@ -259,28 +308,39 @@ export class DaemonIpcSource extends Emitter {
             try {
                 conn = client.connect_finish(res);
                 const req = `${JSON.stringify({v: IPC_VERSION, id: `gjs-${Date.now()}`, op, params})}\n`;
-                conn.get_output_stream().write_all(new TextEncoder().encode(req), cancellable);
+                const bytes = new TextEncoder().encode(req);
                 const inp = new Gio.DataInputStream({
                     base_stream: conn.get_input_stream(),
                     close_base_stream: true,
                 });
-                inp.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (s, r2) => {
-                    try {
-                        const [lineBytes] = s.read_line_finish(r2);
-                        const resp = lineBytes ? parseIpcFrame(new TextDecoder('utf-8').decode(lineBytes)) : null;
-                        if (resp && resp.ok)
-                            done?.(null, resp.data ?? {});
-                        else
-                            done?.(new Error(resp?.error?.message ?? 'IPC request failed'));
-                    } catch (e) {
-                        done?.(e);
-                    } finally {
+                this._writeAllAsync(conn.get_output_stream(), bytes, cancellable, writeErr => {
+                    if (writeErr) {
                         try {
                             conn?.close(null);
                         } catch {
                             // ignore
                         }
+                        done?.(writeErr);
+                        return;
                     }
+                    inp.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (s, r2) => {
+                        try {
+                            const [lineBytes] = s.read_line_finish(r2);
+                            const resp = lineBytes ? parseIpcFrame(new TextDecoder('utf-8').decode(lineBytes)) : null;
+                            if (resp && resp.ok)
+                                done?.(null, resp.data ?? {});
+                            else
+                                done?.(new Error(resp?.error?.message ?? 'IPC request failed'));
+                        } catch (e) {
+                            done?.(e);
+                        } finally {
+                            try {
+                                conn?.close(null);
+                            } catch {
+                                // ignore
+                            }
+                        }
+                    });
                 });
             } catch (e) {
                 try {
