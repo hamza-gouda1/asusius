@@ -168,7 +168,7 @@ fn is_fan_leaf(s: &str) -> bool {
     let Some(channel) = rest.as_bytes().first().copied() else {
         return false;
     };
-    if !matches!(channel, b'1' | b'2' | b'3') {
+    if !matches!(channel, b'1'..=b'3') {
         return false;
     }
     let tail = &rest[1..];
