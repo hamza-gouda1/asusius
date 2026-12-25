@@ -63,10 +63,20 @@ impl AsusdCoexistenceWarning {
     }
 }
 
+fn find_ron_field_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(after_key) = trimmed.strip_prefix(key) {
+            if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
+                return Some(after_colon.trim_start());
+            }
+        }
+    }
+    None
+}
+
 fn parse_ron_bool(text: &str, key: &str) -> Option<bool> {
-    let needle = format!("{key}:");
-    let pos = text.find(&needle)?;
-    let tail = text[pos + needle.len()..].trim_start();
+    let tail = find_ron_field_value(text, key)?;
     if tail.starts_with("true") {
         Some(true)
     } else if tail.starts_with("false") {
@@ -77,9 +87,7 @@ fn parse_ron_bool(text: &str, key: &str) -> Option<bool> {
 }
 
 fn parse_ron_ident_value(text: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}:");
-    let pos = text.find(&needle)?;
-    let tail = text[pos + needle.len()..].trim_start();
+    let tail = find_ron_field_value(text, key)?;
     let val: String = tail
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
