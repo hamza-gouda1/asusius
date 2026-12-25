@@ -21,7 +21,7 @@ use asusius_core::scenarios::{
     ScenarioFieldStatus, ScenarioOwner,
 };
 use asusius_sys::sampler::TelemetrySnapshot;
-use asusius_sys::sysfs::CpuTuningState;
+use asusius_sys::sysfs::{AsusdCoexistenceWarning, CpuTuningState};
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
@@ -192,6 +192,7 @@ struct UiRefs {
     policy_scen_row: adw::ActionRow,
     policy_holds_row: adw::ActionRow,
     last_ppd: RefCell<Option<PpdStatus>>,
+    last_asusd_coexistence: RefCell<Option<AsusdCoexistenceWarning>>,
     last_daemon_status: RefCell<Option<DaemonStatus>>,
 
     // Presets
@@ -505,6 +506,7 @@ impl PerformancePage {
             policy_scen_row,
             policy_holds_row,
             last_ppd: RefCell::new(None),
+            last_asusd_coexistence: RefCell::new(None),
             last_daemon_status: RefCell::new(None),
             scen_group,
             scen_new_lbl,
@@ -819,7 +821,22 @@ fn sync_policy_explainer(ui: &UiRefs) {
     let prof = selected_profile(ui);
     let ppd = ui.last_ppd.borrow();
     let dmn = ui.last_daemon_status.borrow();
-    let exp = format_power_policy_summary(prof, ppd.as_ref(), dmn.as_ref());
+    let coex = ui.last_asusd_coexistence.borrow();
+    let mut exp = format_power_policy_summary(prof, ppd.as_ref(), dmn.as_ref());
+    if let Some(ref w) = *coex {
+        exp.summary.push_str(" · asusd override active");
+        if exp.asusius_holders == "None active" {
+            exp.asusius_holders = format!(
+                "{} — disable in /etc/asusd/asusd.ron to avoid mode/fan fights",
+                w.summary()
+            );
+        } else {
+            exp.asusius_holders.push_str(&format!(
+                " · {} — disable in /etc/asusd/asusd.ron to avoid mode/fan fights",
+                w.summary()
+            ));
+        }
+    }
     ui.policy_exp.set_subtitle(&esc(&exp.summary));
     ui.policy_fw_row.set_subtitle(&esc(&exp.firmware));
     ui.policy_ppd_row.set_subtitle(&esc(&exp.desktop_ppd));
@@ -2258,10 +2275,12 @@ impl PageWidget for PerformancePage {
                 attrs,
                 cpu_tuning,
                 ppd,
+                asusd_coexistence,
                 config,
             } => {
                 *self.ui.last_cpu_tuning.borrow_mut() = cpu_tuning.clone();
                 *self.ui.last_ppd.borrow_mut() = ppd.clone();
+                *self.ui.last_asusd_coexistence.borrow_mut() = asusd_coexistence.clone();
                 sync_policy_explainer(&self.ui);
                 *self.ui.cur_cfg.borrow_mut() = (**config).clone();
                 self.ui.quiet_gm.set(true);

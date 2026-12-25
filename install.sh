@@ -883,10 +883,13 @@ only accepts an allow-list of exact sysfs paths and validated values. Run:
 
   sudo install -Dm0755 "$helper_src" /usr/libexec/asusius-helper
   sudo install -Dm0644 "$ROOT/packaging/polkit/io.github.hamzagouda.asusius.policy" /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
+  # Optional least-privilege udev rule for direct passwordless sysfs writes (no asusd/pkexec):
+  sudo install -Dm0644 "$ROOT/packaging/udev/99-asusius.rules" /usr/lib/udev/rules.d/99-asusius.rules
+  sudo udevadm control --reload-rules && sudo udevadm trigger -s leds -s platform-profile -s power_supply
 
 Remove again with:
 
-  sudo rm -f /usr/libexec/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
+  sudo rm -f /usr/libexec/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy /usr/lib/udev/rules.d/99-asusius.rules
 SYS
 }
 
@@ -1200,7 +1203,7 @@ do_uninstall() {
     done
     if [ "${#found_helpers[@]}" -gt 0 ]; then
         say "WARNING: root-level helper still installed: ${found_helpers[*]}"
-        say "  remove it with: sudo rm -f /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy"
+        say "  remove it with: sudo rm -f /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy /usr/lib/udev/rules.d/99-asusius.rules"
     fi
     say "done. Original files and managed shortcuts were restored; app configuration was retained."
 }

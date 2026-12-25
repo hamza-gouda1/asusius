@@ -92,6 +92,8 @@ install -Dm0644 "$ROOT/data/systemd/asusiusd.service" \
     "$PKG_DIR/usr/lib/systemd/user/asusiusd.service"
 install -Dm0644 "$ROOT/data/quirks/models.json" \
     "$PKG_DIR/usr/share/asusius/quirks/models.json"
+install -Dm0644 "$ROOT/packaging/udev/99-asusius.rules" \
+    "$PKG_DIR/usr/lib/udev/rules.d/99-asusius.rules"
 
 cp -r "$ROOT/extension/asusius-quick@hamza-gouda/." \
     "$PKG_DIR/usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/"

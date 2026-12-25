@@ -1060,6 +1060,18 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             });
                         }
                     }
+                } else if sysfs.is_kbd_rgb_mode_writable() && eff.to_tuf_rgb_mode(true).is_ok() {
+                    let mode_str = match eff.to_tuf_rgb_mode(true) {
+                        Ok(s) => s,
+                        Err(e) => return (1, format!("error: {e}")),
+                    };
+                    if let Err(e) = sysfs.set_kbd_effect_sysfs(&eff, true) {
+                        return (1, format!("error: {e}"));
+                    }
+                    let _ = update_hardware_state(&state_dir(), |st| {
+                        st.kbd_rgb_mode = Some(mode_str);
+                    });
+                    backend = "sysfs";
                 } else {
                     let mode_str_opt = eff.to_tuf_rgb_mode(true).ok();
                     let used_asusd = tokio::runtime::Builder::new_current_thread()

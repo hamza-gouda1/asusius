@@ -26,6 +26,88 @@ pub struct PciDisplayDevice {
     pub boot_vga: Option<String>,
 }
 
+/// Parsed coexistence flags from optional `/etc/asusd/asusd.ron` that can contend
+/// with Asusius or `power-profiles-daemon` on AC/battery transitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AsusdCoexistenceWarning {
+    pub change_profile_on_ac: bool,
+    pub change_profile_on_battery: bool,
+    pub ac_profile: Option<String>,
+    pub battery_profile: Option<String>,
+    pub linked_epp: bool,
+}
+
+impl AsusdCoexistenceWarning {
+    pub fn has_conflict(&self) -> bool {
+        self.change_profile_on_ac || self.change_profile_on_battery
+    }
+
+    pub fn summary(&self) -> String {
+        let mut flags = Vec::new();
+        if self.change_profile_on_ac {
+            match self.ac_profile.as_deref() {
+                Some(p) => flags.push(format!("AC -> {p}")),
+                None => flags.push("AC override".into()),
+            }
+        }
+        if self.change_profile_on_battery {
+            match self.battery_profile.as_deref() {
+                Some(p) => flags.push(format!("battery -> {p}")),
+                None => flags.push("battery override".into()),
+            }
+        }
+        format!(
+            "asusd.ron overrides platform profile ({})",
+            flags.join(", ")
+        )
+    }
+}
+
+fn parse_ron_bool(text: &str, key: &str) -> Option<bool> {
+    let needle = format!("{key}:");
+    let pos = text.find(&needle)?;
+    let tail = text[pos + needle.len()..].trim_start();
+    if tail.starts_with("true") {
+        Some(true)
+    } else if tail.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_ron_ident_value(text: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}:");
+    let pos = text.find(&needle)?;
+    let tail = text[pos + needle.len()..].trim_start();
+    let val: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!val.is_empty()).then_some(val)
+}
+
+/// Pure parser for `/etc/asusd/asusd.ron` AC/battery profile override flags.
+pub fn parse_asusd_ron_coexistence(text: &str) -> AsusdCoexistenceWarning {
+    AsusdCoexistenceWarning {
+        change_profile_on_ac: parse_ron_bool(text, "change_platform_profile_on_ac")
+            .unwrap_or(false),
+        change_profile_on_battery: parse_ron_bool(text, "change_platform_profile_on_battery")
+            .unwrap_or(false),
+        ac_profile: parse_ron_ident_value(text, "platform_profile_on_ac"),
+        battery_profile: parse_ron_ident_value(text, "platform_profile_on_battery"),
+        linked_epp: parse_ron_bool(text, "platform_profile_linked_epp").unwrap_or(false),
+    }
+}
+
+/// Read `<root>/etc/asusd/asusd.ron` and return a coexistence warning if AC or battery
+/// profile overrides are enabled.
+pub fn read_asusd_coexistence_warning(root: &Path) -> Option<AsusdCoexistenceWarning> {
+    let text = fs::read_to_string(root.join("etc/asusd/asusd.ron")).ok()?;
+    let warn = parse_asusd_ron_coexistence(&text);
+    warn.has_conflict().then_some(warn)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CpuTuningState {
     pub turbo_boost: Option<bool>,
@@ -315,6 +397,13 @@ impl SysfsBackend {
 
     pub fn has_kbd_rgb_sysfs(&self) -> bool {
         self.kbd_dir().join("kbd_rgb_mode").exists()
+    }
+
+    /// Returns true when the current process can open `kbd_rgb_mode` directly for writing
+    /// (for example via `99-asusius.rules` without needing `asusd` or `pkexec`).
+    pub fn is_kbd_rgb_mode_writable(&self) -> bool {
+        let p = self.kbd_dir().join("kbd_rgb_mode");
+        p.exists() && fs::OpenOptions::new().write(true).open(&p).is_ok()
     }
 
     pub fn has_kbd_rgb_state_sysfs(&self) -> bool {

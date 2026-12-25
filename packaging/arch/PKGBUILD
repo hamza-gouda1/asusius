@@ -62,6 +62,8 @@ package() {
     "$pkgdir/usr/lib/systemd/user/asusiusd.service"
   install -Dm0644 data/quirks/models.json \
     "$pkgdir/usr/share/asusius/quirks/models.json"
+  install -Dm0644 packaging/udev/99-asusius.rules \
+    "$pkgdir/usr/lib/udev/rules.d/99-asusius.rules"
 
   local ext=asusius-quick@hamza-gouda
   install -d "$pkgdir/usr/share/gnome-shell/extensions/$ext"

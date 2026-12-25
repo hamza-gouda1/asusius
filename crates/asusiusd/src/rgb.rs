@@ -1073,6 +1073,29 @@ impl RgbRunner {
             speed: 1,
             direction: 0,
         };
+        // Phase 2 standalone: when kbd_rgb_mode is directly writable (e.g. via 99-asusius.rules),
+        // write sysfs first for sub-millisecond latency without asusd D-Bus lock contention.
+        if let Some(s) = sysfs.filter(|s| !s.is_fake() && s.is_kbd_rgb_mode_writable()) {
+            if s.set_kbd_effect_sysfs(&eff, false).is_ok() {
+                self.fail_count = 0;
+                self.backoff_until = 0.0;
+                self.writes += 1;
+                self.last_written_rgb = Some(rgb);
+                self.last_written_effect = Some(active_name.to_string());
+                self.last_write_ts = now_s;
+                self.flash_dirty = flash_active;
+                self.status = EffectsStatus {
+                    running: true,
+                    effect: Some(active_name.to_string()),
+                    rgb: Some(rgb_to_hex(rgb)),
+                    error: None,
+                    waiting: self.status.waiting.clone(),
+                    is_override: false,
+                    backlight_off: false,
+                };
+                return Some(rgb);
+            }
+        }
         if !self.active_dirty {
             let live = match dbus.get_kbd_rgb().await {
                 Ok(l) => l,

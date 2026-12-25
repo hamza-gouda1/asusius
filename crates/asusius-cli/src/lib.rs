@@ -1285,6 +1285,10 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         let ppd_active = probe_systemctl_active("power-profiles-daemon.service", false)
             .filter(|s| s == "active")
             .or_else(|| probe_systemctl_active("tuned-ppd.service", false));
+        let asusd_active = probe_systemctl_active("asusd.service", false);
+        let asusd_coexistence = (asusd_active.as_deref() == Some("active"))
+            .then(|| asusius_sys::sysfs::read_asusd_coexistence_warning(sysfs.root()))
+            .flatten();
 
         tools = json!({
             "asusctl": probe_cmd_first_line("asusctl", &["--version"], ctx),
@@ -1294,6 +1298,7 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "polkit_helper": helper_path,
             "helper_status": helper_status,
             "daemon_health": daemon_health,
+            "asusd_coexistence": asusd_coexistence,
             "sysfs_perms": {
                 "platform_profile_writable": platform_profile_writable,
                 "kbd_rgb_mode_writable": kbd_rgb_mode_writable,
@@ -1301,7 +1306,7 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "dgpu_power": dgpu_power,
             "extension_installed": extension_installed,
             "services": {
-                "asusd": probe_systemctl_active("asusd.service", false),
+                "asusd": asusd_active,
                 "cardwired": probe_systemctl_active("cardwired.service", false),
                 "supergfxd": probe_systemctl_active("supergfxd.service", false),
                 "power_profiles": ppd_active,
@@ -1760,6 +1765,25 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
                 if prof_w { "writable" } else { "root-only" },
                 if kbd_w { "writable" } else { "root-only" }
             ));
+        }
+        if let Some(coex) = tools.get("asusd_coexistence").and_then(|v| v.as_object()) {
+            let mut flags = Vec::new();
+            if coex.get("change_profile_on_ac").and_then(|v| v.as_bool()) == Some(true) {
+                flags.push("change_platform_profile_on_ac");
+            }
+            if coex
+                .get("change_profile_on_battery")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                flags.push("change_platform_profile_on_battery");
+            }
+            if !flags.is_empty() {
+                lines.push(format!(
+                    "  [warn] /etc/asusd/asusd.ron has {} enabled — may fight mode switches and fans (disable in asusd.ron or run Asusius standalone)",
+                    flags.join(", ")
+                ));
+            }
         }
     }
     lines.push("Capabilities:".into());

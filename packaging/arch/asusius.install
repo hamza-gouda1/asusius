@@ -8,6 +8,8 @@ post_install() {
   echo "   (On Wayland, log out and back in first if GNOME Shell was already running.)"
   echo "   Modern kernels (6.12+) expose profiles, fan curves, TUF RGB, battery limit,"
   echo "   and asus-armoury controls directly via /sys and asusius-helper (no asusd needed)."
+  echo "   Direct passwordless TUF keyboard RGB works for members of 'input' (or optional"
+  echo "   'asusius' group for profile/charge-limit writes) via /usr/lib/udev/rules.d/99-asusius.rules."
   echo "   Optional: for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting:"
   echo "     sudo systemctl enable --now asusd"
 }

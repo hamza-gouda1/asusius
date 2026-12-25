@@ -65,6 +65,8 @@ install -Dm0644 data/systemd/asusiusd.service \
     %{buildroot}%{_userunitdir}/asusiusd.service
 install -Dm0644 data/quirks/models.json \
     %{buildroot}%{_datadir}/asusius/quirks/models.json
+install -Dm0644 packaging/udev/99-asusius.rules \
+    %{buildroot}%{_udevrulesdir}/99-asusius.rules
 
 mkdir -p %{buildroot}%{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 cp -a extension/asusius-quick@hamza-gouda/. \
@@ -87,6 +89,7 @@ glib-compile-schemas \
 %{_datadir}/icons/hicolor/scalable/actions/asusius-*-symbolic.svg
 %{_userunitdir}/asusiusd.service
 %{_datadir}/asusius/quirks/models.json
+%{_udevrulesdir}/99-asusius.rules
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog

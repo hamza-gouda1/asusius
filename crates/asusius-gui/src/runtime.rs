@@ -287,6 +287,7 @@ pub enum GuiEvent {
         attrs: Vec<FirmwareAttribute>,
         cpu_tuning: CpuTuningState,
         ppd: Option<PpdStatus>,
+        asusd_coexistence: Option<asusius_sys::sysfs::AsusdCoexistenceWarning>,
         config: Box<AppConfig>,
     },
     KbdStateLoaded {
@@ -1971,6 +1972,8 @@ async fn handle_command(
                         .set_kbd_effect_sysfs(&fx, true)
                         .map_err(|e| e.to_string())
                 }
+            } else if ctx.sysfs.is_kbd_rgb_mode_writable() && fx.to_tuf_rgb_mode(true).is_ok() {
+                write_kbd_effect_sysfs(ctx, &st_dir, &fx).await
             } else if let Some(d) = ctx.dbus().await {
                 if asusd_is_running(d).await {
                     let r = d.set_kbd_effect(&fx).await.map_err(|e| e.to_string());
@@ -2977,6 +2980,17 @@ async fn handle_command(
             } else {
                 None
             };
+            let asusd_coexistence = if !ctx.is_simulated() {
+                let active = match ctx.dbus().await {
+                    Some(d) => asusd_is_running(d).await,
+                    None => false,
+                };
+                active
+                    .then(|| asusius_sys::sysfs::read_asusd_coexistence_warning(ctx.sysfs.root()))
+                    .flatten()
+            } else {
+                None
+            };
             let (limits, attrs, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
@@ -2989,6 +3003,7 @@ async fn handle_command(
                     attrs,
                     cpu_tuning,
                     ppd,
+                    asusd_coexistence,
                     config: Box::new(cfg),
                 })
                 .await;
@@ -3050,6 +3065,17 @@ async fn handle_command(
             } else {
                 None
             };
+            let asusd_coexistence = if !ctx.is_simulated() {
+                let active = match ctx.dbus().await {
+                    Some(d) => asusd_is_running(d).await,
+                    None => false,
+                };
+                active
+                    .then(|| asusius_sys::sysfs::read_asusd_coexistence_warning(ctx.sysfs.root()))
+                    .flatten()
+            } else {
+                None
+            };
             let (limits, attrs, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
@@ -3062,6 +3088,7 @@ async fn handle_command(
                     attrs,
                     cpu_tuning,
                     ppd,
+                    asusd_coexistence,
                     config: Box::new(cfg),
                 })
                 .await;
@@ -3086,6 +3113,17 @@ async fn handle_command(
             } else {
                 None
             };
+            let asusd_coexistence = if !ctx.is_simulated() {
+                let active = match ctx.dbus().await {
+                    Some(d) => asusd_is_running(d).await,
+                    None => false,
+                };
+                active
+                    .then(|| asusius_sys::sysfs::read_asusd_coexistence_warning(ctx.sysfs.root()))
+                    .flatten()
+            } else {
+                None
+            };
             let (limits, attrs, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
@@ -3098,6 +3136,7 @@ async fn handle_command(
                     attrs,
                     cpu_tuning,
                     ppd,
+                    asusd_coexistence,
                     config: Box::new(cfg),
                 })
                 .await;
