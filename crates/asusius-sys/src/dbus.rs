@@ -237,6 +237,19 @@ fn strip_single_doctype(xml: &str) -> String {
     xml.to_string()
 }
 
+/// Decide whether `LedMode` should be written to `asusd` for the given target mode and TTL.
+pub fn should_write_led_mode(
+    cached: Option<(u32, std::time::Instant)>,
+    target: u32,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> bool {
+    match cached {
+        Some((m, ts)) if m == target => now.saturating_duration_since(ts) >= ttl,
+        _ => true,
+    }
+}
+
 /// High-level D-Bus contract abstraction allowing both `zbus` system bus and unit-test mocks.
 pub trait DbusTransport: Send + Sync {
     fn name_has_owner<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
@@ -346,12 +359,16 @@ pub trait DbusTransport: Send + Sync {
             ))
         })
     }
+
+    fn invalidate_kbd_cache<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub struct ZbusTransport {
     conn: zbus::Connection,
     aura_path_cache: tokio::sync::RwLock<Option<String>>,
-    last_aura_mode: tokio::sync::RwLock<Option<u32>>,
+    last_aura_mode: tokio::sync::RwLock<Option<(u32, std::time::Instant)>>,
     allow_asusd: bool,
 }
 
@@ -772,6 +789,13 @@ impl DbusTransport for ReconnectingZbusTransport {
             self.drop_if_bus_error(r).await
         })
     }
+    fn invalidate_kbd_cache<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(t) = self.inner.read().await.as_ref() {
+                t.invalidate_kbd_cache().await;
+            }
+        })
+    }
 }
 
 type RawModeTuple = (u32, u32, (u8, u8, u8), (u8, u8, u8), String, String);
@@ -1087,7 +1111,7 @@ impl DbusTransport for ZbusTransport {
                 .map(|(k, v)| (aura_mode_from_dbus(k), tuple_to_kbd_effect(v)))
                 .collect();
 
-            *self.last_aura_mode.write().await = Some(mode);
+            *self.last_aura_mode.write().await = Some((mode, std::time::Instant::now()));
             Ok(KbdRgbState {
                 mode,
                 mode_data,
@@ -1120,12 +1144,23 @@ impl DbusTransport for ZbusTransport {
                 return Err(AsusiusError::Backend(e.to_string()));
             }
             let cached_mode = *self.last_aura_mode.read().await;
-            if cached_mode != Some(effect.mode)
-                && proxy.set_property("LedMode", effect.mode).await.is_ok()
+            let now = std::time::Instant::now();
+            if should_write_led_mode(
+                cached_mode,
+                effect.mode,
+                now,
+                std::time::Duration::from_secs(2),
+            ) && proxy.set_property("LedMode", effect.mode).await.is_ok()
             {
-                *self.last_aura_mode.write().await = Some(effect.mode);
+                *self.last_aura_mode.write().await = Some((effect.mode, now));
             }
             Ok(())
+        })
+    }
+
+    fn invalidate_kbd_cache<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            *self.last_aura_mode.write().await = None;
         })
     }
 

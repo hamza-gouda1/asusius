@@ -1931,7 +1931,12 @@ impl SystemUpdatesRunner {
         if !is_fake {
             if refresh_metadata {
                 let (ok, note) = self
-                    .refresh_metadata_best_effort(&root, &preflight, interactive)
+                    .refresh_metadata_best_effort(
+                        &root,
+                        &preflight,
+                        interactive,
+                        want_src("firmware"),
+                    )
                     .await;
                 metadata_refreshed = ok;
                 metadata_refresh_note = note;
@@ -2065,9 +2070,13 @@ impl SystemUpdatesRunner {
         root: &Path,
         preflight: &[RepoProbeResult],
         interactive: bool,
+        want_firmware: bool,
     ) -> (bool, Option<String>) {
         let before_mtime = latest_apt_lists_mtime(root);
         let fwupd_fut = async {
+            if !want_firmware {
+                return false;
+            }
             matches!(
                 tokio::time::timeout(
                     FWUPD_REFRESH_TIMEOUT,
@@ -2081,8 +2090,16 @@ impl SystemUpdatesRunner {
                 Ok(Ok(out)) if matches!(out.status.code(), Some(0 | 2))
             )
         };
-        let (pk_out, fwupd_ok) =
-            tokio::join!(refresh_packagekit_cache(preflight, interactive), fwupd_fut);
+        let (pk_out, fwupd_ok) = if interactive {
+            tokio::join!(refresh_packagekit_cache(preflight, interactive), fwupd_fut)
+        } else {
+            // Serialize metadata refreshes in background daemon mode to keep cgroup peak RSS low.
+            let pk = refresh_packagekit_cache(preflight, interactive).await;
+            crate::mem::trim_heap();
+            let fw = fwupd_fut.await;
+            crate::mem::trim_heap();
+            (pk, fw)
+        };
 
         let after_mtime = latest_apt_lists_mtime(root);
         let apt_lists_updated = match (before_mtime, after_mtime) {

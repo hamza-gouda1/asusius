@@ -1914,6 +1914,10 @@ pub(crate) fn set_profile_preferred(
         tr.set_profile(profile).await.ok()
     });
     if let Some(backend) = dbus_res {
+        let _ = commands::send_ipc_sync(
+            IpcOp::SetProfile,
+            json!({"profile": profile.as_str(), "already_applied": true}),
+        );
         return Ok(match backend.as_str() {
             "ppd" => "ppd",
             "asusd" => "asusd (optional)",
@@ -1922,8 +1926,10 @@ pub(crate) fn set_profile_preferred(
     }
     match sysfs.set_profile(profile) {
         Ok(()) => {
-            let _ =
-                commands::send_ipc_sync(IpcOp::SetProfile, json!({"profile": profile.as_str()}));
+            let _ = commands::send_ipc_sync(
+                IpcOp::SetProfile,
+                json!({"profile": profile.as_str(), "already_applied": true}),
+            );
             return Ok("sysfs");
         }
         Err(
@@ -1936,7 +1942,13 @@ pub(crate) fn set_profile_preferred(
         .profile_write_pair(profile)
         .map_err(|e| e.to_string())?;
     rt.block_on(write_via_helper_async(&[pair], None, true))
-        .map(|()| "sysfs (asusius-helper)")
+        .map(|()| {
+            let _ = commands::send_ipc_sync(
+                IpcOp::SetProfile,
+                json!({"profile": profile.as_str(), "already_applied": true}),
+            );
+            "sysfs (asusius-helper)"
+        })
         .map_err(|e| e.to_string())
 }
 

@@ -585,7 +585,15 @@ impl IpcCommandHandler for DaemonRouter {
                             format!("unknown profile {name:?}"),
                         );
                     };
-                    let write_res = if self.sysfs.is_fake() {
+                    let already_applied = req
+                        .params
+                        .get("already_applied")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let write_res = if already_applied && self.sysfs.get_profile().ok() == Some(prof)
+                    {
+                        Ok(())
+                    } else if self.sysfs.is_fake() {
                         self.sysfs.set_profile(prof)
                     } else {
                         match self.dbus.set_profile(prof).await {
@@ -596,10 +604,21 @@ impl IpcCommandHandler for DaemonRouter {
                     if let Err(e) = write_res {
                         return IpcResponse::err(req.id, "backend", e.to_string());
                     }
+                    self.dbus.invalidate_kbd_cache().await;
                     let cleared_sc = self.gm.lock().await.reconcile_external_profile(Some(prof));
                     let _ = update_hardware_state(&self.st_dir, |st| {
                         st.profile = Some(prof);
                     });
+                    {
+                        let mut st = self.status.lock().await;
+                        st.profile = Some(prof.as_str().to_string());
+                        if cleared_sc.is_some() {
+                            st.active_scenario = None;
+                            st.active_scenario_owner = None;
+                            st.game_mode_active = false;
+                        }
+                        st.updated_ts = now_unix_s();
+                    }
                     self.wake_notify.notify_one();
                     if let Some(sc_id) = cleared_sc {
                         self.hub
@@ -1479,6 +1498,7 @@ pub async fn run_daemon(
                 if cur_st.profile != last_profile {
                     last_profile = cur_st.profile.clone();
                     rgb.invalidate_cache();
+                    dbus.invalidate_kbd_cache().await;
                     let parsed_prof = cur_st
                         .profile
                         .as_deref()
@@ -1513,6 +1533,7 @@ pub async fn run_daemon(
                 if cur_on_ac != last_on_ac {
                     last_on_ac = cur_on_ac;
                     rgb.invalidate_cache();
+                    dbus.invalidate_kbd_cache().await;
                 }
                 if let Some(restored_lim) =
                     step_one_shot_charge(st_dir, &sysfs, dbus.as_ref(), now as i64, false).await
@@ -1568,6 +1589,9 @@ pub async fn run_daemon(
                 let cur_cfg = cfg.lock().await.clone();
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);
                 let mut cur_st = shared_status.lock().await.clone();
+                if let Ok(live_p) = sysfs.get_profile() {
+                    cur_st.profile = Some(live_p.as_str().to_string());
+                }
                 let inputs = collect_rgb_inputs(&sysfs, dbus.as_ref(), &eff_cfg, &cur_st, now, &mut cpu_sampler, &dgpu_sm).await;
                 let _ = rgb.step_with_inputs(&eff_cfg, dbus.as_ref(), Some(&sysfs), &inputs, now, allow_subproc).await;
                 last_rgb_profile = cur_st.profile.clone();
@@ -1754,6 +1778,7 @@ pub async fn run_daemon(
                 if cur_st.profile != last_profile {
                     last_profile = cur_st.profile.clone();
                     rgb.invalidate_cache();
+                    dbus.invalidate_kbd_cache().await;
                     let parsed_prof = cur_st
                         .profile
                         .as_deref()
@@ -1790,6 +1815,7 @@ pub async fn run_daemon(
                 if ac_changed {
                     last_on_ac = cur_on_ac;
                     rgb.invalidate_cache();
+                    dbus.invalidate_kbd_cache().await;
                 }
 
                 let (eff_cfg, is_ov) = effective_effects(&cur_cfg.effects, &effect_override);

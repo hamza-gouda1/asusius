@@ -1744,14 +1744,27 @@ async fn handle_command(
                 let _ = update_hardware_state(&st_dir, |st| {
                     st.profile = Some(p);
                 });
-            }
-            if res.is_ok() && !ctx.is_simulated() && !dbus_used && ctx.sock_path.exists() {
-                let _ = send_ipc_op(
-                    &ctx.sock_path,
-                    IpcOp::SetProfile,
-                    serde_json::json!({ "profile": p.as_str() }),
-                )
-                .await;
+                let ev = IpcEvent::new(
+                    asusius_core::ipc::IpcEventKind::ProfileChanged,
+                    now_s(),
+                    serde_json::json!({"profile": p.as_str()}),
+                );
+                let _ = ev_tx.send(GuiEvent::IpcPush(ev)).await;
+                if !ctx.is_simulated() && ctx.sock_path.exists() {
+                    let _ = send_ipc_op(
+                        &ctx.sock_path,
+                        IpcOp::SetProfile,
+                        serde_json::json!({
+                            "profile": p.as_str(),
+                            "already_applied": dbus_used || ctx.sysfs.get_profile().ok() == Some(p),
+                        }),
+                    )
+                    .await;
+                    if let Ok(st) = query_daemon_status(&ctx.sock_path).await {
+                        let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
+                    }
+                }
+            } else if !ctx.is_simulated() && ctx.sock_path.exists() {
                 if let Ok(st) = query_daemon_status(&ctx.sock_path).await {
                     let _ = ev_tx.send(GuiEvent::DaemonStatus(Box::new(st))).await;
                 }

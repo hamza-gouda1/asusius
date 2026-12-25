@@ -180,6 +180,7 @@ struct UiRefs {
     // Profile cards + live strip
     profile_cards: Vec<(Profile, gtk4::ToggleButton, gtk4::Image)>,
     quiet_profile: Cell<bool>,
+    pending_profile: Cell<Option<(Profile, std::time::Instant)>>,
     live_strip: gtk4::FlowBox,
     live_temp_pill: gtk4::Label,
     live_power_pill: gtk4::Label,
@@ -492,6 +493,7 @@ impl PerformancePage {
             ctx,
             profile_cards,
             quiet_profile: Cell::new(false),
+            pending_profile: Cell::new(None),
             live_strip,
             live_temp_pill,
             live_power_pill,
@@ -568,6 +570,8 @@ impl PerformancePage {
                 let Some(u) = ui_p.upgrade() else { return };
                 sync_profile_ticks(&u);
                 if b.is_active() && !u.quiet_profile.get() {
+                    u.pending_profile
+                        .set(Some((prof_c, std::time::Instant::now())));
                     u.ctx.hub.send(GuiCommand::SetProfile(prof_c));
                 }
             });
@@ -821,6 +825,31 @@ fn sync_policy_explainer(ui: &UiRefs) {
     ui.policy_ppd_row.set_subtitle(&esc(&exp.desktop_ppd));
     ui.policy_scen_row.set_subtitle(&esc(&exp.asusius_holders));
     ui.policy_holds_row.set_subtitle(&esc(&exp.holds));
+}
+
+fn apply_profile_cards(ui: &UiRefs, parsed: Profile) {
+    ui.quiet_profile.set(true);
+    for (prof, btn, _) in &ui.profile_cards {
+        if *prof == parsed && !btn.is_active() {
+            btn.set_active(true);
+        }
+    }
+    ui.quiet_profile.set(false);
+    sync_profile_ticks(ui);
+    sync_policy_explainer(ui);
+}
+
+fn should_ignore_profile_poll(
+    pending: Option<(Profile, std::time::Instant)>,
+    observed: Profile,
+    now: std::time::Instant,
+) -> bool {
+    match pending {
+        Some((want, ts)) if observed != want => {
+            now.saturating_duration_since(ts) < std::time::Duration::from_secs(2)
+        }
+        _ => false,
+    }
 }
 
 fn sync_profile_ticks(ui: &UiRefs) {
@@ -2196,14 +2225,16 @@ impl PageWidget for PerformancePage {
         }
         if let Some(ref p_str) = status.profile {
             if let Ok(parsed) = Profile::parse(p_str) {
-                self.ui.quiet_profile.set(true);
-                for (prof, btn, _) in &self.ui.profile_cards {
-                    if *prof == parsed && !btn.is_active() {
-                        btn.set_active(true);
+                let now = std::time::Instant::now();
+                let pending = self.ui.pending_profile.get();
+                if should_ignore_profile_poll(pending, parsed, now) {
+                    // Ignore stale poll while the user's mode switch is in flight.
+                } else {
+                    if pending.is_some() {
+                        self.ui.pending_profile.set(None);
                     }
+                    apply_profile_cards(&self.ui, parsed);
                 }
-                self.ui.quiet_profile.set(false);
-                sync_profile_ticks(&self.ui);
             }
         }
         if *self.ui.active_scenario_id.borrow() != status.active_scenario {
@@ -2291,7 +2322,38 @@ impl PageWidget for PerformancePage {
                     }
                 }
             }
+            GuiEvent::IpcPush(ipc_ev) => {
+                if matches!(
+                    ipc_ev.event,
+                    asusius_core::ipc::IpcEventKind::ProfileChanged
+                        | asusius_core::ipc::IpcEventKind::ScenarioChanged
+                ) {
+                    if let Some(parsed) = ipc_ev
+                        .data
+                        .get("profile")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Profile::parse(s).ok())
+                    {
+                        let pending = self.ui.pending_profile.get();
+                        let accept = match pending {
+                            Some((want, ts)) if parsed != want => {
+                                ts.elapsed() >= std::time::Duration::from_millis(150)
+                            }
+                            _ => true,
+                        };
+                        if accept {
+                            self.ui.pending_profile.set(None);
+                            apply_profile_cards(&self.ui, parsed);
+                        }
+                    }
+                }
+            }
             GuiEvent::ActionErr(_) => {
+                if self.ui.pending_profile.take().is_some() {
+                    if let Ok(actual) = asusius_sys::sysfs::SysfsBackend::from_env().get_profile() {
+                        apply_profile_cards(&self.ui, actual);
+                    }
+                }
                 let rem = self.ui.pending_limit_writes.get();
                 if rem > 0 {
                     let next = rem - 1;

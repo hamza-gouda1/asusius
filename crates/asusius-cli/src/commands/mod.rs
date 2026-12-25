@@ -18,8 +18,8 @@ use asusius_core::ipc::{IpcOp, IpcRequest};
 pub fn send_ipc_sync_to(sock: &std::path::Path, op: IpcOp, params: Value) -> Result<Value, String> {
     let stream = UnixStream::connect(sock)
         .map_err(|e| format!("cannot connect to {}: {e}", sock.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     let req = IpcRequest {
         v: 1,
         id: "cli-req".into(),
