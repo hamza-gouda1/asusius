@@ -1,6 +1,6 @@
 pkgbase = asusius
 	pkgdesc = Control app, daemon, CLI, and MCP server for ASUS TUF/ROG laptops
-	pkgver = 1.5.8
+	pkgver = 1.6.0
 	pkgrel = 1
 	url = https://github.com/hamza-gouda1/asusius
 	install = asusius.install
@@ -21,7 +21,7 @@ pkgbase = asusius
 	optdepends = supergfxctl: legacy GPU mode switching fallback through supergfxd
 	optdepends = gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures
 	optdepends = power-profiles-daemon: Quick Settings profile switching over kernel platform_profile
-	source = https://github.com/hamza-gouda1/asusius/releases/download/v1.5.8/asusius-1.5.8.tar.gz
-	sha256sums = 104ee54f25cd2e6033fd8e73d195c95f45539ad4925e88c82669df6bd9135539
+	source = https://github.com/hamza-gouda1/asusius/releases/download/v1.6.0/asusius-1.6.0.tar.gz
+	sha256sums = SKIP
 
 pkgname = asusius

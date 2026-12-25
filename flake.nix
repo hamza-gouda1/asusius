@@ -18,7 +18,7 @@
         {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "asusius";
-            version = "1.5.8";
+            version = "1.6.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             ASUSIUS_HELPER_BIN = "${placeholder "out"}/libexec/asusius-helper";

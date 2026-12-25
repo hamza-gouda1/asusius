@@ -7,6 +7,19 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 - **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 - **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
 
+### v1.6.0 Verified Footprint & QA (2026-12-25)
+
+Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, kernel `7.0.13-3-liquorix-amd64`, Cairo renderer, `--release`):
+
+- **Production binaries (without `qa` feature):** `asusius-gui` `6.40 MiB` (`6,707,584` B), `asusius` `4.69 MiB` (`4,917,288` B), `asusiusd` `3.90 MiB` (`4,088,912` B), `asusius-helper` `319 KiB` (`326,296` B, static `#![forbid(unsafe_code)]`).
+- **Live mode-switch & RGB latency (FX608JHR, with `asusd` active):**
+  - `asusius profile set quiet`: `124.7 ms` (cold) -> kernel `124.8 ms`, `status.json` `124.9 ms`, RGB `124.9 ms`; PPD D-Bus `35.8 ms` -> RGB `54.2 ms`.
+  - `asusius profile set performance`: `47.1 ms` -> kernel `47.1 ms`, `status.json` `47.1 ms`, RGB `47.1 ms`; PPD D-Bus `31.0 ms` -> RGB `35.6 ms`.
+  - `asusius profile set balanced`: `37.8 ms` -> kernel `37.9 ms`, `status.json` `38.0 ms`, RGB `38.0 ms`; PPD D-Bus `24.1 ms` -> RGB `30.5 ms`.
+- **Headless Mutter UI QA (`--qa-audit`):** `105/105` page/viewport/scale checks passed across all 21 pages (`0` collisions, `0` horizontal overflows, `0` missing accessible names, `0` NVIDIA mappings, `0` stderr bytes).
+- **1-sweep `--measure`:** Peak RSS `73.34 MiB`, Peak PSS `31.90 MiB`, Peak `Pss_Anon` `19.53 MiB`, `SwapPss` `0.00 MiB`, drift `+0.00 MiB`, `0` violations, `0` stderr bytes.
+- **Automated test suite:** `2,572` workspace Rust tests (`1` ignored hardware test, `0` failed), `791` GNOME Shell GJS assertions across 6 test scripts, and `105` headless Mutter UI QA checks (`3,468` verified checks passing).
+
 ### v1.5.8 Verified Footprint & QA (2026-12-23)
 
 Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, kernel `7.0.13-3-liquorix-amd64`, Cairo renderer, `--release`):

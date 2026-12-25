@@ -1,6 +1,6 @@
 # Architecture
 
-Asusius `v1.5.8` is a pure-Rust six-crate Cargo workspace paired with a GNOME Shell Quick
+Asusius `v1.6.0` is a pure-Rust six-crate Cargo workspace paired with a GNOME Shell Quick
 Settings GJS extension (zero Python runtime dependency).
 
 ## Workspace Crates

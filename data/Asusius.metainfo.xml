@@ -47,6 +47,18 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.6.0" date="2026-12-25">
+      <description>
+        <p>Eliminated mode-switching UI bounce and keyboard RGB LedMode desync with immediate
+        daemon status sync, a 2 s self-healing LedMode TTL cache, and serialized background
+        metadata refreshes. Fixed all four Updates page bugs: multiarch :i386 parsing and
+        PackageKit matching, interrupted dpkg configuration warnings with a copyable repair
+        command, kept-back/phased waiting items with policy version backfill, and post-apply
+        cache reconciliation. Added Standalone Phase 2 least-privilege udev rules
+        (99-asusius.rules), direct writable kbd_rgb_mode preference, asusd.ron coexistence
+        conflict warnings in doctor and Performance, and refreshed yanked serde 1.0.229.</p>
+      </description>
+    </release>
     <release version="1.5.8" date="2026-12-23">
       <description>
         <p>Fixed profile-switching lag, keyboard RGB update reliability, and 6-hourly

@@ -4,6 +4,18 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-25
+
+### Fixed
+- **Mode-Switching Lag, UI Bounce & Keyboard RGB `LedMode` Desync (`asusius-sys`, `asusiusd`, `asusius-gui`, `asusius-cli`)**: Added a 2 s self-healing TTL (`should_write_led_mode`) and `invalidate_kbd_cache()` across `DbusTransport`, `ZbusTransport`, and `ReconnectingZbusTransport` so firmware/Fn-key changes never leave hardware `LedMode` stuck. Updated `DaemonRouter` `IpcOp::SetProfile` to honor `already_applied` (preventing double `ppd`/`asusd` writes), invalidate RGB caches, and update `shared_status.profile` immediately before waking the loop; refreshed live profile before notification flash restores. Emitted immediate `ProfileChanged` events from GUI `SetProfile`, unconditionally notified `asusiusd`, and added a `pending_profile` bounce guard + `ProfileChanged`/`ScenarioChanged` handling in `PerformancePage`. Added 250 ms-bounded IPC notifications on all CLI profile write paths. Serialized background metadata refreshes in `refresh_metadata_best_effort` (skipping `fwupdmgr refresh` when firmware is disabled) with `trim_heap()` between steps to keep `asusiusd.service` cgroup peak memory low.
+- **Multiarch `:i386` Updates, `dpkg --audit`, Kept-Back Visibility & Post-Apply Cache Sync (`asusius-sys`, `asusius-gui`, `asusius-cli`)**: Added `split_apt_pkg_arch` and `canonical_apt_item_id` (eliminating doubled `apt:libc6:i386:i386` IDs and fixing reboot classification); keyed `parse_apt_show_meta` on `(pkg, arch, ver)` and added arch-aware `classify_packagekit_pkg_ids` matching. Added `parse_dpkg_audit` and `parse_apt_unconfigured` to detect half-configured/unconfigured packages, display a warning banner with copyable `sudo dpkg --configure -a` in `UpdatesPage`, and avoid falsely blaming already-upgraded packages. Emitted kept-back and deferred-phasing packages without `Inst ` lines as waiting items (`apply_method: "none"`) with `apt-cache policy` version backfill (`parse_apt_policy_versions`). Added unconditional post-apply non-networked re-checks (with `prune_installed_from_report` fallback), honest `ok_ids` diffs, `reconcile_diffs_against_report` deduplication, and `last_diffs` clearing on manual refresh.
+
+### Added
+- **Standalone Phase 2 — Least-Privilege udev Rules, Direct Sysfs RGB & `asusd.ron` Coexistence Diagnostics (`packaging/`, `install.sh`, `asusius-sys`, `asusiusd`, `asusius-gui`, `asusius-cli`)**: Added `packaging/udev/99-asusius.rules` (group-write only, preferring `asusius` group and falling back to `input` for keyboard RGB, zero world-writable modes) wired into `install.sh`, Debian (`.deb` + `postinst`), RPM, and Arch packaging. Added `is_kbd_rgb_mode_writable()` so `asusiusd`, GUI, and CLI write TUF `kbd_rgb_mode` directly via sysfs before optional `asusd`. Added full-key `parse_asusd_ron_coexistence` / `read_asusd_coexistence_warning` to flag conflicting `change_platform_profile_on_ac`/`change_platform_profile_on_battery` overrides in `asusius doctor` and `PerformancePage`'s policy explainer.
+
+### Changed
+- **Dependencies (`Cargo.lock`)**: Refreshed yanked `serde`, `serde_core`, and `serde_derive` from `1.0.229` to `1.0.230`.
+
 ## [1.5.8] - 2026-12-23
 
 ### Fixed

@@ -1,5 +1,5 @@
 Name:           asusius
-Version:        1.5.8
+Version:        1.6.0
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -93,6 +93,9 @@ glib-compile-schemas \
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Fri Dec 25 2026 Hamza Gouda <hraafat357@gmail.com> - 1.6.0-1
+- Eliminate mode-switching UI bounce and RGB LedMode desync with a 2 s self-healing TTL cache, immediate IPC SetProfile status sync (skipping redundant writes when already applied), immediate GUI ProfileChanged emission with pending-profile poll guard, CLI IPC notifications, and serialized background metadata refreshes; fix all four Updates page bugs (multiarch :i386 ID/show/policy/PackageKit matching, dpkg --audit and orphan Conf warnings with copyable repair command, kept-back/phased waiting items with policy version backfill, and unconditional post-apply cache reconciliation/deduplication); add Standalone Phase 2 least-privilege udev rules (99-asusius.rules) with direct writable kbd_rgb_mode preference and asusd.ron coexistence conflict warnings in doctor and PerformancePage; refresh yanked serde 1.0.229 to 1.0.230
+
 * Wed Dec 23 2026 Hamza Gouda <hraafat357@gmail.com> - 1.5.8-1
 - Eliminate 6-hourly systemd-oomd kills in asusiusd by serializing background update checks with timeouts and kill_on_drop, removing MemorySwapMax=0, raising CPUQuota=40%, and adding ManagedOOMPreference=omit; add event-driven platform_profile POLLPRI and legacy PPD D-Bus wakeup; prefer passwordless PPD profile switching across sys, CLI, and GUI (FX608JHR CLI switch 98-108 ms -> 14.6-34.4 ms, end-to-end hardware RGB 30.9-46.2 ms); fix RGB retry backoff, writable sysfs fallback, LedMode cache, and manual kbd hw reload coordination; reconcile stale manual scenarios; offload blocking GUI samplers to spawn_blocking and fix keyboard/fans/performance/automation/updates page bugs; add async IPC writes and lazy daemon fallback in Quick Settings; add --version, helper drift, and daemon health checks to helper, install.sh, and doctor
 
