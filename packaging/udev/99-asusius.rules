@@ -6,15 +6,15 @@
 
 ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight", \
   TEST=="kbd_rgb_mode", \
-  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp \"$g\" \"/sys%p/kbd_rgb_mode\" && chmod g+w \"/sys%p/kbd_rgb_mode\"'"
+  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp $$g /sys%p/kbd_rgb_mode && chmod g+w /sys%p/kbd_rgb_mode'"
 
 ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight", \
   TEST=="kbd_rgb_state", \
-  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp \"$g\" \"/sys%p/kbd_rgb_state\" && chmod g+w \"/sys%p/kbd_rgb_state\"'"
+  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp $$g /sys%p/kbd_rgb_state && chmod g+w /sys%p/kbd_rgb_state'"
 
 ACTION=="add|change", SUBSYSTEM=="platform-profile", \
-  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; for f in \"/sys%p/profile\" /sys/firmware/acpi/platform_profile; do [ -e \"$f\" ] && chgrp asusius \"$f\" && chmod g+w \"$f\"; done'"
+  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; for f in /sys%p/profile /sys/firmware/acpi/platform_profile; do [ -e $$f ] && chgrp asusius $$f && chmod g+w $$f; done'"
 
 ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", \
   TEST=="charge_control_end_threshold", \
-  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; chgrp asusius \"/sys%p/charge_control_end_threshold\" && chmod g+w \"/sys%p/charge_control_end_threshold\"'"
+  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; chgrp asusius /sys%p/charge_control_end_threshold && chmod g+w /sys%p/charge_control_end_threshold'"

@@ -1062,9 +1062,7 @@ pub fn parse_apt_unconfigured(sim_text: &str) -> Vec<String> {
             }
         }
     }
-    conf.into_iter()
-        .filter(|pkg| !inst.contains(pkg))
-        .collect()
+    conf.into_iter().filter(|pkg| !inst.contains(pkg)).collect()
 }
 
 /// Match PackageKit `name;version;arch;data` IDs against selected APT `UpdateItem`s using
@@ -1109,10 +1107,7 @@ pub fn classify_packagekit_pkg_ids(
 
 /// Return a copy of `report` with items confirmed installed/restarted in `rec` removed,
 /// used as a safe fallback if a post-apply non-networked re-check fails.
-pub fn prune_installed_from_report(
-    report: &UpdatesReport,
-    rec: &UpdateRunRecord,
-) -> UpdatesReport {
+pub fn prune_installed_from_report(report: &UpdatesReport, rec: &UpdateRunRecord) -> UpdatesReport {
     let done_ids: BTreeSet<String> = rec
         .items
         .iter()
@@ -1206,10 +1201,8 @@ pub fn parse_apt_sim_output(
         }
         if let Some(rest) = line.strip_prefix("Inst ") {
             if let Some(item) = parse_apt_inst_line(rest, holds, safe_upgrade_names, &new_pkgs) {
-                let (base, _) = split_apt_pkg_arch(
-                    &item.name,
-                    item.extra.get("arch").and_then(|v| v.as_str()),
-                );
+                let (base, _) =
+                    split_apt_pkg_arch(&item.name, item.extra.get("arch").and_then(|v| v.as_str()));
                 inst_names.insert(item.name.clone());
                 inst_names.insert(base);
                 items.push(item);
@@ -1217,10 +1210,8 @@ pub fn parse_apt_sim_output(
         }
     }
     for item in &mut items {
-        let (base, _) = split_apt_pkg_arch(
-            &item.name,
-            item.extra.get("arch").and_then(|v| v.as_str()),
-        );
+        let (base, _) =
+            split_apt_pkg_arch(&item.name, item.extra.get("arch").and_then(|v| v.as_str()));
         if deferred_phasing.contains(&item.name) || deferred_phasing.contains(&base) {
             item.extra.insert("held".into(), serde_json::json!(true));
             item.extra.insert("phased".into(), serde_json::json!(true));
@@ -1237,7 +1228,9 @@ pub fn parse_apt_sim_output(
     let mut waiting_names = BTreeSet::new();
     for pkg in deferred_phasing.iter().chain(kept_back.iter()) {
         let (base, arch) = split_apt_pkg_arch(pkg, None);
-        if inst_names.contains(pkg) || inst_names.contains(&base) || !waiting_names.insert(pkg.clone())
+        if inst_names.contains(pkg)
+            || inst_names.contains(&base)
+            || !waiting_names.insert(pkg.clone())
         {
             continue;
         }
@@ -1331,7 +1324,8 @@ fn parse_apt_inst_line(
     let (kind, needs_reboot) = classify_package_kind(&base_name);
 
     let is_hold = holds.contains(&name) || holds.contains(&base_name);
-    let not_in_safe = safe_upgrade_names.is_some_and(|s| !s.contains(&name) && !s.contains(&base_name));
+    let not_in_safe =
+        safe_upgrade_names.is_some_and(|s| !s.contains(&name) && !s.contains(&base_name));
     let kept_back = is_hold || (current.is_some() && not_in_safe);
     let mut extra = BTreeMap::new();
     extra.insert("arch".into(), serde_json::json!(norm_arch));
@@ -1473,7 +1467,9 @@ pub fn parse_apt_policy_origins(policy_text: &str) -> HashMap<String, (String, S
 }
 
 /// Extract `(installed, candidate)` version pairs per package from `apt-cache policy`.
-pub fn parse_apt_policy_versions(policy_text: &str) -> HashMap<String, (Option<String>, Option<String>)> {
+pub fn parse_apt_policy_versions(
+    policy_text: &str,
+) -> HashMap<String, (Option<String>, Option<String>)> {
     let mut out = HashMap::new();
     let mut cur_pkg: Option<String> = None;
     let mut installed: Option<String> = None;
@@ -1515,10 +1511,7 @@ pub fn annotate_apt_items_from_policy(items: &mut [UpdateItem], policy_text: &st
     let origins = parse_apt_policy_origins(policy_text);
     let versions = parse_apt_policy_versions(policy_text);
     for it in items {
-        let (base, _) = split_apt_pkg_arch(
-            &it.name,
-            it.extra.get("arch").and_then(|v| v.as_str()),
-        );
+        let (base, _) = split_apt_pkg_arch(&it.name, it.extra.get("arch").and_then(|v| v.as_str()));
         if let Some((inst, cand)) = versions.get(&it.name).or_else(|| versions.get(&base)) {
             if it.current.is_none() {
                 it.current = inst.clone();
@@ -2535,9 +2528,7 @@ impl SystemUpdatesRunner {
                             .arg("--audit")
                             .env("LC_ALL", "C.UTF-8")
                             .stdin(std::process::Stdio::null());
-                        if let Ok(au) =
-                            run_cmd_bounded(audit_cmd, Duration::from_secs(5)).await
-                        {
+                        if let Ok(au) = run_cmd_bounded(audit_cmd, Duration::from_secs(5)).await {
                             for pkg in parse_dpkg_audit(&String::from_utf8_lossy(&au.stdout)) {
                                 unconfigured.insert(pkg);
                             }
@@ -2854,10 +2845,8 @@ impl SystemUpdatesRunner {
                         &it.id,
                         it.extra.get("arch").and_then(|v| v.as_str()),
                     );
-                    let (base, _) = split_apt_pkg_arch(
-                        &it.name,
-                        it.extra.get("arch").and_then(|v| v.as_str()),
-                    );
+                    let (base, _) =
+                        split_apt_pkg_arch(&it.name, it.extra.get("arch").and_then(|v| v.as_str()));
                     let broken =
                         dpkg_unconfigured.contains(&it.name) || dpkg_unconfigured.contains(&base);
                     let already_at_target = !broken
@@ -3110,9 +3099,8 @@ impl SystemUpdatesRunner {
                 .get(&canon_id)
                 .or_else(|| after_versions.get(&it.id))
                 .cloned();
-            let already_installed_clean = !is_broken
-                && it.available.is_some()
-                && after.as_deref() == it.available.as_deref();
+            let already_installed_clean =
+                !is_broken && it.available.is_some() && after.as_deref() == it.available.as_deref();
             let err = if already_installed_clean {
                 None
             } else {
@@ -3682,10 +3670,8 @@ where
                 })
                 .collect();
             for it in items {
-                let (base, arch) = split_apt_pkg_arch(
-                    &it.name,
-                    it.extra.get("arch").and_then(|v| v.as_str()),
-                );
+                let (base, arch) =
+                    split_apt_pkg_arch(&it.name, it.extra.get("arch").and_then(|v| v.as_str()));
                 if unstarted_pairs.contains(&(base.clone(), arch))
                     || unstarted_pairs.contains(&(base, String::new()))
                 {

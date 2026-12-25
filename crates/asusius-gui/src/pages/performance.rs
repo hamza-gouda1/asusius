@@ -2425,4 +2425,27 @@ mod tests {
             .holds
             .contains("org.gnome.Boxes: performance (VM active)"));
     }
+
+    #[test]
+    fn should_ignore_profile_poll_suppresses_stale_bounce_until_settled_or_expired() {
+        let t0 = std::time::Instant::now();
+        // Mismatched poll during 2s window is ignored.
+        assert!(should_ignore_profile_poll(
+            Some((Profile::Performance, t0)),
+            Profile::Balanced,
+            t0 + std::time::Duration::from_millis(500)
+        ));
+        // Matching poll is accepted immediately.
+        assert!(!should_ignore_profile_poll(
+            Some((Profile::Performance, t0)),
+            Profile::Performance,
+            t0 + std::time::Duration::from_millis(50)
+        ));
+        // Stale poll after 2s window expires is accepted.
+        assert!(!should_ignore_profile_poll(
+            Some((Profile::Performance, t0)),
+            Profile::Balanced,
+            t0 + std::time::Duration::from_secs(2)
+        ));
+    }
 }

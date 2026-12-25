@@ -1270,3 +1270,239 @@ async fn check_with_sources_and_mode_honors_disabled_system_source() {
         .unwrap();
     assert!(rep.sources.is_empty());
 }
+
+#[test]
+fn multiarch_i386_parsing_show_meta_policy_and_packagekit_matching() {
+    use asusius_sys::updates_runner::{
+        annotate_apt_items_from_policy, canonical_apt_item_id, classify_packagekit_pkg_ids,
+        parse_apt_show_meta, parse_apt_sim_output, split_apt_pkg_arch,
+    };
+
+    assert_eq!(
+        split_apt_pkg_arch("libc6:i386", Some("i386")),
+        ("libc6".into(), "i386".into())
+    );
+    assert_eq!(
+        canonical_apt_item_id("apt:libc6:i386:i386", None),
+        "apt:libc6:i386"
+    );
+    assert_eq!(
+        canonical_apt_item_id("apt:libc6:amd64", None),
+        "apt:libc6:amd64"
+    );
+
+    let sim = "\
+The following packages will be upgraded:
+  libc6 libc6:i386
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst libc6 [2.39-0ubuntu8.13] (2.39-0ubuntu8.14 Ubuntu:24.04/noble-updates [amd64])
+Inst libc6:i386 [2.39-0ubuntu8.13] (2.39-0ubuntu8.14 Ubuntu:24.04/noble-updates [i386])
+";
+    let holds = BTreeSet::new();
+    let mut items = parse_apt_sim_output(sim, &holds, None);
+    assert_eq!(items.len(), 2);
+
+    let amd = items.iter().find(|i| i.name == "libc6").unwrap();
+    assert_eq!(amd.id, "apt:libc6:amd64");
+    assert!(amd.needs_reboot);
+
+    let i386 = items.iter().find(|i| i.name == "libc6:i386").unwrap();
+    assert_eq!(i386.id, "apt:libc6:i386");
+    assert!(i386.needs_reboot);
+
+    let show_txt = "\
+Package: libc6
+Architecture: amd64
+Version: 2.39-0ubuntu8.14
+Size: 3260120
+Description-en: GNU C Library: Shared libraries (amd64)
+
+Package: libc6
+Architecture: i386
+Version: 2.39-0ubuntu8.14
+Size: 3012216
+Description-en: GNU C Library: Shared libraries (i386)
+";
+    let meta = parse_apt_show_meta(show_txt);
+    assert_eq!(
+        meta.get(&("libc6".into(), "i386".into(), "2.39-0ubuntu8.14".into()))
+            .cloned(),
+        Some((
+            "GNU C Library: Shared libraries (i386)".into(),
+            Some(3012216)
+        ))
+    );
+    assert_eq!(
+        meta.get(&("libc6".into(), "amd64".into(), "2.39-0ubuntu8.14".into()))
+            .cloned(),
+        Some((
+            "GNU C Library: Shared libraries (amd64)".into(),
+            Some(3260120)
+        ))
+    );
+
+    let policy = "\
+libc6:i386:
+  Installed: 2.39-0ubuntu8.13
+  Candidate: 2.39-0ubuntu8.14
+  Version table:
+     2.39-0ubuntu8.14 500
+        500 https://nl.mirrors.clouvider.net/ubuntu noble-updates/main i386 Packages
+";
+    annotate_apt_items_from_policy(&mut items, policy);
+    let i386_after = items.iter().find(|i| i.name == "libc6:i386").unwrap();
+    assert_eq!(
+        i386_after.extra.get("repo_host").and_then(|v| v.as_str()),
+        Some("nl.mirrors.clouvider.net")
+    );
+
+    let pk_ids = vec![
+        "libc6;2.39-0ubuntu8.14;amd64;ubuntu-noble-updates-main".into(),
+        "libc6;2.39-0ubuntu8.14;i386;ubuntu-noble-updates-main".into(),
+        "other;1.0;amd64;ubuntu-noble-updates-main".into(),
+    ];
+    let only_i386 = vec![i386_after];
+    let (upd, inst) = classify_packagekit_pkg_ids(&pk_ids, &only_i386, &BTreeSet::new());
+    assert_eq!(
+        upd,
+        vec!["libc6;2.39-0ubuntu8.14;i386;ubuntu-noble-updates-main"]
+    );
+    assert!(inst.is_empty());
+}
+
+#[test]
+fn dpkg_audit_apt_unconfigured_and_kept_back_waiting_items() {
+    use asusius_sys::updates_runner::{
+        annotate_apt_items_from_policy, parse_apt_sim_output, parse_apt_unconfigured,
+        parse_dpkg_audit,
+    };
+
+    let audit_txt = "\
+The following packages have been unpacked but not yet configured.
+They must be configured using dpkg --configure or the configure
+menu option in dselect for them to work:
+ linux-headers-generic Generic Linux kernel headers
+
+The following packages are only half configured, probably due to problems
+configuring them the first time.  The configuration should be retried using
+dpkg --configure <package> or the configure menu option in dselect:
+ linux-headers-6.8.0-163-generic Linux kernel headers for version 6.8.0
+ linux-image-6.8.0-163-generic Signed kernel image generic
+";
+    assert_eq!(
+        parse_dpkg_audit(audit_txt),
+        vec![
+            "linux-headers-6.8.0-163-generic",
+            "linux-headers-generic",
+            "linux-image-6.8.0-163-generic",
+        ]
+    );
+
+    let sim_txt = "\
+The following packages have been kept back:
+  libnvidia-cfg1-580 nvidia-driver-580
+0 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.
+3 not fully installed or removed.
+Conf linux-headers-generic (6.8.0-163.163 Ubuntu:24.04/noble-updates [amd64])
+Conf linux-image-6.8.0-163-generic (6.8.0-163.163 Ubuntu:24.04/noble-updates [amd64])
+";
+    assert_eq!(
+        parse_apt_unconfigured(sim_txt),
+        vec!["linux-headers-generic", "linux-image-6.8.0-163-generic"]
+    );
+
+    let holds = BTreeSet::new();
+    let mut items = parse_apt_sim_output(sim_txt, &holds, None);
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(item_is_waiting));
+    assert!(items.iter().all(|i| i.apply_method == "none"));
+
+    let policy = "\
+libnvidia-cfg1-580:
+  Installed: 580.178.04-0ubuntu0.24.04.1
+  Candidate: 580.196.07-0ubuntu0.24.04.1
+  Version table:
+     580.196.07-0ubuntu0.24.04.1 500
+        500 https://nl.mirrors.clouvider.net/ubuntu noble-updates/restricted amd64 Packages
+";
+    annotate_apt_items_from_policy(&mut items, policy);
+    let nv = items
+        .iter()
+        .find(|i| i.name == "libnvidia-cfg1-580")
+        .unwrap();
+    assert_eq!(nv.current.as_deref(), Some("580.178.04-0ubuntu0.24.04.1"));
+    assert_eq!(nv.available.as_deref(), Some("580.196.07-0ubuntu0.24.04.1"));
+
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items,
+            info: BTreeMap::new(),
+            duration_s: 0.1,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(rep.update_count(), 0);
+    assert!(filter_selected_items(&rep, &ApplySelection::default()).is_empty());
+}
+
+#[tokio::test]
+async fn apply_with_progress_reconciles_already_installed_apt_without_pk_error() {
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+    let td = tempdir().unwrap();
+    let bin_dir = td.path().join("bin");
+    let st_dir = td.path().join("state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+
+    write_stub_exe(
+        &bin_dir,
+        "dpkg-query",
+        "printf 'libc6:i386\\t2.39-0ubuntu8.14\\n'",
+    );
+    write_stub_exe(&bin_dir, "dpkg", "exit 0");
+    let _env = EnvPathStateGuard::set(&bin_dir, &st_dir);
+
+    let item = UpdateItem {
+        id: "apt:libc6:i386:i386".into(), // legacy doubled ID
+        source: "apt".into(),
+        name: "libc6:i386".into(),
+        current: Some("2.39-0ubuntu8.13".into()),
+        available: Some("2.39-0ubuntu8.14".into()),
+        size: Some(3_012_216),
+        security: false,
+        description: "GNU C Library".into(),
+        needs_reboot: false,
+        apply_method: "packagekit".into(),
+        kind: "system".into(),
+        extra: BTreeMap::from([("arch".into(), serde_json::json!("i386"))]),
+    };
+    let report = UpdatesReport {
+        checked_ts: 10.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![item],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        ..Default::default()
+    };
+    let rec = SystemUpdatesRunner::default()
+        .apply_with_progress(&report, &ApplySelection::default(), None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(rec.items.len(), 1);
+    assert_eq!(rec.items[0].status, "installed");
+    assert_eq!(rec.items[0].error, None);
+    assert_eq!(
+        rec.items[0].observed_version.as_deref(),
+        Some("2.39-0ubuntu8.14")
+    );
+}

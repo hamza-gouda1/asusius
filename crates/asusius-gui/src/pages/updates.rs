@@ -3118,4 +3118,64 @@ mod tests {
         snap.battery.percent = Some(80);
         assert_eq!(battery_block(Some(&snap)), None);
     }
+
+    #[test]
+    fn reconcile_diffs_drops_items_still_pending_at_same_target_version() {
+        use super::{reconcile_diffs_against_report, report_dpkg_unconfigured};
+        use asusius_core::models::{SourceResult, UpdateItem};
+        use asusius_sys::updates_runner::{UpdatesReport, VersionDiff};
+        use std::collections::BTreeMap;
+
+        let pending_item = UpdateItem {
+            id: "apt:libc6:i386".into(),
+            source: "apt".into(),
+            name: "libc6:i386".into(),
+            current: Some("2.39-0ubuntu8.13".into()),
+            available: Some("2.39-0ubuntu8.14".into()),
+            size: None,
+            security: false,
+            description: String::new(),
+            needs_reboot: true,
+            apply_method: "packagekit".into(),
+            kind: "system".into(),
+            extra: BTreeMap::from([("arch".into(), serde_json::json!("i386"))]),
+        };
+        let rep = UpdatesReport {
+            checked_ts: 1.0,
+            sources: vec![SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![pending_item],
+                info: BTreeMap::from([(
+                    "dpkg_unconfigured".into(),
+                    serde_json::json!(["linux-image-6.8.0-163-generic"]),
+                )]),
+                duration_s: 0.1,
+            }],
+            ..Default::default()
+        };
+        let diffs = vec![
+            VersionDiff {
+                id: "apt:libc6:i386:i386".into(),
+                name: "libc6:i386".into(),
+                before: Some("2.39-0ubuntu8.13".into()),
+                after: Some("2.39-0ubuntu8.14".into()),
+            },
+            VersionDiff {
+                id: "apt:curl:amd64".into(),
+                name: "curl".into(),
+                before: Some("8.5.0-1".into()),
+                after: Some("8.5.0-2".into()),
+            },
+        ];
+        let cleaned = reconcile_diffs_against_report(&diffs, Some(&rep));
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].name, "curl");
+        assert_eq!(
+            report_dpkg_unconfigured(&rep),
+            vec!["linux-image-6.8.0-163-generic".to_string()]
+        );
+    }
 }

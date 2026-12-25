@@ -173,6 +173,62 @@ fn tzif_parser_reads_synthetic_tzif_v1_offset_and_local_minutes_bounded() {
     assert!(local_minutes_of_day(1_700_000_000) < 1440);
 }
 
+#[test]
+fn should_write_led_mode_respects_mismatch_ttl_and_invalidation() {
+    use asusius_sys::dbus::should_write_led_mode;
+    let t0 = std::time::Instant::now();
+    let ttl = Duration::from_secs(2);
+
+    // Empty cache (fresh or invalidated) always writes LedMode.
+    assert!(should_write_led_mode(None, 0, t0, ttl));
+    // Different mode always writes LedMode.
+    assert!(should_write_led_mode(Some((1, t0)), 0, t0, ttl));
+    // Same mode within TTL skips redundant bus traffic during high-FPS animations.
+    assert!(!should_write_led_mode(
+        Some((0, t0)),
+        0,
+        t0 + Duration::from_millis(500),
+        ttl
+    ));
+    // Same mode after TTL expires self-heals external hardware/Fn-key drift.
+    assert!(should_write_led_mode(
+        Some((0, t0)),
+        0,
+        t0 + Duration::from_secs(2),
+        ttl
+    ));
+}
+
+#[test]
+fn parse_asusd_ron_coexistence_detects_ac_battery_overrides() {
+    use asusius_sys::sysfs::parse_asusd_ron_coexistence;
+
+    let conflict_ron = r#"(
+    change_platform_profile_on_battery: true,
+    change_platform_profile_on_ac: true,
+    platform_profile_on_battery: Quiet,
+    platform_profile_on_ac: Performance,
+    platform_profile_linked_epp: true,
+)"#;
+    let w = parse_asusd_ron_coexistence(conflict_ron);
+    assert!(w.has_conflict());
+    assert!(w.change_profile_on_ac);
+    assert!(w.change_profile_on_battery);
+    assert_eq!(w.ac_profile.as_deref(), Some("Performance"));
+    assert_eq!(w.battery_profile.as_deref(), Some("Quiet"));
+    assert!(w.linked_epp);
+    assert!(w.summary().contains("Performance"));
+    assert!(w.summary().contains("Quiet"));
+
+    let clean_ron = r#"(
+    change_platform_profile_on_battery: false,
+    change_platform_profile_on_ac: false,
+    platform_profile_linked_epp: false,
+)"#;
+    let clean = parse_asusd_ron_coexistence(clean_ron);
+    assert!(!clean.has_conflict());
+}
+
 #[tokio::test]
 #[ignore = "Requires live physical ASUS FX608JHR hardware with asusd running"]
 async fn live_fx608jhr_aura_readback_check() {

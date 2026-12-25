@@ -693,3 +693,29 @@ for bad in ("--all", "../main", "v1.2.3/../../bad", "main"):
         String::from_utf8_lossy(&ra_out.stderr)
     );
 }
+
+#[test]
+fn udev_rules_are_least_privilege_and_packaged_everywhere() {
+    let rules = read_repo("packaging/udev/99-asusius.rules");
+    assert!(rules.contains("kbd_rgb_mode"));
+    assert!(rules.contains("kbd_rgb_state"));
+    assert!(rules.contains("platform_profile"));
+    assert!(rules.contains("charge_control_end_threshold"));
+    for forbidden in ["0666", "666", "0777", "777", "a+w", "o+w"] {
+        assert!(
+            !rules.contains(forbidden),
+            "forbidden world-writable token {forbidden:?} in 99-asusius.rules"
+        );
+    }
+    for manifest in [
+        "packaging/deb/build-deb.sh",
+        "packaging/rpm/asusius.spec",
+        "packaging/arch/PKGBUILD",
+        "install.sh",
+    ] {
+        assert!(
+            read_repo(manifest).contains("99-asusius.rules"),
+            "{manifest} does not install/reference 99-asusius.rules"
+        );
+    }
+}

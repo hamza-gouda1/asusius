@@ -590,17 +590,17 @@ impl IpcCommandHandler for DaemonRouter {
                         .get("already_applied")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let write_res = if already_applied && self.sysfs.get_profile().ok() == Some(prof)
-                    {
-                        Ok(())
-                    } else if self.sysfs.is_fake() {
-                        self.sysfs.set_profile(prof)
-                    } else {
-                        match self.dbus.set_profile(prof).await {
-                            Ok(_) => Ok(()),
-                            Err(_) => self.sysfs.set_profile(prof),
-                        }
-                    };
+                    let write_res =
+                        if already_applied && self.sysfs.get_profile().ok() == Some(prof) {
+                            Ok(())
+                        } else if self.sysfs.is_fake() {
+                            self.sysfs.set_profile(prof)
+                        } else {
+                            match self.dbus.set_profile(prof).await {
+                                Ok(_) => Ok(()),
+                                Err(_) => self.sysfs.set_profile(prof),
+                            }
+                        };
                     if let Err(e) = write_res {
                         return IpcResponse::err(req.id, "backend", e.to_string());
                     }
@@ -2679,6 +2679,61 @@ mod display_auto_tests {
             None
         );
         assert_eq!(load_one_shot_charge_state(&st_dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_set_profile_already_applied_updates_status_immediately() {
+        let dir =
+            std::env::temp_dir().join(format!("asusius-ipc-prof-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sys_root = dir.join("sysroot");
+        let st_dir = dir.join("state");
+        std::fs::create_dir_all(sys_root.join("sys/firmware/acpi")).unwrap();
+        std::fs::create_dir_all(&st_dir).unwrap();
+        std::fs::write(
+            sys_root.join("sys/firmware/acpi/platform_profile"),
+            "performance\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys_root.join("sys/firmware/acpi/platform_profile_choices"),
+            "quiet balanced performance\n",
+        )
+        .unwrap();
+
+        let sysfs = SysfsBackend::with_root(&sys_root);
+        let cfg_path = dir.join("config.json");
+        let hub = SubscriberHub::new();
+        let mut sub_rx = hub.subscribe().await;
+        let status = Arc::new(Mutex::new(DaemonStatus {
+            running: true,
+            profile: Some("balanced".into()),
+            ..Default::default()
+        }));
+        let cfg = Arc::new(Mutex::new(AppConfig::default()));
+        let wake = Arc::new(Notify::new());
+        let router =
+            DaemonRouter::new(sysfs, cfg_path, st_dir, hub, Arc::clone(&status), cfg, wake);
+
+        let req = IpcRequest {
+            v: 1,
+            id: "test-1".into(),
+            op: IpcOp::SetProfile,
+            params: json!({ "profile": "performance", "already_applied": true }),
+        };
+        let resp = router.handle_request(req).await;
+        assert!(resp.ok, "expected ok response: {resp:?}");
+        // shared_status must reflect the new profile immediately without waiting for wake loop
+        assert_eq!(status.lock().await.profile.as_deref(), Some("performance"));
+        let raw_ev = sub_rx.try_recv().expect("ProfileChanged broadcast");
+        let ev: IpcEvent = serde_json::from_str(&raw_ev).expect("valid IpcEvent JSON");
+        assert_eq!(ev.event, IpcEventKind::ProfileChanged);
+        assert_eq!(
+            ev.data.get("profile").and_then(|v| v.as_str()),
+            Some("performance")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3501,7 +3501,7 @@ async fn handle_command(
                     // `SystemUpdatesRunner::apply_with_progress` already appends non-dry-run records;
                     // only append here for FakeUpdatesRunner so real runs are never double-logged.
                     let is_fake = ctx.use_fake_world || ctx.sysfs.is_fake();
-                    if is_fake {
+                    if ctx.use_fake_world || ctx.sysfs.is_fake() {
                         let _ = store.append(&rec);
                     }
                     let all_ok = rec
