@@ -47,6 +47,63 @@ const STALE_H: f64 = 6.0;
 const FIRMWARE_MIN_BATTERY: u8 = 30;
 const TICK_MS: u64 = 250;
 
+/// Extract unconfigured / half-configured dpkg package names stored on the APT source.
+pub fn report_dpkg_unconfigured(rep: &UpdatesReport) -> Vec<String> {
+    rep.sources
+        .iter()
+        .filter(|s| s.source == "apt")
+        .flat_map(|s| {
+            s.info
+                .get("dpkg_unconfigured")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Remove any diff row whose package ID is still listed as an actionable pending update
+/// targeting the same `after` version, preventing duplicate "Updated" + "Pending" display.
+pub fn reconcile_diffs_against_report(
+    diffs: &[VersionDiff],
+    rep: Option<&UpdatesReport>,
+) -> Vec<VersionDiff> {
+    let Some(report) = rep else {
+        return diffs.to_vec();
+    };
+    let pending_targets: BTreeSet<(String, Option<String>)> = report
+        .items()
+        .into_iter()
+        .filter(|it| item_counts(it))
+        .map(|it| {
+            let key = if it.source == "apt" {
+                asusius_sys::updates_runner::canonical_apt_item_id(
+                    &it.id,
+                    it.extra.get("arch").and_then(|v| v.as_str()),
+                )
+            } else {
+                it.id.clone()
+            };
+            (key, it.available.clone())
+        })
+        .collect();
+    diffs
+        .iter()
+        .filter(|d| {
+            let key = if d.id.starts_with("apt:") {
+                asusius_sys::updates_runner::canonical_apt_item_id(&d.id, None)
+            } else {
+                d.id.clone()
+            };
+            !pending_targets.contains(&(key, d.after.clone()))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn truncate_history_text(s: &str, max_chars: usize) -> String {
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if max_chars == 0 || collapsed.is_empty() {
@@ -1175,9 +1232,6 @@ impl PageWidget for UpdatesPage {
                 render_page(&self.ui);
                 let hub = Rc::clone(&self.ui.borrow().ctx.hub);
                 hub.send(GuiCommand::FetchUpdateHistory);
-                if *ok {
-                    trigger_check(&self.ui, false);
-                }
             }
             GuiEvent::UpdateHistoryLoaded(recs) => {
                 let shown = {
@@ -1296,6 +1350,7 @@ fn trigger_check(ui: &Rc<RefCell<UiRefs>>, refresh_metadata: bool) {
     if busy {
         return;
     }
+    ui.borrow().state.borrow_mut().last_diffs.clear();
     let msg = if refresh_metadata {
         "Refreshing package lists and firmware metadata…"
     } else {
@@ -2077,10 +2132,49 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
         add_dynamic_group(ui, g_fail);
     }
 
-    // Post-apply verified result summary
-    if !last_diffs.is_empty() {
+    // Interrupted dpkg configuration banner
+    if let Some(ref rep) = rep_opt {
+        let broken = report_dpkg_unconfigured(rep);
+        if !broken.is_empty() {
+            let g_dpkg = adw::PreferencesGroup::new();
+            g_dpkg.set_title("Package configuration interrupted");
+            let r = adw::ActionRow::new();
+            let n = broken.len();
+            r.set_title(&esc(&format!(
+                "{n} package{} left unconfigured by a previous transaction",
+                if n == 1 { "" } else { "s" }
+            )));
+            let preview: Vec<&str> = broken.iter().take(6).map(String::as_str).collect();
+            let extra_n = broken.len().saturating_sub(preview.len());
+            let mut sub = preview.join(", ");
+            if extra_n > 0 {
+                sub.push_str(&format!(" (+{extra_n} more)"));
+            }
+            sub.push_str(". Run: sudo dpkg --configure -a");
+            r.set_subtitle(&esc(&sub));
+            r.set_subtitle_lines(0);
+            r.add_prefix(&gtk4::Image::from_icon_name("dialog-warning-symbolic"));
+            let copy_btn = action_button("Copy command", "suggested-action", None);
+            let toast_fn = Rc::clone(&ui.borrow().ctx.toast);
+            copy_btn.connect_clicked(move |b| {
+                if let Some(disp) = gdk::Display::default() {
+                    disp.clipboard().set_text("sudo dpkg --configure -a");
+                    toast_fn("Copied: sudo dpkg --configure -a");
+                } else {
+                    let _ = b;
+                }
+            });
+            r.add_suffix(&copy_btn);
+            g_dpkg.add(&r);
+            add_dynamic_group(ui, g_dpkg);
+        }
+    }
+
+    // Post-apply verified result summary (deduplicated against pending items)
+    let visible_diffs = reconcile_diffs_against_report(&last_diffs, rep_opt.as_ref());
+    if !visible_diffs.is_empty() {
         let g_diff = adw::PreferencesGroup::new();
-        let n = last_diffs.len();
+        let n = visible_diffs.len();
         let pending = rep_opt.as_ref().map_or(0, |r| r.update_count());
         let diff_title = if pending > 0 {
             format!("{n} installed · {pending} still pending")
@@ -2088,7 +2182,7 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             format!("{n} installed · all up to date")
         };
         g_diff.set_title(&esc(&diff_title));
-        for d in last_diffs.iter().take(40) {
+        for d in visible_diffs.iter().take(40) {
             let r = adw::ActionRow::new();
             r.set_title(&esc(&d.name));
             r.set_subtitle(&esc(&format!(

@@ -3438,25 +3438,31 @@ async fn handle_command(
             let _ = fwd_task.await;
             match res {
                 Ok(rec) => {
+                    let ok_ids: std::collections::BTreeSet<&str> = rec
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.status.as_str(), "installed" | "restart"))
+                        .map(|i| i.id.as_str())
+                        .collect();
                     let after_map: BTreeMap<String, String> = rec
                         .items
                         .iter()
-                        .filter_map(|i| {
-                            i.new_version
-                                .as_ref()
-                                .or(i.old_version.as_ref())
-                                .map(|v| (i.id.clone(), v.clone()))
-                        })
+                        .filter(|i| ok_ids.contains(i.id.as_str()))
+                        .filter_map(|i| i.new_version.as_ref().map(|v| (i.id.clone(), v.clone())))
                         .collect();
                     let diffs = if rec.diffs.is_empty() {
                         diff_package_versions(&before_map, &after_map)
+                            .into_iter()
+                            .filter(|d| ok_ids.contains(d.id.as_str()))
+                            .collect()
                     } else {
                         rec.diffs.clone()
                     };
                     let store = UpdatesHistoryStore::new(ctx.effective_updates_history_path());
                     // `SystemUpdatesRunner::apply_with_progress` already appends non-dry-run records;
                     // only append here for FakeUpdatesRunner so real runs are never double-logged.
-                    if ctx.use_fake_world || ctx.sysfs.is_fake() {
+                    let is_fake = ctx.use_fake_world || ctx.sysfs.is_fake();
+                    if is_fake {
                         let _ = store.append(&rec);
                     }
                     let all_ok = rec
@@ -3491,6 +3497,39 @@ async fn handle_command(
                     } else {
                         format!("{} item(s) had errors", rec.items.len())
                     };
+                    // Refresh/reconcile cached report immediately after every real apply so installed
+                    // items never remain stuck as pending alongside "Updated".
+                    if !selection.dry_run {
+                        let fresh_rep = if is_fake {
+                            let pruned = asusius_sys::updates_runner::prune_installed_from_report(
+                                &report, &rec,
+                            );
+                            if let Ok(mut g) = ctx.updates_fake.report.lock() {
+                                *g = pruned.clone();
+                            }
+                            Ok(pruned)
+                        } else {
+                            match ctx
+                                .updates_real
+                                .check_with_options(ctx.sysfs.root(), false, false)
+                                .await
+                            {
+                                Ok(rep) => {
+                                    let _ = write_updates_cache(&rep);
+                                    Ok(rep)
+                                }
+                                Err(_) => {
+                                    let pruned =
+                                        asusius_sys::updates_runner::prune_installed_from_report(
+                                            &report, &rec,
+                                        );
+                                    let _ = write_updates_cache(&pruned);
+                                    Ok(pruned)
+                                }
+                            }
+                        };
+                        let _ = ev_tx.send(GuiEvent::UpdatesChecked(fresh_rep)).await;
+                    }
                     let _ = ev_tx
                         .send(GuiEvent::UpdatesApplied {
                             diffs,
@@ -3511,6 +3550,16 @@ async fn handle_command(
                     } else {
                         e_str.clone()
                     };
+                    if !selection.dry_run && !(ctx.use_fake_world || ctx.sysfs.is_fake()) {
+                        if let Ok(rep) = ctx
+                            .updates_real
+                            .check_with_options(ctx.sysfs.root(), false, false)
+                            .await
+                        {
+                            let _ = write_updates_cache(&rep);
+                            let _ = ev_tx.send(GuiEvent::UpdatesChecked(Ok(rep))).await;
+                        }
+                    }
                     let _ = ev_tx
                         .send(GuiEvent::UpdatesApplied {
                             diffs: Vec::new(),

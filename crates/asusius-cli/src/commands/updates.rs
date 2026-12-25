@@ -352,6 +352,21 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
             };
             match rec {
                 Ok(rec) => {
+                    if !dry_run && !fake {
+                        let runner = SystemUpdatesRunner::default();
+                        match rt.block_on(runner.check_with_options(sysfs.root(), false, false)) {
+                            Ok(fresh) => {
+                                let _ = write_updates_cache(&fresh);
+                            }
+                            Err(_) => {
+                                let pruned =
+                                    asusius_sys::updates_runner::prune_installed_from_report(
+                                        &rep, &rec,
+                                    );
+                                let _ = write_updates_cache(&pruned);
+                            }
+                        }
+                    }
                     let out = if as_json {
                         serde_json::to_string_pretty(&rec).unwrap_or_default()
                     } else if dry_run {

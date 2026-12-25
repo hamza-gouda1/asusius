@@ -991,6 +991,157 @@ pub fn parse_dpkg_holds_file(path: &Path) -> BTreeSet<String> {
     held
 }
 
+/// Split an APT package token (possibly multiarch-qualified like `libc6:i386`)
+/// into `(base_name, arch)`. Never doubles an arch suffix.
+pub fn split_apt_pkg_arch(raw_name: &str, fallback_arch: Option<&str>) -> (String, String) {
+    let trimmed = raw_name.trim();
+    if let Some((base, suffix)) = trimmed.rsplit_once(':') {
+        if !base.is_empty() && !suffix.is_empty() {
+            return (base.to_string(), suffix.to_string());
+        }
+    }
+    let arch = fallback_arch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("amd64")
+        .to_string();
+    (trimmed.to_string(), arch)
+}
+
+/// Canonical APT item ID (`apt:<base_name>:<arch>`), fixing legacy doubled `:i386:i386` IDs.
+pub fn canonical_apt_item_id(name_or_id: &str, arch: Option<&str>) -> String {
+    let stripped = name_or_id.strip_prefix("apt:").unwrap_or(name_or_id);
+    if let Some((pkg_part, tail)) = stripped.rsplit_once(':') {
+        if pkg_part.contains(':') {
+            // Legacy doubled ID such as `libc6:i386:i386` -> `apt:libc6:i386`
+            let (base, a) = split_apt_pkg_arch(pkg_part, Some(tail));
+            return format!("apt:{base}:{a}");
+        }
+        return format!("apt:{pkg_part}:{tail}");
+    }
+    let (base, a) = split_apt_pkg_arch(stripped, arch);
+    format!("apt:{base}:{a}")
+}
+
+/// Parse `dpkg --audit` output into sorted unique unconfigured / half-configured package names.
+pub fn parse_dpkg_audit(text: &str) -> Vec<String> {
+    let mut pkgs = BTreeSet::new();
+    for line in text.lines() {
+        if !(line.starts_with(' ') || line.starts_with('\t')) {
+            continue;
+        }
+        let trimmed = line.trim();
+        let Some(tok) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if !tok.is_empty()
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b':'))
+            && tok.bytes().any(|b| b.is_ascii_alphanumeric())
+        {
+            pkgs.insert(tok.to_string());
+        }
+    }
+    pkgs.into_iter().collect()
+}
+
+/// Extract package names listed in `Conf <pkg> ...` lines of `apt-get -s` output that have
+/// no corresponding `Inst <pkg> ...` line (i.e., leftover unconfigured/half-configured state).
+pub fn parse_apt_unconfigured(sim_text: &str) -> Vec<String> {
+    let mut inst = BTreeSet::new();
+    let mut conf = BTreeSet::new();
+    for line in sim_text.lines() {
+        if let Some(rest) = line.strip_prefix("Inst ") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                inst.insert(tok.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("Conf ") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                conf.insert(tok.to_string());
+            }
+        }
+    }
+    conf.into_iter()
+        .filter(|pkg| !inst.contains(pkg))
+        .collect()
+}
+
+/// Match PackageKit `name;version;arch;data` IDs against selected APT `UpdateItem`s using
+/// `(base_name, arch)` so multiarch `:i386` and native `:amd64` packages are resolved accurately.
+pub fn classify_packagekit_pkg_ids(
+    pk_pkg_ids: &[String],
+    items: &[&UpdateItem],
+    install_with_deps_ids: &BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut update_ids = Vec::new();
+    let mut install_ids = Vec::new();
+    let mut seen_u = BTreeSet::new();
+    let mut seen_i = BTreeSet::new();
+
+    for pkg_id in pk_pkg_ids {
+        let mut parts = pkg_id.split(';');
+        let pk_name = parts.next().unwrap_or("");
+        let _pk_ver = parts.next().unwrap_or("");
+        let pk_arch = parts.next().unwrap_or("");
+        if pk_name.is_empty() {
+            continue;
+        }
+        let matched = items.iter().find(|it| {
+            let item_arch_hint = it.extra.get("arch").and_then(|v| v.as_str());
+            let (base, item_arch) = split_apt_pkg_arch(&it.name, item_arch_hint);
+            base == pk_name && (item_arch.is_empty() || pk_arch.is_empty() || pk_arch == item_arch)
+        });
+        if let Some(it) = matched {
+            let use_install =
+                install_with_deps_ids.contains(&it.id) || it.apply_method == "packagekit-deps";
+            if use_install {
+                if seen_i.insert(pkg_id.clone()) {
+                    install_ids.push(pkg_id.clone());
+                }
+            } else if seen_u.insert(pkg_id.clone()) {
+                update_ids.push(pkg_id.clone());
+            }
+        }
+    }
+    (update_ids, install_ids)
+}
+
+/// Return a copy of `report` with items confirmed installed/restarted in `rec` removed,
+/// used as a safe fallback if a post-apply non-networked re-check fails.
+pub fn prune_installed_from_report(
+    report: &UpdatesReport,
+    rec: &UpdateRunRecord,
+) -> UpdatesReport {
+    let done_ids: BTreeSet<String> = rec
+        .items
+        .iter()
+        .filter(|i| matches!(i.status.as_str(), "installed" | "restart"))
+        .map(|i| {
+            if i.source == "apt" {
+                canonical_apt_item_id(&i.id, None)
+            } else {
+                i.id.clone()
+            }
+        })
+        .collect();
+    if done_ids.is_empty() {
+        return report.clone();
+    }
+    let mut out = report.clone();
+    for src in &mut out.sources {
+        src.items.retain(|it| {
+            let key = if it.source == "apt" {
+                canonical_apt_item_id(&it.id, it.extra.get("arch").and_then(|v| v.as_str()))
+            } else {
+                it.id.clone()
+            };
+            !done_ids.contains(&key)
+        });
+    }
+    out
+}
+
 /// Parse `apt-get -s -o Debug::NoLocking=1 dist-upgrade` output into candidate `UpdateItem`s.
 pub fn parse_apt_sim_output(
     sim_text: &str,
@@ -998,6 +1149,7 @@ pub fn parse_apt_sim_output(
     safe_upgrade_names: Option<&BTreeSet<String>>,
 ) -> Vec<UpdateItem> {
     let mut items = Vec::new();
+    let mut inst_names = BTreeSet::new();
     let mut kept_back = BTreeSet::new();
     let mut deferred_phasing = BTreeSet::new();
     let mut in_kept = false;
@@ -1054,17 +1206,74 @@ pub fn parse_apt_sim_output(
         }
         if let Some(rest) = line.strip_prefix("Inst ") {
             if let Some(item) = parse_apt_inst_line(rest, holds, safe_upgrade_names, &new_pkgs) {
+                let (base, _) = split_apt_pkg_arch(
+                    &item.name,
+                    item.extra.get("arch").and_then(|v| v.as_str()),
+                );
+                inst_names.insert(item.name.clone());
+                inst_names.insert(base);
                 items.push(item);
             }
         }
     }
     for item in &mut items {
-        if deferred_phasing.contains(&item.name) {
+        let (base, _) = split_apt_pkg_arch(
+            &item.name,
+            item.extra.get("arch").and_then(|v| v.as_str()),
+        );
+        if deferred_phasing.contains(&item.name) || deferred_phasing.contains(&base) {
             item.extra.insert("held".into(), serde_json::json!(true));
             item.extra.insert("phased".into(), serde_json::json!(true));
-        } else if kept_back.contains(&item.name) || holds.contains(&item.name) {
+        } else if kept_back.contains(&item.name)
+            || kept_back.contains(&base)
+            || holds.contains(&item.name)
+            || holds.contains(&base)
+        {
             item.extra.insert("held".into(), serde_json::json!(true));
         }
+    }
+    // Surface kept-back and deferred-phasing packages that have no `Inst ` line as waiting items
+    // so users see accurate visibility without inflating actionable update counts.
+    let mut waiting_names = BTreeSet::new();
+    for pkg in deferred_phasing.iter().chain(kept_back.iter()) {
+        let (base, arch) = split_apt_pkg_arch(pkg, None);
+        if inst_names.contains(pkg) || inst_names.contains(&base) || !waiting_names.insert(pkg.clone())
+        {
+            continue;
+        }
+        let is_phased = deferred_phasing.contains(pkg) || deferred_phasing.contains(&base);
+        let is_hold = holds.contains(pkg) || holds.contains(&base);
+        let (kind, needs_reboot) = classify_package_kind(&base);
+        let mut extra = BTreeMap::new();
+        extra.insert("arch".into(), serde_json::json!(arch));
+        extra.insert("pkg_name".into(), serde_json::json!(base));
+        extra.insert("held".into(), serde_json::json!(true));
+        if is_phased {
+            extra.insert("phased".into(), serde_json::json!(true));
+        }
+        let facts = AptBlockerFacts {
+            kept_back: true,
+            dpkg_hold: is_hold,
+            phased_pct: is_phased.then_some(0),
+            ..Default::default()
+        };
+        if let Some(bl) = classify_apt_blocker(&base, &facts) {
+            extra.insert("blocker".into(), bl);
+        }
+        items.push(UpdateItem {
+            id: format!("apt:{base}:{arch}"),
+            source: "apt".into(),
+            name: pkg.clone(),
+            current: None,
+            available: None,
+            size: None,
+            security: false,
+            description: String::new(),
+            needs_reboot,
+            apply_method: "none".into(),
+            kind: kind.into(),
+            extra,
+        });
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
     items
@@ -1078,6 +1287,7 @@ fn parse_apt_inst_line(
 ) -> Option<UpdateItem> {
     // Examples:
     //   openssl [3.0.13-0ubuntu3.4] (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
+    //   libc6:i386 [2.39-0ubuntu8.13] (2.39-0ubuntu8.14 Ubuntu:24.04/noble-updates [i386])
     //   foo (1.2-1 Ubuntu:24.04/noble [all])
     let mut parts = rest.splitn(2, ' ');
     let name = parts.next()?.trim().to_string();
@@ -1117,13 +1327,15 @@ fn parse_apt_inst_line(
     let available = av_orig.next()?.trim().to_string();
     let origin = av_orig.next().unwrap_or("").trim().to_string();
     let security = origin.to_ascii_lowercase().contains("security");
-    let (kind, needs_reboot) = classify_package_kind(&name);
+    let (base_name, norm_arch) = split_apt_pkg_arch(&name, Some(&arch));
+    let (kind, needs_reboot) = classify_package_kind(&base_name);
 
-    let is_hold = holds.contains(&name);
-    let not_in_safe = safe_upgrade_names.is_some_and(|s| !s.contains(&name));
+    let is_hold = holds.contains(&name) || holds.contains(&base_name);
+    let not_in_safe = safe_upgrade_names.is_some_and(|s| !s.contains(&name) && !s.contains(&base_name));
     let kept_back = is_hold || (current.is_some() && not_in_safe);
     let mut extra = BTreeMap::new();
-    extra.insert("arch".into(), serde_json::json!(arch));
+    extra.insert("arch".into(), serde_json::json!(norm_arch));
+    extra.insert("pkg_name".into(), serde_json::json!(base_name));
     if !origin.is_empty() {
         extra.insert("origin".into(), serde_json::json!(origin));
     }
@@ -1141,7 +1353,7 @@ fn parse_apt_inst_line(
             },
             ..Default::default()
         };
-        if let Some(bl) = classify_apt_blocker(&name, &facts) {
+        if let Some(bl) = classify_apt_blocker(&base_name, &facts) {
             extra.insert("blocker".into(), bl);
         }
     }
@@ -1150,7 +1362,7 @@ fn parse_apt_inst_line(
     current.as_ref()?;
 
     Some(UpdateItem {
-        id: format!("apt:{name}:{arch}"),
+        id: format!("apt:{base_name}:{norm_arch}"),
         source: "apt".into(),
         name,
         current,
@@ -1260,18 +1472,68 @@ pub fn parse_apt_policy_origins(policy_text: &str) -> HashMap<String, (String, S
     out
 }
 
-/// Apply `apt-cache policy` metadata (repo URL/host and phasing blockers only when held/deferred).
+/// Extract `(installed, candidate)` version pairs per package from `apt-cache policy`.
+pub fn parse_apt_policy_versions(policy_text: &str) -> HashMap<String, (Option<String>, Option<String>)> {
+    let mut out = HashMap::new();
+    let mut cur_pkg: Option<String> = None;
+    let mut installed: Option<String> = None;
+    let mut candidate: Option<String> = None;
+
+    for line in policy_text.lines() {
+        if !line.starts_with(' ') && line.ends_with(':') {
+            if let Some(prev) = cur_pkg.take() {
+                if installed.is_some() || candidate.is_some() {
+                    out.insert(prev, (installed.take(), candidate.take()));
+                }
+            }
+            let pkg = line.trim_end_matches(':').trim().to_string();
+            cur_pkg = (!pkg.is_empty()).then_some(pkg);
+            installed = None;
+            candidate = None;
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("Installed:") {
+            let s = v.trim();
+            installed = (!s.is_empty() && s != "(none)").then(|| s.to_string());
+        } else if let Some(v) = trimmed.strip_prefix("Candidate:") {
+            let s = v.trim();
+            candidate = (!s.is_empty() && s != "(none)").then(|| s.to_string());
+        }
+    }
+    if let Some(prev) = cur_pkg {
+        if installed.is_some() || candidate.is_some() {
+            out.insert(prev, (installed, candidate));
+        }
+    }
+    out
+}
+
+/// Apply `apt-cache policy` metadata (versions, repo URL/host, and phasing blockers only when held/deferred).
 pub fn annotate_apt_items_from_policy(items: &mut [UpdateItem], policy_text: &str) {
     let phased = parse_apt_policy_phased(policy_text);
     let origins = parse_apt_policy_origins(policy_text);
+    let versions = parse_apt_policy_versions(policy_text);
     for it in items {
-        if let Some((repo_url, repo_host)) = origins.get(&it.name) {
+        let (base, _) = split_apt_pkg_arch(
+            &it.name,
+            it.extra.get("arch").and_then(|v| v.as_str()),
+        );
+        if let Some((inst, cand)) = versions.get(&it.name).or_else(|| versions.get(&base)) {
+            if it.current.is_none() {
+                it.current = inst.clone();
+            }
+            if it.available.is_none() {
+                it.available = cand.clone();
+            }
+        }
+        if let Some((repo_url, repo_host)) = origins.get(&it.name).or_else(|| origins.get(&base)) {
             it.extra
                 .insert("repo_url".into(), serde_json::json!(repo_url));
             it.extra
                 .insert("repo_host".into(), serde_json::json!(repo_host));
         }
-        if let Some(&pct) = phased.get(&it.name) {
+        if let Some(&pct) = phased.get(&it.name).or_else(|| phased.get(&base)) {
             it.extra.insert("phased_pct".into(), serde_json::json!(pct));
             let is_held = it
                 .extra
@@ -1282,7 +1544,7 @@ pub fn annotate_apt_items_from_policy(items: &mut [UpdateItem], policy_text: &st
                 it.extra.insert("phased".into(), serde_json::json!(true));
                 if !it.extra.contains_key("blocker") {
                     if let Some(bl) = classify_apt_blocker(
-                        &it.name,
+                        &base,
                         &AptBlockerFacts {
                             kept_back: true,
                             phased_pct: Some(pct),
@@ -2233,10 +2495,27 @@ impl SystemUpdatesRunner {
                                 let meta_map =
                                     parse_apt_show_meta(&String::from_utf8_lossy(&sh.stdout));
                                 for it in &mut items {
-                                    if let Some((desc, size)) = meta_map.get(&(
-                                        it.name.clone(),
-                                        it.available.clone().unwrap_or_default(),
-                                    )) {
+                                    let (base, arch) = split_apt_pkg_arch(
+                                        &it.name,
+                                        it.extra.get("arch").and_then(|v| v.as_str()),
+                                    );
+                                    let avail = it.available.clone().unwrap_or_default();
+                                    let found = meta_map
+                                        .get(&(base.clone(), arch.clone(), avail.clone()))
+                                        .or_else(|| {
+                                            meta_map.get(&(
+                                                base.clone(),
+                                                "all".to_string(),
+                                                avail.clone(),
+                                            ))
+                                        })
+                                        .or_else(|| {
+                                            meta_map
+                                                .iter()
+                                                .find(|((p, _, v), _)| p == &base && v == &avail)
+                                                .map(|(_, val)| val)
+                                        });
+                                    if let Some((desc, size)) = found {
                                         if !desc.is_empty() {
                                             it.description = desc.clone();
                                         }
@@ -2247,6 +2526,27 @@ impl SystemUpdatesRunner {
                                 }
                             }
                         }
+                    }
+                    let mut unconfigured: BTreeSet<String> =
+                        parse_apt_unconfigured(&txt).into_iter().collect();
+                    if which_bin("dpkg").is_some() {
+                        let mut audit_cmd = Command::new("dpkg");
+                        audit_cmd
+                            .arg("--audit")
+                            .env("LC_ALL", "C.UTF-8")
+                            .stdin(std::process::Stdio::null());
+                        if let Ok(au) =
+                            run_cmd_bounded(audit_cmd, Duration::from_secs(5)).await
+                        {
+                            for pkg in parse_dpkg_audit(&String::from_utf8_lossy(&au.stdout)) {
+                                unconfigured.insert(pkg);
+                            }
+                        }
+                    }
+                    if !unconfigured.is_empty() {
+                        let list: Vec<String> = unconfigured.into_iter().collect();
+                        res.info
+                            .insert("dpkg_unconfigured".into(), serde_json::json!(list));
                     }
                     res.items = items;
                 }
@@ -2532,31 +2832,81 @@ impl SystemUpdatesRunner {
             .copied()
             .filter(|i| i.source == "apt" || i.apply_method.starts_with("packagekit"))
             .collect();
+        let mut dpkg_unconfigured: BTreeSet<String> = BTreeSet::new();
         if !apt_items.is_empty() {
-            if is_cancelled(cancel) {
-                for it in &apt_items {
-                    skipped_ids.insert(it.id.clone());
+            if which_bin("dpkg").is_some() {
+                let mut audit_cmd = Command::new("dpkg");
+                audit_cmd
+                    .arg("--audit")
+                    .env("LC_ALL", "C.UTF-8")
+                    .stdin(std::process::Stdio::null());
+                if let Ok(au) = run_cmd_bounded(audit_cmd, Duration::from_secs(5)).await {
+                    for pkg in parse_dpkg_audit(&String::from_utf8_lossy(&au.stdout)) {
+                        dpkg_unconfigured.insert(pkg);
+                    }
                 }
-            } else {
-                on_progress(UpdateProgress {
-                    source: "apt".into(),
-                    stage: "Preparing PackageKit transaction".into(),
-                    fraction: 0.05,
-                    line: format!("Resolving {} package(s)…", apt_items.len()),
-                });
-                if let Err(e) = apply_packagekit_items(
-                    &apt_items,
-                    &selection.install_with_deps_ids,
-                    cancel,
-                    &mut skipped_ids,
-                    &mut on_progress,
-                )
-                .await
-                {
-                    let msg = e.to_string();
-                    for it in &apt_items {
-                        if !skipped_ids.contains(&it.id) {
-                            errors_by_id.insert(it.id.clone(), msg.clone());
+            }
+            let pending_apt: Vec<&UpdateItem> = apt_items
+                .iter()
+                .copied()
+                .filter(|it| {
+                    let canon = canonical_apt_item_id(
+                        &it.id,
+                        it.extra.get("arch").and_then(|v| v.as_str()),
+                    );
+                    let (base, _) = split_apt_pkg_arch(
+                        &it.name,
+                        it.extra.get("arch").and_then(|v| v.as_str()),
+                    );
+                    let broken =
+                        dpkg_unconfigured.contains(&it.name) || dpkg_unconfigured.contains(&base);
+                    let already_at_target = !broken
+                        && it.available.is_some()
+                        && before_versions
+                            .get(&canon)
+                            .or_else(|| before_versions.get(&it.id))
+                            == it.available.as_ref();
+                    !already_at_target
+                })
+                .collect();
+            if !pending_apt.is_empty() {
+                if is_cancelled(cancel) {
+                    for it in &pending_apt {
+                        skipped_ids.insert(it.id.clone());
+                    }
+                } else {
+                    on_progress(UpdateProgress {
+                        source: "apt".into(),
+                        stage: "Preparing PackageKit transaction".into(),
+                        fraction: 0.05,
+                        line: format!("Resolving {} package(s)…", pending_apt.len()),
+                    });
+                    if let Err(e) = apply_packagekit_items(
+                        &pending_apt,
+                        &selection.install_with_deps_ids,
+                        cancel,
+                        &mut skipped_ids,
+                        &mut on_progress,
+                    )
+                    .await
+                    {
+                        let mut msg = e.to_string();
+                        if !dpkg_unconfigured.is_empty() {
+                            let sample: Vec<&str> = dpkg_unconfigured
+                                .iter()
+                                .take(5)
+                                .map(String::as_str)
+                                .collect();
+                            msg.push_str(&format!(
+                                " — Interrupted package configuration detected ({} package(s): {}). Run in terminal: sudo dpkg --configure -a",
+                                dpkg_unconfigured.len(),
+                                sample.join(", ")
+                            ));
+                        }
+                        for it in &pending_apt {
+                            if !skipped_ids.contains(&it.id) {
+                                errors_by_id.insert(it.id.clone(), msg.clone());
+                            }
                         }
                     }
                 }
@@ -2744,8 +3094,30 @@ impl SystemUpdatesRunner {
                 });
                 continue;
             }
-            let err = errors_by_id.get(&it.id).cloned();
-            let after = after_versions.get(&it.id).cloned();
+            let canon_id = if it.source == "apt" {
+                canonical_apt_item_id(&it.id, it.extra.get("arch").and_then(|v| v.as_str()))
+            } else {
+                it.id.clone()
+            };
+            let (base_name, _) = if it.source == "apt" {
+                split_apt_pkg_arch(&it.name, it.extra.get("arch").and_then(|v| v.as_str()))
+            } else {
+                (it.name.clone(), String::new())
+            };
+            let is_broken = it.source == "apt"
+                && (dpkg_unconfigured.contains(&it.name) || dpkg_unconfigured.contains(&base_name));
+            let after = after_versions
+                .get(&canon_id)
+                .or_else(|| after_versions.get(&it.id))
+                .cloned();
+            let already_installed_clean = !is_broken
+                && it.available.is_some()
+                && after.as_deref() == it.available.as_deref();
+            let err = if already_installed_clean {
+                None
+            } else {
+                errors_by_id.get(&it.id).cloned()
+            };
             let reported = if err.is_none() {
                 it.available.clone()
             } else {
@@ -2757,6 +3129,8 @@ impl SystemUpdatesRunner {
                 "restart"
             } else if after.is_none() {
                 "unverified"
+            } else if already_installed_clean {
+                "installed"
             } else if after.as_deref() == it.current.as_deref() {
                 "pending"
             } else {
@@ -2893,18 +3267,23 @@ fn which_bin(name: &str) -> Option<String> {
     None
 }
 
-fn parse_apt_show_meta(txt: &str) -> HashMap<(String, String), (String, Option<u64>)> {
+pub fn parse_apt_show_meta(txt: &str) -> HashMap<(String, String, String), (String, Option<u64>)> {
     let mut out = HashMap::new();
     let mut pkg = String::new();
+    let mut arch = String::new();
     let mut ver = String::new();
     let mut desc = String::new();
     let mut size: Option<u64> = None;
     for line in txt.lines() {
         if line.trim().is_empty() {
             if !pkg.is_empty() && !ver.is_empty() {
-                out.insert((pkg.clone(), ver.clone()), (desc.clone(), size));
+                out.insert(
+                    (pkg.clone(), arch.clone(), ver.clone()),
+                    (desc.clone(), size),
+                );
             }
             pkg.clear();
+            arch.clear();
             ver.clear();
             desc.clear();
             size = None;
@@ -2912,6 +3291,8 @@ fn parse_apt_show_meta(txt: &str) -> HashMap<(String, String), (String, Option<u
         }
         if let Some(v) = line.strip_prefix("Package: ") {
             pkg = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Architecture: ") {
+            arch = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("Version: ") {
             ver = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("Size: ") {
@@ -2924,7 +3305,7 @@ fn parse_apt_show_meta(txt: &str) -> HashMap<(String, String), (String, Option<u
         }
     }
     if !pkg.is_empty() && !ver.is_empty() {
-        out.insert((pkg, ver), (desc, size));
+        out.insert((pkg, arch, ver), (desc, size));
     }
     out
 }
@@ -3236,14 +3617,7 @@ where
         .await
         .map_err(|e| AsusiusError::Backend(format!("PackageKit GetUpdates: {e}")))?;
 
-    let wanted_names: BTreeSet<&str> = items.iter().map(|i| i.name.as_str()).collect();
-    let deps_names: BTreeSet<&str> = items
-        .iter()
-        .filter(|i| install_with_deps_ids.contains(&i.id) || i.apply_method == "packagekit-deps")
-        .map(|i| i.name.as_str())
-        .collect();
-    let mut update_ids = Vec::new();
-    let mut install_ids = Vec::new();
+    let mut seen_pk_ids = Vec::new();
     let get_deadline = tokio::time::Instant::now() + Duration::from_secs(900);
     loop {
         if is_cancelled(cancel) {
@@ -3267,14 +3641,7 @@ where
                     ));
                 };
                 if let Ok((_info, pkg_id, _summary)) = msg.body().deserialize::<(u32, String, String)>() {
-                    let pname = pkg_id.split(';').next().unwrap_or("");
-                    if wanted_names.contains(pname) {
-                        if deps_names.contains(pname) {
-                            install_ids.push(pkg_id);
-                        } else {
-                            update_ids.push(pkg_id);
-                        }
-                    }
+                    seen_pk_ids.push(pkg_id);
                 }
             }
             msg = fin_stream.next() => {
@@ -3288,6 +3655,8 @@ where
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
+    let (update_ids, install_ids) =
+        classify_packagekit_pkg_ids(&seen_pk_ids, items, install_with_deps_ids);
     if update_ids.is_empty() && install_ids.is_empty() {
         return Err(AsusiusError::Backend(
             "No matching updatable package IDs resolved via PackageKit".into(),
@@ -3302,12 +3671,24 @@ where
             continue;
         }
         if is_cancelled(cancel) {
-            let unstarted_names: HashSet<&str> = pkg_ids
+            let unstarted_pairs: HashSet<(String, String)> = pkg_ids
                 .iter()
-                .filter_map(|pid| pid.split(';').next())
+                .map(|pid| {
+                    let mut p = pid.split(';');
+                    let n = p.next().unwrap_or("").to_string();
+                    let _v = p.next();
+                    let a = p.next().unwrap_or("").to_string();
+                    (n, a)
+                })
                 .collect();
             for it in items {
-                if unstarted_names.contains(it.name.as_str()) {
+                let (base, arch) = split_apt_pkg_arch(
+                    &it.name,
+                    it.extra.get("arch").and_then(|v| v.as_str()),
+                );
+                if unstarted_pairs.contains(&(base.clone(), arch))
+                    || unstarted_pairs.contains(&(base, String::new()))
+                {
                     skipped_ids.insert(it.id.clone());
                 }
             }
