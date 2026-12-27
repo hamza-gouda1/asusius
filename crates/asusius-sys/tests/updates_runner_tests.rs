@@ -1689,6 +1689,14 @@ v  | repo-oss                   | kernel-default  | 6.13.0-1.1      | 6.14.0-1.1
 
     let xxe = r#"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><stream><update name="&xxe;" edition="1.0" arch="x86_64" kind="package"/></stream>"#;
     assert!(parse_zypper_lu(xxe).is_empty());
+
+    // Suffix-matching attributes (foo-name, old-edition) must not shadow name/edition
+    let shadow_xml = r#"<stream><update-list><update foo-name="decoy" name="curl" old-edition="0.0" edition="8.10.0-1.1" edition-old="8.9.0-1.1" arch="x86_64" kind="package"/></update-list></stream>"#;
+    let shadow_items = parse_zypper_lu(shadow_xml);
+    assert_eq!(shadow_items.len(), 1);
+    assert_eq!(shadow_items[0].name, "curl");
+    assert_eq!(shadow_items[0].available.as_deref(), Some("8.10.0-1.1"));
+    assert_eq!(shadow_items[0].current.as_deref(), Some("8.9.0-1.1"));
 }
 
 #[test]
@@ -2687,6 +2695,21 @@ fn fwupd_device_id_release_flags_power_prereq_and_prune_reboot_propagation() {
     assert!(check_firmware_power_prereq(&sb, &custom_min).is_err());
     fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "55\n").unwrap();
     assert!(check_firmware_power_prereq(&sb, &custom_min).is_ok());
+
+    // Values >= 256 must clamp to 100 instead of wrapping modulo 256 to 0
+    for huge in [256u64, 512u64] {
+        let mut wrapped_min = items[0].clone();
+        wrapped_min
+            .extra
+            .insert("min_battery_pct".into(), serde_json::json!(huge));
+        fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "80\n").unwrap();
+        assert!(
+            check_firmware_power_prereq(&sb, &wrapped_min).is_err(),
+            "min_battery_pct={huge} must clamp to 100, not wrap"
+        );
+        fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "100\n").unwrap();
+        assert!(check_firmware_power_prereq(&sb, &wrapped_min).is_ok());
+    }
 
     // prune_installed_from_report preserves failed/pending/skipped/unverified and propagates reboot
     let mut keep_failed = mk_item("apt:f:amd64", "apt", None, false, false);

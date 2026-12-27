@@ -1847,7 +1847,7 @@ pub fn check_firmware_power_prereq(
         .extra
         .get("min_battery_pct")
         .and_then(|v| v.as_u64())
-        .map(|v| v as u8);
+        .map(|v| v.min(100) as u8);
     if sysfs.battery_dir().is_some() || min_pct_opt.is_some() {
         let min_pct = min_pct_opt.unwrap_or(30);
         let (bat_pct, _, _) = sysfs.read_battery_snapshot();
@@ -2774,10 +2774,17 @@ fn decode_xml_entities_strict(raw: &str) -> String {
 
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     let needle = format!("{attr}=\"");
-    let idx = tag.find(&needle)?;
-    let rest = &tag[idx + needle.len()..];
-    let end = rest.find('"')?;
-    Some(decode_xml_entities_strict(&rest[..end]))
+    let mut search_from = 0;
+    while let Some(rel) = tag[search_from..].find(&needle) {
+        let idx = search_from + rel;
+        if idx > 0 && tag.as_bytes()[idx - 1].is_ascii_whitespace() {
+            let rest = &tag[idx + needle.len()..];
+            let end = rest.find('"')?;
+            return Some(decode_xml_entities_strict(&rest[..end]));
+        }
+        search_from = idx + needle.len();
+    }
+    None
 }
 
 fn parse_zypper_xml(xml: &str) -> Vec<UpdateItem> {
