@@ -1943,3 +1943,116 @@ fn classify_packagekit_pkg_ids_matches_non_apt_sources() {
     );
     assert!(inst.is_empty());
 }
+
+#[test]
+fn host_matching_distinguishes_ports_ipv6_and_boundaries() {
+    use asusius_sys::updates_runner::{
+        excluded_unreachable_hosts, item_matches_repo_host, item_unreachable_host,
+    };
+
+    let mut port_ok = mk_item("apt:ok:amd64", "apt", None, false, false);
+    port_ok
+        .extra
+        .insert("repo_host".into(), serde_json::json!("mirror.example"));
+    port_ok.extra.insert(
+        "repo_url".into(),
+        serde_json::json!("http://mirror.example:8080/ubuntu"),
+    );
+
+    let mut port_bad = mk_item("apt:bad:amd64", "apt", None, false, false);
+    port_bad
+        .extra
+        .insert("repo_host".into(), serde_json::json!("mirror.example"));
+    port_bad.extra.insert(
+        "repo_url".into(),
+        serde_json::json!("http://mirror.example:8081/ubuntu"),
+    );
+
+    let mut lookalike = mk_item("apt:look:amd64", "apt", None, false, false);
+    lookalike
+        .extra
+        .insert("repo_host".into(), serde_json::json!("not-apt.example.com"));
+    lookalike.extra.insert(
+        "repo_url".into(),
+        serde_json::json!("https://not-apt.example.com/deb"),
+    );
+
+    let mut ipv6_item = mk_item("apt:v6:amd64", "apt", None, false, false);
+    ipv6_item
+        .extra
+        .insert("repo_host".into(), serde_json::json!("[::1]"));
+    ipv6_item.extra.insert(
+        "repo_url".into(),
+        serde_json::json!("http://[::1]:9000/debian"),
+    );
+
+    assert!(!item_matches_repo_host(
+        &port_ok,
+        "http://mirror.example:8081/ubuntu"
+    ));
+    assert!(item_matches_repo_host(
+        &port_bad,
+        "http://mirror.example:8081/ubuntu"
+    ));
+    assert!(!item_matches_repo_host(&lookalike, "apt.example.com"));
+    assert!(item_matches_repo_host(&ipv6_item, "::1"));
+
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![port_ok.clone(), port_bad.clone(), lookalike.clone()],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        preflight: vec![
+            RepoProbeResult {
+                origin_url: "http://mirror.example:8080/ubuntu".into(),
+                host: "mirror.example".into(),
+                reachable: true,
+                status_code: Some(200),
+                latency_ms: 10,
+                error: None,
+                skipped: false,
+            },
+            RepoProbeResult {
+                origin_url: "http://mirror.example:8081/ubuntu".into(),
+                host: "mirror.example".into(),
+                reachable: false,
+                status_code: None,
+                latency_ms: 1000,
+                error: Some("connection refused".into()),
+                skipped: false,
+            },
+            RepoProbeResult {
+                origin_url: "https://apt.example.com/deb".into(),
+                host: "apt.example.com".into(),
+                reachable: false,
+                status_code: None,
+                latency_ms: 1000,
+                error: Some("timeout".into()),
+                skipped: false,
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(item_unreachable_host(&rep, &port_ok), None);
+    assert_eq!(
+        item_unreachable_host(&rep, &port_bad),
+        Some("mirror.example")
+    );
+    assert_eq!(item_unreachable_host(&rep, &lookalike), None);
+    assert_eq!(excluded_unreachable_hosts(&rep), vec!["mirror.example"]);
+
+    // IPv6 URLs in APT error messages retain closing brackets properly
+    let v6_err =
+        "E: Failed to fetch http://[2001:db8::1] and http://[2001:db8::2]:8080/ubuntu/pool/a.deb";
+    assert_eq!(
+        extract_failed_apt_hosts(v6_err),
+        vec!["[2001:db8::1]".to_string(), "[2001:db8::2]".to_string()]
+    );
+}

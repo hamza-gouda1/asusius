@@ -321,3 +321,233 @@ fn changelog_strips_ansi_validates_pkg_names_and_extracts_cves() {
     assert_eq!(entry.advisories[0].kind, AdvisoryKind::Cve);
     assert_eq!(entry.advisories[1].kind, AdvisoryKind::Usn);
 }
+
+#[test]
+fn deb822_edge_cases_types_deb_src_multiline_uris_crlf_and_dedup() {
+    let deb822 = concat!(
+        "# leading comment\r\n",
+        "Types: deb-src\r\n",
+        "URIs: https://src-only.example.invalid/ubuntu\r\n",
+        "Suites: noble\r\n",
+        "   \r\n",
+        "Types: deb deb-src\r\n",
+        "# inline comment\r\n",
+        "URIs:\r\n",
+        "  http://MIRROR.EXAMPLE:80/ubuntu/\r\n",
+        "  https://second.example:8443/debian/\r\n",
+        "Suites: noble\r\n",
+        "\r\n",
+        "Types: deb\r\n",
+        "Enabled: 0\r\n",
+        "URIs: https://zero-disabled.example.invalid/apt\r\n",
+        "\r\n",
+        "Types: deb\r\n",
+        "Enabled: NO\r\n",
+        "URIs: https://upper-disabled.example.invalid/apt\r\n",
+        "\r\n",
+        "Types:\r\n",
+        "  deb-src\r\n",
+        "URIs: https://folded-src-only.example.invalid/apt\r\n",
+    );
+    let parsed = parse_deb822_sources(deb822);
+    assert_eq!(
+        parsed,
+        vec![
+            "http://MIRROR.EXAMPLE:80/ubuntu/",
+            "https://second.example:8443/debian/",
+        ]
+    );
+
+    let dir = tempdir().unwrap();
+    mk(
+        dir.path(),
+        "etc/apt/sources.list",
+        "\
+deb http://mirror.example/ubuntu noble main\n\
+deb http://user:pass@mirror.example:80/ubuntu/ noble universe\n\
+deb http:// malformed\n\
+deb https://:443/bad noble main\n\
+deb ftp://ftp.example.org/debian stable main\n\
+deb copy:/var/local/copy ./\n\
+deb file:///var/local/repo ./\n\
+deb cdrom:[Ubuntu 24.04]/ noble main\n\
+",
+    );
+    mk(dir.path(), "etc/apt/sources.list.d/test.sources", deb822);
+    let origins = discover_apt_origins(dir.path());
+    let urls: Vec<&str> = origins.iter().map(|o| o.uri.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "http://mirror.example/ubuntu",
+            "https://second.example:8443/debian",
+        ]
+    );
+
+    // Local-only repos produce zero network origins and zero preflight failures
+    let local_dir = tempdir().unwrap();
+    mk(
+        local_dir.path(),
+        "etc/apt/sources.list",
+        "deb file:///var/local/repo ./\ndeb cdrom:[Ubuntu 24.04]/ noble main\n",
+    );
+    assert!(discover_apt_origins(local_dir.path()).is_empty());
+}
+
+#[test]
+fn apt_proxy_config_env_direct_per_host_and_no_proxy_overrides() {
+    let dir = tempdir().unwrap();
+    mk(
+        dir.path(),
+        "etc/apt/apt.conf.d/50proxy",
+        "Acquire::https::Proxy \"DIRECT\";\n\
+         Acquire::http::Proxy::internal.local \"DIRECT\";\n\
+         Acquire::http::Proxy::special.example \"http://127.0.0.1:9999\";\n",
+    );
+
+    let cfg = ProxyConfig::from_root_with_env(dir.path(), |k| match k {
+        "HTTP_PROXY" => Some("http://env-proxy:3128".into()),
+        "HTTPS_PROXY" => Some("http://env-https:3128".into()),
+        "NO_PROXY" => Some("localhost, .corp.example, [::1]:8080".into()),
+        _ => None,
+    });
+
+    // Global https DIRECT must NOT fall back to http_proxy
+    assert_eq!(cfg.for_scheme("https"), None);
+    assert_eq!(cfg.for_entry("https", "archive.ubuntu.com"), None);
+    // Global http keeps env proxy because per-host DIRECT must not clobber it
+    assert_eq!(
+        cfg.for_entry("http", "archive.ubuntu.com"),
+        Some("http://env-proxy:3128")
+    );
+    // Per-host overrides
+    assert_eq!(cfg.for_entry("http", "internal.local"), None);
+    assert_eq!(
+        cfg.for_entry("http", "special.example"),
+        Some("http://127.0.0.1:9999")
+    );
+    // NO_PROXY exact, suffix, and bracketed IPv6:port rules
+    assert_eq!(cfg.for_entry("http", "localhost"), None);
+    assert_eq!(cfg.for_entry("http", "apt.corp.example"), None);
+    assert_eq!(
+        cfg.for_entry("http", "notcorp.example"),
+        Some("http://env-proxy:3128")
+    );
+    assert_eq!(cfg.for_entry("http", "[::1]"), None);
+
+    // apt.conf overrides env proxy
+    mk(
+        dir.path(),
+        "etc/apt/apt.conf",
+        "Acquire::http::Proxy \"http://conf-proxy:8080\";\n",
+    );
+    let cfg2 = ProxyConfig::from_root_with_env(dir.path(), |k| match k {
+        "http_proxy" => Some("http://env-proxy:3128".into()),
+        _ => None,
+    });
+    assert_eq!(cfg2.for_scheme("http"), Some("http://conf-proxy:8080"));
+}
+
+#[tokio::test]
+async fn apt_preflight_supports_non_standard_port_ipv6_and_http_proxy() {
+    let seen_req = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_c = Arc::clone(&seen_req);
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = srv.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = srv.accept().await {
+            let seen = Arc::clone(&seen_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    mk(
+        dir.path(),
+        "etc/apt/sources.list",
+        &format!("deb http://{addr}/ubuntu noble main\n"),
+    );
+    let origins = discover_apt_origins(dir.path());
+    assert_eq!(origins.len(), 1);
+    let res = probe_origins(&origins, &ProxyConfig::default(), Duration::from_secs(2)).await;
+    assert!(res[0].reachable);
+    let reqs = seen_req.lock().await;
+    assert!(
+        reqs[0]
+            .to_ascii_lowercase()
+            .contains(&format!("host: 127.0.0.1:{}", addr.port())),
+        "expected Host header with non-standard port, got: {}",
+        reqs[0]
+    );
+
+    // Probe through a local HTTP proxy listener
+    let proxy_seen = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let p_seen_c = Arc::clone(&proxy_seen);
+    let proxy_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_srv.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = proxy_srv.accept().await {
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *p_seen_c.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+    });
+    let proxy_cfg = ProxyConfig::from_root_with_env(dir.path(), |k| {
+        if k == "http_proxy" {
+            Some(format!("http://{proxy_addr}"))
+        } else {
+            None
+        }
+    });
+    let proxied = probe_origins(&origins, &proxy_cfg, Duration::from_secs(2)).await;
+    assert!(proxied[0].reachable);
+    assert!(proxy_seen
+        .lock()
+        .await
+        .starts_with(&format!("HEAD http://{addr}/ubuntu")));
+
+    // IPv6 loopback probe when IPv6 loopback is available on the host
+    if let Ok(v6_srv) = TcpListener::bind("[::1]:0").await {
+        let v6_addr = v6_srv.local_addr().unwrap();
+        let v6_seen = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let v6_seen_c = Arc::clone(&v6_seen);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = v6_srv.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *v6_seen_c.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let v6_dir = tempdir().unwrap();
+        mk(
+            v6_dir.path(),
+            "etc/apt/sources.list",
+            &format!("deb http://[::1]:{}/debian stable main\n", v6_addr.port()),
+        );
+        let v6_origins = discover_apt_origins(v6_dir.path());
+        assert_eq!(v6_origins.len(), 1);
+        let v6_res =
+            probe_origins(&v6_origins, &ProxyConfig::default(), Duration::from_secs(2)).await;
+        assert!(v6_res[0].reachable, "IPv6 probe failed: {:?}", v6_res[0]);
+        assert!(v6_seen
+            .lock()
+            .await
+            .to_ascii_lowercase()
+            .contains(&format!("host: [::1]:{}", v6_addr.port())));
+    }
+}

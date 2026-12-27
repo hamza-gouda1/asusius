@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -38,19 +38,94 @@ pub struct AptSourceEntry {
 pub struct ProxyConfig {
     pub http_proxy: Option<String>,
     pub https_proxy: Option<String>,
+    https_direct: bool,
+    no_proxy: Vec<String>,
+    host_overrides: BTreeMap<(String, String), Option<String>>,
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn format_host_header(host: &str, scheme: &str, port: u16) -> String {
+    let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+    if is_default {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn split_no_proxy_entry(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "*" {
+        return Some("*".into());
+    }
+    // Strip optional :port (handling bracketed IPv6 like [::1]:8080)
+    let without_port = if let Some(rest) = t.strip_prefix('[') {
+        if let Some((ip, _after)) = rest.split_once(']') {
+            ip.to_string()
+        } else {
+            strip_ipv6_brackets(&t).to_string()
+        }
+    } else if t.matches(':').count() == 1 {
+        t.split_once(':').map(|(h, _)| h).unwrap_or(&t).to_string()
+    } else {
+        t
+    };
+    (!without_port.is_empty()).then_some(without_port)
+}
+
+fn host_matches_no_proxy(host: &str, no_proxy: &[String]) -> bool {
+    let h = strip_ipv6_brackets(host).to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    for rule in no_proxy {
+        if rule == "*" {
+            return true;
+        }
+        let r = rule.as_str();
+        if let Some(suffix) = r.strip_prefix('.') {
+            if !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}"))) {
+                return true;
+            }
+        } else if h == r || h.ends_with(&format!(".{r}")) {
+            return true;
+        }
+    }
+    false
 }
 
 impl ProxyConfig {
     pub fn from_root_and_env(root: &Path) -> Self {
+        Self::from_root_with_env(root, |k| env::var(k).ok())
+    }
+
+    pub fn from_root_with_env<F>(root: &Path, get_env: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let read_env = |lower: &str, upper: &str| {
+            get_env(lower)
+                .or_else(|| get_env(upper))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let no_proxy = read_env("no_proxy", "NO_PROXY")
+            .map(|raw| raw.split(',').filter_map(split_no_proxy_entry).collect())
+            .unwrap_or_default();
         let mut cfg = Self {
-            http_proxy: env::var("http_proxy")
-                .or_else(|_| env::var("HTTP_PROXY"))
-                .ok()
-                .filter(|s| !s.is_empty()),
-            https_proxy: env::var("https_proxy")
-                .or_else(|_| env::var("HTTPS_PROXY"))
-                .ok()
-                .filter(|s| !s.is_empty()),
+            http_proxy: read_env("http_proxy", "HTTP_PROXY"),
+            https_proxy: read_env("https_proxy", "HTTPS_PROXY"),
+            https_direct: false,
+            no_proxy,
+            host_overrides: BTreeMap::new(),
         };
         let conf_dir = root.join("etc/apt/apt.conf.d");
         if let Ok(rd) = fs::read_dir(conf_dir) {
@@ -70,11 +145,58 @@ impl ProxyConfig {
 
     pub fn for_scheme(&self, scheme: &str) -> Option<&str> {
         match scheme {
-            "https" => self.https_proxy.as_deref().or(self.http_proxy.as_deref()),
+            "https" => {
+                if self.https_direct {
+                    None
+                } else {
+                    self.https_proxy.as_deref().or(self.http_proxy.as_deref())
+                }
+            }
             "http" => self.http_proxy.as_deref(),
             _ => None,
         }
     }
+
+    pub fn for_entry(&self, scheme: &str, host: &str) -> Option<&str> {
+        let scheme_low = scheme.to_ascii_lowercase();
+        let host_low = host.trim().to_ascii_lowercase();
+        let host_unbr = strip_ipv6_brackets(&host_low).to_string();
+        if let Some(override_val) = self
+            .host_overrides
+            .get(&(scheme_low.clone(), host_low.clone()))
+            .or_else(|| self.host_overrides.get(&(scheme_low.clone(), host_unbr)))
+        {
+            return override_val.as_deref();
+        }
+        if host_matches_no_proxy(&host_low, &self.no_proxy) {
+            return None;
+        }
+        self.for_scheme(&scheme_low)
+    }
+}
+
+fn parse_apt_proxy_directive(line: &str, scheme: &str) -> Option<(Option<String>, String)> {
+    let key = format!("Acquire::{scheme}::Proxy");
+    let lower = line.to_ascii_lowercase();
+    let key_low = key.to_ascii_lowercase();
+    let idx = lower.find(&key_low)?;
+    let rest = &line[idx + key.len()..];
+    let (host_opt, after_key) = if let Some(after_colons) = rest.strip_prefix("::") {
+        let end = after_colons.find(|c: char| c.is_whitespace() || c == '"')?;
+        let host = after_colons[..end].trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        (Some(host), &after_colons[end..])
+    } else if rest.starts_with(|c: char| c.is_whitespace() || c == '"') {
+        (None, rest)
+    } else {
+        return None;
+    };
+    let first_q = after_key.find('"')?;
+    let after = &after_key[first_q + 1..];
+    let second_q = after.find('"')?;
+    Some((host_opt, after[..second_q].trim().to_string()))
 }
 
 fn parse_apt_proxy_text(text: &str, cfg: &mut ProxyConfig) {
@@ -83,28 +205,34 @@ fn parse_apt_proxy_text(text: &str, cfg: &mut ProxyConfig) {
         if t.starts_with("//") || t.starts_with('#') {
             continue;
         }
-        if let Some(val) = extract_quoted_directive(t, "Acquire::http::Proxy") {
-            if !val.eq_ignore_ascii_case("DIRECT") && !val.eq_ignore_ascii_case("false") {
-                cfg.http_proxy = Some(val);
-            }
-        }
-        if let Some(val) = extract_quoted_directive(t, "Acquire::https::Proxy") {
-            if !val.eq_ignore_ascii_case("DIRECT") && !val.eq_ignore_ascii_case("false") {
-                cfg.https_proxy = Some(val);
+        for scheme in ["http", "https"] {
+            if let Some((host_opt, val)) = parse_apt_proxy_directive(t, scheme) {
+                let is_direct = val.is_empty()
+                    || val.eq_ignore_ascii_case("DIRECT")
+                    || val.eq_ignore_ascii_case("false");
+                if let Some(host) = host_opt {
+                    let norm_host = strip_ipv6_brackets(&host).to_string();
+                    let entry = (!is_direct).then_some(val);
+                    cfg.host_overrides
+                        .insert((scheme.to_string(), host), entry.clone());
+                    cfg.host_overrides
+                        .insert((scheme.to_string(), norm_host), entry);
+                } else if scheme == "https" {
+                    if is_direct {
+                        cfg.https_proxy = None;
+                        cfg.https_direct = true;
+                    } else {
+                        cfg.https_proxy = Some(val);
+                        cfg.https_direct = false;
+                    }
+                } else if is_direct {
+                    cfg.http_proxy = None;
+                } else {
+                    cfg.http_proxy = Some(val);
+                }
             }
         }
     }
-}
-
-fn extract_quoted_directive(line: &str, key: &str) -> Option<String> {
-    let lower = line.to_ascii_lowercase();
-    let key_low = key.to_ascii_lowercase();
-    let idx = lower.find(&key_low)?;
-    let rest = &line[idx + key.len()..];
-    let first_q = rest.find('"')?;
-    let after = &rest[first_q + 1..];
-    let second_q = after.find('"')?;
-    Some(after[..second_q].trim().to_string())
 }
 
 /// Collect distinct HTTP/HTTPS APT repository origin URLs under `<root>/etc/apt/`.
@@ -150,7 +278,7 @@ pub fn discover_apt_origins(root: &Path) -> Vec<AptSourceEntry> {
             if !matches!(scheme.as_str(), "http" | "https") {
                 continue;
             }
-            let Some(host) = url.host_str().map(|h| h.to_string()) else {
+            let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
                 continue;
             };
             let norm = normalize_origin(&url);
@@ -168,15 +296,11 @@ pub fn discover_apt_origins(root: &Path) -> Vec<AptSourceEntry> {
 }
 
 fn normalize_origin(url: &Url) -> String {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     let path = url.path().trim_end_matches('/');
-    format!(
-        "{}://{}{}{}",
-        url.scheme(),
-        url.host_str().unwrap_or(""),
-        port_part,
-        path
-    )
+    format!("{scheme}://{host}{port_part}{path}")
 }
 
 pub fn parse_legacy_list(text: &str) -> Vec<String> {
@@ -206,39 +330,95 @@ pub fn parse_legacy_list(text: &str) -> Vec<String> {
 
 pub fn parse_deb822_sources(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for stanza in text.split("\n\n") {
-        let mut enabled = true;
-        let mut uris = Vec::new();
-        let mut in_uris = false;
-        for line in stanza.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if line.starts_with(' ') || line.starts_with('\t') {
-                if in_uris {
-                    uris.extend(trimmed.split_whitespace().map(ToString::to_string));
-                }
-                continue;
-            }
-            in_uris = false;
-            if let Some((k, v)) = trimmed.split_once(':') {
-                let kl = k.trim().to_ascii_lowercase();
-                let val = v.trim();
-                if kl == "enabled"
-                    && matches!(val.to_ascii_lowercase().as_str(), "no" | "false" | "0")
-                {
-                    enabled = false;
-                } else if kl == "uris" {
-                    in_uris = true;
-                    uris.extend(val.split_whitespace().map(ToString::to_string));
-                }
-            }
+    let mut enabled = true;
+    let mut has_types = false;
+    let mut has_deb_type = false;
+    let mut uris: Vec<String> = Vec::new();
+    let mut cur_field: Option<&str> = None;
+
+    let flush = |out: &mut Vec<String>,
+                 enabled: &mut bool,
+                 has_types: &mut bool,
+                 has_deb_type: &mut bool,
+                 uris: &mut Vec<String>,
+                 cur_field: &mut Option<&str>| {
+        if *enabled && (!*has_types || *has_deb_type) {
+            out.append(uris);
+        } else {
+            uris.clear();
         }
-        if enabled {
-            out.extend(uris);
+        *enabled = true;
+        *has_types = false;
+        *has_deb_type = false;
+        *cur_field = None;
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(
+                &mut out,
+                &mut enabled,
+                &mut has_types,
+                &mut has_deb_type,
+                &mut uris,
+                &mut cur_field,
+            );
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            match cur_field {
+                Some("uris") => uris.extend(trimmed.split_whitespace().map(ToString::to_string)),
+                Some("types") => {
+                    has_types = true;
+                    if trimmed
+                        .split_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("deb"))
+                    {
+                        has_deb_type = true;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        cur_field = None;
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "enabled" {
+                if matches!(val.to_ascii_lowercase().as_str(), "no" | "false" | "0") {
+                    enabled = false;
+                } else if matches!(val.to_ascii_lowercase().as_str(), "yes" | "true" | "1") {
+                    enabled = true;
+                }
+            } else if kl == "uris" {
+                cur_field = Some("uris");
+                uris.extend(val.split_whitespace().map(ToString::to_string));
+            } else if kl == "types" {
+                cur_field = Some("types");
+                has_types = true;
+                if val
+                    .split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("deb"))
+                {
+                    has_deb_type = true;
+                }
+            }
         }
     }
+    flush(
+        &mut out,
+        &mut enabled,
+        &mut has_types,
+        &mut has_deb_type,
+        &mut uris,
+        &mut cur_field,
+    );
     out
 }
 
@@ -251,7 +431,9 @@ pub async fn probe_origins(
     let tls_cfg = Arc::new(build_tls_config());
     let futs = origins.iter().map(|entry| {
         let tls = Arc::clone(&tls_cfg);
-        let pxy = proxy.for_scheme(&entry.scheme).map(ToString::to_string);
+        let pxy = proxy
+            .for_entry(&entry.scheme, &entry.host)
+            .map(ToString::to_string);
         async move { probe_single_origin(entry, pxy.as_deref(), tls, probe_timeout).await }
     });
     join_all(futs).await
@@ -322,7 +504,8 @@ pub async fn connect_happy_eyeballs_addrs(addrs: Vec<SocketAddr>) -> Result<TcpS
 }
 
 async fn connect_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, String> {
-    let resolved: Vec<SocketAddr> = lookup_host((host, port))
+    let clean_host = strip_ipv6_brackets(host);
+    let resolved: Vec<SocketAddr> = lookup_host((clean_host, port))
         .await
         .map_err(|e| format!("DNS lookup failed: {e}"))?
         .collect();
@@ -332,18 +515,21 @@ async fn connect_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, Stri
 async fn send_https_head(
     stream: TcpStream,
     host: &str,
+    port: u16,
     path: &str,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<u16, String> {
-    let server_name =
-        ServerName::try_from(host.to_string()).map_err(|_| format!("invalid TLS host {host:?}"))?;
+    let clean_host = strip_ipv6_brackets(host);
+    let server_name = ServerName::try_from(clean_host.to_string())
+        .map_err(|_| format!("invalid TLS host {host:?}"))?;
     let connector = TlsConnector::from(tls_config);
     let mut tls_stream = connector
         .connect(server_name, stream)
         .await
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    let host_hdr = format_host_header(host, "https", port);
     let req = format!(
-        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n"
+        "HEAD {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n"
     );
     tls_stream
         .write_all(req.as_bytes())
@@ -386,10 +572,11 @@ pub async fn probe_single_origin(
                 if !(200..300).contains(&status) {
                     return Ok(status);
                 }
-                return send_https_head(stream, &host, path, tls_config).await;
+                return send_https_head(stream, &host, port, path, tls_config).await;
             }
+            let host_hdr = format_host_header(&host, "http", port);
             let req = format!(
-                "HEAD {} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n",
+                "HEAD {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n",
                 entry.uri
             );
             stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -399,11 +586,12 @@ pub async fn probe_single_origin(
         let stream = connect_happy_eyeballs(&host, port).await?;
 
         if entry.scheme == "https" {
-            send_https_head(stream, &host, path, tls_config).await
+            send_https_head(stream, &host, port, path, tls_config).await
         } else {
             let mut plain = stream;
+            let host_hdr = format_host_header(&host, "http", port);
             let req = format!(
-                "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n"
+                "HEAD {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: asusius-preflight\r\nConnection: close\r\n\r\n"
             );
             plain
                 .write_all(req.as_bytes())

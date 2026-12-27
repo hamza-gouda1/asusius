@@ -124,10 +124,53 @@ pub fn item_repo(item: &UpdateItem) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+fn canon_host(raw: &str) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    t.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&t)
+        .to_string()
+}
+
+fn parsed_host_and_port(raw: &str) -> Option<(String, u16)> {
+    let u = url::Url::parse(raw).ok()?;
+    let scheme = u.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let host = canon_host(u.host_str()?);
+    let port = u.port_or_known_default().unwrap_or(80);
+    Some((host, port))
+}
+
 fn normalized_host(raw: &str) -> Option<String> {
     url::Url::parse(raw)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .and_then(|u| u.host_str().map(canon_host))
+}
+
+fn is_host_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':')
+}
+
+fn contains_host_boundary(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    let mut off = 0;
+    while let Some(pos) = haystack[off..].find(needle) {
+        let start = off + pos;
+        let end = start + nb.len();
+        let left_ok = start == 0 || !is_host_char(hb[start - 1]);
+        let right_ok = end == hb.len() || !is_host_char(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        off = start + 1;
+    }
+    false
 }
 
 /// True if `item`'s recorded repository metadata matches `host_or_url`.
@@ -139,6 +182,8 @@ pub fn item_matches_repo_host(item: &UpdateItem, host_or_url: &str) -> bool {
     if target.is_empty() {
         return false;
     }
+    let target_canon = canon_host(&target);
+    let target_hp = parsed_host_and_port(&target);
     let target_host = normalized_host(&target);
 
     let has_structured = item
@@ -148,7 +193,7 @@ pub fn item_matches_repo_host(item: &UpdateItem, host_or_url: &str) -> bool {
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty());
 
-    for key in ["repo_host", "repo_url"] {
+    for key in ["repo_url", "repo_host"] {
         let Some(raw) = item.extra.get(key).and_then(|v| v.as_str()) else {
             continue;
         };
@@ -156,30 +201,22 @@ pub fn item_matches_repo_host(item: &UpdateItem, host_or_url: &str) -> bool {
         if val.is_empty() {
             continue;
         }
-        if val == target {
+        let val_hp = parsed_host_and_port(&val);
+        if let (Some(vhp), Some(thp)) = (&val_hp, &target_hp) {
+            return vhp == thp;
+        }
+        if let Some((vh, _)) = &val_hp {
+            if *vh == target_canon {
+                return true;
+            }
+            continue;
+        }
+        let val_canon = canon_host(&val);
+        if val_canon == target_canon {
             return true;
         }
         if let Some(ref th) = target_host {
-            if val == *th {
-                return true;
-            }
-            if let Some(vh) = normalized_host(&val) {
-                if vh == *th {
-                    return true;
-                }
-            }
-        }
-        if let Some(vh) = normalized_host(&val) {
-            if vh == target {
-                return true;
-            }
-        }
-        if val.starts_with("http://") || val.starts_with("https://") {
-            if target.starts_with("http://") || target.starts_with("https://") {
-                if val.starts_with(&target) || target.starts_with(&val) {
-                    return true;
-                }
-            } else if val.contains(&target) {
+            if val_canon == *th {
                 return true;
             }
         }
@@ -197,25 +234,34 @@ pub fn item_matches_repo_host(item: &UpdateItem, host_or_url: &str) -> bool {
         if val.is_empty() {
             continue;
         }
-        if val == target {
+        let val_hp = parsed_host_and_port(&val);
+        if let (Some(vhp), Some(thp)) = (&val_hp, &target_hp) {
+            if vhp == thp {
+                return true;
+            }
+            continue;
+        }
+        if let Some((vh, _)) = &val_hp {
+            if *vh == target_canon {
+                return true;
+            }
+            continue;
+        }
+        let val_canon = canon_host(&val);
+        if val_canon == target_canon {
             return true;
         }
         if let Some(ref th) = target_host {
-            if val == *th {
+            if val_canon == *th {
                 return true;
             }
         }
-        if let Some(vh) = normalized_host(&val) {
-            if vh == target || Some(&vh) == target_host.as_ref() {
-                return true;
-            }
-        }
-        if val.contains(&target) {
+        if contains_host_boundary(&val, &target_canon) {
             return true;
         }
         // Only match `target.contains(val)` when `val` itself looks like a host or URL,
         // avoiding false positives from short suite tags such as "stable".
-        if (val.contains('.') || val.contains("://")) && target.contains(&val) {
+        if (val.contains('.') || val.contains("://")) && contains_host_boundary(&target, &val) {
             return true;
         }
     }
@@ -224,11 +270,20 @@ pub fn item_matches_repo_host(item: &UpdateItem, host_or_url: &str) -> bool {
 
 /// First unreachable preflight host matching `item`, if any.
 pub fn item_unreachable_host<'a>(report: &'a UpdatesReport, item: &UpdateItem) -> Option<&'a str> {
+    let item_hp = item
+        .extra
+        .get("repo_url")
+        .and_then(|v| v.as_str())
+        .and_then(parsed_host_and_port);
     report
         .preflight
         .iter()
         .filter(|p| !p.reachable)
         .find(|p| {
+            if let (Some(ref ihp), Some(ref php)) = (&item_hp, &parsed_host_and_port(&p.origin_url))
+            {
+                return ihp == php;
+            }
             item_matches_repo_host(item, &p.host) || item_matches_repo_host(item, &p.origin_url)
         })
         .map(|p| p.host.as_str())
@@ -240,9 +295,15 @@ pub fn extract_failed_apt_hosts(error_text: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut hosts = Vec::new();
     for raw in error_text.split_whitespace() {
-        let token = raw
+        let mut token = raw
             .trim_start_matches(['(', '[', '<', '\'', '"'])
-            .trim_end_matches([')', ']', '>', ',', ';', '.', '\'', '"']);
+            .trim_end_matches([')', '>', ',', ';', '.', '\'', '"']);
+        while token.ends_with(']')
+            && token.bytes().filter(|&b| b == b']').count()
+                > token.bytes().filter(|&b| b == b'[').count()
+        {
+            token = &token[..token.len() - 1];
+        }
         if !token.starts_with("http://") && !token.starts_with("https://") {
             continue;
         }
