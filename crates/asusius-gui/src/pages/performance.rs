@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use asusius_core::config::{AppConfig, ConfigPatch};
 use asusius_core::models::{
-    CapStatus, Capability, FirmwareAttribute, PowerLimit, PpdStatus, Profile,
+    firmware_attr_display_title, firmware_attr_value_label, CapStatus, Capability,
+    FirmwareAttribute, PowerLimit, PpdStatus, Profile,
 };
 use asusius_core::scenarios::{
     build_scenario_plan, slugify_scenario_id, GameModeConfig, PowerScenario, ScenarioCapabilities,
@@ -231,9 +232,11 @@ struct UiRefs {
     adv_rows: RefCell<Vec<gtk4::Widget>>,
     last_limits: RefCell<Option<Vec<PowerLimit>>>,
     last_attrs: RefCell<Vec<FirmwareAttribute>>,
+    last_pending_reboot: Cell<bool>,
     last_limit_cap: RefCell<Option<CapStatus>>,
     last_cpu_tuning: RefCell<CpuTuningState>,
     quiet_cpu_tuning: Cell<bool>,
+    quiet_attrs: Cell<bool>,
     pending_limit_writes: Cell<usize>,
     pending_limit_names: RefCell<BTreeSet<String>>,
 
@@ -543,9 +546,11 @@ impl PerformancePage {
             adv_rows: RefCell::new(Vec::new()),
             last_limits: RefCell::new(None),
             last_attrs: RefCell::new(Vec::new()),
+            last_pending_reboot: Cell::new(false),
             last_limit_cap: RefCell::new(None),
             last_cpu_tuning: RefCell::new(CpuTuningState::default()),
             quiet_cpu_tuning: Cell::new(false),
+            quiet_attrs: Cell::new(false),
             pending_limit_writes: Cell::new(0),
             pending_limit_names: RefCell::new(BTreeSet::new()),
             last_snap: RefCell::new(None),
@@ -1818,6 +1823,68 @@ fn epp_display_label(tok: &str) -> &str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttrControlKind {
+    Switch,
+    Combo(Vec<(String, String)>),
+    ReadOnly(String),
+}
+
+pub fn classify_attr_control(a: &FirmwareAttribute) -> AttrControlKind {
+    let raw_cur = a
+        .current
+        .as_ref()
+        .map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_else(|| "–".into());
+    if !a.writable {
+        let lbl = if raw_cur == "–" {
+            raw_cur
+        } else {
+            let human = firmware_attr_value_label(&a.name, &raw_cur);
+            if human == raw_cur {
+                raw_cur
+            } else {
+                format!("{human} ({raw_cur})")
+            }
+        };
+        return AttrControlKind::ReadOnly(format!("{lbl} · read-only"));
+    }
+    let is_binary = a.possible_values.len() == 2
+        && a.possible_values.iter().any(|v| v == "0")
+        && a.possible_values.iter().any(|v| v == "1");
+    if is_binary {
+        return AttrControlKind::Switch;
+    }
+    if a.possible_values.len() >= 2 && a.possible_values.iter().all(|v| v.parse::<i64>().is_ok()) {
+        let options = a
+            .possible_values
+            .iter()
+            .map(|v| (v.clone(), firmware_attr_value_label(&a.name, v)))
+            .collect();
+        return AttrControlKind::Combo(options);
+    }
+    let lbl = if raw_cur == "–" {
+        raw_cur
+    } else {
+        firmware_attr_value_label(&a.name, &raw_cur)
+    };
+    AttrControlKind::ReadOnly(lbl)
+}
+
+pub fn format_attr_subtitle(a: &FirmwareAttribute) -> String {
+    let mut parts = vec![a.name.clone()];
+    if a.requires_reboot {
+        parts.push("Restart required".into());
+    }
+    if a.source == "asus-nb-wmi" {
+        parts.push("legacy asus-nb-wmi".into());
+    }
+    parts.join(" · ")
+}
+
 fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
     let limits_opt = ui.last_limits.borrow().clone();
     let cap_opt = ui.last_limit_cap.borrow().clone();
@@ -2065,12 +2132,24 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
                 && !shown_limit_names.contains(&a.name)
                 && seen_attr.insert(a.name.clone())
         })
-        .take(16)
         .collect();
 
     let mut adv_rows = ui.adv_rows.borrow_mut();
-    let cpu_tuning = ui.last_cpu_tuning.borrow().clone();
     let mut added_any_adv = false;
+    if ui.last_pending_reboot.get() {
+        let reb_row = adw::ActionRow::new();
+        reb_row.set_title(&esc("Pending firmware reboot"));
+        reb_row.set_subtitle(&esc(
+            "A firmware attribute change will take effect after you restart.",
+        ));
+        reb_row.set_subtitle_lines(0);
+        reb_row.add_prefix(&gtk4::Image::from_icon_name("system-reboot-symbolic"));
+        let w: gtk4::Widget = reb_row.upcast();
+        ui.adv_exp.add_row(&w);
+        adv_rows.push(w);
+        added_any_adv = true;
+    }
+    let cpu_tuning = ui.last_cpu_tuning.borrow().clone();
     ui.quiet_cpu_tuning.set(true);
     if let Some(turbo_on) = cpu_tuning.turbo_boost {
         let sw = adw::SwitchRow::new();
@@ -2135,63 +2214,95 @@ fn rebuild_limits_and_attrs(ui: &Rc<UiRefs>) {
         return;
     }
 
+    ui.quiet_attrs.set(true);
     for a in shown_attrs {
-        let is_binary = a.possible_values.len() == 2
-            && a.possible_values.contains(&"0".to_string())
-            && a.possible_values.contains(&"1".to_string());
-        if is_binary {
-            let sw = adw::SwitchRow::new();
-            let title = if a.display_name.is_empty() {
-                &a.name
-            } else {
-                &a.display_name
-            };
-            sw.set_title(&esc(title));
-            sw.set_subtitle(&esc(&a.name));
-            let is_on = a
-                .current
-                .as_ref()
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .unwrap_or(0)
-                != 0;
-            sw.set_active(is_on);
-            let attr_name = a.name.clone();
-            let hub_w = Rc::downgrade(&ui.ctx.hub);
-            sw.connect_active_notify(move |s| {
-                if let Some(hub) = hub_w.upgrade() {
-                    hub.send(GuiCommand::SetPlatformAttr {
+        let title = firmware_attr_display_title(&a.name, &a.display_name);
+        let subtitle = format_attr_subtitle(&a);
+        match classify_attr_control(&a) {
+            AttrControlKind::Switch => {
+                let sw = adw::SwitchRow::new();
+                sw.set_title(&esc(&title));
+                sw.set_subtitle(&esc(&subtitle));
+                sw.set_subtitle_lines(0);
+                let is_on = a
+                    .current
+                    .as_ref()
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .unwrap_or(0)
+                    != 0;
+                sw.set_active(is_on);
+                let attr_name = a.name.clone();
+                let ui_w = Rc::downgrade(ui);
+                sw.connect_active_notify(move |s| {
+                    let Some(u) = ui_w.upgrade() else { return };
+                    if u.quiet_attrs.get() {
+                        return;
+                    }
+                    u.ctx.hub.send(GuiCommand::SetPlatformAttr {
                         name: attr_name.clone(),
                         value: i64::from(s.is_active()),
                     });
-                }
-            });
-            let w: gtk4::Widget = sw.upcast();
-            ui.adv_exp.add_row(&w);
-            adv_rows.push(w);
-        } else {
-            let r = adw::ActionRow::new();
-            let title = if a.display_name.is_empty() {
-                &a.name
-            } else {
-                &a.display_name
-            };
-            r.set_title(&esc(title));
-            r.set_subtitle(&esc(&format!(
-                "{} = {}",
-                a.name,
-                a.current
+                });
+                let w: gtk4::Widget = sw.upcast();
+                ui.adv_exp.add_row(&w);
+                adv_rows.push(w);
+            }
+            AttrControlKind::Combo(options) => {
+                let labels: Vec<&str> = options.iter().map(|(_, lbl)| lbl.as_str()).collect();
+                let row = adw::ComboRow::new();
+                row.set_title(&esc(&title));
+                row.set_subtitle(&esc(&subtitle));
+                row.set_subtitle_lines(0);
+                row.set_model(Some(&gtk4::StringList::new(&labels)));
+                let cur_raw = a
+                    .current
                     .as_ref()
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "–".into())
-            )));
-            let w: gtk4::Widget = r.upcast();
-            ui.adv_exp.add_row(&w);
-            adv_rows.push(w);
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                let sel_idx = options
+                    .iter()
+                    .position(|(raw, _)| raw == cur_raw.trim())
+                    .unwrap_or(0);
+                row.set_selected(sel_idx as u32);
+                let attr_name = a.name.clone();
+                let raw_vals: Vec<String> = options.into_iter().map(|(raw, _)| raw).collect();
+                let ui_w = Rc::downgrade(ui);
+                row.connect_selected_notify(move |r| {
+                    let Some(u) = ui_w.upgrade() else { return };
+                    if u.quiet_attrs.get() {
+                        return;
+                    }
+                    if let Some(raw) = raw_vals.get(r.selected() as usize) {
+                        if let Ok(val) = raw.parse::<i64>() {
+                            u.ctx.hub.send(GuiCommand::SetPlatformAttr {
+                                name: attr_name.clone(),
+                                value: val,
+                            });
+                        }
+                    }
+                });
+                let w: gtk4::Widget = row.upcast();
+                ui.adv_exp.add_row(&w);
+                adv_rows.push(w);
+            }
+            AttrControlKind::ReadOnly(val_summary) => {
+                let r = adw::ActionRow::new();
+                r.set_title(&esc(&title));
+                r.set_subtitle(&esc(&format!("{subtitle} = {val_summary}")));
+                r.set_subtitle_lines(0);
+                let w: gtk4::Widget = r.upcast();
+                ui.adv_exp.add_row(&w);
+                adv_rows.push(w);
+            }
         }
     }
+    ui.quiet_attrs.set(false);
 }
 
 impl PageWidget for PerformancePage {
@@ -2273,11 +2384,15 @@ impl PageWidget for PerformancePage {
             GuiEvent::PowerAndFirmwareLoaded {
                 limits,
                 attrs,
+                pending_reboot,
                 cpu_tuning,
                 ppd,
                 asusd_coexistence,
                 config,
             } => {
+                self.ui
+                    .last_pending_reboot
+                    .set(pending_reboot.unwrap_or(false));
                 *self.ui.last_cpu_tuning.borrow_mut() = cpu_tuning.clone();
                 *self.ui.last_ppd.borrow_mut() = ppd.clone();
                 *self.ui.last_asusd_coexistence.borrow_mut() = asusd_coexistence.clone();
@@ -2447,5 +2562,66 @@ mod tests {
             Profile::Balanced,
             t0 + std::time::Duration::from_secs(2)
         ));
+    }
+
+    #[test]
+    fn classify_attr_control_and_subtitle_handle_readonly_multivalue_and_reboot() {
+        let mk_attr = |name: &str, vals: &[&str], cur: &str, writable: bool, reboot: bool| {
+            FirmwareAttribute {
+                name: name.into(),
+                attr_type: "enumeration".into(),
+                current: Some(serde_json::json!(cur)),
+                possible_values: vals.iter().map(|s| (*s).to_string()).collect(),
+                display_name: String::new(),
+                writable,
+                requires_reboot: reboot,
+                source: "asus-armoury".into(),
+            }
+        };
+
+        assert_eq!(
+            classify_attr_control(&mk_attr("boot_sound", &["0", "1"], "1", true, false)),
+            AttrControlKind::Switch
+        );
+        assert!(matches!(
+            classify_attr_control(&mk_attr("egpu_connected", &["0", "1"], "0", false, false)),
+            AttrControlKind::ReadOnly(ref s) if s.contains("read-only")
+        ));
+        assert!(matches!(
+            classify_attr_control(&mk_attr("charge_mode", &["0", "1", "2"], "0", false, false)),
+            AttrControlKind::ReadOnly(ref s) if s.contains("Standard (0)") && s.contains("read-only")
+        ));
+        assert_eq!(
+            classify_attr_control(&mk_attr("apu_mem", &["0", "2", "4"], "4", true, true)),
+            AttrControlKind::Combo(vec![
+                ("0".into(), "Auto (0)".into()),
+                ("2".into(), "2 GB".into()),
+                ("4".into(), "4 GB".into()),
+            ])
+        );
+        assert_eq!(
+            classify_attr_control(&mk_attr(
+                "mini_led_mode",
+                &["0", "1", "2"],
+                "1",
+                true,
+                false
+            )),
+            AttrControlKind::Combo(vec![
+                ("0".into(), "Mode 0".into()),
+                ("1".into(), "Mode 1".into()),
+                ("2".into(), "Mode 2".into()),
+            ])
+        );
+        assert_eq!(
+            format_attr_subtitle(&mk_attr("gpu_mux_mode", &["0", "1"], "1", true, true)),
+            "gpu_mux_mode · Restart required"
+        );
+        let mut legacy = mk_attr("panel_overdrive", &["0", "1"], "1", true, false);
+        legacy.source = "asus-nb-wmi".into();
+        assert_eq!(
+            format_attr_subtitle(&legacy),
+            "panel_overdrive · legacy asus-nb-wmi"
+        );
     }
 }

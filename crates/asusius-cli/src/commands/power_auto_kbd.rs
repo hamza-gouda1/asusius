@@ -14,8 +14,8 @@ use asusius_core::config::{
 };
 use asusius_core::ipc::IpcOp;
 use asusius_core::models::{
-    aura_direction_from_name, aura_speed_from_name, find_aura_mood, KbdEffect, PowerLimit, Profile,
-    AURA_MOODS,
+    aura_direction_from_name, aura_speed_from_name, find_aura_mood, firmware_attr_display_title,
+    firmware_attr_value_label, KbdEffect, PowerLimit, Profile, AURA_MOODS,
 };
 use asusius_sys::dbus::{asusd_is_running, DbusTransport, ZbusTransport};
 use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
@@ -23,6 +23,27 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Map, Value};
 
 use super::send_ipc_sync;
+
+#[derive(Args, Debug)]
+pub struct AttrArgs {
+    #[command(subcommand)]
+    pub sub: AttrSub,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AttrSub {
+    /// List exposed asus-armoury / asus-nb-wmi firmware attributes
+    List,
+    /// Show a single firmware attribute and its metadata
+    Get { name: String },
+    /// Set a writable firmware attribute within firmware bounds
+    Set {
+        name: String,
+        value: i64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
 
 #[derive(Args, Debug)]
 pub struct LimitArgs {
@@ -197,6 +218,200 @@ pub enum KbdSub {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+pub fn run_attr(args: AttrArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
+    let pending_reboot = sysfs.armoury_pending_reboot();
+    match args.sub {
+        AttrSub::List => {
+            let attrs = match sysfs.get_attributes() {
+                Ok(a) => a,
+                Err(e) => return (1, format!("error: {e}")),
+            };
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({
+                    "pending_reboot": pending_reboot,
+                    "attributes": attrs,
+                }))
+                .unwrap_or_default()
+            } else if attrs.is_empty() {
+                "no firmware attributes exposed".into()
+            } else {
+                let mut lines: Vec<String> = attrs
+                    .iter()
+                    .map(|a| {
+                        let raw_cur = a
+                            .current
+                            .as_ref()
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_else(|| "—".into());
+                        let cur_lbl = if raw_cur == "—" {
+                            raw_cur.clone()
+                        } else {
+                            let l = firmware_attr_value_label(&a.name, &raw_cur);
+                            if l == raw_cur {
+                                raw_cur
+                            } else {
+                                format!("{raw_cur} ({l})")
+                            }
+                        };
+                        let poss = if a.possible_values.is_empty() {
+                            "—".into()
+                        } else {
+                            a.possible_values.join(";")
+                        };
+                        let ro = if a.writable { "rw" } else { "ro" };
+                        let reb = if a.requires_reboot { " reboot" } else { "" };
+                        let src = if a.source.is_empty() {
+                            "asus-armoury"
+                        } else {
+                            a.source.as_str()
+                        };
+                        format!(
+                            "{:<24} {:<18} [{}] ({ro}{reb}, {src})",
+                            a.name, cur_lbl, poss
+                        )
+                    })
+                    .collect();
+                if pending_reboot == Some(true) {
+                    lines.push("pending_reboot: true (restart required to apply changes)".into());
+                }
+                lines.join("\n")
+            };
+            (0, out)
+        }
+        AttrSub::Get { name } => {
+            let attrs = match sysfs.get_attributes() {
+                Ok(a) => a,
+                Err(e) => return (1, format!("error: {e}")),
+            };
+            let Some(attr) = attrs
+                .into_iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&name))
+            else {
+                return (1, format!("error: unknown firmware attribute '{name}'"));
+            };
+            let out = if as_json {
+                serde_json::to_string_pretty(&json!({
+                    "pending_reboot": pending_reboot,
+                    "attribute": attr,
+                }))
+                .unwrap_or_default()
+            } else {
+                let raw_cur = attr
+                    .current
+                    .as_ref()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_else(|| "—".into());
+                let title = firmware_attr_display_title(&attr.name, &attr.display_name);
+                let val_lbl = if raw_cur == "—" {
+                    raw_cur.clone()
+                } else {
+                    firmware_attr_value_label(&attr.name, &raw_cur)
+                };
+                format!(
+                    "{} ({})\n  value: {} ({})\n  type: {}\n  possible_values: {}\n  writable: {}\n  requires_reboot: {}\n  source: {}\n  pending_reboot: {}",
+                    title,
+                    attr.name,
+                    raw_cur,
+                    val_lbl,
+                    attr.attr_type,
+                    if attr.possible_values.is_empty() {
+                        "—".into()
+                    } else {
+                        attr.possible_values.join(";")
+                    },
+                    attr.writable,
+                    attr.requires_reboot,
+                    attr.source,
+                    pending_reboot.map_or("unknown", |b| if b { "true" } else { "false" })
+                )
+            };
+            (0, out)
+        }
+        AttrSub::Set {
+            name,
+            value,
+            dry_run,
+        } => {
+            let norm = name.trim().to_ascii_lowercase();
+            let pair = match sysfs.armoury_attr_write_pair(&norm, value) {
+                Ok(p) => p,
+                Err(e) => return (1, format!("error: {e}")),
+            };
+            let mut backend = if pair.0.contains("/asus-nb-wmi/") {
+                "sysfs (asus-nb-wmi)"
+            } else {
+                "sysfs"
+            };
+            if !dry_run {
+                match sysfs.set_attribute(&norm, value) {
+                    Ok(()) => {}
+                    Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !sysfs.is_fake() => {
+                        let res = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| e.to_string())
+                            .and_then(|rt| {
+                                rt.block_on(write_via_helper_async(
+                                    std::slice::from_ref(&pair),
+                                    None,
+                                    true,
+                                ))
+                                .map_err(|e| e.to_string())
+                            });
+                        if let Err(e) = res {
+                            return (1, format!("error: {e}"));
+                        }
+                        backend = "sysfs (asusius-helper)";
+                    }
+                    Err(e) => return (1, format!("error: {e}")),
+                }
+                if asusius_core::config::KNOWN_ARMOURY_ATTRS.contains(&norm.as_str()) {
+                    let _ = update_hardware_state(&state_dir(), |st| {
+                        st.armoury_attrs.insert(norm.clone(), value);
+                    });
+                }
+            }
+            let requires_reboot = asusius_core::models::firmware_attr_requires_reboot(&norm);
+            let pending_after = if dry_run {
+                pending_reboot
+            } else {
+                sysfs.armoury_pending_reboot()
+            };
+            let payload = json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "name": norm,
+                "value": value,
+                "backend": backend,
+                "path": pair.0,
+                "requires_reboot": requires_reboot,
+                "pending_reboot": pending_after,
+            });
+            let out = if as_json {
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            } else {
+                let reb_note = if requires_reboot {
+                    " (restart required)"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} {} {value} via {backend}{reb_note}",
+                    norm,
+                    if dry_run { "would be set to" } else { "set to" }
+                )
+            };
+            (0, out)
+        }
+    }
 }
 
 pub fn run_limit(args: LimitArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {

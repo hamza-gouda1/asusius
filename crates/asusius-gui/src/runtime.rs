@@ -285,6 +285,7 @@ pub enum GuiEvent {
     PowerAndFirmwareLoaded {
         limits: Vec<PowerLimit>,
         attrs: Vec<FirmwareAttribute>,
+        pending_reboot: Option<bool>,
         cpu_tuning: CpuTuningState,
         ppd: Option<PpdStatus>,
         asusd_coexistence: Option<asusius_sys::sysfs::AsusdCoexistenceWarning>,
@@ -2991,9 +2992,10 @@ async fn handle_command(
             } else {
                 None
             };
-            let (limits, attrs, cpu_tuning, cfg) = (
+            let (limits, attrs, pending_reboot, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
+                ctx.sysfs.armoury_pending_reboot(),
                 ctx.sysfs.cpu_tuning_state(),
                 AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
             );
@@ -3001,6 +3003,7 @@ async fn handle_command(
                 .send(GuiEvent::PowerAndFirmwareLoaded {
                     limits,
                     attrs,
+                    pending_reboot,
                     cpu_tuning,
                     ppd,
                     asusd_coexistence,
@@ -3035,7 +3038,46 @@ async fn handle_command(
                     .await
                     .map(|()| format!("{name} set to {value}"))
             };
+            let ok = res.is_ok();
             notify_res(ev_tx, res).await;
+            if ok {
+                let ppd = if let Some(d) = ctx.dbus_transport().await {
+                    d.get_ppd_status().await.ok()
+                } else {
+                    None
+                };
+                let asusd_coexistence = if !ctx.is_simulated() {
+                    let active = match ctx.dbus().await {
+                        Some(d) => asusd_is_running(d).await,
+                        None => false,
+                    };
+                    active
+                        .then(|| {
+                            asusius_sys::sysfs::read_asusd_coexistence_warning(ctx.sysfs.root())
+                        })
+                        .flatten()
+                } else {
+                    None
+                };
+                let (limits, attrs, pending_reboot, cpu_tuning, cfg) = (
+                    ctx.sysfs.get_limits().unwrap_or_default(),
+                    ctx.sysfs.get_attributes().unwrap_or_default(),
+                    ctx.sysfs.armoury_pending_reboot(),
+                    ctx.sysfs.cpu_tuning_state(),
+                    AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
+                );
+                let _ = ev_tx
+                    .send(GuiEvent::PowerAndFirmwareLoaded {
+                        limits,
+                        attrs,
+                        pending_reboot,
+                        cpu_tuning,
+                        ppd,
+                        asusd_coexistence,
+                        config: Box::new(cfg),
+                    })
+                    .await;
+            }
         }
         GuiCommand::SetCpuTurboBoost(enable) => {
             let res = match ctx.sysfs.set_turbo_boost(enable) {
@@ -3076,9 +3118,10 @@ async fn handle_command(
             } else {
                 None
             };
-            let (limits, attrs, cpu_tuning, cfg) = (
+            let (limits, attrs, pending_reboot, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
+                ctx.sysfs.armoury_pending_reboot(),
                 ctx.sysfs.cpu_tuning_state(),
                 AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
             );
@@ -3086,6 +3129,7 @@ async fn handle_command(
                 .send(GuiEvent::PowerAndFirmwareLoaded {
                     limits,
                     attrs,
+                    pending_reboot,
                     cpu_tuning,
                     ppd,
                     asusd_coexistence,
@@ -3124,9 +3168,10 @@ async fn handle_command(
             } else {
                 None
             };
-            let (limits, attrs, cpu_tuning, cfg) = (
+            let (limits, attrs, pending_reboot, cpu_tuning, cfg) = (
                 ctx.sysfs.get_limits().unwrap_or_default(),
                 ctx.sysfs.get_attributes().unwrap_or_default(),
+                ctx.sysfs.armoury_pending_reboot(),
                 ctx.sysfs.cpu_tuning_state(),
                 AppConfig::load(Some(&ctx.effective_config_path())).unwrap_or_default(),
             );
@@ -3134,6 +3179,7 @@ async fn handle_command(
                 .send(GuiEvent::PowerAndFirmwareLoaded {
                     limits,
                     attrs,
+                    pending_reboot,
                     cpu_tuning,
                     ppd,
                     asusd_coexistence,

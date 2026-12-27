@@ -272,3 +272,98 @@ fn inspect_helper_parity_detects_drift_and_policy_mismatch() {
     assert_eq!(missing_pol["polkit_policy_present"], false);
     assert_eq!(missing_pol["polkit_policy_matches"], false);
 }
+
+#[test]
+fn attr_cli_list_get_set_handles_readonly_bounds_reboot_and_nb_wmi_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    setup_standalone_fx608jhr(r);
+
+    let arm = "sys/class/firmware-attributes/asus-armoury/attributes";
+    mk(r, &format!("{arm}/pending_reboot"), "0\n");
+    mk(r, &format!("{arm}/boot_sound/type"), "enumeration\n");
+    mk(r, &format!("{arm}/boot_sound/possible_values"), "0;1\n");
+    mk(r, &format!("{arm}/boot_sound/current_value"), "1\n");
+
+    mk(r, &format!("{arm}/gpu_mux_mode/type"), "enumeration\n");
+    mk(r, &format!("{arm}/gpu_mux_mode/possible_values"), "0;1\n");
+    mk(r, &format!("{arm}/gpu_mux_mode/current_value"), "1\n");
+
+    mk(r, &format!("{arm}/charge_mode/type"), "enumeration\n");
+    mk(r, &format!("{arm}/charge_mode/possible_values"), "0;1;2\n");
+    mk(r, &format!("{arm}/charge_mode/current_value"), "0\n");
+    fs::set_permissions(
+        r.join(format!("{arm}/charge_mode/current_value")),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+
+    mk(r, "sys/devices/platform/asus-nb-wmi/als_enable", "1\n");
+
+    let sysfs = SysfsBackend::with_root(r);
+    let cli_list = Cli::try_parse_from(["asusius", "attr", "list", "--json"]).unwrap();
+    let (code, out) = run_with_sysfs(cli_list, sysfs.clone());
+    assert_eq!(code, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["pending_reboot"], false);
+    let attrs = v["attributes"].as_array().unwrap();
+    assert!(attrs
+        .iter()
+        .any(|a| a["name"] == "charge_mode" && a["writable"] == false));
+    assert!(attrs
+        .iter()
+        .any(|a| a["name"] == "gpu_mux_mode" && a["requires_reboot"] == true));
+    assert!(attrs
+        .iter()
+        .any(|a| a["name"] == "als_enable" && a["source"] == "asus-nb-wmi"));
+
+    let cli_get =
+        Cli::try_parse_from(["asusius", "attr", "get", "gpu_mux_mode", "--json"]).unwrap();
+    let (code_g, out_g) = run_with_sysfs(cli_get, sysfs.clone());
+    assert_eq!(code_g, 0, "{out_g}");
+    let vg: Value = serde_json::from_str(&out_g).unwrap();
+    assert_eq!(vg["attribute"]["requires_reboot"], true);
+
+    // Dry run does not mutate.
+    let cli_dry = Cli::try_parse_from([
+        "asusius",
+        "attr",
+        "set",
+        "boot_sound",
+        "0",
+        "--dry-run",
+        "--json",
+    ])
+    .unwrap();
+    let (code_d, out_d) = run_with_sysfs(cli_dry, sysfs.clone());
+    assert_eq!(code_d, 0, "{out_d}");
+    assert_eq!(sysfs.get_armoury_attr_i64("boot_sound"), Some(1));
+
+    // Real write on fake root updates sysfs.
+    let cli_set =
+        Cli::try_parse_from(["asusius", "attr", "set", "boot_sound", "0", "--json"]).unwrap();
+    let (code_s, out_s) = run_with_sysfs(cli_set, sysfs.clone());
+    assert_eq!(code_s, 0, "{out_s}");
+    assert_eq!(sysfs.get_armoury_attr_i64("boot_sound"), Some(0));
+
+    // Read-only and out-of-range writes are rejected.
+    let cli_ro = Cli::try_parse_from(["asusius", "attr", "set", "charge_mode", "1"]).unwrap();
+    assert_ne!(run_with_sysfs(cli_ro, sysfs.clone()).0, 0);
+
+    let cli_oob = Cli::try_parse_from(["asusius", "attr", "set", "boot_sound", "2"]).unwrap();
+    assert_ne!(run_with_sysfs(cli_oob, sysfs.clone()).0, 0);
+
+    // asus-nb-wmi fallback write works.
+    let cli_nb =
+        Cli::try_parse_from(["asusius", "attr", "set", "als_enable", "0", "--json"]).unwrap();
+    let (code_nb, out_nb) = run_with_sysfs(cli_nb, sysfs.clone());
+    assert_eq!(code_nb, 0, "{out_nb}");
+    assert_eq!(sysfs.get_armoury_attr_i64("als_enable"), Some(0));
+
+    let _ = fs::set_permissions(
+        r.join(format!("{arm}/charge_mode/current_value")),
+        fs::Permissions::from_mode(0o644),
+    );
+}

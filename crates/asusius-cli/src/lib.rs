@@ -71,6 +71,8 @@ pub enum Command {
     Analytics(AnalyticsArgs),
     /// Power limits (write)
     Limit(commands::power_auto_kbd::LimitArgs),
+    /// Firmware attributes (asus-armoury / asus-nb-wmi)
+    Attr(commands::power_auto_kbd::AttrArgs),
     /// Manage the asusiusd background daemon
     Daemon(commands::power_auto_kbd::DaemonArgs),
     /// Automation rules (trigger -> actions)
@@ -1100,6 +1102,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
         Command::Services(sargs) => commands::agent_services::run_services(sargs, &sysfs, as_json),
         Command::Updates(uargs) => commands::updates::run_updates(uargs, &sysfs, as_json),
         Command::Limit(largs) => commands::power_auto_kbd::run_limit(largs, &sysfs, as_json),
+        Command::Attr(aargs) => commands::power_auto_kbd::run_attr(aargs, &sysfs, as_json),
         Command::Daemon(dargs) => commands::power_auto_kbd::run_daemon(dargs, &sysfs, as_json),
         Command::Automation(aargs) => {
             commands::power_auto_kbd::run_automation(aargs, &sysfs, as_json)
