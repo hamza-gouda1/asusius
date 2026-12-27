@@ -1274,6 +1274,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                                 st.kbd_rgb_mode = Some(mode_str);
                             });
                         }
+                    } else if sysfs.has_hid_aura() {
+                        if let Err(e) = sysfs.set_kbd_effect_hid(&eff, true) {
+                            return (1, format!("error: {e}"));
+                        }
+                        backend = "hidraw (aura)";
                     }
                 } else if sysfs.is_kbd_rgb_mode_writable() && eff.to_tuf_rgb_mode(true).is_ok() {
                     let mode_str = match eff.to_tuf_rgb_mode(true) {
@@ -1347,6 +1352,18 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                                 st.kbd_rgb_mode = Some(mode_str);
                             });
                             backend = "sysfs (asusius-helper)";
+                        }
+                        _ if sysfs.is_hid_aura_writable() => {
+                            if let Err(e) = sysfs.set_kbd_effect_hid(&eff, true) {
+                                return (1, format!("error: {e}"));
+                            }
+                            backend = "hidraw (aura)";
+                        }
+                        _ if sysfs.has_hid_aura() => {
+                            return (
+                                1,
+                                "error: ASUS USB HID Aura device is not writable (install 99-asusius.rules and join group asusius)".into(),
+                            );
                         }
                         _ => {
                             return (

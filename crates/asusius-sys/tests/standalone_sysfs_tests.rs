@@ -345,3 +345,118 @@ fn armoury_readonly_and_whitespace_possible_values_and_nb_wmi_fallbacks() {
         fs::Permissions::from_mode(0o644),
     );
 }
+
+#[test]
+fn hidraw_aura_discovery_excludes_lamparray_19b6_and_writes_packets() {
+    use asusius_core::models::KbdPowerZoneState;
+    use asusius_sys::hid::{AsusHidKind, AURA_REPORT_LEN};
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+
+    // hidraw0: ASUS USB HID Aura (0B05:1970, usage page 0xFF31, Output report 0x5A)
+    mk(
+        r,
+        "sys/class/hidraw/hidraw0/device/uevent",
+        "HID_ID=0003:00000B05:00001970\nHID_NAME=ASUSTeK ROG Aura\nHID_PHYS=usb-0000:00:14.0/input0\n",
+    );
+    fs::write(
+        r.join("sys/class/hidraw/hidraw0/device/report_descriptor"),
+        [0x06, 0x31, 0xFF, 0x85, 0x5A, 0x91, 0x02],
+    )
+    .unwrap();
+    mk(r, "dev/hidraw0", "");
+
+    // hidraw1: I2C LampArray (0B05:19B6, usage page 0x0059) — must NOT be classified as Aura
+    mk(
+        r,
+        "sys/class/hidraw/hidraw1/device/uevent",
+        "HID_ID=0018:00000B05:000019B6\nHID_NAME=ASUSTeK ITE5570\nHID_PHYS=i2c-ITE5570:00\n",
+    );
+    fs::write(
+        r.join("sys/class/hidraw/hidraw1/device/report_descriptor"),
+        [0x05, 0x59, 0x85, 0x01, 0xB1, 0x02],
+    )
+    .unwrap();
+    mk(r, "dev/hidraw1", "");
+
+    let sysfs = SysfsBackend::with_root(r);
+    let devs = sysfs.discover_asus_hid_devices();
+    assert_eq!(devs.len(), 2);
+
+    let d0 = devs.iter().find(|d| d.hidraw_name == "hidraw0").unwrap();
+    assert_eq!(d0.kind, AsusHidKind::Aura);
+    assert_eq!(d0.aura_report_id, Some(0x5A));
+    assert!(d0.writable);
+
+    let d1 = devs.iter().find(|d| d.hidraw_name == "hidraw1").unwrap();
+    assert_eq!(d1.kind, AsusHidKind::LampArray);
+    assert_eq!(d1.aura_report_id, None);
+
+    // Capability::KbdRgb is available via hidraw even without kbd_rgb_mode sysfs
+    assert!(!sysfs.has_kbd_rgb_sysfs());
+    assert!(sysfs.has_hid_aura());
+    assert!(sysfs.is_hid_aura_writable());
+    let cap = &sysfs.probe()[&Capability::KbdRgb];
+    assert!(cap.available);
+    assert!(cap.reason.contains("hidraw"));
+
+    // Effect write (save=true emits 0xB3, 0xB5, 0xB4)
+    let eff = KbdEffect {
+        mode: 1,
+        zone: 0,
+        colour1: [158, 42, 71],
+        colour2: [0, 0, 0],
+        speed: 1,
+        direction: 0,
+    };
+    sysfs.set_kbd_effect_hid(&eff, true).unwrap();
+    let eff_bytes = fs::read(r.join("dev/hidraw0")).unwrap();
+    assert_eq!(eff_bytes.len(), AURA_REPORT_LEN * 3);
+    assert_eq!(&eff_bytes[0..2], &[0x5A, 0xB3]);
+    assert_eq!(
+        &eff_bytes[AURA_REPORT_LEN..AURA_REPORT_LEN + 2],
+        &[0x5A, 0xB5]
+    );
+    assert_eq!(
+        &eff_bytes[2 * AURA_REPORT_LEN..2 * AURA_REPORT_LEN + 2],
+        &[0x5A, 0xB4]
+    );
+
+    // Brightness write uses discovered report ID (0x5A)
+    fs::write(r.join("dev/hidraw0"), []).unwrap();
+    sysfs.set_kbd_brightness_hid(2).unwrap();
+    let bri_bytes = fs::read(r.join("dev/hidraw0")).unwrap();
+    assert_eq!(&bri_bytes[..5], &[0x5A, 0xBA, 0xC5, 0xC4, 2]);
+
+    // Power-state write
+    fs::write(r.join("dev/hidraw0"), []).unwrap();
+    sysfs
+        .set_kbd_power_states_hid(&[KbdPowerZoneState {
+            zone: 0,
+            boot: true,
+            awake: true,
+            sleep: false,
+            shutdown: true,
+        }])
+        .unwrap();
+    let pwr_bytes = fs::read(r.join("dev/hidraw0")).unwrap();
+    assert_eq!(&pwr_bytes[..4], &[0x5A, 0xBD, 0x01, 0x02 | 0x08 | 0x80]);
+
+    // When only LampArray 19B6 is present, KbdRgb stays unavailable
+    let td2 = tempdir().unwrap();
+    let r2 = td2.path();
+    mk(
+        r2,
+        "sys/class/hidraw/hidraw1/device/uevent",
+        "HID_ID=0018:00000B05:000019B6\nHID_NAME=ASUSTeK ITE5570\n",
+    );
+    fs::write(
+        r2.join("sys/class/hidraw/hidraw1/device/report_descriptor"),
+        [0x05, 0x59, 0x85, 0x01, 0xB1, 0x02],
+    )
+    .unwrap();
+    let s2 = SysfsBackend::with_root(r2);
+    assert!(!s2.has_hid_aura());
+    assert!(!s2.probe()[&Capability::KbdRgb].available);
+}

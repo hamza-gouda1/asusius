@@ -697,10 +697,34 @@ for bad in ("--all", "../main", "v1.2.3/../../bad", "main"):
 #[test]
 fn udev_rules_are_least_privilege_and_packaged_everywhere() {
     let rules = read_repo("packaging/udev/99-asusius.rules");
+    assert!(rules.contains("TEST==\"brightness\""));
     assert!(rules.contains("kbd_rgb_mode"));
     assert!(rules.contains("kbd_rgb_state"));
     assert!(rules.contains("platform_profile"));
     assert!(rules.contains("charge_control_end_threshold"));
+
+    // Explicit USB HID Aura allow-list: must exclude 19b6 and never grant `input` group on hidraw.
+    assert!(rules.contains("SUBSYSTEM==\"hidraw\", SUBSYSTEMS==\"usb\""));
+    assert!(rules.contains("ATTRS{idVendor}==\"0b05\""));
+    assert!(rules.contains("ATTRS{idProduct}==\"1854|1866|1869|18c6|1970|1a30|1a9a|1abe|1b4c\""));
+    assert!(rules.contains("GROUP=\"asusius\", MODE=\"0660\""));
+    assert!(
+        !rules.to_ascii_lowercase().contains("19b6"),
+        "I2C LampArray PID 19b6 must not be granted hidraw write access"
+    );
+    for rule_block in rules.split("\n\n") {
+        if rule_block.contains("SUBSYSTEM==\"hidraw\"") {
+            assert!(
+                !rule_block.contains("input"),
+                "hidraw rule must not grant input group access"
+            );
+            assert!(
+                rule_block.contains("ATTRS{idProduct}=="),
+                "hidraw rule must match an explicit PID allow-list"
+            );
+        }
+    }
+
     for forbidden in ["0666", "666", "0777", "777", "a+w", "o+w"] {
         assert!(
             !rules.contains(forbidden),

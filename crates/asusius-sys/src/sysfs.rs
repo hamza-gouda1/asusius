@@ -557,6 +557,52 @@ impl SysfsBackend {
         self.kbd_dir().join("kbd_rgb_state").exists()
     }
 
+    pub fn discover_asus_hid_devices(&self) -> Vec<crate::hid::AsusHidDevice> {
+        crate::hid::discover_asus_hid_devices(&self.root)
+    }
+
+    pub fn hid_aura_device(&self) -> Option<crate::hid::AsusHidDevice> {
+        self.discover_asus_hid_devices()
+            .into_iter()
+            .find(|d| d.kind == crate::hid::AsusHidKind::Aura)
+    }
+
+    pub fn has_hid_aura(&self) -> bool {
+        self.hid_aura_device().is_some()
+    }
+
+    pub fn is_hid_aura_writable(&self) -> bool {
+        self.hid_aura_device().is_some_and(|d| d.writable)
+    }
+
+    pub fn set_kbd_effect_hid(
+        &self,
+        effect: &asusius_core::models::KbdEffect,
+        save: bool,
+    ) -> Result<()> {
+        let dev = self.hid_aura_device().ok_or_else(|| {
+            AsusiusError::BackendUnavailable("no ASUS USB HID Aura device found".into())
+        })?;
+        crate::hid::write_aura_effect(&dev, effect, save)
+    }
+
+    pub fn set_kbd_power_states_hid(
+        &self,
+        states: &[asusius_core::models::KbdPowerZoneState],
+    ) -> Result<()> {
+        let dev = self.hid_aura_device().ok_or_else(|| {
+            AsusiusError::BackendUnavailable("no ASUS USB HID Aura device found".into())
+        })?;
+        crate::hid::write_aura_power_states(&dev, states)
+    }
+
+    pub fn set_kbd_brightness_hid(&self, level: u32) -> Result<()> {
+        let dev = self.hid_aura_device().ok_or_else(|| {
+            AsusiusError::BackendUnavailable("no ASUS USB HID Aura device found".into())
+        })?;
+        crate::hid::write_aura_brightness(&dev, level)
+    }
+
     pub fn fan_curve_hwmon_path(&self) -> Option<(PathBuf, String)> {
         let plat_dir = self.p("sys/devices/platform");
         if let Ok(rd) = fs::read_dir(&plat_dir) {
@@ -799,6 +845,11 @@ impl SysfsBackend {
                 CapStatus {
                     available: true,
                     reason: "TUF kbd_rgb_mode via asusius-helper (write-only)".into(),
+                }
+            } else if self.has_hid_aura() {
+                CapStatus {
+                    available: true,
+                    reason: "ASUS USB HID Aura via hidraw".into(),
                 }
             } else {
                 CapStatus::unavailable("kbd_rgb_* not present; use optional asusd D-Bus")

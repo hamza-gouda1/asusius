@@ -1141,8 +1141,14 @@ pub fn probe_capabilities_live(
         .iter()
         .filter(|(_, v)| v.available)
         .map(|(k, _)| {
-            let label = if *k == Capability::KbdRgb && sysfs.has_kbd_rgb_sysfs() {
-                "sysfs (asusius-helper)"
+            let label = if *k == Capability::KbdRgb {
+                if sysfs.has_kbd_rgb_sysfs() {
+                    "sysfs (asusius-helper)"
+                } else if sysfs.has_hid_aura() {
+                    "hidraw (aura)"
+                } else {
+                    "sysfs"
+                }
             } else {
                 "sysfs"
             };
@@ -1292,6 +1298,19 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         let asusd_coexistence = (asusd_active.as_deref() == Some("active"))
             .then(|| asusius_sys::sysfs::read_asusd_coexistence_warning(sysfs.root()))
             .flatten();
+        let hidraw_aura: Vec<Value> = sysfs
+            .discover_asus_hid_devices()
+            .into_iter()
+            .map(|d| {
+                json!({
+                    "hidraw_name": d.hidraw_name,
+                    "kind": d.kind,
+                    "product_id": format!("0x{:04x}", d.product_id),
+                    "aura_report_id": d.aura_report_id.map(|r| format!("0x{r:02x}")),
+                    "writable": d.writable,
+                })
+            })
+            .collect();
 
         tools = json!({
             "asusctl": probe_cmd_first_line("asusctl", &["--version"], ctx),
@@ -1302,6 +1321,7 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "helper_status": helper_status,
             "daemon_health": daemon_health,
             "asusd_coexistence": asusd_coexistence,
+            "hidraw_aura": hidraw_aura,
             "sysfs_perms": {
                 "platform_profile_writable": platform_profile_writable,
                 "kbd_rgb_mode_writable": kbd_rgb_mode_writable,

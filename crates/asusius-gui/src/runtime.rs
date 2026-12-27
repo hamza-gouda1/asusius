@@ -1988,6 +1988,15 @@ async fn handle_command(
                     r
                 } else if ctx.sysfs.has_kbd_rgb_sysfs() {
                     write_kbd_effect_sysfs(ctx, &st_dir, &fx).await
+                } else if ctx.sysfs.is_hid_aura_writable() {
+                    ctx.sysfs
+                        .set_kbd_effect_hid(&fx, true)
+                        .map_err(|e| e.to_string())
+                } else if ctx.sysfs.has_hid_aura() {
+                    Err(
+                        "ASUS USB HID Aura device is not writable (install 99-asusius.rules and join group asusius)"
+                            .to_string(),
+                    )
                 } else {
                     Err(
                         "kbd_rgb_mode sysfs not present and optional asusd is not running"
@@ -1996,6 +2005,15 @@ async fn handle_command(
                 }
             } else if ctx.sysfs.has_kbd_rgb_sysfs() {
                 write_kbd_effect_sysfs(ctx, &st_dir, &fx).await
+            } else if ctx.sysfs.is_hid_aura_writable() {
+                ctx.sysfs
+                    .set_kbd_effect_hid(&fx, true)
+                    .map_err(|e| e.to_string())
+            } else if ctx.sysfs.has_hid_aura() {
+                Err(
+                    "ASUS USB HID Aura device is not writable (install 99-asusius.rules and join group asusius)"
+                        .to_string(),
+                )
             } else {
                 Err("kbd_rgb_mode sysfs not present and optional asusd is not running".to_string())
             };
@@ -2026,6 +2044,15 @@ async fn handle_command(
                     } else {
                         Err("no keyboard power-state entries supplied".into())
                     }
+                } else if ctx.sysfs.is_hid_aura_writable() {
+                    ctx.sysfs
+                        .set_kbd_power_states_hid(&states)
+                        .map_err(|e| e.to_string())
+                } else if ctx.sysfs.has_hid_aura() {
+                    Err(
+                        "ASUS USB HID Aura device is not writable (install 99-asusius.rules and join group asusius)"
+                            .to_string(),
+                    )
                 } else {
                     Err(
                         "kbd_rgb_state sysfs not present and optional asusd is not running"
@@ -2038,6 +2065,15 @@ async fn handle_command(
                 } else {
                     Err("no keyboard power-state entries supplied".into())
                 }
+            } else if ctx.sysfs.is_hid_aura_writable() {
+                ctx.sysfs
+                    .set_kbd_power_states_hid(&states)
+                    .map_err(|e| e.to_string())
+            } else if ctx.sysfs.has_hid_aura() {
+                Err(
+                    "ASUS USB HID Aura device is not writable (install 99-asusius.rules and join group asusius)"
+                        .to_string(),
+                )
             } else {
                 Err("kbd_rgb_state sysfs not present and optional asusd is not running".to_string())
             };
@@ -2164,6 +2200,39 @@ async fn handle_command(
                     } else {
                         None
                     };
+                    (rgb, ps)
+                } else if ctx.sysfs.has_hid_aura() {
+                    let fx = KbdEffect::default();
+                    let supported_modes = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12];
+                    let mut builtins = BTreeMap::new();
+                    for &m in &supported_modes {
+                        builtins.insert(
+                            m,
+                            KbdEffect {
+                                mode: m,
+                                ..fx.clone()
+                            },
+                        );
+                    }
+                    let supported_brightness: Vec<u32> = (0..=bri.1).collect();
+                    let rgb = Some(KbdRgbState {
+                        mode: fx.mode,
+                        mode_data: fx,
+                        supported_modes,
+                        device_type: 1,
+                        brightness: bri.0,
+                        supported_brightness,
+                        builtins,
+                    });
+                    let ps = asusd_state.1.or_else(|| {
+                        Some(vec![KbdPowerZoneState {
+                            zone: 0,
+                            boot: true,
+                            awake: true,
+                            sleep: true,
+                            shutdown: true,
+                        }])
+                    });
                     (rgb, ps)
                 } else {
                     asusd_state

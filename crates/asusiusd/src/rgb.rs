@@ -1158,6 +1158,46 @@ impl RgbRunner {
                             }
                         }
                     }
+                    if let Some(s) = sysfs.filter(|s| s.is_hid_aura_writable()) {
+                        match s.set_kbd_effect_hid(&eff, false) {
+                            Ok(()) => {
+                                self.fail_count = 0;
+                                self.backoff_until = 0.0;
+                                self.writes += 1;
+                                self.last_written_rgb = Some(rgb);
+                                self.last_written_effect = Some(active_name.to_string());
+                                self.last_write_ts = now_s;
+                                self.flash_dirty = flash_active;
+                                self.status = EffectsStatus {
+                                    running: true,
+                                    effect: Some(active_name.to_string()),
+                                    rgb: Some(rgb_to_hex(rgb)),
+                                    error: None,
+                                    waiting: self.status.waiting.clone(),
+                                    is_override: false,
+                                    backlight_off: false,
+                                };
+                                return Some(rgb);
+                            }
+                            Err(hid_err) => {
+                                self.fail_count = self.fail_count.saturating_add(1);
+                                let pause = (2.0 * self.fail_count as f64).min(30.0);
+                                self.backoff_until = now_s + pause;
+                                self.status = EffectsStatus {
+                                    running: true,
+                                    effect: Some(active_name.to_string()),
+                                    rgb: self.last_written_rgb.map(rgb_to_hex),
+                                    error: Some(format!(
+                                        "Couldn't apply keyboard RGB via hidraw: {hid_err}"
+                                    )),
+                                    waiting: self.status.waiting.clone(),
+                                    is_override: false,
+                                    backlight_off: false,
+                                };
+                                return None;
+                            }
+                        }
+                    }
                     self.fail_count = self.fail_count.saturating_add(1);
                     let pause = (2.0 * self.fail_count as f64).min(30.0);
                     self.backoff_until = now_s + pause;
@@ -1234,6 +1274,27 @@ impl RgbRunner {
                 if matches!(e, asusius_core::AsusiusError::BackendUnavailable(_)) {
                     if let Some(s) = sysfs.filter(|s| s.has_kbd_rgb_sysfs()) {
                         if s.set_kbd_effect_sysfs(&eff, false).is_ok() {
+                            self.fail_count = 0;
+                            self.backoff_until = 0.0;
+                            self.writes += 1;
+                            self.last_written_rgb = Some(rgb);
+                            self.last_written_effect = Some(active_name.to_string());
+                            self.last_write_ts = now_s;
+                            self.flash_dirty = flash_active;
+                            self.status = EffectsStatus {
+                                running: true,
+                                effect: Some(active_name.to_string()),
+                                rgb: Some(rgb_to_hex(rgb)),
+                                error: None,
+                                waiting: self.status.waiting.clone(),
+                                is_override: false,
+                                backlight_off: false,
+                            };
+                            return Some(rgb);
+                        }
+                    }
+                    if let Some(s) = sysfs.filter(|s| s.is_hid_aura_writable()) {
+                        if s.set_kbd_effect_hid(&eff, false).is_ok() {
                             self.fail_count = 0;
                             self.backoff_until = 0.0;
                             self.writes += 1;
@@ -1456,6 +1517,147 @@ mod tests {
         assert_eq!(
             dbus.get_kbd_rgb().await.unwrap().mode_data.colour1,
             BLUE_COOL
+        );
+    }
+
+    #[tokio::test]
+    async fn hidraw_aura_fallback_applies_effect_without_asusd_or_kbd_rgb_mode() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let led_dir = root.join("sys/class/leds/asus::kbd_backlight");
+        fs::create_dir_all(&led_dir).unwrap();
+        fs::write(led_dir.join("brightness"), "3\n").unwrap();
+        fs::write(led_dir.join("max_brightness"), "3\n").unwrap();
+
+        let dev_dir = root.join("sys/class/hidraw/hidraw0/device");
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::write(
+            dev_dir.join("uevent"),
+            "HID_ID=0003:00000B05:00001970\nHID_NAME=ASUSTeK Aura\nHID_PHYS=usb-0/input0\n",
+        )
+        .unwrap();
+        // Usage Page 0xFF31, Report ID 0x5A, Output (0x91 0x02)
+        fs::write(
+            dev_dir.join("report_descriptor"),
+            [0x06, 0x31, 0xFF, 0x85, 0x5A, 0x91, 0x02],
+        )
+        .unwrap();
+        let hid_dev = root.join("dev/hidraw0");
+        fs::create_dir_all(hid_dev.parent().unwrap()).unwrap();
+        fs::write(&hid_dev, []).unwrap();
+
+        struct NoAsusdKbd(MockDbusTransport);
+        impl DbusTransport for NoAsusdKbd {
+            fn name_has_owner<'a>(
+                &'a self,
+                n: &'a str,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<bool>> {
+                self.0.name_has_owner(n)
+            }
+            fn get_profile<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<(Profile, String)>>
+            {
+                self.0.get_profile()
+            }
+            fn set_profile<'a>(
+                &'a self,
+                p: Profile,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<String>> {
+                self.0.set_profile(p)
+            }
+            fn get_battery_threshold<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<i64>> {
+                self.0.get_battery_threshold()
+            }
+            fn set_battery_threshold<'a>(
+                &'a self,
+                p: i64,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+                self.0.set_battery_threshold(p)
+            }
+            fn get_gpu_status<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<
+                'a,
+                asusius_core::Result<asusius_core::models::GpuStatus>,
+            > {
+                self.0.get_gpu_status()
+            }
+            fn set_gpu_mode<'a>(
+                &'a self,
+                m: asusius_core::models::GpuMode,
+            ) -> asusius_sys::dbus::BoxFuture<
+                'a,
+                asusius_core::Result<asusius_core::models::GpuAction>,
+            > {
+                self.0.set_gpu_mode(m)
+            }
+            fn get_kbd_rgb<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<
+                'a,
+                asusius_core::Result<asusius_core::models::KbdRgbState>,
+            > {
+                Box::pin(async {
+                    Err(asusius_core::AsusiusError::BackendUnavailable(
+                        "asusd not running".into(),
+                    ))
+                })
+            }
+            fn set_kbd_effect<'a>(
+                &'a self,
+                _e: &'a KbdEffect,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+                Box::pin(async {
+                    Err(asusius_core::AsusiusError::BackendUnavailable(
+                        "asusd not running".into(),
+                    ))
+                })
+            }
+            fn get_kbd_brightness<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<(u32, u32)>> {
+                self.0.get_kbd_brightness()
+            }
+            fn set_kbd_brightness<'a>(
+                &'a self,
+                l: u32,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+                self.0.set_kbd_brightness(l)
+            }
+            fn is_metered<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<bool>> {
+                self.0.is_metered()
+            }
+        }
+
+        let sysfs = SysfsBackend::with_root(root);
+        let dbus = NoAsusdKbd(MockDbusTransport::default());
+
+        let mut runner = RgbRunner::new(td.path());
+        let cfg = EffectsConfig {
+            active: Some("profile".into()),
+            ..Default::default()
+        };
+        let inputs = RgbInputs {
+            profile: Some(Profile::Quiet),
+            ..Default::default()
+        };
+
+        let applied = runner
+            .step_with_inputs(&cfg, &dbus, Some(&sysfs), &inputs, 10.0, false)
+            .await;
+        assert_eq!(applied, Some(BLUE_COOL));
+        let written = fs::read(&hid_dev).unwrap();
+        assert_eq!(written.len(), asusius_sys::hid::AURA_REPORT_LEN * 2);
+        assert_eq!(&written[0..2], &[0x5A, 0xB3]);
+        assert_eq!(&written[4..7], &BLUE_COOL);
+        assert_eq!(
+            &written[asusius_sys::hid::AURA_REPORT_LEN..asusius_sys::hid::AURA_REPORT_LEN + 2],
+            &[0x5A, 0xB5]
         );
     }
 }
