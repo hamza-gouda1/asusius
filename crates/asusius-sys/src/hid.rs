@@ -75,6 +75,7 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> HidDescriptorCaps {
     let mut caps = HidDescriptorCaps::default();
     let mut usage_page: u32 = 0;
     let mut report_id: Option<u8> = None;
+    let mut global_stack: Vec<(u32, Option<u8>)> = Vec::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -116,6 +117,19 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> HidDescriptorCaps {
             (1, 0x0) => usage_page = val,
             // Global: Report ID (0x8)
             (1, 0x8) if data_len >= 1 => report_id = Some(data[0]),
+            // Global: Push (0xA, byte 0xA4)
+            (1, 0xA) if data_len == 0 => {
+                if global_stack.len() < 32 {
+                    global_stack.push((usage_page, report_id));
+                }
+            }
+            // Global: Pop (0xB, byte 0xB4)
+            (1, 0xB) if data_len == 0 => {
+                if let Some((up, rid)) = global_stack.pop() {
+                    usage_page = up;
+                    report_id = rid;
+                }
+            }
             // Main: Output (0x9) or Feature (0xB)
             (0, 0x9) | (0, 0xB) => {
                 if usage_page == u32::from(LAMPARRAY_USAGE_PAGE) {
@@ -258,11 +272,22 @@ fn encode_speed_byte(speed: u32) -> u8 {
     }
 }
 
+fn validate_aura_report_id(report_id: u8) -> Result<()> {
+    if report_id == AURA_REPORT_ID_5D || report_id == AURA_REPORT_ID_5A {
+        Ok(())
+    } else {
+        Err(AsusiusError::Validation(format!(
+            "unsupported Aura report ID 0x{report_id:02X} (expected 0x5D or 0x5A)"
+        )))
+    }
+}
+
 /// Encode a 17-byte ASUS Aura effect packet (`<report_id> 0xB3 ...`).
 pub fn encode_aura_effect_packet(
     report_id: u8,
     effect: &KbdEffect,
 ) -> Result<[u8; AURA_REPORT_LEN]> {
+    validate_aura_report_id(report_id)?;
     effect.validate()?;
     let mut pkt = [0u8; AURA_REPORT_LEN];
     pkt[0] = report_id;
@@ -282,23 +307,26 @@ pub fn encode_aura_effect_packet(
 }
 
 /// Encode the 17-byte Aura `LED_SET` packet (`<report_id> 0xB5 ...`).
-pub fn encode_aura_set_packet(report_id: u8) -> [u8; AURA_REPORT_LEN] {
+pub fn encode_aura_set_packet(report_id: u8) -> Result<[u8; AURA_REPORT_LEN]> {
+    validate_aura_report_id(report_id)?;
     let mut pkt = [0u8; AURA_REPORT_LEN];
     pkt[0] = report_id;
     pkt[1] = 0xB5;
-    pkt
+    Ok(pkt)
 }
 
 /// Encode the 17-byte Aura `LED_APPLY` packet (`<report_id> 0xB4 ...`).
-pub fn encode_aura_apply_packet(report_id: u8) -> [u8; AURA_REPORT_LEN] {
+pub fn encode_aura_apply_packet(report_id: u8) -> Result<[u8; AURA_REPORT_LEN]> {
+    validate_aura_report_id(report_id)?;
     let mut pkt = [0u8; AURA_REPORT_LEN];
     pkt[0] = report_id;
     pkt[1] = 0xB4;
-    pkt
+    Ok(pkt)
 }
 
 /// Encode the 17-byte Aura brightness packet using the device's discovered report ID (`0x5D` or `0x5A`).
 pub fn encode_aura_brightness_packet(report_id: u8, level: u32) -> Result<[u8; AURA_REPORT_LEN]> {
+    validate_aura_report_id(report_id)?;
     if level > 3 {
         return Err(AsusiusError::Validation(format!(
             "Aura brightness {level} exceeds 3"
@@ -318,6 +346,7 @@ pub fn encode_aura_power_packet(
     report_id: u8,
     states: &[KbdPowerZoneState],
 ) -> Result<[u8; AURA_REPORT_LEN]> {
+    validate_aura_report_id(report_id)?;
     if states.is_empty() {
         return Err(AsusiusError::Validation(
             "Aura power states must not be empty".into(),
@@ -447,8 +476,8 @@ fn aura_params(dev: &AsusHidDevice) -> Result<(u8, HidReportTransport)> {
 pub fn write_aura_effect(dev: &AsusHidDevice, effect: &KbdEffect, save: bool) -> Result<()> {
     let (rid, transport) = aura_params(dev)?;
     let pkt = encode_aura_effect_packet(rid, effect)?;
-    let set_pkt = encode_aura_set_packet(rid);
-    let apply_pkt = encode_aura_apply_packet(rid);
+    let set_pkt = encode_aura_set_packet(rid)?;
+    let apply_pkt = encode_aura_apply_packet(rid)?;
     let mut file = open_hidraw_rw(dev)?;
     send_report(&mut file, &dev.dev_path, &pkt, transport)?;
     send_report(&mut file, &dev.dev_path, &set_pkt, transport)?;
@@ -556,8 +585,10 @@ mod tests {
         let p_med = encode_aura_effect_packet(0x5D, &KbdEffect { speed: 1, ..eff }).unwrap();
         assert_eq!(p_med[7], 0xEB);
 
-        assert_eq!(&encode_aura_set_packet(0x5D)[..2], &[0x5D, 0xB5]);
-        assert_eq!(&encode_aura_apply_packet(0x5D)[..2], &[0x5D, 0xB4]);
+        assert_eq!(&encode_aura_set_packet(0x5D).unwrap()[..2], &[0x5D, 0xB5]);
+        assert_eq!(&encode_aura_apply_packet(0x5D).unwrap()[..2], &[0x5D, 0xB4]);
+        assert_eq!(&encode_aura_set_packet(0x5A).unwrap()[..2], &[0x5A, 0xB5]);
+        assert_eq!(&encode_aura_apply_packet(0x5A).unwrap()[..2], &[0x5A, 0xB4]);
 
         let bri_5d = encode_aura_brightness_packet(0x5D, 2).unwrap();
         assert_eq!(&bri_5d[..5], &[0x5D, 0xBA, 0xC5, 0xC4, 2]);
@@ -578,5 +609,50 @@ mod tests {
         .unwrap();
         assert_eq!(&pwr[..4], &[0x5D, 0xBD, 0x01, 0x02 | 0x08 | 0x80]);
         assert!(encode_aura_power_packet(0x5D, &[]).is_err());
+    }
+
+    #[test]
+    fn parses_push_pop_global_stack_and_handles_empty_or_deep_stacks() {
+        // Usage Page 0xFF31, Report ID 0x5D, Push (0xA4), Usage Page 0x0001, Report ID 0x01,
+        // Pop (0xB4), Feature (0xB1 0x02) -> restores 0xFF31 / 0x5D.
+        let desc = [
+            0x06, 0x31, 0xFF, 0x85, 0x5D, 0xA4, 0x05, 0x01, 0x85, 0x01, 0xB4, 0xB1, 0x02,
+        ];
+        let caps = parse_hid_report_descriptor(&desc);
+        assert_eq!(caps.aura_report_id, Some(0x5D));
+        assert_eq!(caps.aura_transport, Some(HidReportTransport::Feature));
+
+        // Empty-stack Pop must be ignored cleanly without panicking.
+        let empty_pop = [0xB4, 0x06, 0x31, 0xFF, 0x85, 0x5A, 0x91, 0x02];
+        let c_empty = parse_hid_report_descriptor(&empty_pop);
+        assert_eq!(c_empty.aura_report_id, Some(0x5A));
+        assert_eq!(c_empty.aura_transport, Some(HidReportTransport::Output));
+
+        // Deeply nested Push (beyond 32-entry cap) must stay bounded and never panic.
+        let mut deep = vec![0x06, 0x31, 0xFF, 0x85, 0x5D];
+        deep.extend(std::iter::repeat_n(0xA4, 48));
+        deep.extend(std::iter::repeat_n(0xB4, 48));
+        deep.extend([0xB1, 0x02]);
+        let c_deep = parse_hid_report_descriptor(&deep);
+        assert_eq!(c_deep.aura_report_id, Some(0x5D));
+    }
+
+    #[test]
+    fn public_aura_encoders_reject_invalid_report_ids() {
+        let eff = KbdEffect::default();
+        let states = [KbdPowerZoneState {
+            zone: 0,
+            boot: true,
+            awake: true,
+            sleep: false,
+            shutdown: false,
+        }];
+        for bad in [0x00u8, 0x5F, 0xFF] {
+            assert!(encode_aura_effect_packet(bad, &eff).is_err());
+            assert!(encode_aura_set_packet(bad).is_err());
+            assert!(encode_aura_apply_packet(bad).is_err());
+            assert!(encode_aura_brightness_packet(bad, 1).is_err());
+            assert!(encode_aura_power_packet(bad, &states).is_err());
+        }
     }
 }

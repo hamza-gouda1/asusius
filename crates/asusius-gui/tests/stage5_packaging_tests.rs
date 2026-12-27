@@ -703,7 +703,12 @@ fn udev_rules_are_least_privilege_and_packaged_everywhere() {
     assert!(rules.contains("platform_profile"));
     assert!(rules.contains("charge_control_end_threshold"));
 
-    // Explicit USB HID Aura allow-list: must exclude 19b6 and never grant `input` group on hidraw.
+    // Explicit USB HID Aura allow-list: must exclude 19b6, restrict to vendor interface protocol 00,
+    // and never grant `input` group on hidraw.
+    assert!(rules.contains("ATTRS{bInterfaceClass}==\"03\""));
+    assert!(rules.contains("ATTRS{bInterfaceProtocol}==\"00\""));
+    assert!(rules.contains("ENV{ASUSIUS_HIDRAW_VENDOR_IFACE}=\"1\""));
+    assert!(rules.contains("ENV{ASUSIUS_HIDRAW_VENDOR_IFACE}==\"1\""));
     assert!(rules.contains("SUBSYSTEM==\"hidraw\", SUBSYSTEMS==\"usb\""));
     assert!(rules.contains("ATTRS{idVendor}==\"0b05\""));
     assert!(rules.contains("ATTRS{idProduct}==\"1854|1866|1869|18c6|1970|1a30|1a9a|1abe|1b4c\""));
@@ -718,10 +723,16 @@ fn udev_rules_are_least_privilege_and_packaged_everywhere() {
                 !rule_block.contains("input"),
                 "hidraw rule must not grant input group access"
             );
-            assert!(
-                rule_block.contains("ATTRS{idProduct}=="),
-                "hidraw rule must match an explicit PID allow-list"
-            );
+            if rule_block.contains("GROUP=") || rule_block.contains("MODE=") {
+                assert!(
+                    rule_block.contains("ATTRS{idProduct}=="),
+                    "hidraw rule must match an explicit PID allow-list"
+                );
+                assert!(
+                    rule_block.contains("ENV{ASUSIUS_HIDRAW_VENDOR_IFACE}==\"1\""),
+                    "hidraw rule must require vendor interface protocol 00 ENV guard"
+                );
+            }
         }
     }
 

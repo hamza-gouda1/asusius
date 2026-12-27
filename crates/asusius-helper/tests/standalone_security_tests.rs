@@ -455,6 +455,19 @@ fn nb_wmi_static_allowlist_fan_boost_and_armoury_readonly_guards() {
     }
     assert_rejected(r, &format!("/{nb}/fan_boost_mode"), "3");
 
+    // Read-only (0444) fan_boost_mode must also be rejected.
+    fs::set_permissions(
+        r.join(format!("{nb}/fan_boost_mode")),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    assert_rejected(r, &format!("/{nb}/fan_boost_mode"), "1");
+    fs::set_permissions(
+        r.join(format!("{nb}/fan_boost_mode")),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
     // Read-only / unknown leaves are strictly excluded from the static allow-list.
     assert_rejected(r, &format!("/{nb}/charge_mode"), "1");
     assert_rejected(r, &format!("/{nb}/egpu_connected"), "1");

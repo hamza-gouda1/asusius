@@ -621,7 +621,11 @@ fn validate_target(root: &Path, path: &str, value: &str) -> Result<ValidatedTarg
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(HelperError::Rejected("no such attribute".into()));
     }
-    if matches!(rule, RuleKind::Armoury | RuleKind::NbWmiAttr) && (st.st_mode & 0o222) == 0 {
+    if matches!(
+        rule,
+        RuleKind::Armoury | RuleKind::NbWmiAttr | RuleKind::FanBoostMode
+    ) && (st.st_mode & 0o222) == 0
+    {
         return Err(HelperError::Rejected("attribute is read-only".into()));
     }
 

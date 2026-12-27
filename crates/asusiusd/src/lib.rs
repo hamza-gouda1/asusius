@@ -917,6 +917,30 @@ pub struct KbdIdleController {
     dimmed: bool,
     saved_brightness: Option<u32>,
     last_on_ac: Option<bool>,
+    last_known_brightness: Option<u32>,
+}
+
+async fn write_kbd_brightness(
+    lvl: u32,
+    asusd_on: bool,
+    sysfs: &SysfsBackend,
+    dbus: &dyn DbusTransport,
+) -> bool {
+    (!asusd_on && sysfs.set_kbd_brightness(lvl).is_ok())
+        || dbus.set_kbd_brightness(lvl).await.is_ok()
+        || (asusd_on && sysfs.set_kbd_brightness(lvl).is_ok())
+        || (sysfs.is_hid_aura_writable() && sysfs.set_kbd_brightness_hid(lvl).is_ok())
+}
+
+pub fn screensaver_idle_to_ms(raw: u32, xdg_current_desktop: Option<&str>) -> u64 {
+    let is_kde = xdg_current_desktop
+        .map(|d| d.to_ascii_lowercase().contains("kde"))
+        .unwrap_or(false);
+    if is_kde {
+        u64::from(raw)
+    } else {
+        u64::from(raw).saturating_mul(1000)
+    }
 }
 
 impl KbdIdleController {
@@ -924,6 +948,7 @@ impl KbdIdleController {
         self.dimmed = false;
         self.saved_brightness = None;
         self.last_on_ac = None;
+        self.last_known_brightness = None;
     }
 
     pub async fn step_with_idle_ms(
@@ -947,15 +972,9 @@ impl KbdIdleController {
                 if let Some(lvl) = target {
                     if self.dimmed {
                         self.saved_brightness = Some(lvl);
-                    } else {
-                        let ok = (!asusd_on && sysfs.set_kbd_brightness(lvl).is_ok())
-                            || dbus.set_kbd_brightness(lvl).await.is_ok()
-                            || sysfs.set_kbd_brightness(lvl).is_ok()
-                            || (sysfs.is_hid_aura_writable()
-                                && sysfs.set_kbd_brightness_hid(lvl).is_ok());
-                        if ok {
-                            wrote = true;
-                        }
+                    } else if write_kbd_brightness(lvl, asusd_on, sysfs, dbus).await {
+                        self.last_known_brightness = Some(lvl);
+                        wrote = true;
                     }
                 }
             }
@@ -973,6 +992,8 @@ impl KbdIdleController {
             }
         };
 
+        let hid_writable = sysfs.is_hid_aura_writable();
+
         if timeout_s == 0 {
             if self.dimmed {
                 if let Some(saved) = self.saved_brightness.take() {
@@ -983,14 +1004,11 @@ impl KbdIdleController {
                     } else {
                         None
                     };
-                    if cur == Some(0) {
-                        let wrote_sysfs = !asusd_on && sysfs.set_kbd_brightness(saved).is_ok();
-                        if wrote_sysfs
-                            || dbus.set_kbd_brightness(saved).await.is_ok()
-                            || sysfs.set_kbd_brightness(saved).is_ok()
-                        {
-                            wrote = true;
-                        }
+                    if (cur == Some(0) || (cur.is_none() && hid_writable))
+                        && write_kbd_brightness(saved, asusd_on, sysfs, dbus).await
+                    {
+                        self.last_known_brightness = Some(saved);
+                        wrote = true;
                     }
                 }
                 self.dimmed = false;
@@ -1009,15 +1027,32 @@ impl KbdIdleController {
         } else {
             None
         };
+        if let Some(lvl) = cur.filter(|&l| l > 0) {
+            self.last_known_brightness = Some(lvl);
+        }
 
         if idle >= threshold_ms {
             if !self.dimmed {
-                if let Some(lvl) = cur.filter(|&l| l > 0) {
-                    let ok = (!asusd_on && sysfs.set_kbd_brightness(0).is_ok())
-                        || dbus.set_kbd_brightness(0).await.is_ok()
-                        || (asusd_on && sysfs.set_kbd_brightness(0).is_ok());
-                    if ok {
-                        self.saved_brightness = Some(lvl);
+                let target_save = match cur {
+                    Some(lvl) if lvl > 0 => Some(lvl),
+                    None if hid_writable => {
+                        let fallback = self
+                            .last_known_brightness
+                            .or_else(|| {
+                                if on_ac == Some(false) {
+                                    cfg.battery_brightness
+                                } else {
+                                    cfg.ac_brightness
+                                }
+                            })
+                            .unwrap_or(3);
+                        (fallback > 0).then_some(fallback)
+                    }
+                    _ => None,
+                };
+                if let Some(save_lvl) = target_save {
+                    if write_kbd_brightness(0, asusd_on, sysfs, dbus).await {
+                        self.saved_brightness = Some(save_lvl);
                         self.dimmed = true;
                         wrote = true;
                     }
@@ -1025,15 +1060,13 @@ impl KbdIdleController {
             }
         } else if self.dimmed {
             if let Some(saved) = self.saved_brightness.take() {
-                // Only restore if still dimmed at 0 so manual edits made while idle are preserved.
-                if cur == Some(0) {
-                    let wrote_sysfs = !asusd_on && sysfs.set_kbd_brightness(saved).is_ok();
-                    if wrote_sysfs
-                        || dbus.set_kbd_brightness(saved).await.is_ok()
-                        || sysfs.set_kbd_brightness(saved).is_ok()
-                    {
-                        wrote = true;
-                    }
+                // Only restore if still dimmed at 0 (or unreadable on hidraw-only hardware)
+                // so manual edits made while idle are preserved.
+                if (cur == Some(0) || (cur.is_none() && hid_writable))
+                    && write_kbd_brightness(saved, asusd_on, sysfs, dbus).await
+                {
+                    self.last_known_brightness = Some(saved);
+                    wrote = true;
                 }
             }
             self.dimmed = false;
@@ -1089,7 +1122,10 @@ async fn query_session_idle_ms(
             .await
         {
             match ss_proxy.call::<_, _, u32>("GetSessionIdleTime", &()).await {
-                Ok(ms) => return Some(u64::from(ms)),
+                Ok(raw) => {
+                    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+                    return Some(screensaver_idle_to_ms(raw, desktop.as_deref()));
+                }
                 Err(zbus::Error::MethodError(..)) => {}
                 Err(_) => conn_broken = true,
             }
@@ -2703,6 +2739,176 @@ mod display_auto_tests {
         assert!(!ctrl.dimmed);
         assert_eq!(ctrl.saved_brightness, None);
         assert_eq!(ctrl.last_on_ac, None);
+    }
+
+    #[test]
+    fn screensaver_idle_to_ms_handles_kde_ms_and_freedesktop_seconds() {
+        assert_eq!(screensaver_idle_to_ms(1500, Some("KDE")), 1500);
+        assert_eq!(screensaver_idle_to_ms(1500, Some("kde-plasma")), 1500);
+        assert_eq!(screensaver_idle_to_ms(1500, Some("ubuntu:KDE")), 1500);
+        assert_eq!(screensaver_idle_to_ms(45, Some("XFCE")), 45_000);
+        assert_eq!(screensaver_idle_to_ms(45, Some("COSMIC")), 45_000);
+        assert_eq!(screensaver_idle_to_ms(45, Some("Hyprland")), 45_000);
+        assert_eq!(screensaver_idle_to_ms(45, Some("GNOME")), 45_000);
+        assert_eq!(screensaver_idle_to_ms(45, None), 45_000);
+    }
+
+    #[tokio::test]
+    async fn kbd_idle_controller_hidraw_only_dims_and_restores() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let dev_dir = root.join("sys/class/hidraw/hidraw0/device");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::write(
+            dev_dir.join("uevent"),
+            "HID_ID=0003:00000B05:00001970\nHID_NAME=ASUSTeK Aura\nHID_PHYS=usb-0/input0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dev_dir.join("report_descriptor"),
+            [0x06, 0x31, 0xFF, 0x85, 0x5A, 0x91, 0x02],
+        )
+        .unwrap();
+        let hid_dev = root.join("dev/hidraw0");
+        std::fs::create_dir_all(hid_dev.parent().unwrap()).unwrap();
+        std::fs::write(&hid_dev, []).unwrap();
+
+        struct NoKbdDbus(MockDbusTransport);
+        impl DbusTransport for NoKbdDbus {
+            fn name_has_owner<'a>(
+                &'a self,
+                n: &'a str,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<bool>> {
+                self.0.name_has_owner(n)
+            }
+            fn get_profile<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<(Profile, String)>>
+            {
+                self.0.get_profile()
+            }
+            fn set_profile<'a>(
+                &'a self,
+                p: Profile,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<String>> {
+                self.0.set_profile(p)
+            }
+            fn get_battery_threshold<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<i64>> {
+                self.0.get_battery_threshold()
+            }
+            fn set_battery_threshold<'a>(
+                &'a self,
+                p: i64,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+                self.0.set_battery_threshold(p)
+            }
+            fn get_gpu_status<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<
+                'a,
+                asusius_core::Result<asusius_core::models::GpuStatus>,
+            > {
+                self.0.get_gpu_status()
+            }
+            fn set_gpu_mode<'a>(
+                &'a self,
+                m: asusius_core::models::GpuMode,
+            ) -> asusius_sys::dbus::BoxFuture<
+                'a,
+                asusius_core::Result<asusius_core::models::GpuAction>,
+            > {
+                self.0.set_gpu_mode(m)
+            }
+            fn get_kbd_rgb<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<
+                'a,
+                asusius_core::Result<asusius_core::models::KbdRgbState>,
+            > {
+                self.0.get_kbd_rgb()
+            }
+            fn set_kbd_effect<'a>(
+                &'a self,
+                e: &'a asusius_core::models::KbdEffect,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+                self.0.set_kbd_effect(e)
+            }
+            fn get_kbd_brightness<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<(u32, u32)>> {
+                Box::pin(async {
+                    Err(asusius_core::AsusiusError::BackendUnavailable(
+                        "no asusd".into(),
+                    ))
+                })
+            }
+            fn set_kbd_brightness<'a>(
+                &'a self,
+                _l: u32,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<()>> {
+                Box::pin(async {
+                    Err(asusius_core::AsusiusError::BackendUnavailable(
+                        "no asusd".into(),
+                    ))
+                })
+            }
+            fn is_metered<'a>(
+                &'a self,
+            ) -> asusius_sys::dbus::BoxFuture<'a, asusius_core::Result<bool>> {
+                self.0.is_metered()
+            }
+        }
+
+        let sysfs = SysfsBackend::with_simulated_root(root).unwrap();
+        let mock = MockDbusTransport::default();
+        mock.owners
+            .lock()
+            .unwrap()
+            .insert(asusius_sys::dbus::ASUSD_BUS.into(), false);
+        let dbus = NoKbdDbus(mock);
+        let cfg = asusius_core::config::KbdIdleConfig {
+            enabled: true,
+            ac_timeout_s: 300,
+            battery_timeout_s: 30,
+            ac_brightness: Some(2),
+            battery_brightness: Some(1),
+        };
+        let mut ctrl = KbdIdleController::default();
+
+        // Record AC (2) -> transition to battery writes 1 via hidraw.
+        assert!(
+            !ctrl
+                .step_with_idle_ms(&cfg, Some(true), Some(100), &sysfs, &dbus)
+                .await
+        );
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(100), &sysfs, &dbus)
+                .await
+        );
+        let b1 = std::fs::read(&hid_dev).unwrap();
+        assert_eq!(&b1[..5], &[0x5A, 0xBA, 0xC5, 0xC4, 1]);
+
+        // Idle dim writes 0 via hidraw.
+        std::fs::write(&hid_dev, []).unwrap();
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(35_000), &sysfs, &dbus)
+                .await
+        );
+        let b0 = std::fs::read(&hid_dev).unwrap();
+        assert_eq!(&b0[..5], &[0x5A, 0xBA, 0xC5, 0xC4, 0]);
+        assert!(ctrl.dimmed);
+
+        // Wake restores saved level (1) via hidraw.
+        std::fs::write(&hid_dev, []).unwrap();
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(50), &sysfs, &dbus)
+                .await
+        );
+        let br = std::fs::read(&hid_dev).unwrap();
+        assert_eq!(&br[..5], &[0x5A, 0xBA, 0xC5, 0xC4, 1]);
+        assert!(!ctrl.dimmed);
     }
 
     #[test]

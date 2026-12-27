@@ -17,7 +17,11 @@ ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight", \
   RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp $$g /sys%p/kbd_rgb_state && chmod g+w /sys%p/kbd_rgb_state'"
 
 ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", \
-  ATTRS{idVendor}=="0b05", \
+  ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceProtocol}=="00", \
+  ENV{ASUSIUS_HIDRAW_VENDOR_IFACE}="1"
+
+ACTION=="add|change", SUBSYSTEM=="hidraw", ENV{ASUSIUS_HIDRAW_VENDOR_IFACE}=="1", \
+  SUBSYSTEMS=="usb", ATTRS{idVendor}=="0b05", \
   ATTRS{idProduct}=="1854|1866|1869|18c6|1970|1a30|1a9a|1abe|1b4c", \
   GROUP="asusius", MODE="0660"
 
