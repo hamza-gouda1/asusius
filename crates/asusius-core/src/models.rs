@@ -412,6 +412,109 @@ pub struct FirmwareAttribute {
     pub possible_values: Vec<String>,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default = "default_true")]
+    pub writable: bool,
+    #[serde(default)]
+    pub requires_reboot: bool,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Whether changing the given firmware attribute requires a reboot to take effect.
+pub fn firmware_attr_requires_reboot(name: &str) -> bool {
+    matches!(
+        name,
+        "gpu_mux_mode"
+            | "dgpu_disable"
+            | "panel_hd_mode"
+            | "apu_mem"
+            | "egpu_enable"
+            | "cores_performance"
+            | "cores_efficiency"
+    )
+}
+
+/// Whether the given firmware attribute is strictly read-only by kernel/hardware contract.
+pub fn firmware_attr_read_only(name: &str) -> bool {
+    matches!(name, "nv_base_tgp" | "egpu_connected")
+}
+
+/// Human-friendly title for known ROG, TUF, Zenbook, ProArt, Vivobook, and Ally attributes.
+pub fn firmware_attr_display_title(name: &str, kernel_display_name: &str) -> String {
+    let known = match name {
+        "ppt_pl1_spl" => Some("CPU sustained power limit (PL1/SPL)"),
+        "ppt_pl2_sppt" => Some("CPU boost power limit (PL2/SPPT)"),
+        "ppt_pl3_fppt" => Some("CPU peak power limit (PL3/FPPT)"),
+        "ppt_apu_sppt" => Some("APU boost power limit (SPPT)"),
+        "ppt_platform_sppt" => Some("Platform boost power limit (SPPT)"),
+        "nv_tgp" => Some("NVIDIA extra TGP"),
+        "nv_base_tgp" => Some("NVIDIA base TGP"),
+        "nv_dynamic_boost" => Some("NVIDIA dynamic boost"),
+        "nv_temp_target" => Some("NVIDIA temperature target"),
+        "panel_overdrive" => Some("Panel overdrive"),
+        "panel_hd_mode" => Some("Panel resolution mode"),
+        "mini_led_mode" => Some("Mini-LED backlight mode"),
+        "screen_auto_brightness" => Some("Panel auto brightness"),
+        "dgpu_disable" => Some("Disable discrete GPU"),
+        "gpu_mux_mode" => Some("GPU display MUX mode"),
+        "egpu_enable" => Some("Enable eGPU"),
+        "egpu_connected" => Some("eGPU connected"),
+        "apu_mem" => Some("APU dedicated memory"),
+        "charge_mode" => Some("Charging mode"),
+        "boot_sound" => Some("Boot POST sound"),
+        "mcu_powersave" => Some("MCU power saving"),
+        "cores_performance" => Some("Performance cores"),
+        "cores_efficiency" => Some("Efficiency cores"),
+        "als_enable" => Some("Ambient light sensor"),
+        "lid_resume" => Some("Wake on lid open"),
+        _ => None,
+    };
+    if let Some(title) = known {
+        title.to_string()
+    } else if !kernel_display_name.trim().is_empty() {
+        kernel_display_name.trim().to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Human-friendly label for discrete firmware attribute values.
+pub fn firmware_attr_value_label(name: &str, raw_val: &str) -> String {
+    let val = raw_val.trim();
+    match name {
+        "panel_hd_mode" => match val {
+            "0" => "UHD (native)".into(),
+            "1" => "FHD".into(),
+            _ => val.to_string(),
+        },
+        "gpu_mux_mode" => match val {
+            "0" => "Discrete GPU (Ultimate)".into(),
+            "1" => "Hybrid (Optimus)".into(),
+            _ => val.to_string(),
+        },
+        "mini_led_mode" => match val {
+            "0" => "Mode 0".into(),
+            "1" => "Mode 1".into(),
+            "2" => "Mode 2".into(),
+            _ => val.to_string(),
+        },
+        "charge_mode" => match val {
+            "0" => "Standard (0)".into(),
+            "1" => "Fast (1)".into(),
+            "2" => "Trickle (2)".into(),
+            _ => val.to_string(),
+        },
+        "apu_mem" => match val {
+            "0" => "Auto (0)".into(),
+            v if v.parse::<u32>().is_ok() => format!("{v} GB"),
+            _ => val.to_string(),
+        },
+        _ => match val {
+            "0" => "Off".into(),
+            "1" => "On".into(),
+            _ => val.to_string(),
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

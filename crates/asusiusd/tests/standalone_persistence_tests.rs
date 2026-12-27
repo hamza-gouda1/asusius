@@ -208,3 +208,68 @@ async fn restore_respects_active_one_shot_charge_and_defers_under_no_new_privs()
             .any(|p| p.contains("platform-profile-0/profile")));
     }
 }
+
+#[tokio::test]
+async fn restore_applies_boot_sound_and_mini_led_and_skips_readonly_charge_mode() {
+    let td = tempdir().unwrap();
+    let sys_root = td.path().join("sysroot");
+    let st_dir = td.path().join("state");
+    setup_fx608jhr_root(&sys_root);
+
+    let arm = "sys/class/firmware-attributes/asus-armoury/attributes";
+    mk(
+        &sys_root,
+        &format!("{arm}/boot_sound/type"),
+        "enumeration\n",
+    );
+    mk(
+        &sys_root,
+        &format!("{arm}/boot_sound/possible_values"),
+        "0;1\n",
+    );
+    mk(&sys_root, &format!("{arm}/boot_sound/current_value"), "1\n");
+
+    mk(
+        &sys_root,
+        &format!("{arm}/mini_led_mode/type"),
+        "enumeration\n",
+    );
+    mk(
+        &sys_root,
+        &format!("{arm}/mini_led_mode/possible_values"),
+        "0;1;2\n",
+    );
+    mk(
+        &sys_root,
+        &format!("{arm}/mini_led_mode/current_value"),
+        "0\n",
+    );
+
+    fs::set_permissions(
+        sys_root.join(format!("{arm}/charge_mode/current_value")),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+
+    update_hardware_state(&st_dir, |st| {
+        st.armoury_attrs.insert("boot_sound".into(), 0);
+        st.armoury_attrs.insert("mini_led_mode".into(), 2);
+        st.armoury_attrs.insert("charge_mode".into(), 1);
+        st.armoury_attrs.insert("egpu_connected".into(), 1);
+    })
+    .unwrap();
+
+    let sysfs = SysfsBackend::with_root(&sys_root);
+    let offline = UnavailableDbusTransport::new("asusd absent");
+    let rep = restore_saved_hardware_state(&st_dir, &sysfs, &offline, false, None, false).await;
+
+    assert!(rep.errors.is_empty(), "unexpected errors: {:?}", rep.errors);
+    assert_eq!(sysfs.get_armoury_attr_i64("boot_sound"), Some(0));
+    assert_eq!(sysfs.get_armoury_attr_i64("mini_led_mode"), Some(2));
+    assert_eq!(sysfs.get_armoury_attr_i64("charge_mode"), Some(0));
+
+    let _ = fs::set_permissions(
+        sys_root.join(format!("{arm}/charge_mode/current_value")),
+        fs::Permissions::from_mode(0o644),
+    );
+}

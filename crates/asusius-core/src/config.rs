@@ -29,15 +29,29 @@ pub const DISABLE_ASUSD_ENV: &str = "ASUSIUS_DISABLE_ASUSD";
 pub const KNOWN_ARMOURY_ATTRS: &[&str] = &[
     "ppt_pl1_spl",
     "ppt_pl2_sppt",
+    "ppt_pl3_fppt",
+    "ppt_apu_sppt",
+    "ppt_platform_sppt",
     "nv_tgp",
     "nv_base_tgp",
     "nv_dynamic_boost",
     "nv_temp_target",
     "panel_overdrive",
+    "panel_hd_mode",
+    "mini_led_mode",
+    "screen_auto_brightness",
     "dgpu_disable",
     "gpu_mux_mode",
+    "egpu_enable",
+    "egpu_connected",
+    "apu_mem",
     "charge_mode",
-    "screen_auto_brightness",
+    "boot_sound",
+    "mcu_powersave",
+    "cores_performance",
+    "cores_efficiency",
+    "als_enable",
+    "lid_resume",
 ];
 
 pub fn asusd_disabled_by_env() -> bool {
@@ -1073,10 +1087,47 @@ mod tests {
             st.kbd_rgb_state = Some("1 1 1 0 1".into());
             st.armoury_attrs.insert("panel_overdrive".into(), 1);
             st.armoury_attrs.insert("gpu_mux_mode".into(), 1);
+            st.armoury_attrs.insert("ppt_pl3_fppt".into(), 115);
+            st.armoury_attrs.insert("boot_sound".into(), 0);
+            st.armoury_attrs.insert("mini_led_mode".into(), 2);
+            st.armoury_attrs.insert("apu_mem".into(), 4);
+            st.armoury_attrs.insert("panel_hd_mode".into(), 1);
+            st.armoury_attrs.insert("mcu_powersave".into(), 1);
+            st.armoury_attrs.insert("egpu_enable".into(), 0);
+            st.armoury_attrs.insert("cores_performance".into(), 8);
+            st.armoury_attrs.insert("cores_efficiency".into(), 8);
+            st.armoury_attrs.insert("als_enable".into(), 1);
+            st.armoury_attrs.insert("lid_resume".into(), 1);
             st.upsert_fan_curve(crate::models::Profile::Performance, curve.clone());
         })
         .unwrap();
         assert_eq!(load_hardware_state(&dir), updated);
+
+        assert!(crate::models::firmware_attr_requires_reboot("gpu_mux_mode"));
+        assert!(crate::models::firmware_attr_requires_reboot("apu_mem"));
+        assert!(crate::models::firmware_attr_requires_reboot(
+            "panel_hd_mode"
+        ));
+        assert!(!crate::models::firmware_attr_requires_reboot("boot_sound"));
+        assert!(crate::models::firmware_attr_read_only("nv_base_tgp"));
+        assert!(crate::models::firmware_attr_read_only("egpu_connected"));
+        assert!(!crate::models::firmware_attr_read_only("panel_overdrive"));
+        assert_eq!(
+            crate::models::firmware_attr_value_label("panel_hd_mode", "0"),
+            "UHD (native)"
+        );
+        assert_eq!(
+            crate::models::firmware_attr_value_label("apu_mem", "4"),
+            "4 GB"
+        );
+        assert_eq!(
+            crate::models::firmware_attr_value_label("mini_led_mode", "1"),
+            "Mode 1"
+        );
+        assert_eq!(
+            crate::models::firmware_attr_display_title("boot_sound", ""),
+            "Boot POST sound"
+        );
 
         let mut bad_attr = updated.clone();
         bad_attr.armoury_attrs.insert("not_allowed".into(), 1);

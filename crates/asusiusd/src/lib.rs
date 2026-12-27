@@ -2352,6 +2352,9 @@ pub async fn restore_saved_hardware_state(
     }
 
     for (name, &val) in &state.armoury_attrs {
+        if asusius_core::models::firmware_attr_read_only(name) {
+            continue;
+        }
         // Never rewrite an armoury attribute (especially gpu_mux_mode / dgpu_disable)
         // unless its live value was positively read and differs from the saved value.
         let Some(cur) = sysfs.get_armoury_attr_i64(name) else {
@@ -2363,6 +2366,9 @@ pub async fn restore_saved_hardware_state(
         }
         match sysfs.armoury_attr_write_pair(name, val) {
             Ok(p) => groups.push(vec![p]),
+            Err(asusius_core::AsusiusError::Validation(msg)) if msg.contains("read-only") => {
+                continue;
+            }
             Err(e) => report.errors.push(format!("armoury {name}: {e}")),
         }
     }

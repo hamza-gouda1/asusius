@@ -18,10 +18,12 @@ pub mod scenarios;
 pub use analytics::DgpuEvidence;
 pub use error::{AsusiusError, Result};
 pub use models::{
-    aura_mode_name, extract_security_advisories, validate_charge_limit, AdvisoryKind,
-    BatteryCapacityUnit, BatteryHealth, CapStatus, Capability, ChangelogEntry, FanCurve, FanPoint,
-    FirmwareAttribute, GpuAction, GpuBackend, GpuMode, GpuStatus, KbdEffect, PowerLimit, Profile,
-    RepoProbeResult, SecurityAdvisory, SourceResult, Telemetry, UpdateItem, UpdateReport,
+    aura_mode_name, extract_security_advisories, firmware_attr_display_title,
+    firmware_attr_read_only, firmware_attr_requires_reboot, firmware_attr_value_label,
+    validate_charge_limit, AdvisoryKind, BatteryCapacityUnit, BatteryHealth, CapStatus, Capability,
+    ChangelogEntry, FanCurve, FanPoint, FirmwareAttribute, GpuAction, GpuBackend, GpuMode,
+    GpuStatus, KbdEffect, PowerLimit, Profile, RepoProbeResult, SecurityAdvisory, SourceResult,
+    Telemetry, UpdateItem, UpdateReport,
 };
 pub use quirks::{CpuPlatform, DmiInfo, FirmwareDriver, QuirkProfile, QuirkRegistry, RgbTopology};
 pub use scenarios::{

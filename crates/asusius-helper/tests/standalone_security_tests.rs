@@ -405,3 +405,89 @@ fn canonical_armoury_and_acpi_battery_paths_validate_without_lexical_fallback() 
         "80",
     );
 }
+
+#[test]
+fn nb_wmi_static_allowlist_fan_boost_and_armoury_readonly_guards() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    let nb = "sys/devices/platform/asus-nb-wmi";
+    for leaf in [
+        "panel_od",
+        "boot_sound",
+        "mcu_powersave",
+        "dgpu_disable",
+        "gpu_mux_mode",
+        "egpu_enable",
+        "als_enable",
+        "lid_resume",
+        "mini_led_mode",
+        "fan_boost_mode",
+        "charge_mode",
+        "egpu_connected",
+        "unknown_leaf",
+    ] {
+        mk(r, &format!("{nb}/{leaf}"), "0\n");
+    }
+    mk(r, &format!("{nb}/available_mini_led_mode"), "0;2\n");
+
+    for leaf in [
+        "panel_od",
+        "boot_sound",
+        "mcu_powersave",
+        "dgpu_disable",
+        "gpu_mux_mode",
+        "egpu_enable",
+        "als_enable",
+        "lid_resume",
+    ] {
+        write_batch_at(r, &[(format!("/{nb}/{leaf}").as_str(), "1")]).unwrap();
+        assert_rejected(r, &format!("/{nb}/{leaf}"), "2");
+    }
+
+    write_batch_at(r, &[(format!("/{nb}/mini_led_mode").as_str(), "2")]).unwrap();
+    assert_rejected(r, &format!("/{nb}/mini_led_mode"), "1");
+    assert_rejected(r, &format!("/{nb}/mini_led_mode"), "3");
+
+    for ok in ["0", "1", "2"] {
+        write_batch_at(r, &[(format!("/{nb}/fan_boost_mode").as_str(), ok)]).unwrap();
+    }
+    assert_rejected(r, &format!("/{nb}/fan_boost_mode"), "3");
+
+    // Read-only / unknown leaves are strictly excluded from the static allow-list.
+    assert_rejected(r, &format!("/{nb}/charge_mode"), "1");
+    assert_rejected(r, &format!("/{nb}/egpu_connected"), "1");
+    assert_rejected(r, &format!("/{nb}/unknown_leaf"), "1");
+
+    // Symlink escape on nb-wmi leaf rejected.
+    let evil = r.join("sys/devices/platform/evil/panel_od");
+    mk(r, "sys/devices/platform/evil/panel_od", "0\n");
+    let _ = fs::remove_file(r.join(format!("{nb}/panel_od")));
+    symlink(&evil, r.join(format!("{nb}/panel_od"))).unwrap();
+    assert_rejected(r, &format!("/{nb}/panel_od"), "1");
+
+    // Read-only (0444) asus-armoury attribute rejected even if possible_values matches.
+    let arm_ro = "sys/class/firmware-attributes/asus-armoury/attributes/charge_mode";
+    mk(r, &format!("{arm_ro}/type"), "enumeration\n");
+    mk(r, &format!("{arm_ro}/possible_values"), " 0 ; 1 ; 2 \n");
+    mk(r, &format!("{arm_ro}/current_value"), "0\n");
+    fs::set_permissions(
+        r.join(format!("{arm_ro}/current_value")),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    assert_rejected(r, &format!("/{arm_ro}/current_value"), "1");
+
+    // Whitespace-padded possible_values accepted on writable asus-armoury attribute.
+    let arm_rw = "sys/class/firmware-attributes/asus-armoury/attributes/mini_led_mode";
+    mk(r, &format!("{arm_rw}/type"), "enumeration\n");
+    mk(r, &format!("{arm_rw}/possible_values"), " 0 ; 1 ; 2 \n");
+    mk(r, &format!("{arm_rw}/current_value"), "0\n");
+    write_batch_at(r, &[(format!("/{arm_rw}/current_value").as_str(), "2")]).unwrap();
+
+    let _ = fs::set_permissions(
+        r.join(format!("{arm_ro}/current_value")),
+        fs::Permissions::from_mode(0o644),
+    );
+}

@@ -49,6 +49,8 @@ enum RuleKind {
     Profile,
     PlatformProfileClass,
     ThrottleThermalPolicy,
+    FanBoostMode,
+    NbWmiAttr,
     Armoury,
     Battery,
     KbdBrightness,
@@ -203,6 +205,13 @@ fn match_rule(rel: &str) -> Option<RuleKind> {
         }
         ["sys", "devices", "platform", "asus-nb-wmi", "throttle_thermal_policy"] => {
             Some(RuleKind::ThrottleThermalPolicy)
+        }
+        ["sys", "devices", "platform", "asus-nb-wmi", "fan_boost_mode"] => {
+            Some(RuleKind::FanBoostMode)
+        }
+        ["sys", "devices", "platform", "asus-nb-wmi", "panel_od" | "boot_sound" | "mcu_powersave" | "mini_led_mode" | "dgpu_disable"
+        | "gpu_mux_mode" | "egpu_enable" | "als_enable" | "lid_resume"] => {
+            Some(RuleKind::NbWmiAttr)
         }
         ["sys", "class", "firmware-attributes", "asus-armoury", "attributes", attr, "current_value"]
         | ["sys", "devices", "virtual", "firmware-attributes", "asus-armoury", "attributes", attr, "current_value"]
@@ -359,6 +368,46 @@ fn validate_by_rule(
             }
             Ok(())
         }
+        RuleKind::FanBoostMode => {
+            if !matches!(value, "0" | "1" | "2") {
+                return Err(HelperError::Rejected(
+                    "fan_boost_mode must be 0, 1, or 2".into(),
+                ));
+            }
+            Ok(())
+        }
+        RuleKind::NbWmiAttr => match leaf {
+            "panel_od" | "boot_sound" | "mcu_powersave" | "dgpu_disable" | "gpu_mux_mode"
+            | "egpu_enable" | "als_enable" | "lid_resume" => {
+                if !matches!(value, "0" | "1") {
+                    return Err(HelperError::Rejected(format!("{leaf} must be 0 or 1")));
+                }
+                Ok(())
+            }
+            "mini_led_mode" => {
+                if !matches!(value, "0" | "1" | "2") {
+                    return Err(HelperError::Rejected(
+                        "mini_led_mode must be 0, 1, or 2".into(),
+                    ));
+                }
+                if let Some(avail) = read_sibling(parent_fd, "available_mini_led_mode") {
+                    let allowed: Vec<&str> = avail
+                        .split(|c: char| c == ';' || c.is_ascii_whitespace())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !allowed.is_empty() && !allowed.contains(&value) {
+                        return Err(HelperError::Rejected(
+                            "mini_led_mode value not in available_mini_led_mode".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(HelperError::Rejected(
+                "asus-nb-wmi leaf is not on the allow-list".into(),
+            )),
+        },
         RuleKind::Armoury => {
             let typ = read_sibling(&parent_fd, "type");
             match typ.as_deref() {
@@ -398,6 +447,7 @@ fn validate_by_rule(
                     let poss = read_sibling(&parent_fd, "possible_values").unwrap_or_default();
                     if !poss
                         .split(';')
+                        .map(str::trim)
                         .filter(|p| !p.is_empty())
                         .any(|p| p == value)
                     {
@@ -412,6 +462,7 @@ fn validate_by_rule(
                     })?;
                     if !poss
                         .split(';')
+                        .map(str::trim)
                         .filter(|p| !p.is_empty())
                         .any(|p| p == value)
                     {
@@ -569,6 +620,9 @@ fn validate_target(root: &Path, path: &str, value: &str) -> Result<ValidatedTarg
     .map_err(|_| HelperError::Rejected("no such attribute".into()))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(HelperError::Rejected("no such attribute".into()));
+    }
+    if matches!(rule, RuleKind::Armoury | RuleKind::NbWmiAttr) && (st.st_mode & 0o222) == 0 {
+        return Err(HelperError::Rejected("attribute is read-only".into()));
     }
 
     validate_by_rule(rule, &parent_fd, &resolved_leaf, value)?;

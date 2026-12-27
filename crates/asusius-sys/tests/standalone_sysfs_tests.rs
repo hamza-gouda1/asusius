@@ -251,3 +251,97 @@ async fn backend_selection_priority_prefers_sysfs_then_optional_asusd_then_ppd()
         !asusius_core::config::asusd_disabled_by_env()
     );
 }
+
+#[test]
+fn armoury_readonly_and_whitespace_possible_values_and_nb_wmi_fallbacks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    let arm = "sys/class/firmware-attributes/asus-armoury/attributes";
+    mk(r, &format!("{arm}/charge_mode/type"), "enumeration\n");
+    mk(
+        r,
+        &format!("{arm}/charge_mode/possible_values"),
+        " 0 ; 1 ; 2 \n",
+    );
+    mk(r, &format!("{arm}/charge_mode/current_value"), "0\n");
+    fs::set_permissions(
+        r.join(format!("{arm}/charge_mode/current_value")),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+
+    mk(r, &format!("{arm}/mini_led_mode/type"), "enumeration\n");
+    mk(
+        r,
+        &format!("{arm}/mini_led_mode/possible_values"),
+        " 0 ; 1 ; 2 \n",
+    );
+    mk(r, &format!("{arm}/mini_led_mode/current_value"), "1\n");
+
+    mk(r, "sys/devices/platform/asus-nb-wmi/panel_od", "0\n");
+    mk(r, "sys/devices/platform/asus-nb-wmi/boot_sound", "1\n");
+    mk(r, "sys/devices/platform/asus-nb-wmi/als_enable", "1\n");
+    mk(r, "sys/devices/platform/asus-nb-wmi/lid_resume", "0\n");
+    mk(r, "sys/devices/platform/asus-nb-wmi/fan_boost_mode", "0\n");
+
+    let sysfs = SysfsBackend::with_root(r);
+    let attrs = sysfs.get_attributes().unwrap();
+
+    let cm = attrs.iter().find(|a| a.name == "charge_mode").unwrap();
+    assert!(!cm.writable);
+    assert_eq!(cm.possible_values, vec!["0", "1", "2"]);
+    assert_eq!(cm.source, "asus-armoury");
+    assert!(sysfs.set_attribute("charge_mode", 1).is_err());
+
+    let ml = attrs.iter().find(|a| a.name == "mini_led_mode").unwrap();
+    assert!(ml.writable);
+    assert_eq!(ml.possible_values, vec!["0", "1", "2"]);
+    sysfs.set_attribute("mini_led_mode", 2).unwrap();
+    assert_eq!(sysfs.get_armoury_attr_i64("mini_led_mode"), Some(2));
+
+    // Verified asus-nb-wmi fallbacks (including panel_overdrive -> panel_od)
+    let od = attrs.iter().find(|a| a.name == "panel_overdrive").unwrap();
+    assert_eq!(od.source, "asus-nb-wmi");
+    assert!(od.writable);
+    let (od_path, od_val) = sysfs.armoury_attr_write_pair("panel_overdrive", 1).unwrap();
+    assert_eq!(od_path, "/sys/devices/platform/asus-nb-wmi/panel_od");
+    assert_eq!(od_val, "1");
+    sysfs.set_attribute("panel_overdrive", 1).unwrap();
+    assert_eq!(sysfs.get_armoury_attr_i64("panel_overdrive"), Some(1));
+
+    sysfs.set_attribute("boot_sound", 0).unwrap();
+    assert_eq!(sysfs.get_armoury_attr_i64("boot_sound"), Some(0));
+    assert!(attrs.iter().any(|a| a.name == "als_enable"));
+    assert!(attrs.iter().any(|a| a.name == "lid_resume"));
+
+    // fan_boost_mode profile fallback
+    assert!(matches!(
+        sysfs.profile_source(),
+        Some(ProfileSource::FanBoostMode { .. })
+    ));
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Balanced);
+    sysfs.set_profile(Profile::Performance).unwrap();
+    assert_eq!(sysfs.get_profile().unwrap(), Profile::Performance);
+
+    // Pure asus-nb-wmi mini_led_mode honours available_mini_led_mode
+    let td2 = tempdir().unwrap();
+    let r2 = td2.path();
+    mk(r2, "sys/devices/platform/asus-nb-wmi/mini_led_mode", "0\n");
+    mk(
+        r2,
+        "sys/devices/platform/asus-nb-wmi/available_mini_led_mode",
+        "0 2\n",
+    );
+    let sysfs2 = SysfsBackend::with_root(r2);
+    assert!(sysfs2.probe()[&Capability::FirmwareAttributes].available);
+    assert!(sysfs2.set_attribute("mini_led_mode", 2).is_ok());
+    assert!(sysfs2.set_attribute("mini_led_mode", 1).is_err());
+
+    // Restore writable mode on charge_mode for clean tempdir teardown
+    let _ = fs::set_permissions(
+        r.join(format!("{arm}/charge_mode/current_value")),
+        fs::Permissions::from_mode(0o644),
+    );
+}

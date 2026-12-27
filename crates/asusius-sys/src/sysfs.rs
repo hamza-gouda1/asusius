@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use asusius_core::config::FAKE_ROOT_ENV;
 use asusius_core::models::{
-    validate_charge_limit, BatteryHealth, CapStatus, Capability, FanCurve, FanPoint,
-    FirmwareAttribute, PowerLimit, Profile,
+    firmware_attr_read_only, firmware_attr_requires_reboot, validate_charge_limit, BatteryHealth,
+    CapStatus, Capability, FanCurve, FanPoint, FirmwareAttribute, PowerLimit, Profile,
 };
 use asusius_core::quirks::DmiInfo;
 use asusius_core::{AsusiusError, Result};
@@ -136,6 +136,9 @@ pub enum ProfileSource {
     ThrottleThermalPolicy {
         rel_policy: String,
     },
+    FanBoostMode {
+        rel_policy: String,
+    },
 }
 
 impl ProfileSource {
@@ -144,8 +147,137 @@ impl ProfileSource {
             Self::AcpiPlatformProfile { .. } => "platform_profile",
             Self::PlatformProfileClass { .. } => "platform-profile",
             Self::ThrottleThermalPolicy { .. } => "throttle_thermal_policy",
+            Self::FanBoostMode { .. } => "fan_boost_mode",
         }
     }
+}
+
+struct NbWmiAttrSpec {
+    name: &'static str,
+    leaf: &'static str,
+    writable: bool,
+    possible_values: &'static [&'static str],
+    display_name: &'static str,
+}
+
+/// Verified upstream `asus-wmi.c` sysfs fallback leaves under `/sys/devices/platform/asus-nb-wmi/`.
+const NB_WMI_ATTR_SPECS: &[NbWmiAttrSpec] = &[
+    NbWmiAttrSpec {
+        name: "panel_overdrive",
+        leaf: "panel_od",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Set the panel refresh overdrive",
+    },
+    NbWmiAttrSpec {
+        name: "boot_sound",
+        leaf: "boot_sound",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Set the boot POST sound",
+    },
+    NbWmiAttrSpec {
+        name: "mcu_powersave",
+        leaf: "mcu_powersave",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Set MCU powersaving mode",
+    },
+    NbWmiAttrSpec {
+        name: "mini_led_mode",
+        leaf: "mini_led_mode",
+        writable: true,
+        possible_values: &["0", "1", "2"],
+        display_name: "Set the mini-LED backlight mode",
+    },
+    NbWmiAttrSpec {
+        name: "dgpu_disable",
+        leaf: "dgpu_disable",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Disable the dGPU",
+    },
+    NbWmiAttrSpec {
+        name: "gpu_mux_mode",
+        leaf: "gpu_mux_mode",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Set the GPU display MUX mode",
+    },
+    NbWmiAttrSpec {
+        name: "egpu_enable",
+        leaf: "egpu_enable",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Enable the eGPU",
+    },
+    NbWmiAttrSpec {
+        name: "egpu_connected",
+        leaf: "egpu_connected",
+        writable: false,
+        possible_values: &["0", "1"],
+        display_name: "Show the eGPU connection status",
+    },
+    NbWmiAttrSpec {
+        name: "charge_mode",
+        leaf: "charge_mode",
+        writable: false,
+        possible_values: &["0", "1", "2"],
+        display_name: "Show the current mode of charging",
+    },
+    NbWmiAttrSpec {
+        name: "als_enable",
+        leaf: "als_enable",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Ambient light sensor",
+    },
+    NbWmiAttrSpec {
+        name: "lid_resume",
+        leaf: "lid_resume",
+        writable: true,
+        possible_values: &["0", "1"],
+        display_name: "Wake on lid open",
+    },
+];
+
+fn find_nb_wmi_attr_spec(name: &str) -> Option<&'static NbWmiAttrSpec> {
+    NB_WMI_ATTR_SPECS.iter().find(|s| s.name == name)
+}
+
+fn file_has_write_bits(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| (m.permissions().mode() & 0o222) != 0)
+        .unwrap_or(false)
+}
+
+fn parse_possible_values_trimmed(raw: &str) -> Vec<String> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn nb_wmi_possible_values(nb_dir: &Path, spec: &NbWmiAttrSpec) -> Vec<String> {
+    if spec.name == "mini_led_mode" {
+        if let Some(raw) = read_trimmed(&nb_dir.join("available_mini_led_mode")) {
+            let vals: Vec<String> = raw
+                .split(|c: char| c == ';' || c.is_ascii_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if !vals.is_empty() {
+                return vals;
+            }
+        }
+    }
+    spec.possible_values
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 fn validate_space_uints_sysfs(raw: &str, expected: usize, max_val: u64, what: &str) -> Result<()> {
@@ -290,6 +422,12 @@ impl SysfsBackend {
                 rel_policy: ttp.to_string(),
             });
         }
+        let fbm = "sys/devices/platform/asus-nb-wmi/fan_boost_mode";
+        if self.p(fbm).exists() {
+            return Some(ProfileSource::FanBoostMode {
+                rel_policy: fbm.to_string(),
+            });
+        }
         None
     }
 
@@ -297,7 +435,8 @@ impl SysfsBackend {
         match self.profile_source() {
             Some(ProfileSource::AcpiPlatformProfile { rel_profile, .. })
             | Some(ProfileSource::PlatformProfileClass { rel_profile, .. }) => self.p(&rel_profile),
-            Some(ProfileSource::ThrottleThermalPolicy { rel_policy }) => self.p(&rel_policy),
+            Some(ProfileSource::ThrottleThermalPolicy { rel_policy })
+            | Some(ProfileSource::FanBoostMode { rel_policy }) => self.p(&rel_policy),
             None => self.p("sys/firmware/acpi/platform_profile"),
         }
     }
@@ -572,7 +711,21 @@ impl SysfsBackend {
         if !self.armoury_dir().is_dir() {
             let why = "asus-armoury firmware attributes not present (kernel/driver)";
             st.insert(Capability::PowerLimits, CapStatus::unavailable(why));
-            st.insert(Capability::FirmwareAttributes, CapStatus::unavailable(why));
+            let has_nb_attrs = self
+                .get_attributes()
+                .map(|attrs| !attrs.is_empty())
+                .unwrap_or(false);
+            st.insert(
+                Capability::FirmwareAttributes,
+                if has_nb_attrs {
+                    CapStatus {
+                        available: true,
+                        reason: "asus-nb-wmi fallback attributes".into(),
+                    }
+                } else {
+                    CapStatus::unavailable(why)
+                },
+            );
         } else {
             st.insert(Capability::FirmwareAttributes, CapStatus::ok());
             let limits = self.get_limits().unwrap_or_default();
@@ -618,7 +771,9 @@ impl SysfsBackend {
             },
         );
         let has_gpu_attr = self.armoury_dir().join("gpu_mux_mode").exists()
-            || self.armoury_dir().join("dgpu_disable").exists();
+            || self.armoury_dir().join("dgpu_disable").exists()
+            || self.nb_wmi_dir().join("gpu_mux_mode").exists()
+            || self.nb_wmi_dir().join("dgpu_disable").exists();
         st.insert(
             Capability::GpuMode,
             if has_gpu_attr {
@@ -670,7 +825,7 @@ impl SysfsBackend {
             | ProfileSource::PlatformProfileClass { rel_choices, .. } => {
                 read_trimmed(&self.p(&rel_choices)).unwrap_or_default()
             }
-            ProfileSource::ThrottleThermalPolicy { .. } => {
+            ProfileSource::ThrottleThermalPolicy { .. } | ProfileSource::FanBoostMode { .. } => {
                 return vec![
                     (Profile::Balanced, "0".to_string()),
                     (Profile::Performance, "1".to_string()),
@@ -709,7 +864,8 @@ impl SysfsBackend {
                 };
                 Ok((format!("/{rel_profile}"), raw))
             }
-            ProfileSource::ThrottleThermalPolicy { rel_policy } => Ok((
+            ProfileSource::ThrottleThermalPolicy { rel_policy }
+            | ProfileSource::FanBoostMode { rel_policy } => Ok((
                 format!("/{rel_policy}"),
                 profile.throttle_policy_id().to_string(),
             )),
@@ -734,6 +890,12 @@ impl SysfsBackend {
                 })?;
                 Profile::from_throttle_policy_id(id)
             }
+            ProfileSource::FanBoostMode { rel_policy } => {
+                let id = read_i64(&self.p(&rel_policy)).ok_or_else(|| {
+                    AsusiusError::BackendUnavailable("fan_boost_mode unreadable".into())
+                })?;
+                Profile::from_throttle_policy_id(id)
+            }
         }
     }
 
@@ -744,45 +906,85 @@ impl SysfsBackend {
 
     pub fn get_attributes(&self) -> Result<Vec<FirmwareAttribute>> {
         let dir = self.armoury_dir();
-        if !dir.is_dir() {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        if dir.is_dir() {
+            let mut subdirs: Vec<PathBuf> = fs::read_dir(&dir)?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for d in subdirs {
+                let Some(typ) = read_trimmed(&d.join("type")) else {
+                    continue;
+                };
+                let name = d
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let cur_path = d.join("current_value");
+                let cur_raw = read_trimmed(&cur_path);
+                let current = match (typ.as_str(), cur_raw) {
+                    ("integer", Some(s)) => s.parse::<i64>().ok().map(serde_json::Value::from),
+                    (_, Some(s)) => Some(serde_json::Value::from(s)),
+                    _ => None,
+                };
+                let poss = read_trimmed(&d.join("possible_values"))
+                    .map(|raw| parse_possible_values_trimmed(&raw))
+                    .unwrap_or_default();
+                let writable = cur_path.exists()
+                    && file_has_write_bits(&cur_path)
+                    && !firmware_attr_read_only(&name);
+                let requires_reboot = firmware_attr_requires_reboot(&name);
+                seen.insert(name.clone());
+                out.push(FirmwareAttribute {
+                    name,
+                    attr_type: typ,
+                    current,
+                    possible_values: poss,
+                    display_name: read_trimmed(&d.join("display_name")).unwrap_or_default(),
+                    writable,
+                    requires_reboot,
+                    source: "asus-armoury".into(),
+                });
+            }
+        }
+        let nb_dir = self.nb_wmi_dir();
+        if nb_dir.is_dir() {
+            for spec in NB_WMI_ATTR_SPECS {
+                if seen.contains(spec.name) {
+                    continue;
+                }
+                let leaf_path = nb_dir.join(spec.leaf);
+                if !leaf_path.exists() {
+                    continue;
+                }
+                let current = read_trimmed(&leaf_path).map(serde_json::Value::from);
+                let poss = nb_wmi_possible_values(&nb_dir, spec);
+                let writable = spec.writable
+                    && file_has_write_bits(&leaf_path)
+                    && !firmware_attr_read_only(spec.name);
+                let requires_reboot = firmware_attr_requires_reboot(spec.name);
+                seen.insert(spec.name.to_string());
+                out.push(FirmwareAttribute {
+                    name: spec.name.to_string(),
+                    attr_type: "enumeration".into(),
+                    current,
+                    possible_values: poss,
+                    display_name: spec.display_name.to_string(),
+                    writable,
+                    requires_reboot,
+                    source: "asus-nb-wmi".into(),
+                });
+            }
+        }
+        if out.is_empty() && !dir.is_dir() {
             return Err(AsusiusError::BackendUnavailable(
                 "asus-armoury not present".into(),
             ));
         }
-        let mut subdirs: Vec<PathBuf> = fs::read_dir(&dir)?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        subdirs.sort();
-        let mut out = Vec::new();
-        for d in subdirs {
-            let Some(typ) = read_trimmed(&d.join("type")) else {
-                continue;
-            };
-            let cur_raw = read_trimmed(&d.join("current_value"));
-            let current = match (typ.as_str(), cur_raw) {
-                ("integer", Some(s)) => s.parse::<i64>().ok().map(serde_json::Value::from),
-                (_, Some(s)) => Some(serde_json::Value::from(s)),
-                _ => None,
-            };
-            let poss = read_trimmed(&d.join("possible_values"))
-                .unwrap_or_default()
-                .split(';')
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            out.push(FirmwareAttribute {
-                name: d
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                attr_type: typ,
-                current,
-                possible_values: poss,
-                display_name: read_trimmed(&d.join("display_name")).unwrap_or_default(),
-            });
-        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
@@ -845,7 +1047,7 @@ impl SysfsBackend {
         self.write_sysfs(&rel, &value.to_string())
     }
 
-    fn validate_armoury_attr_value(&self, name: &str, value: i64) -> Result<()> {
+    fn validate_armoury_attr_value(&self, name: &str, value: i64) -> Result<String> {
         if name.is_empty()
             || !name
                 .bytes()
@@ -855,68 +1057,113 @@ impl SysfsBackend {
                 "bad attribute name {name:?}"
             )));
         }
-        let dir = self.armoury_dir().join(name);
-        if !dir.is_dir() {
-            return Err(AsusiusError::BackendUnavailable(format!(
-                "armoury attribute {name:?} not present"
+        if firmware_attr_read_only(name) {
+            return Err(AsusiusError::Validation(format!(
+                "{name}: attribute is read-only"
             )));
         }
-        match read_trimmed(&dir.join("type")).as_deref() {
-            Some("integer") => {
-                if !dir.join("min_value").exists() || !dir.join("max_value").exists() {
-                    return Err(AsusiusError::Validation(format!(
-                        "{name}: firmware integer bounds missing"
-                    )));
-                }
-                let lim = PowerLimit {
-                    name: name.to_string(),
-                    current: read_i64(&dir.join("current_value")),
-                    min: read_i64(&dir.join("min_value")),
-                    max: read_i64(&dir.join("max_value")),
-                    default: read_i64(&dir.join("default_value")),
-                    increment: read_i64(&dir.join("scalar_increment"))
-                        .filter(|&v| v > 0)
-                        .unwrap_or(1),
-                    display_name: read_trimmed(&dir.join("display_name")).unwrap_or_default(),
-                };
-                lim.validate(value)?;
-                Ok(())
+        let dir = self.armoury_dir().join(name);
+        if dir.is_dir() {
+            let cur_path = dir.join("current_value");
+            if !cur_path.exists() {
+                return Err(AsusiusError::BackendUnavailable(format!(
+                    "armoury attribute {name:?} has no current_value"
+                )));
             }
-            Some("enumeration") => {
-                let poss = read_trimmed(&dir.join("possible_values")).unwrap_or_default();
-                let want = value.to_string();
-                if !poss.split(';').filter(|s| !s.is_empty()).any(|s| s == want) {
-                    return Err(AsusiusError::Validation(format!(
-                        "{name}: value {value} not in possible_values ({poss})"
-                    )));
-                }
-                Ok(())
+            if !file_has_write_bits(&cur_path) {
+                return Err(AsusiusError::Validation(format!(
+                    "{name}: attribute is read-only"
+                )));
             }
-            Some(other) => Err(AsusiusError::Validation(format!(
-                "{name}: unsupported attribute type {other:?}"
-            ))),
-            None => {
-                // Fall back to possible_values on minimal fixtures; fail closed otherwise.
-                let poss = read_trimmed(&dir.join("possible_values")).ok_or_else(|| {
-                    AsusiusError::Validation(format!(
-                        "{name}: attribute type and bounds unreadable"
-                    ))
-                })?;
-                let want = value.to_string();
-                if !poss.split(';').filter(|s| !s.is_empty()).any(|s| s == want) {
+            match read_trimmed(&dir.join("type")).as_deref() {
+                Some("integer") => {
+                    if !dir.join("min_value").exists() || !dir.join("max_value").exists() {
+                        return Err(AsusiusError::Validation(format!(
+                            "{name}: firmware integer bounds missing"
+                        )));
+                    }
+                    let lim = PowerLimit {
+                        name: name.to_string(),
+                        current: read_i64(&cur_path),
+                        min: read_i64(&dir.join("min_value")),
+                        max: read_i64(&dir.join("max_value")),
+                        default: read_i64(&dir.join("default_value")),
+                        increment: read_i64(&dir.join("scalar_increment"))
+                            .filter(|&v| v > 0)
+                            .unwrap_or(1),
+                        display_name: read_trimmed(&dir.join("display_name")).unwrap_or_default(),
+                    };
+                    lim.validate(value)?;
+                }
+                Some("enumeration") => {
+                    let poss = read_trimmed(&dir.join("possible_values")).unwrap_or_default();
+                    let want = value.to_string();
+                    if !parse_possible_values_trimmed(&poss)
+                        .iter()
+                        .any(|s| s == &want)
+                    {
+                        return Err(AsusiusError::Validation(format!(
+                            "{name}: value {value} not in possible_values ({poss})"
+                        )));
+                    }
+                }
+                Some(other) => {
                     return Err(AsusiusError::Validation(format!(
-                        "{name}: value {value} not in possible_values ({poss})"
+                        "{name}: unsupported attribute type {other:?}"
                     )));
                 }
-                Ok(())
+                None => {
+                    // Fall back to possible_values on minimal fixtures; fail closed otherwise.
+                    let poss = read_trimmed(&dir.join("possible_values")).ok_or_else(|| {
+                        AsusiusError::Validation(format!(
+                            "{name}: attribute type and bounds unreadable"
+                        ))
+                    })?;
+                    let want = value.to_string();
+                    if !parse_possible_values_trimmed(&poss)
+                        .iter()
+                        .any(|s| s == &want)
+                    {
+                        return Err(AsusiusError::Validation(format!(
+                            "{name}: value {value} not in possible_values ({poss})"
+                        )));
+                    }
+                }
+            }
+            return Ok(format!(
+                "sys/class/firmware-attributes/asus-armoury/attributes/{name}/current_value"
+            ));
+        }
+
+        // Canonical asus-nb-wmi fallback for older kernels and Zenbook/Vivobook models.
+        if let Some(spec) = find_nb_wmi_attr_spec(name) {
+            let nb_dir = self.nb_wmi_dir();
+            let leaf_path = nb_dir.join(spec.leaf);
+            if leaf_path.exists() {
+                if !spec.writable || !file_has_write_bits(&leaf_path) {
+                    return Err(AsusiusError::Validation(format!(
+                        "{name}: attribute is read-only"
+                    )));
+                }
+                let poss = nb_wmi_possible_values(&nb_dir, spec);
+                let want = value.to_string();
+                if !poss.iter().any(|s| s == &want) {
+                    return Err(AsusiusError::Validation(format!(
+                        "{name}: value {value} not in possible_values ({})",
+                        poss.join(";")
+                    )));
+                }
+                return Ok(format!("sys/devices/platform/asus-nb-wmi/{}", spec.leaf));
             }
         }
+
+        Err(AsusiusError::BackendUnavailable(format!(
+            "armoury attribute {name:?} not present"
+        )))
     }
 
     pub fn armoury_attr_write_pair(&self, name: &str, value: i64) -> Result<(String, String)> {
-        self.validate_armoury_attr_value(name, value)?;
-        let rel =
-            format!("sys/class/firmware-attributes/asus-armoury/attributes/{name}/current_value");
+        let rel = self.validate_armoury_attr_value(name, value)?;
         let abs = if let (Ok(real), Ok(base)) =
             (fs::canonicalize(self.p(&rel)), fs::canonicalize(&self.root))
         {
@@ -937,7 +1184,11 @@ impl SysfsBackend {
     }
 
     pub fn get_armoury_attr_i64(&self, name: &str) -> Option<i64> {
-        read_i64(&self.armoury_dir().join(name).join("current_value"))
+        if let Some(v) = read_i64(&self.armoury_dir().join(name).join("current_value")) {
+            return Some(v);
+        }
+        let spec = find_nb_wmi_attr_spec(name)?;
+        read_i64(&self.nb_wmi_dir().join(spec.leaf))
     }
 
     pub fn get_gpu_mux_mode(&self) -> Option<i64> {
