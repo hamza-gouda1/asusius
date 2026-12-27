@@ -174,6 +174,69 @@ quirk_case!(
     quirk_asus_zenbook,
     "ASUSTeK COMPUTER INC.",
     "UX3405MA",
+    "asus-zenbook-intel",
+    CpuPlatform::Intel,
+    FirmwareDriver::AsusNbWmi,
+    RgbTopology::WhiteOnly
+);
+quirk_case!(
+    quirk_asus_zenbook_amd,
+    "ASUSTeK COMPUTER INC.",
+    "UM5606WA",
+    "asus-zenbook-amd",
+    CpuPlatform::Amd,
+    FirmwareDriver::AsusNbWmi,
+    RgbTopology::WhiteOnly
+);
+quirk_case!(
+    quirk_asus_rog_ally,
+    "ASUSTeK COMPUTER INC.",
+    "RC71L",
+    "asus-rog-ally",
+    CpuPlatform::Amd,
+    FirmwareDriver::AsusArmoury,
+    RgbTopology::SingleZone
+);
+quirk_case!(
+    quirk_asus_proart,
+    "ASUSTeK COMPUTER INC.",
+    "H7606WI",
+    "asus-proart",
+    CpuPlatform::Unknown,
+    FirmwareDriver::AsusArmoury,
+    RgbTopology::WhiteOnly
+);
+quirk_case!(
+    quirk_asus_vivobook,
+    "ASUSTeK COMPUTER INC.",
+    "M5606WA",
+    "asus-vivobook",
+    CpuPlatform::Unknown,
+    FirmwareDriver::AsusNbWmi,
+    RgbTopology::WhiteOnly
+);
+quirk_case!(
+    quirk_asus_strix_2025,
+    "ASUSTeK COMPUTER INC.",
+    "G615JIR",
+    "asus-rog-strix",
+    CpuPlatform::Unknown,
+    FirmwareDriver::AsusArmoury,
+    RgbTopology::PerKeyHid
+);
+quirk_case!(
+    quirk_asus_tuf_a14,
+    "ASUSTeK COMPUTER INC.",
+    "FA401WV",
+    "asus-tuf-amd",
+    CpuPlatform::Amd,
+    FirmwareDriver::AsusArmoury,
+    RgbTopology::SingleZone
+);
+quirk_case!(
+    quirk_asus_generic_fallback,
+    "ASUSTeK COMPUTER INC.",
+    "B9400CBA",
     "asus-generic",
     CpuPlatform::Unknown,
     FirmwareDriver::AsusNbWmi,

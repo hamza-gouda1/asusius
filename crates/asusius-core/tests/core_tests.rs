@@ -299,7 +299,7 @@ fn extracts_cves_usns_and_ghsas_with_verified_urls() {
 #[test]
 fn quirk_registry_matches_fx608jhr_and_other_families() {
     let reg = QuirkRegistry::embedded().unwrap();
-    assert!(reg.profiles().len() >= 8);
+    assert!(reg.profiles().len() >= 13);
 
     let fx608 = reg.match_dmi(&DmiInfo {
         sys_vendor: "ASUSTeK COMPUTER INC.".into(),

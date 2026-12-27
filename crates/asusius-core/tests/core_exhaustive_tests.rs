@@ -744,12 +744,18 @@ quirk_board_case!(
 quirk_board_case!(
     quirk_fx506hm,
     "FX506HM",
-    CpuPlatform::Unknown,
-    FirmwareDriver::AsusNbWmi
+    CpuPlatform::Intel,
+    FirmwareDriver::AsusArmoury
 );
 quirk_board_case!(
     quirk_fa506iv,
     "FA506IV",
+    CpuPlatform::Amd,
+    FirmwareDriver::AsusArmoury
+);
+quirk_board_case!(
+    quirk_b9400cba,
+    "B9400CBA",
     CpuPlatform::Unknown,
     FirmwareDriver::AsusNbWmi
 );
