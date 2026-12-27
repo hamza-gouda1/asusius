@@ -1428,3 +1428,117 @@ fn gui_reports_recovery_diagnostics_and_excludes_ignored_pacman_items() {
     let managers: Vec<&str> = diags.iter().map(|d| d.manager.as_str()).collect();
     assert_eq!(managers, vec!["apt", "pacman", "dnf", "zypper"]);
 }
+
+#[test]
+fn gui_reconcile_diffs_and_items_outside_repos_handle_multiarch_non_apt_and_ports() {
+    use asusius_core::models::{SourceResult, UpdateItem};
+    use asusius_gui::pages::updates::{items_outside_repos, reconcile_diffs_against_report};
+    use asusius_sys::updates_runner::{UpdatesReport, VersionDiff};
+    use std::collections::BTreeMap;
+
+    let mk = |id: &str, source: &str, name: &str, avail: &str, url: &str, host: &str| UpdateItem {
+        id: id.into(),
+        source: source.into(),
+        name: name.into(),
+        current: Some("1.0".into()),
+        available: Some(avail.into()),
+        size: None,
+        security: false,
+        description: String::new(),
+        needs_reboot: false,
+        apply_method: "packagekit".into(),
+        kind: "package".into(),
+        extra: BTreeMap::from([
+            ("repo_url".into(), serde_json::json!(url)),
+            ("repo_host".into(), serde_json::json!(host)),
+        ]),
+    };
+    let mut libc_i386 = mk(
+        "apt:libc6:i386",
+        "apt",
+        "libc6:i386",
+        "2.39-2",
+        "http://mirror.example:8080/ubuntu",
+        "mirror.example",
+    );
+    libc_i386
+        .extra
+        .insert("arch".into(), serde_json::json!("i386"));
+
+    let dnf_item = mk(
+        "dnf:curl:x86_64",
+        "dnf",
+        "curl",
+        "8.10.0-1",
+        "http://mirror.example:8081/fedora",
+        "mirror.example",
+    );
+    let ipv6_item = mk(
+        "apt:v6pkg:amd64",
+        "apt",
+        "v6pkg",
+        "1.2",
+        "http://[::1]:9000/deb",
+        "[::1]",
+    );
+
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![
+            SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![libc_i386, ipv6_item],
+                info: BTreeMap::new(),
+                duration_s: 0.0,
+            },
+            SourceResult {
+                source: "dnf".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![dnf_item],
+                info: BTreeMap::new(),
+                duration_s: 0.0,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let diffs = vec![
+        VersionDiff {
+            id: "apt:libc6:i386:i386".into(),
+            name: "libc6:i386".into(),
+            before: Some("2.39-1".into()),
+            after: Some("2.39-2".into()),
+        },
+        VersionDiff {
+            id: "dnf:curl:x86_64".into(),
+            name: "curl".into(),
+            before: Some("8.9.0-1".into()),
+            after: Some("8.10.0-1".into()),
+        },
+        VersionDiff {
+            id: "pacman:mesa".into(),
+            name: "mesa".into(),
+            before: Some("25.0.0-1".into()),
+            after: Some("25.0.1-1".into()),
+        },
+    ];
+    let kept = reconcile_diffs_against_report(&diffs, Some(&rep));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, "pacman:mesa");
+
+    let (retry, excl) =
+        items_outside_repos(&rep, &["http://mirror.example:8081/fedora".into()], false);
+    assert_eq!(excl.len(), 1);
+    assert!(excl.contains("dnf:curl:x86_64"));
+    assert_eq!(retry.len(), 2);
+
+    let (retry_v6, excl_v6) = items_outside_repos(&rep, &["::1".into()], false);
+    assert_eq!(excl_v6.len(), 1);
+    assert!(excl_v6.contains("apt:v6pkg:amd64"));
+    assert_eq!(retry_v6.len(), 2);
+}

@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::config::{
@@ -1212,6 +1212,20 @@ pub fn prune_installed_from_report(report: &UpdatesReport, rec: &UpdateRunRecord
             !done_ids.contains(&key)
         });
     }
+    if rec.reboot_required {
+        out.reboot_required = true;
+        if out.reboot_reasons.is_empty() {
+            let reasons: Vec<String> = rec
+                .items
+                .iter()
+                .filter(|i| i.status == "restart")
+                .map(|i| i.name.clone())
+                .collect();
+            if !reasons.is_empty() {
+                out.reboot_reasons = reasons;
+            }
+        }
+    }
     out
 }
 
@@ -1734,12 +1748,20 @@ pub fn parse_flatpak_remote_ls(
     out
 }
 
-/// Validate that a fwupd `DeviceId` is non-empty, single-token, and safe as a CLI argument.
+/// Validate that a fwupd `DeviceId` is non-empty, bounded, and safe as a CLI argument.
 pub fn validate_fwupd_device_id(id: &str) -> Result<&str> {
+    if id.chars().any(|c| c.is_control()) {
+        return Err(AsusiusError::Validation(
+            "Refresh to identify this device.".into(),
+        ));
+    }
     let trimmed = id.trim();
     if trimmed.is_empty()
+        || trimmed.len() > 128
         || trimmed.starts_with('-')
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
     {
         return Err(AsusiusError::Validation(
             "Refresh to identify this device.".into(),
@@ -1914,16 +1936,19 @@ pub fn parse_fwupd_json(json_text: &str) -> Result<Vec<UpdateItem>> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let flags_str = dev
+        let dev_flags = dev
             .get("Flags")
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str());
+        let rel_flags = rel
+            .get("Flags")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str());
+        let flags_str = dev_flags.chain(rel_flags).collect::<Vec<_>>().join(",");
         let is_bios = dev_name.to_ascii_lowercase().contains("bios")
             || dev_name.to_ascii_lowercase().contains("uefi")
             || dev_name.to_ascii_lowercase().contains("system firmware");
@@ -2939,9 +2964,231 @@ pub trait UpdatesRunner: Send + Sync {
     ) -> UpdatesFuture<'a, Result<ChangelogEntry>>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PkUpdatesList {
+    Packages(Vec<String>),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PkTxResult {
+    Success,
+    Cancelled,
+    Error { code: u32, detail: String },
+}
+
+pub trait PackageKitBackend: Send + Sync {
+    fn get_updates<'a>(
+        &'a self,
+        cancel: Option<&'a AtomicBool>,
+    ) -> UpdatesFuture<'a, Result<PkUpdatesList>>;
+
+    fn run_transaction<'a>(
+        &'a self,
+        method: &'a str,
+        pkg_ids: &'a [String],
+        pk_source: &'a str,
+        cancel: Option<&'a AtomicBool>,
+        on_progress: &'a mut (dyn FnMut(UpdateProgress) + Send),
+    ) -> UpdatesFuture<'a, Result<PkTxResult>>;
+}
+
+pub struct SystemPackageKitBackend;
+
+impl PackageKitBackend for SystemPackageKitBackend {
+    fn get_updates<'a>(
+        &'a self,
+        cancel: Option<&'a AtomicBool>,
+    ) -> UpdatesFuture<'a, Result<PkUpdatesList>> {
+        Box::pin(async move {
+            if is_cancelled(cancel) {
+                return Ok(PkUpdatesList::Cancelled);
+            }
+            let conn = zbus::Connection::system().await.map_err(|e| {
+                AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}"))
+            })?;
+            let pk = zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS)
+                .await
+                .map_err(|e| AsusiusError::Backend(format!("PackageKit unavailable: {e}")))?;
+            if is_cancelled(cancel) {
+                return Ok(PkUpdatesList::Cancelled);
+            }
+            let get_tx_path: zbus::OwnedObjectPath = pk
+                .call("CreateTransaction", &())
+                .await
+                .map_err(|e| AsusiusError::Backend(format!("PackageKit CreateTransaction: {e}")))?;
+            let get_tx = zbus::Proxy::new(&conn, PK_BUS, get_tx_path.as_str(), PK_TX_IFACE)
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+
+            let mut pkg_stream = get_tx
+                .receive_signal("Package")
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let mut fin_stream = get_tx
+                .receive_signal("Finished")
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            get_tx
+                .call::<_, _, ()>("GetUpdates", &(0u64,))
+                .await
+                .map_err(|e| AsusiusError::Backend(format!("PackageKit GetUpdates: {e}")))?;
+
+            let mut seen_pk_ids = Vec::new();
+            let get_deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+            loop {
+                if is_cancelled(cancel) {
+                    let _ = get_tx.call::<_, _, ()>("Cancel", &()).await;
+                    return Ok(PkUpdatesList::Cancelled);
+                }
+                if tokio::time::Instant::now() >= get_deadline {
+                    let _ = get_tx.call::<_, _, ()>("Cancel", &()).await;
+                    return Err(AsusiusError::Backend(
+                        "PackageKit GetUpdates timed out after 900s".into(),
+                    ));
+                }
+                tokio::select! {
+                    msg = pkg_stream.next() => {
+                        let Some(msg) = msg else {
+                            return Err(AsusiusError::Backend(
+                                "PackageKit Package signal stream ended unexpectedly".into(),
+                            ));
+                        };
+                        if let Ok((_info, pkg_id, _summary)) = msg.body().deserialize::<(u32, String, String)>() {
+                            seen_pk_ids.push(pkg_id);
+                        }
+                    }
+                    msg = fin_stream.next() => {
+                        let Some(_msg) = msg else {
+                            return Err(AsusiusError::Backend(
+                                "PackageKit Finished signal stream ended unexpectedly".into(),
+                            ));
+                        };
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+            Ok(PkUpdatesList::Packages(seen_pk_ids))
+        })
+    }
+
+    fn run_transaction<'a>(
+        &'a self,
+        method: &'a str,
+        pkg_ids: &'a [String],
+        pk_source: &'a str,
+        cancel: Option<&'a AtomicBool>,
+        on_progress: &'a mut (dyn FnMut(UpdateProgress) + Send),
+    ) -> UpdatesFuture<'a, Result<PkTxResult>> {
+        Box::pin(async move {
+            let conn = zbus::Connection::system().await.map_err(|e| {
+                AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}"))
+            })?;
+            let pk = zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS)
+                .await
+                .map_err(|e| AsusiusError::Backend(format!("PackageKit unavailable: {e}")))?;
+            let tx_path: zbus::OwnedObjectPath = pk
+                .call("CreateTransaction", &())
+                .await
+                .map_err(|e| AsusiusError::Backend(format!("PackageKit CreateTransaction: {e}")))?;
+            let tx = zbus::Proxy::new(&conn, PK_BUS, tx_path.as_str(), PK_TX_IFACE)
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let _ = tx
+                .call::<_, _, ()>("SetHints", &(vec!["interactive=true"],))
+                .await;
+
+            let mut prog_stream = tx
+                .receive_signal("ItemProgress")
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let mut err_stream = tx
+                .receive_signal("ErrorCode")
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+            let mut done_stream = tx
+                .receive_signal("Finished")
+                .await
+                .map_err(|e| AsusiusError::Backend(e.to_string()))?;
+
+            let flags = zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH;
+            let id_refs: Vec<&str> = pkg_ids.iter().map(String::as_str).collect();
+            tx.call_with_flags::<_, _, ()>(method, flags, &(PK_TX_FLAG_ONLY_TRUSTED, id_refs))
+                .await
+                .map_err(|e| AsusiusError::Backend(format!("PackageKit {method}: {e}")))?;
+
+            let mut last_err: Option<(u32, String)> = None;
+            let tx_deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    let _ = tx.call::<_, _, ()>("Cancel", &()).await;
+                    return Ok(PkTxResult::Cancelled);
+                }
+                if tokio::time::Instant::now() >= tx_deadline {
+                    let _ = tx.call::<_, _, ()>("Cancel", &()).await;
+                    return Err(AsusiusError::Backend(format!(
+                        "PackageKit {method} timed out after 900s"
+                    )));
+                }
+                tokio::select! {
+                    msg = prog_stream.next() => {
+                        let Some(msg) = msg else {
+                            return Err(AsusiusError::Backend(
+                                "PackageKit ItemProgress signal stream ended unexpectedly".into(),
+                            ));
+                        };
+                        if let Ok((id, _st, pct)) = msg.body().deserialize::<(String, u32, u32)>() {
+                            let pname = id.split(';').next().unwrap_or(&id);
+                            on_progress(UpdateProgress {
+                                source: pk_source.into(),
+                                stage: format!("Updating {pname}"),
+                                fraction: (f64::from(pct.min(100)) / 100.0) * 0.4 + 0.05,
+                                line: format!("{pname}: {pct}%"),
+                            });
+                        }
+                    }
+                    msg = err_stream.next() => {
+                        let Some(msg) = msg else {
+                            return Err(AsusiusError::Backend(
+                                "PackageKit ErrorCode signal stream ended unexpectedly".into(),
+                            ));
+                        };
+                        if let Ok((code, details)) = msg.body().deserialize::<(u32, String)>() {
+                            last_err = Some((code, details));
+                        }
+                    }
+                    msg = done_stream.next() => {
+                        let Some(msg) = msg else {
+                            return Err(AsusiusError::Backend(
+                                "PackageKit Finished signal stream ended unexpectedly".into(),
+                            ));
+                        };
+                        if let Ok((exit_code, _rt)) = msg.body().deserialize::<(u32, u32)>() {
+                            if exit_code == PK_EXIT_CANCELLED {
+                                return Ok(PkTxResult::Cancelled);
+                            }
+                            if exit_code != PK_EXIT_SUCCESS {
+                                let (code, detail) = last_err.unwrap_or_else(|| {
+                                    (0, format!("PackageKit finished with exit code {exit_code}"))
+                                });
+                                return Ok(PkTxResult::Error { code, detail });
+                            }
+                        }
+                        return Ok(PkTxResult::Success);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+        })
+    }
+}
+
 pub struct SystemUpdatesRunner {
     snapd: SnapdClient,
     sysfs: crate::sysfs::SysfsBackend,
+    pk: Arc<dyn PackageKitBackend>,
+    history_path: Option<PathBuf>,
 }
 
 impl Default for SystemUpdatesRunner {
@@ -2949,6 +3196,8 @@ impl Default for SystemUpdatesRunner {
         Self {
             snapd: SnapdClient::default(),
             sysfs: crate::sysfs::SysfsBackend::from_env(),
+            pk: Arc::new(SystemPackageKitBackend),
+            history_path: None,
         }
     }
 }
@@ -2961,6 +3210,16 @@ impl SystemUpdatesRunner {
 
     pub fn with_snapd(mut self, snapd: SnapdClient) -> Self {
         self.snapd = snapd;
+        self
+    }
+
+    pub fn with_packagekit(mut self, pk: Arc<dyn PackageKitBackend>) -> Self {
+        self.pk = pk;
+        self
+    }
+
+    pub fn with_history_path(mut self, path: PathBuf) -> Self {
+        self.history_path = Some(path);
         self
     }
     pub async fn check_with_options(
@@ -3893,40 +4152,18 @@ impl SystemUpdatesRunner {
                         fraction: 0.05,
                         line: format!("Resolving {} package(s)…", pending_apt.len()),
                     });
-                    if let Err(e) = apply_packagekit_items(
+                    apply_packagekit_items(
+                        self.pk.as_ref(),
+                        self.sysfs.root(),
                         &pending_apt,
+                        &dpkg_unconfigured,
                         &selection.install_with_deps_ids,
                         cancel,
                         &mut skipped_ids,
+                        &mut errors_by_id,
                         &mut on_progress,
                     )
-                    .await
-                    {
-                        let mut msg = e.to_string();
-                        if pk_source == "apt" {
-                            if !dpkg_unconfigured.is_empty() {
-                                let sample: Vec<&str> = dpkg_unconfigured
-                                    .iter()
-                                    .take(5)
-                                    .map(String::as_str)
-                                    .collect();
-                                msg.push_str(&format!(
-                                    " — Interrupted package configuration detected ({} package(s): {}). Run in terminal: sudo dpkg --configure -a",
-                                    dpkg_unconfigured.len(),
-                                    sample.join(", ")
-                                ));
-                            }
-                        } else if let Some(hint) =
-                            distro_recovery_hint_for_error(self.sysfs.root(), pk_source, &msg)
-                        {
-                            msg.push_str(&hint);
-                        }
-                        for it in &pending_apt {
-                            if !skipped_ids.contains(&it.id) {
-                                errors_by_id.insert(it.id.clone(), msg.clone());
-                            }
-                        }
-                    }
+                    .await;
                 }
             }
         }
@@ -4178,7 +4415,11 @@ impl SystemUpdatesRunner {
             items: run_items,
             diffs,
         };
-        let _ = UpdatesHistoryStore::default().append(&rec);
+        let store = match self.history_path {
+            Some(ref p) => UpdatesHistoryStore::new(p.clone()),
+            None => UpdatesHistoryStore::default(),
+        };
+        let _ = store.append(&rec);
         Ok(rec)
     }
 }
@@ -4697,226 +4938,264 @@ where
     .await
 }
 
+const PK_NON_RETRYABLE_ERROR_CODES: [u32; 7] = [
+    5,  // PK_ERROR_ENUM_GPG_FAILURE
+    13, // PK_ERROR_ENUM_NOT_AUTHORIZED
+    15, // PK_ERROR_ENUM_DEP_RESOLUTION_FAILED
+    16, // PK_ERROR_ENUM_TRANSACTION_CANCELLED
+    25, // PK_ERROR_ENUM_NO_SPACE_ON_DEVICE
+    44, // PK_ERROR_ENUM_MISSING_GPG_SIGNATURE
+    46, // PK_ERROR_ENUM_CANNOT_GET_LOCK
+];
+
+const PK_MAX_ISOLATION_RETRIES: usize = 2;
+
+fn item_base_and_arch(it: &UpdateItem) -> (String, String) {
+    if it.source == "apt" {
+        split_apt_pkg_arch(&it.name, it.extra.get("arch").and_then(|v| v.as_str()))
+    } else {
+        let base = it
+            .extra
+            .get("pkg_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&it.name);
+        let arch = it.extra.get("arch").and_then(|v| v.as_str()).unwrap_or("");
+        (base.to_string(), arch.to_string())
+    }
+}
+
+fn format_pk_error_with_recovery(
+    sys_root: &Path,
+    pk_source: &str,
+    dpkg_unconfigured: &BTreeSet<String>,
+    raw_msg: &str,
+) -> String {
+    let mut msg = raw_msg.to_string();
+    if pk_source == "apt" {
+        if !dpkg_unconfigured.is_empty() {
+            let sample: Vec<&str> = dpkg_unconfigured
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect();
+            msg.push_str(&format!(
+                " — Interrupted package configuration detected ({} package(s): {}). Run in terminal: sudo dpkg --configure -a",
+                dpkg_unconfigured.len(),
+                sample.join(", ")
+            ));
+        }
+    } else if let Some(hint) = distro_recovery_hint_for_error(sys_root, pk_source, &msg) {
+        msg.push_str(&hint);
+    }
+    msg
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_packagekit_items<F>(
+    pk: &dyn PackageKitBackend,
+    sys_root: &Path,
     items: &[&UpdateItem],
+    dpkg_unconfigured: &BTreeSet<String>,
     install_with_deps_ids: &BTreeSet<String>,
     cancel: Option<&AtomicBool>,
     skipped_ids: &mut HashSet<String>,
+    errors_by_id: &mut HashMap<String, String>,
     on_progress: &mut F,
-) -> Result<()>
-where
+) where
     F: FnMut(UpdateProgress) + Send,
 {
+    let pk_source = items.first().map(|i| i.source.as_str()).unwrap_or("apt");
     if is_cancelled(cancel) {
         for it in items {
             skipped_ids.insert(it.id.clone());
         }
-        return Ok(());
+        return;
     }
-    let conn = zbus::Connection::system()
-        .await
-        .map_err(|e| AsusiusError::BackendUnavailable(format!("system bus unavailable: {e}")))?;
-    let pk = zbus::Proxy::new(&conn, PK_BUS, PK_PATH, PK_BUS)
-        .await
-        .map_err(|e| AsusiusError::Backend(format!("PackageKit unavailable: {e}")))?;
 
-    if is_cancelled(cancel) {
-        for it in items {
-            skipped_ids.insert(it.id.clone());
-        }
-        return Ok(());
-    }
-    // 1. Resolve target package_ids via GetUpdates
-    let get_tx_path: zbus::OwnedObjectPath = pk
-        .call("CreateTransaction", &())
-        .await
-        .map_err(|e| AsusiusError::Backend(format!("PackageKit CreateTransaction: {e}")))?;
-    let get_tx = zbus::Proxy::new(&conn, PK_BUS, get_tx_path.as_str(), PK_TX_IFACE)
-        .await
-        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-
-    let mut pkg_stream = get_tx
-        .receive_signal("Package")
-        .await
-        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-    let mut fin_stream = get_tx
-        .receive_signal("Finished")
-        .await
-        .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-    get_tx
-        .call::<_, _, ()>("GetUpdates", &(0u64,))
-        .await
-        .map_err(|e| AsusiusError::Backend(format!("PackageKit GetUpdates: {e}")))?;
-
-    let mut seen_pk_ids = Vec::new();
-    let get_deadline = tokio::time::Instant::now() + Duration::from_secs(900);
-    loop {
-        if is_cancelled(cancel) {
-            let _ = get_tx.call::<_, _, ()>("Cancel", &()).await;
+    let seen_pk_ids = match pk.get_updates(cancel).await {
+        Ok(PkUpdatesList::Packages(list)) => list,
+        Ok(PkUpdatesList::Cancelled) => {
             for it in items {
                 skipped_ids.insert(it.id.clone());
             }
-            return Ok(());
+            return;
         }
-        if tokio::time::Instant::now() >= get_deadline {
-            let _ = get_tx.call::<_, _, ()>("Cancel", &()).await;
-            return Err(AsusiusError::Backend(
-                "PackageKit GetUpdates timed out after 900s".into(),
-            ));
-        }
-        tokio::select! {
-            msg = pkg_stream.next() => {
-                let Some(msg) = msg else {
-                    return Err(AsusiusError::Backend(
-                        "PackageKit Package signal stream ended unexpectedly".into(),
-                    ));
-                };
-                if let Ok((_info, pkg_id, _summary)) = msg.body().deserialize::<(u32, String, String)>() {
-                    seen_pk_ids.push(pkg_id);
+        Err(e) => {
+            let msg = format_pk_error_with_recovery(
+                sys_root,
+                pk_source,
+                dpkg_unconfigured,
+                &e.to_string(),
+            );
+            for it in items {
+                if !skipped_ids.contains(&it.id) {
+                    errors_by_id.insert(it.id.clone(), msg.clone());
                 }
             }
-            msg = fin_stream.next() => {
-                let Some(_msg) = msg else {
-                    return Err(AsusiusError::Backend(
-                        "PackageKit Finished signal stream ended unexpectedly".into(),
-                    ));
-                };
-                break;
-            }
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            return;
         }
-    }
+    };
+
     let (update_ids, install_ids) =
         classify_packagekit_pkg_ids(&seen_pk_ids, items, install_with_deps_ids);
     if update_ids.is_empty() && install_ids.is_empty() {
-        return Err(AsusiusError::Backend(
-            "No matching updatable package IDs resolved via PackageKit".into(),
-        ));
+        let msg = format_pk_error_with_recovery(
+            sys_root,
+            pk_source,
+            dpkg_unconfigured,
+            "No matching updatable package IDs resolved via PackageKit",
+        );
+        for it in items {
+            if !skipped_ids.contains(&it.id) {
+                errors_by_id.insert(it.id.clone(), msg.clone());
+            }
+        }
+        return;
     }
 
-    for (method, pkg_ids) in [
+    let owner_items_for_pk = |pkg_id: &str| -> Vec<&UpdateItem> {
+        let mut p = pkg_id.split(';');
+        let pk_name = p.next().unwrap_or("");
+        let _pk_ver = p.next();
+        let pk_arch = p.next().unwrap_or("");
+        items
+            .iter()
+            .copied()
+            .filter(|it| {
+                let (base, item_arch) = item_base_and_arch(it);
+                base == pk_name
+                    && (item_arch.is_empty() || pk_arch.is_empty() || pk_arch == item_arch)
+            })
+            .collect()
+    };
+
+    // Record per-item errors only for items omitted by GetUpdates so matched items still proceed.
+    let matched_item_ids: HashSet<String> = update_ids
+        .iter()
+        .chain(install_ids.iter())
+        .flat_map(|pid| owner_items_for_pk(pid))
+        .map(|it| it.id.clone())
+        .collect();
+    for it in items {
+        if !matched_item_ids.contains(&it.id) && !skipped_ids.contains(&it.id) {
+            errors_by_id.insert(
+                it.id.clone(),
+                "Package was not offered by PackageKit GetUpdates; refresh package lists and try again".into(),
+            );
+        }
+    }
+
+    for (method, mut batch_pkg_ids) in [
         ("UpdatePackages", update_ids),
         ("InstallPackages", install_ids),
     ] {
-        if pkg_ids.is_empty() {
+        if batch_pkg_ids.is_empty() {
             continue;
         }
-        if is_cancelled(cancel) {
-            let unstarted_pairs: HashSet<(String, String)> = pkg_ids
-                .iter()
-                .map(|pid| {
-                    let mut p = pid.split(';');
-                    let n = p.next().unwrap_or("").to_string();
-                    let _v = p.next();
-                    let a = p.next().unwrap_or("").to_string();
-                    (n, a)
-                })
-                .collect();
-            for it in items {
-                let (base, arch) =
-                    split_apt_pkg_arch(&it.name, it.extra.get("arch").and_then(|v| v.as_str()));
-                if unstarted_pairs.contains(&(base.clone(), arch))
-                    || unstarted_pairs.contains(&(base, String::new()))
-                {
-                    skipped_ids.insert(it.id.clone());
-                }
-            }
-            continue;
-        }
-        let tx_path: zbus::OwnedObjectPath = pk
-            .call("CreateTransaction", &())
-            .await
-            .map_err(|e| AsusiusError::Backend(format!("PackageKit CreateTransaction: {e}")))?;
-        let tx = zbus::Proxy::new(&conn, PK_BUS, tx_path.as_str(), PK_TX_IFACE)
-            .await
-            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-        let _ = tx
-            .call::<_, _, ()>("SetHints", &(vec!["interactive=true"],))
-            .await;
-
-        let mut prog_stream = tx
-            .receive_signal("ItemProgress")
-            .await
-            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-        let mut err_stream = tx
-            .receive_signal("ErrorCode")
-            .await
-            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-        let mut done_stream = tx
-            .receive_signal("Finished")
-            .await
-            .map_err(|e| AsusiusError::Backend(e.to_string()))?;
-
-        let flags = zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH;
-        let id_refs: Vec<&str> = pkg_ids.iter().map(String::as_str).collect();
-        tx.call_with_flags::<_, _, ()>(method, flags, &(PK_TX_FLAG_ONLY_TRUSTED, id_refs))
-            .await
-            .map_err(|e| AsusiusError::Backend(format!("PackageKit {method}: {e}")))?;
-
-        let mut last_err: Option<String> = None;
-        let tx_deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+        let mut retries_used = 0usize;
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                let _ = tx.call::<_, _, ()>("Cancel", &()).await;
-                return Err(AsusiusError::Backend("PackageKit update cancelled".into()));
-            }
-            if tokio::time::Instant::now() >= tx_deadline {
-                let _ = tx.call::<_, _, ()>("Cancel", &()).await;
-                return Err(AsusiusError::Backend(format!(
-                    "PackageKit {method} timed out after 900s"
-                )));
-            }
-            tokio::select! {
-                msg = prog_stream.next() => {
-                    let Some(msg) = msg else {
-                        return Err(AsusiusError::Backend(
-                            "PackageKit ItemProgress signal stream ended unexpectedly".into(),
-                        ));
-                    };
-                    if let Ok((id, _st, pct)) = msg.body().deserialize::<(String, u32, u32)>() {
-                        let pname = id.split(';').next().unwrap_or(&id);
-                        let pk_source = items.first().map(|i| i.source.as_str()).unwrap_or("apt");
-                        on_progress(UpdateProgress {
-                            source: pk_source.into(),
-                            stage: format!("Updating {pname}"),
-                            fraction: (f64::from(pct.min(100)) / 100.0) * 0.4 + 0.05,
-                            line: format!("{pname}: {pct}%"),
-                        });
+            if is_cancelled(cancel) {
+                for pid in &batch_pkg_ids {
+                    for it in owner_items_for_pk(pid) {
+                        skipped_ids.insert(it.id.clone());
                     }
                 }
-                msg = err_stream.next() => {
-                    let Some(msg) = msg else {
-                        return Err(AsusiusError::Backend(
-                            "PackageKit ErrorCode signal stream ended unexpectedly".into(),
-                        ));
-                    };
-                    if let Ok((_code, details)) = msg.body().deserialize::<(u32, String)>() {
-                        last_err = Some(details);
-                    }
-                }
-                msg = done_stream.next() => {
-                    let Some(msg) = msg else {
-                        return Err(AsusiusError::Backend(
-                            "PackageKit Finished signal stream ended unexpectedly".into(),
-                        ));
-                    };
-                    if let Ok((exit_code, _rt)) = msg.body().deserialize::<(u32, u32)>() {
-                        if exit_code == PK_EXIT_CANCELLED {
-                            return Err(AsusiusError::Backend("PackageKit update cancelled".into()));
-                        }
-                        if exit_code != PK_EXIT_SUCCESS {
-                            return Err(AsusiusError::Backend(last_err.unwrap_or_else(|| {
-                                format!("PackageKit finished with exit code {exit_code}")
-                            })));
+                break;
+            }
+            match pk
+                .run_transaction(method, &batch_pkg_ids, pk_source, cancel, on_progress)
+                .await
+            {
+                Ok(PkTxResult::Success) => break,
+                Ok(PkTxResult::Cancelled) => {
+                    let msg = "PackageKit update cancelled".to_string();
+                    for pid in &batch_pkg_ids {
+                        for it in owner_items_for_pk(pid) {
+                            if !skipped_ids.contains(&it.id) {
+                                errors_by_id.insert(it.id.clone(), msg.clone());
+                            }
                         }
                     }
                     break;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                Ok(PkTxResult::Error { code, detail }) => {
+                    let formatted = format_pk_error_with_recovery(
+                        sys_root,
+                        pk_source,
+                        dpkg_unconfigured,
+                        &detail,
+                    );
+                    let failed_hosts = extract_failed_apt_hosts(&detail);
+                    let can_retry = retries_used < PK_MAX_ISOLATION_RETRIES
+                        && !PK_NON_RETRYABLE_ERROR_CODES.contains(&code)
+                        && !failed_hosts.is_empty();
+                    if can_retry {
+                        let failing_bases: HashSet<String> = batch_pkg_ids
+                            .iter()
+                            .filter(|pid| {
+                                owner_items_for_pk(pid).iter().any(|it| {
+                                    failed_hosts.iter().any(|h| item_matches_repo_host(it, h))
+                                })
+                            })
+                            .filter_map(|pid| pid.split(';').next().map(ToString::to_string))
+                            .collect();
+                        let (isolated, remaining): (Vec<String>, Vec<String>) =
+                            batch_pkg_ids.iter().cloned().partition(|pid| {
+                                let name = pid.split(';').next().unwrap_or("");
+                                failing_bases.contains(name)
+                            });
+                        if !isolated.is_empty() && !remaining.is_empty() {
+                            for pid in &isolated {
+                                for it in owner_items_for_pk(pid) {
+                                    if !skipped_ids.contains(&it.id) {
+                                        errors_by_id.insert(it.id.clone(), formatted.clone());
+                                    }
+                                }
+                            }
+                            on_progress(UpdateProgress {
+                                source: pk_source.into(),
+                                stage: "Retrying reachable packages".into(),
+                                fraction: 0.15,
+                                line: format!(
+                                    "Skipping {} package(s) from {} and retrying {} remaining…",
+                                    isolated.len(),
+                                    failed_hosts.join(", "),
+                                    remaining.len()
+                                ),
+                            });
+                            batch_pkg_ids = remaining;
+                            retries_used += 1;
+                            continue;
+                        }
+                    }
+                    for pid in &batch_pkg_ids {
+                        for it in owner_items_for_pk(pid) {
+                            if !skipped_ids.contains(&it.id) {
+                                errors_by_id.insert(it.id.clone(), formatted.clone());
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let formatted = format_pk_error_with_recovery(
+                        sys_root,
+                        pk_source,
+                        dpkg_unconfigured,
+                        &e.to_string(),
+                    );
+                    for pid in &batch_pkg_ids {
+                        for it in owner_items_for_pk(pid) {
+                            if !skipped_ids.contains(&it.id) {
+                                errors_by_id.insert(it.id.clone(), formatted.clone());
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

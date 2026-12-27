@@ -2056,3 +2056,737 @@ fn host_matching_distinguishes_ports_ipv6_and_boundaries() {
         vec!["[2001:db8::1]".to_string(), "[2001:db8::2]".to_string()]
     );
 }
+
+type PkCallLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<String>, String)>>>;
+type PkOnSuccess = Box<dyn Fn(&str, &[String]) + Send + Sync>;
+
+struct MockPackageKitBackend {
+    updates: Vec<String>,
+    calls: PkCallLog,
+    responses: std::sync::Arc<
+        std::sync::Mutex<std::collections::VecDeque<asusius_sys::updates_runner::PkTxResult>>,
+    >,
+    on_success: Option<PkOnSuccess>,
+}
+
+impl asusius_sys::updates_runner::PackageKitBackend for MockPackageKitBackend {
+    fn get_updates<'a>(
+        &'a self,
+        _cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    ) -> asusius_sys::updates_runner::UpdatesFuture<
+        'a,
+        asusius_core::Result<asusius_sys::updates_runner::PkUpdatesList>,
+    > {
+        let list = self.updates.clone();
+        Box::pin(async move { Ok(asusius_sys::updates_runner::PkUpdatesList::Packages(list)) })
+    }
+
+    fn run_transaction<'a>(
+        &'a self,
+        method: &'a str,
+        pkg_ids: &'a [String],
+        pk_source: &'a str,
+        _cancel: Option<&'a std::sync::atomic::AtomicBool>,
+        on_progress: &'a mut (dyn FnMut(asusius_sys::updates_runner::UpdateProgress) + Send),
+    ) -> asusius_sys::updates_runner::UpdatesFuture<
+        'a,
+        asusius_core::Result<asusius_sys::updates_runner::PkTxResult>,
+    > {
+        self.calls.lock().unwrap().push((
+            method.to_string(),
+            pkg_ids.to_vec(),
+            pk_source.to_string(),
+        ));
+        on_progress(asusius_sys::updates_runner::UpdateProgress {
+            source: pk_source.into(),
+            stage: format!("Mock {method}"),
+            fraction: 0.5,
+            line: format!("{method} {}", pkg_ids.len()),
+        });
+        let resp = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(asusius_sys::updates_runner::PkTxResult::Success);
+        if matches!(resp, asusius_sys::updates_runner::PkTxResult::Success) {
+            if let Some(ref cb) = self.on_success {
+                cb(method, pkg_ids);
+            }
+        }
+        Box::pin(async move { Ok(resp) })
+    }
+}
+
+#[tokio::test]
+async fn e2e_packagekit_partial_failure_isolates_failed_host_retries_and_persists_history() {
+    use asusius_sys::updates_runner::{prune_installed_from_report, PkTxResult};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+    let td = tempdir().unwrap();
+    let bin = td.path().join("bin");
+    let st_dir = td.path().join("state");
+    let db = td.path().join("dpkg-db.txt");
+    let hist = st_dir.join("updates-history.jsonl");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    fs::write(
+        &db,
+        "openssl:amd64\t3.0.13-1\ncurl:amd64\t8.5.0-1\nproton-vpn-cli:all\t1.0.0\n",
+    )
+    .unwrap();
+
+    write_stub_exe(&bin, "dpkg", "exit 0");
+    write_stub_exe(&bin, "dpkg-query", &format!("cat \"{}\"", db.display()));
+    let _env = EnvPathStateGuard::set(&bin, &st_dir);
+
+    let db_cb = db.clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let pk = Arc::new(MockPackageKitBackend {
+        updates: vec![
+            "openssl;3.0.13-2;amd64;ubuntu-noble-security".into(),
+            "curl;8.5.0-2;amd64;ubuntu-noble-updates".into(),
+            "proton-vpn-cli;1.1.0;all;proton-stable".into(),
+        ],
+        calls: Arc::clone(&calls),
+        responses: Arc::new(Mutex::new(VecDeque::from([
+            PkTxResult::Error {
+                code: 0,
+                detail: "E: https://repo.protonvpn.com/debian stable/main all proton-vpn-cli 1.1.0 is not (yet) available".into(),
+            },
+            PkTxResult::Success,
+        ]))),
+        on_success: Some(Box::new(move |_method, pkg_ids| {
+            let mut lines = String::new();
+            let mut cur = BTreeMap::from([
+                ("openssl:amd64", "3.0.13-1"),
+                ("curl:amd64", "8.5.0-1"),
+                ("proton-vpn-cli:all", "1.0.0"),
+            ]);
+            for pid in pkg_ids {
+                if pid.starts_with("openssl;") {
+                    cur.insert("openssl:amd64", "3.0.13-2");
+                } else if pid.starts_with("curl;") {
+                    cur.insert("curl:amd64", "8.5.0-2");
+                }
+            }
+            for (k, v) in cur {
+                lines.push_str(&format!("{k}\t{v}\n"));
+            }
+            fs::write(&db_cb, lines).unwrap();
+        })),
+    });
+
+    let mk_apt = |name: &str, arch: &str, cur: &str, avail: &str, host: &str| {
+        let mut it = mk_item(&format!("apt:{name}:{arch}"), "apt", None, false, false);
+        it.name = name.into();
+        it.current = Some(cur.into());
+        it.available = Some(avail.into());
+        it.extra.insert("arch".into(), serde_json::json!(arch));
+        it.extra.insert("repo_host".into(), serde_json::json!(host));
+        it.extra.insert(
+            "repo_url".into(),
+            serde_json::json!(format!("https://{host}/deb")),
+        );
+        it
+    };
+    let report = UpdatesReport {
+        checked_ts: 100.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![
+                mk_apt(
+                    "openssl",
+                    "amd64",
+                    "3.0.13-1",
+                    "3.0.13-2",
+                    "security.ubuntu.com",
+                ),
+                mk_apt("curl", "amd64", "8.5.0-1", "8.5.0-2", "archive.ubuntu.com"),
+                mk_apt(
+                    "proton-vpn-cli",
+                    "all",
+                    "1.0.0",
+                    "1.1.0",
+                    "repo.protonvpn.com",
+                ),
+            ],
+            info: BTreeMap::new(),
+            duration_s: 0.1,
+        }],
+        ..Default::default()
+    };
+
+    let runner = SystemUpdatesRunner::default()
+        .with_packagekit(pk)
+        .with_history_path(hist.clone());
+    let rec = runner
+        .apply_with_progress(&report, &ApplySelection::default(), None, |_| {})
+        .await
+        .unwrap();
+
+    // First call included all 3; retry dropped only proton-vpn-cli.
+    let recorded_calls = calls.lock().unwrap();
+    assert_eq!(recorded_calls.len(), 2);
+    assert_eq!(recorded_calls[0].0, "UpdatePackages");
+    assert_eq!(recorded_calls[0].1.len(), 3);
+    assert_eq!(recorded_calls[1].0, "UpdatePackages");
+    assert_eq!(
+        recorded_calls[1].1,
+        vec![
+            "openssl;3.0.13-2;amd64;ubuntu-noble-security",
+            "curl;8.5.0-2;amd64;ubuntu-noble-updates",
+        ]
+    );
+
+    let by_id = |id: &str| rec.items.iter().find(|i| i.id == id).unwrap().clone();
+    assert_eq!(by_id("apt:openssl:amd64").status, "installed");
+    assert_eq!(by_id("apt:openssl:amd64").error, None);
+    assert_eq!(by_id("apt:curl:amd64").status, "installed");
+    assert_eq!(by_id("apt:curl:amd64").error, None);
+    let pv = by_id("apt:proton-vpn-cli:all");
+    assert_eq!(pv.status, "failed");
+    assert!(pv
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("repo.protonvpn.com")));
+
+    let pruned = prune_installed_from_report(&report, &rec);
+    assert_eq!(
+        pruned
+            .items()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["apt:proton-vpn-cli:all"]
+    );
+
+    // Persisted history survives reload
+    let store = UpdatesHistoryStore::new(hist);
+    let loaded = store.read(Some("apt"), None);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].items.len(), 3);
+    assert_eq!(loaded[0].diffs.len(), 2);
+}
+
+#[tokio::test]
+async fn e2e_packagekit_non_retryable_error_and_separate_install_packages_phase() {
+    use asusius_sys::updates_runner::PkTxResult;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+    let td = tempdir().unwrap();
+    let bin = td.path().join("bin");
+    let st_dir = td.path().join("state");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    let db = td.path().join("dpkg-split.txt");
+    fs::write(
+        &db,
+        "openssl:amd64\t3.0.13-1\nlinux-image-generic:amd64\t6.8.0-1\n",
+    )
+    .unwrap();
+    write_stub_exe(&bin, "dpkg", "exit 0");
+    write_stub_exe(&bin, "dpkg-query", &format!("cat \"{}\"", db.display()));
+    let _env = EnvPathStateGuard::set(&bin, &st_dir);
+
+    // Non-retryable auth error (code 13) must NOT retry even if a URL appears in detail.
+    let calls_nr = Arc::new(Mutex::new(Vec::new()));
+    let pk_nr = Arc::new(MockPackageKitBackend {
+        updates: vec![
+            "openssl;3.0.13-2;amd64;sec".into(),
+            "proton-vpn-cli;1.1.0;all;proton".into(),
+        ],
+        calls: Arc::clone(&calls_nr),
+        responses: Arc::new(Mutex::new(VecDeque::from([PkTxResult::Error {
+            code: 13,
+            detail: "Not authorized fetching https://repo.protonvpn.com/deb".into(),
+        }]))),
+        on_success: None,
+    });
+    let mut ossl = mk_item("apt:openssl:amd64", "apt", None, false, false);
+    ossl.name = "openssl".into();
+    ossl.current = Some("3.0.13-1".into());
+    ossl.available = Some("3.0.13-2".into());
+    ossl.extra.insert("arch".into(), serde_json::json!("amd64"));
+    let mut pv = mk_item("apt:proton-vpn-cli:all", "apt", None, false, false);
+    pv.name = "proton-vpn-cli".into();
+    pv.extra.insert("arch".into(), serde_json::json!("all"));
+    pv.extra
+        .insert("repo_host".into(), serde_json::json!("repo.protonvpn.com"));
+    let rep_nr = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![ossl.clone(), pv],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        ..Default::default()
+    };
+    let _ = SystemUpdatesRunner::default()
+        .with_packagekit(pk_nr)
+        .with_history_path(st_dir.join("h1.jsonl"))
+        .apply_with_progress(&rep_nr, &ApplySelection::default(), None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(calls_nr.lock().unwrap().len(), 1);
+
+    // UpdatePackages succeeds, InstallPackages fails -> error ONLY on InstallPackages item
+    let db_split_cb = db.clone();
+    let calls_split = Arc::new(Mutex::new(Vec::new()));
+    let pk_split = Arc::new(MockPackageKitBackend {
+        updates: vec![
+            "openssl;3.0.13-2;amd64;sec".into(),
+            "linux-image-generic;6.8.0-2;amd64;updates".into(),
+        ],
+        calls: Arc::clone(&calls_split),
+        responses: Arc::new(Mutex::new(VecDeque::from([
+            PkTxResult::Success,
+            PkTxResult::Error {
+                code: 15,
+                detail: "dependency resolution failed".into(),
+            },
+        ]))),
+        on_success: Some(Box::new(move |method, _| {
+            if method == "UpdatePackages" {
+                fs::write(
+                    &db_split_cb,
+                    "openssl:amd64\t3.0.13-2\nlinux-image-generic:amd64\t6.8.0-1\n",
+                )
+                .unwrap();
+            }
+        })),
+    });
+    let mut kern = mk_item("apt:linux-image-generic:amd64", "apt", None, false, false);
+    kern.name = "linux-image-generic".into();
+    kern.current = Some("6.8.0-1".into());
+    kern.available = Some("6.8.0-2".into());
+    kern.apply_method = "packagekit-deps".into();
+    kern.extra.insert("arch".into(), serde_json::json!("amd64"));
+    let mut held_pkg = mk_item("apt:held-one:amd64", "apt", None, true, false);
+    held_pkg.name = "held-one".into();
+    let mut phased_pkg = mk_item("apt:phased-one:amd64", "apt", None, false, true);
+    phased_pkg.name = "phased-one".into();
+
+    let rep_split = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![ossl, kern, held_pkg, phased_pkg],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        ..Default::default()
+    };
+    let sel = ApplySelection {
+        install_with_deps_ids: BTreeSet::from(["apt:linux-image-generic:amd64".into()]),
+        ..Default::default()
+    };
+    let rec = SystemUpdatesRunner::default()
+        .with_packagekit(pk_split)
+        .with_history_path(st_dir.join("h2.jsonl"))
+        .apply_with_progress(&rep_split, &sel, None, |_| {})
+        .await
+        .unwrap();
+    let cs = calls_split.lock().unwrap();
+    assert_eq!(cs.len(), 2);
+    assert_eq!(cs[0].0, "UpdatePackages");
+    assert_eq!(cs[0].1, vec!["openssl;3.0.13-2;amd64;sec"]);
+    assert_eq!(cs[1].0, "InstallPackages");
+    assert_eq!(cs[1].1, vec!["linux-image-generic;6.8.0-2;amd64;updates"]);
+    assert_eq!(rec.items.len(), 2); // held & phased excluded
+    assert_eq!(
+        rec.items
+            .iter()
+            .find(|i| i.id == "apt:openssl:amd64")
+            .unwrap()
+            .status,
+        "installed"
+    );
+    assert_eq!(
+        rec.items
+            .iter()
+            .find(|i| i.id == "apt:linux-image-generic:amd64")
+            .unwrap()
+            .status,
+        "failed"
+    );
+}
+
+#[tokio::test]
+async fn e2e_multiarch_i386_apply_readback_and_non_apt_rpm_pacman_apply() {
+    use asusius_sys::updates_runner::{prune_installed_from_report, PkTxResult};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+    let td = tempdir().unwrap();
+    let bin = td.path().join("bin");
+    let st_dir = td.path().join("state");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    let dpkg_db = td.path().join("dpkg-ma.txt");
+    let rpm_db = td.path().join("rpm-ma.txt");
+    fs::write(&dpkg_db, "libc6:i386\t2.39-1\nlibc6:amd64\t2.39-1\n").unwrap();
+    fs::write(&rpm_db, "curl\tx86_64\t8.9.0-1.fc41\n").unwrap();
+    write_stub_exe(&bin, "dpkg", "exit 0");
+    write_stub_exe(
+        &bin,
+        "dpkg-query",
+        &format!("cat \"{}\"", dpkg_db.display()),
+    );
+    write_stub_exe(&bin, "rpm", &format!("cat \"{}\"", rpm_db.display()));
+    let _env = EnvPathStateGuard::set(&bin, &st_dir);
+
+    // 1) Multiarch :i386 only
+    let dpkg_db_cb = dpkg_db.clone();
+    let calls_i386 = Arc::new(Mutex::new(Vec::new()));
+    let pk_i386 = Arc::new(MockPackageKitBackend {
+        updates: vec![
+            "libc6;2.39-2;amd64;updates".into(),
+            "libc6;2.39-2;i386;updates".into(),
+        ],
+        calls: Arc::clone(&calls_i386),
+        responses: Arc::new(Mutex::new(VecDeque::from([PkTxResult::Success]))),
+        on_success: Some(Box::new(move |_, _| {
+            fs::write(&dpkg_db_cb, "libc6:i386\t2.39-2\nlibc6:amd64\t2.39-1\n").unwrap();
+        })),
+    });
+    let mut libc_amd = mk_item("apt:libc6:amd64", "apt", None, false, false);
+    libc_amd.name = "libc6".into();
+    libc_amd.current = Some("2.39-1".into());
+    libc_amd.available = Some("2.39-2".into());
+    libc_amd
+        .extra
+        .insert("arch".into(), serde_json::json!("amd64"));
+    let mut libc_i386 = mk_item("apt:libc6:i386:i386", "apt", None, false, false);
+    libc_i386.name = "libc6:i386".into();
+    libc_i386.current = Some("2.39-1".into());
+    libc_i386.available = Some("2.39-2".into());
+    libc_i386
+        .extra
+        .insert("arch".into(), serde_json::json!("i386"));
+    let rep_ma = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "apt".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![libc_amd, libc_i386],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        ..Default::default()
+    };
+    let sel = ApplySelection {
+        excluded_ids: BTreeSet::from(["apt:libc6:amd64".into()]),
+        ..Default::default()
+    };
+    let rec_ma = SystemUpdatesRunner::default()
+        .with_packagekit(pk_i386)
+        .with_history_path(st_dir.join("ma.jsonl"))
+        .apply_with_progress(&rep_ma, &sel, None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        calls_i386.lock().unwrap()[0].1,
+        vec!["libc6;2.39-2;i386;updates"]
+    );
+    assert_eq!(rec_ma.items[0].status, "installed");
+    let pruned = prune_installed_from_report(&rep_ma, &rec_ma);
+    assert_eq!(
+        pruned
+            .items()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["apt:libc6:amd64"]
+    );
+
+    // 2) Non-APT dnf verify via rpm + pacman recovery hint on lock error
+    let rpm_db_cb = rpm_db.clone();
+    let calls_dnf = Arc::new(Mutex::new(Vec::new()));
+    let pk_dnf = Arc::new(MockPackageKitBackend {
+        updates: vec!["curl;8.10.0-1.fc41;x86_64;updates".into()],
+        calls: Arc::clone(&calls_dnf),
+        responses: Arc::new(Mutex::new(VecDeque::from([PkTxResult::Success]))),
+        on_success: Some(Box::new(move |_, _| {
+            fs::write(&rpm_db_cb, "curl\tx86_64\t8.10.0-1.fc41\n").unwrap();
+        })),
+    });
+    let mut dnf_curl = mk_item("dnf:curl:x86_64", "dnf", None, false, false);
+    dnf_curl.name = "curl".into();
+    dnf_curl.current = Some("8.9.0-1.fc41".into());
+    dnf_curl.available = Some("8.10.0-1.fc41".into());
+    dnf_curl
+        .extra
+        .insert("pkg_name".into(), serde_json::json!("curl"));
+    dnf_curl
+        .extra
+        .insert("arch".into(), serde_json::json!("x86_64"));
+    let rep_dnf = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "dnf".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![dnf_curl],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        ..Default::default()
+    };
+    let rec_dnf = SystemUpdatesRunner::default()
+        .with_packagekit(pk_dnf)
+        .with_history_path(st_dir.join("dnf.jsonl"))
+        .apply_with_progress(&rep_dnf, &ApplySelection::default(), None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(calls_dnf.lock().unwrap()[0].2, "dnf");
+    assert_eq!(rec_dnf.items[0].status, "installed");
+    assert_eq!(
+        rec_dnf.items[0].observed_version.as_deref(),
+        Some("8.10.0-1.fc41")
+    );
+
+    let root_lock = td.path().join("arch-root");
+    fs::create_dir_all(root_lock.join("var/lib/pacman")).unwrap();
+    fs::write(root_lock.join("var/lib/pacman/db.lck"), "").unwrap();
+    let pk_pac = Arc::new(MockPackageKitBackend {
+        updates: vec!["mesa;25.0.1-1;x86_64;extra".into()],
+        calls: Arc::new(Mutex::new(Vec::new())),
+        responses: Arc::new(Mutex::new(VecDeque::from([PkTxResult::Error {
+            code: 46,
+            detail: "cannot get lock".into(),
+        }]))),
+        on_success: None,
+    });
+    let mut pac_mesa = mk_item("pacman:mesa", "pacman", None, false, false);
+    pac_mesa.name = "mesa".into();
+    pac_mesa
+        .extra
+        .insert("pkg_name".into(), serde_json::json!("mesa"));
+    let rep_pac = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "pacman".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items: vec![pac_mesa],
+            info: BTreeMap::new(),
+            duration_s: 0.0,
+        }],
+        ..Default::default()
+    };
+    let rec_pac = SystemUpdatesRunner::default()
+        .with_sysfs(SysfsBackend::with_root(&root_lock))
+        .with_packagekit(pk_pac)
+        .with_history_path(st_dir.join("pac.jsonl"))
+        .apply_with_progress(&rep_pac, &ApplySelection::default(), None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(rec_pac.items[0].status, "failed");
+    assert!(rec_pac.items[0]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("sudo rm /var/lib/pacman/db.lck")));
+}
+
+#[test]
+fn fwupd_device_id_release_flags_power_prereq_and_prune_reboot_propagation() {
+    use asusius_sys::updates_runner::{
+        check_firmware_power_prereq, prune_installed_from_report, validate_fwupd_device_id,
+    };
+
+    for bad in [
+        "", "   ", "-f", "--force", "a/b", "../etc", "id;sh", "a b", "id\n",
+    ] {
+        assert!(
+            validate_fwupd_device_id(bad).is_err(),
+            "device id should be rejected: {bad:?}"
+        );
+    }
+    assert!(validate_fwupd_device_id(&"a".repeat(129)).is_err());
+    assert!(validate_fwupd_device_id("0123456789abcdef0123456789abcdef01234567").is_ok());
+    assert!(validate_fwupd_device_id("uefi-1_a:b.c").is_ok());
+
+    // Release-level Flags on a non-BIOS/EC dock device must enforce require_ac & needs_reboot
+    let json = r#"{
+      "Devices": [{
+        "DeviceId": "dock-01",
+        "Name": "USB-C Dock Controller",
+        "Version": "1.0",
+        "Releases": [{
+          "Version": "1.1",
+          "Flags": ["require-ac", "needs-reboot"]
+        }]
+      }]
+    }"#;
+    let items = parse_fwupd_json(json).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].needs_reboot);
+    assert_eq!(
+        items[0].extra.get("require_ac").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        items[0]
+            .extra
+            .get("min_battery_pct")
+            .and_then(|v| v.as_u64()),
+        Some(30)
+    );
+
+    // AC/battery threshold matrix
+    let td = tempdir().unwrap();
+    let sys = td.path();
+    fs::create_dir_all(sys.join("sys/class/power_supply/AC0")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/power_supply/BAT0")).unwrap();
+    fs::write(sys.join("sys/class/power_supply/AC0/type"), "Mains\n").unwrap();
+    fs::write(sys.join("sys/class/power_supply/BAT0/type"), "Battery\n").unwrap();
+    let sb = SysfsBackend::with_root(sys);
+
+    fs::write(sys.join("sys/class/power_supply/AC0/online"), "0\n").unwrap();
+    fs::write(
+        sys.join("sys/class/power_supply/BAT0/status"),
+        "Discharging\n",
+    )
+    .unwrap();
+    fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "90\n").unwrap();
+    assert!(check_firmware_power_prereq(&sb, &items[0]).is_err());
+
+    fs::write(sys.join("sys/class/power_supply/AC0/online"), "1\n").unwrap();
+    fs::write(sys.join("sys/class/power_supply/BAT0/status"), "Charging\n").unwrap();
+    fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "25\n").unwrap();
+    assert!(check_firmware_power_prereq(&sb, &items[0]).is_err());
+
+    fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "30\n").unwrap();
+    assert!(check_firmware_power_prereq(&sb, &items[0]).is_ok());
+
+    let mut custom_min = items[0].clone();
+    custom_min
+        .extra
+        .insert("min_battery_pct".into(), serde_json::json!(50));
+    fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "40\n").unwrap();
+    assert!(check_firmware_power_prereq(&sb, &custom_min).is_err());
+    fs::write(sys.join("sys/class/power_supply/BAT0/capacity"), "55\n").unwrap();
+    assert!(check_firmware_power_prereq(&sb, &custom_min).is_ok());
+
+    // prune_installed_from_report preserves failed/pending/skipped/unverified and propagates reboot
+    let mut keep_failed = mk_item("apt:f:amd64", "apt", None, false, false);
+    keep_failed.name = "f".into();
+    let mut keep_skipped = mk_item("apt:s:amd64", "apt", None, false, false);
+    keep_skipped.name = "s".into();
+    let mut keep_unver = mk_item("apt:u:amd64", "apt", None, false, false);
+    keep_unver.name = "u".into();
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![
+            SourceResult {
+                source: "fwupd".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![items[0].clone()],
+                info: BTreeMap::new(),
+                duration_s: 0.0,
+            },
+            SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![keep_failed, keep_skipped, keep_unver],
+                info: BTreeMap::new(),
+                duration_s: 0.0,
+            },
+        ],
+        ..Default::default()
+    };
+    let rec = UpdateRunRecord {
+        started_ts: 1.0,
+        finished_ts: 2.0,
+        trigger: "manual".into(),
+        reboot_required: true,
+        items: vec![
+            UpdateRunItem {
+                id: "fwupd:dock-01".into(),
+                source: "fwupd".into(),
+                name: "USB-C Dock Controller".into(),
+                status: "restart".into(),
+                ..Default::default()
+            },
+            UpdateRunItem {
+                id: "apt:f:amd64".into(),
+                source: "apt".into(),
+                name: "f".into(),
+                status: "failed".into(),
+                ..Default::default()
+            },
+            UpdateRunItem {
+                id: "apt:s:amd64".into(),
+                source: "apt".into(),
+                name: "s".into(),
+                status: "skipped".into(),
+                ..Default::default()
+            },
+            UpdateRunItem {
+                id: "apt:u:amd64".into(),
+                source: "apt".into(),
+                name: "u".into(),
+                status: "unverified".into(),
+                ..Default::default()
+            },
+        ],
+        diffs: Vec::new(),
+    };
+    let pruned = prune_installed_from_report(&rep, &rec);
+    assert!(pruned.reboot_required);
+    assert_eq!(pruned.reboot_reasons, vec!["USB-C Dock Controller"]);
+    assert_eq!(
+        pruned
+            .items()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["apt:f:amd64", "apt:s:amd64", "apt:u:amd64"]
+    );
+}
+
+#[test]
+fn updates_history_store_refuses_symlink_target() {
+    let td = tempdir().unwrap();
+    let victim = td.path().join("victim.txt");
+    fs::write(&victim, "untouched\n").unwrap();
+    let link = td.path().join("updates-history.jsonl");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+    let store = UpdatesHistoryStore::new(link);
+    let rec = UpdateRunRecord {
+        started_ts: 1.0,
+        finished_ts: 2.0,
+        trigger: "manual".into(),
+        reboot_required: false,
+        items: Vec::new(),
+        diffs: Vec::new(),
+    };
+    assert!(store.append(&rec).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+    assert!(store.read(None, None).is_empty());
+}

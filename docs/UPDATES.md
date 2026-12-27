@@ -7,7 +7,7 @@ the laptop that needs an update, grouped by source:
 
 | Source | How it is read (no root, changes nothing) | How it is applied |
 |---|---|---|
-| System packages (`apt` on Debian/Ubuntu; read-only `dnf`/`dnf5`, `pacman`, `zypper` detection on Fedora/Arch/openSUSE) | APT `GetUpdates`/`apt-get -s` & dpkg queries (read-only) | PackageKit `UpdatePackages` (polkit) where supported |
+| System packages (`apt` on Debian/Ubuntu; `dnf`/`dnf5`, `pacman`, `zypper` on Fedora/Arch/openSUSE) | Read-only APT `apt-get -s`/`dpkg`, `dnf5 check-upgrade` / `dnf check-update` (+ advisory & `rpm -q`), `pacman -Qu`, `zypper --no-refresh list-updates` | PackageKit `UpdatePackages` / `InstallPackages` (polkit) with per-host failure isolation and `dpkg-query` / `rpm` / `pacman` version readback |
 | Snaps | snapd REST on `/run/snapd.socket`: `/v2/snaps` + `/v2/find?select=refresh` | snapd `POST /v2/snaps` with `X-Allow-Interaction` (polkit) |
 | Flatpak (system and per-user) | `flatpak remote-ls --updates --cached` (offline-safe) + `flatpak list` | `flatpak update --user` (no prompt) / `--system` (flatpak's helper, polkit) |
 | Firmware (BIOS/UEFI, EC, Thunderbolt, webcam, Secure Boot dbx…) | fwupd D-Bus `GetDevices`, `GetUpgrades` per updatable device, `GetRemotes` for the LVFS metadata age | download the cabinet from the LVFS (https, checksum from the metadata), fwupd `Install` (fwupd verifies the signature; polkit) |
@@ -136,20 +136,46 @@ asusius services start|stop|restart|enable|disable NAME [--user] [--dry-run]
 
 ## Tests and screenshots
 
-`tests/test_updates.py`, `tests/test_updates_live.py` and `tests/test_backend_audit.py` feed every parser recorded output
-(`tests/fixtures/updates/`), test the notification dedupe, the scheduler cadence and its
-"installed outside Asusius" detection, the kept-back classifier, the verifier (a backend
-claiming success with unchanged versions is reported as still pending), the history
-writer/reader/rotation and the end-to-end runner in fake mode; `tests/test_services.py`
-covers the services safety rules and the D-Bus calls against recorders; a stand-in snapd
-runs on a private socket. Actions are only exercised in fake mode (`ASUSIUS_FAKE_ROOT`),
-where they are written to a log. Streaming/cancellation logic also runs against a harmless
-Python child standing in for Flatpak; no real update backend is mutated. `tests/ui/screenshots_system.py` renders both pages (dark
-and light) with fake data and drives an update-all and a service start through their
-confirmations, capturing the live progress panel, the verified result with one still-pending
-item, and the history section.
+The Rust updates stack is exercised by integration tests using fake roots, loopback HTTP/proxy
+listeners, mocked PackageKit transactions, and stubbed package-manager binaries (no real package
+or firmware mutations):
+
+- `crates/asusius-sys/tests/updates_runner_tests.rs` — APT/multiarch `:i386`, kept-back/phased
+  reconciliation, `dnf`/`dnf5` (wrapped lines, obsoleting sections, security advisories), `pacman`
+  (`[ignored]` packages, db lock), `zypper` (pipe table, XML with `<!DOCTYPE`/`<!ENTITY` rejection,
+  `zypp.pid` lock), distro recovery diagnostics, PackageKit partial-failure isolation and retry,
+  `fwupd` device-ID validation and AC/battery prerequisites, cache pruning, and history persistence.
+- `crates/asusius-sys/tests/updates_sys_tests.rs` — deb822 `.sources` (`Enabled: no`, `Types: deb-src`,
+  multi-URI, CRLF), malformed/duplicate/local `file://`/`cdrom:` URIs, IPv6 and non-standard ports,
+  `Acquire::http(s)::Proxy`/`DIRECT`/per-host/`NO_PROXY` overrides, Happy Eyeballs, `snapd` timeouts,
+  and changelog/CVE sanitization.
+- `crates/asusius-gui/tests/stage3_pages_tests.rs` — GUI selection counts, recovery diagnostic
+  aggregation, diff reconciliation, and unreachable-repo filtering.
 
 ![Updates](screenshots/updates-dark.png) ![Services](screenshots/services-light.png)
+
+## Non-APT parity and distro recovery
+
+On non-Debian hosts, `check_apt_or_distro` emits the native source name (`dnf`, `pacman`, or
+`zypper`), queries installed versions via `rpm -q` or `pacman -Q`, and routes applies through
+PackageKit (`UpdatePackages` / `InstallPackages`) with post-apply version verification:
+
+- **Fedora / RHEL (`dnf5` / `dnf`)**: parses both DNF4 and DNF5 headers, wrapped two-line rows,
+  `Obsoleting Packages` sections (excluded from normal upgrades), `@System` pseudo-repos, and
+  `advisory list` / `updateinfo` security advisories. Detects unfinished transactions, SQLite
+  history journals, and duplicate packages (`sudo dnf[5] distro-sync` or `sudo rpm --rebuilddb`)
+  without treating the permanent `var/lib/rpm/.rpm.lock` file as an error.
+- **Arch (`pacman`)**: parses `pacman -Qu`, flags `[ignored]` packages as held/waiting with
+  `apply_method = "none"`, treats empty exit code `1` as up-to-date, and detects
+  `/var/lib/pacman/db.lck` (`sudo rm /var/lib/pacman/db.lck` after verifying no active process).
+- **openSUSE (`zypper`)**: runs `zypper --non-interactive --no-refresh list-updates`, parses
+  pipe-delimited tables (marking locked `vl` rows as waiting) and XML output (strictly rejecting
+  `<!DOCTYPE` / `<!ENTITY`), and detects active vs. stale `/run/zypp.pid` locks.
+
+Repository pre-flight skips `Types: deb-src`-only and `Enabled: no/false/0` deb822 stanzas, ignores
+local `file://`/`cdrom:`/`copy:` origins, strips IPv6 brackets for DNS/TLS while sending RFC 9110
+`Host` headers for non-standard ports, respects `Acquire::http(s)::Proxy`, global `DIRECT`,
+per-host overrides, and `NO_PROXY`, and isolates unreachable origins by `(host, port)`.
 
 
 ## Transaction safety and verification limits
