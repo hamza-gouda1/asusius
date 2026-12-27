@@ -901,6 +901,8 @@ async fn b4_drains_large_stderr_without_stalling_and_times_out_silent_child() {
     use asusius_sys::updates_runner::{stream_command_progress_with_timeout, CancelPolicy};
     use tokio::process::Command;
 
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+
     // 1) Child emits one stdout line, closes stdout, and writes 512 KiB to stderr (no newlines!).
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -1505,4 +1507,439 @@ async fn apply_with_progress_reconciles_already_installed_apt_without_pk_error()
         rec.items[0].observed_version.as_deref(),
         Some("2.39-0ubuntu8.14")
     );
+}
+
+#[test]
+fn non_apt_dnf_check_update_handles_dnf4_dnf5_obsoleting_wrapped_and_advisories() {
+    use asusius_sys::updates_runner::{
+        annotate_dnf_security_advisories, classify_package_kind, parse_dnf_check_update,
+        parse_dnf_security_advisories, strip_rpm_nevra_to_name,
+    };
+
+    assert_eq!(classify_package_kind("kernel-core"), ("kernel", true));
+    assert_eq!(classify_package_kind("kernel-firmware"), ("system", true));
+    assert_eq!(classify_package_kind("glibc"), ("system", true));
+    assert_eq!(classify_package_kind("ucode-intel"), ("system", true));
+    assert_eq!(classify_package_kind("amd-ucode"), ("system", true));
+    assert_eq!(classify_package_kind("linux-lts"), ("kernel", true));
+    assert_eq!(
+        strip_rpm_nevra_to_name("openssl-libs-1:3.2.2-9.fc41.x86_64").as_deref(),
+        Some("openssl-libs")
+    );
+
+    let dnf_text = "\
+Updating and loading repositories:
+Repositories loaded.
+Last metadata expiration check: 0:12:34 ago on Mon 01 Jan 2026 12:00:00 PM UTC.
+Package                               Arch    Version                     Repository
+kernel-core.x86_64                    6.14.2-300.fc41             updates
+openssl-libs.x86_64                   1:3.2.2-9.fc41              updates-security
+very-long-package-name-for-wrapping-test.noarch
+                                      2.1.0-1.fc41                updates
+curl                                  x86_64  8.9.1-3.fc41        updates
+curl.x86_64                           8.9.1-3.fc41                updates
+installed-only.x86_64                 1.0.0-1.fc41                @System
+Security: kernel-core-6.14.2-300.fc41.x86_64 is an installed security update
+
+Obsoleting packages
+new-pkg.x86_64                        2.0.0-1.fc41                updates
+    old-pkg.x86_64                    1.0.0-1.fc41                @System
+";
+    let mut items = parse_dnf_check_update(dnf_text);
+    let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "dnf:curl:x86_64",
+            "dnf:kernel-core:x86_64",
+            "dnf:openssl-libs:x86_64",
+            "dnf:very-long-package-name-for-wrapping-test:noarch",
+        ]
+    );
+    let openssl = items.iter().find(|i| i.name == "openssl-libs").unwrap();
+    assert!(openssl.security);
+    let kernel = items.iter().find(|i| i.name == "kernel-core").unwrap();
+    assert_eq!(kernel.kind, "kernel");
+    assert!(kernel.needs_reboot);
+
+    // DNF4 updateinfo + DNF5 advisory list formats
+    let dnf4_adv = "\
+Last metadata expiration check: 0:01:00 ago on Mon 01 Jan 2026 12:00:00 PM UTC.
+FEDORA-2026-0001 Important/Sec. curl-8.9.1-3.fc41.x86_64
+";
+    let dnf5_adv = "\
+Name               Type      Severity   Package                               Issued
+FEDORA-2026-0002   security  Critical   kernel-core-6.14.2-300.fc41.x86_64    2026-01-01 00:00:00
+";
+    let m4 = parse_dnf_security_advisories(dnf4_adv);
+    assert_eq!(m4.get("curl"), Some(&vec!["FEDORA-2026-0001".to_string()]));
+    let m5 = parse_dnf_security_advisories(dnf5_adv);
+    assert_eq!(
+        m5.get("kernel-core"),
+        Some(&vec!["FEDORA-2026-0002".to_string()])
+    );
+
+    annotate_dnf_security_advisories(&mut items, &format!("{dnf4_adv}\n{dnf5_adv}"));
+    let curl = items.iter().find(|i| i.name == "curl").unwrap();
+    assert!(curl.security);
+    assert_eq!(
+        curl.extra.get("issues"),
+        Some(&serde_json::json!(["FEDORA-2026-0001"]))
+    );
+    let kernel_after = items.iter().find(|i| i.name == "kernel-core").unwrap();
+    assert!(kernel_after.security);
+}
+
+#[test]
+fn non_apt_pacman_qu_handles_ignored_packages_and_diagnostics() {
+    use asusius_sys::updates_runner::parse_pacman_qu;
+
+    let text = "\
+warning: database file for 'core' does not exist
+:: Synchronizing package databases...
+linux 6.14.1.arch1-1 -> 6.14.2.arch1-1
+mesa 1:25.0.0-1 -> 1:25.0.1-1 [ignored]
+mesa 1:25.0.0-1 -> 1:25.0.1-1 [ignored]
+-bad-name 1.0-1 -> 2.0-1
+error: failed to retrieve some files
+";
+    let items = parse_pacman_qu(text);
+    assert_eq!(items.len(), 2);
+
+    let linux = items.iter().find(|i| i.name == "linux").unwrap();
+    assert_eq!(linux.apply_method, "packagekit");
+    assert!(linux.needs_reboot);
+    assert!(!item_is_waiting(linux));
+
+    let mesa = items.iter().find(|i| i.name == "mesa").unwrap();
+    assert_eq!(mesa.apply_method, "none");
+    assert!(item_is_waiting(mesa));
+    assert_eq!(mesa.extra.get("held").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        mesa.extra
+            .get("blocker")
+            .and_then(|b| b.get("blocker"))
+            .and_then(|v| v.as_str()),
+        Some("held")
+    );
+
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![SourceResult {
+            source: "pacman".into(),
+            available: true,
+            reason: String::new(),
+            error: String::new(),
+            items,
+            info: BTreeMap::new(),
+            duration_s: 0.1,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(rep.update_count(), 1);
+    let sel = filter_selected_items(&rep, &ApplySelection::default());
+    assert_eq!(sel.len(), 1);
+    assert_eq!(sel[0].id, "pacman:linux");
+}
+
+#[test]
+fn non_apt_zypper_lu_parses_table_xml_and_rejects_xxe() {
+    use asusius_sys::updates_runner::parse_zypper_lu;
+
+    let table = "\
+Loading repository data...
+Reading installed packages...
+
+S  | Repository                 | Name            | Current Version | Available Version | Arch
+---+----------------------------+-----------------+-----------------+-------------------+-------
+v  | repo-oss                   | curl            | 8.9.0-1.1       | 8.10.0-1.1        | x86_64
+v  | repo-security              | openssl-3       | 3.1.4-1.1       | 3.1.5-1.1         | x86_64
+vl | repo-oss                   | mesa            | 24.3.0-1.1      | 25.0.0-1.1        | x86_64
+v  | repo-oss                   | kernel-default  | 6.13.0-1.1      | 6.14.0-1.1        | x86_64
+";
+    let items = parse_zypper_lu(table);
+    assert_eq!(items.len(), 4);
+    let ossl = items.iter().find(|i| i.name == "openssl-3").unwrap();
+    assert!(ossl.security);
+    assert_eq!(ossl.id, "zypper:openssl-3:x86_64");
+    let mesa = items.iter().find(|i| i.name == "mesa").unwrap();
+    assert_eq!(mesa.apply_method, "none");
+    assert!(item_is_waiting(mesa));
+    let kern = items.iter().find(|i| i.name == "kernel-default").unwrap();
+    assert!(kern.needs_reboot);
+    assert_eq!(kern.kind, "kernel");
+
+    let xml = r#"<?xml version='1.0'?>
+<stream>
+<update-status version="0.6">
+<update-list>
+<update name="curl" edition="8.10.0-1.1" edition-old="8.9.0-1.1" arch="x86_64" kind="package" category="security">
+<source alias="repo-security &amp; main"/>
+</update>
+</update-list>
+</update-status>
+</stream>"#;
+    let xml_items = parse_zypper_lu(xml);
+    assert_eq!(xml_items.len(), 1);
+    assert!(xml_items[0].security);
+    assert_eq!(
+        xml_items[0].extra.get("origin").and_then(|v| v.as_str()),
+        Some("repo-security & main")
+    );
+
+    let xxe = r#"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><stream><update name="&xxe;" edition="1.0" arch="x86_64" kind="package"/></stream>"#;
+    assert!(parse_zypper_lu(xxe).is_empty());
+}
+
+#[test]
+fn distro_recovery_diagnostics_detect_locks_transactions_and_avoid_rpm_lock_false_positive() {
+    use asusius_sys::updates_runner::{
+        detect_dnf_interrupted_transaction, detect_pacman_db_lock, detect_zypper_lock,
+        parse_dnf_duplicates, parse_dnf_transaction_error, parse_pacman_lock_error,
+        parse_zypper_lock_error, report_non_apt_recovery_diagnostics, report_recovery_diagnostics,
+    };
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+
+    // RPM keeps .rpm.lock permanently on disk; must NOT trigger recovery warning.
+    fs::create_dir_all(root.join("var/lib/rpm")).unwrap();
+    fs::write(root.join("var/lib/rpm/.rpm.lock"), "").unwrap();
+    assert!(detect_dnf_interrupted_transaction(root, true, None).is_none());
+
+    // DNF journal / duplicates DO trigger warning.
+    fs::create_dir_all(root.join("var/lib/dnf5")).unwrap();
+    fs::write(
+        root.join("var/lib/dnf5/transaction_history.sqlite-journal"),
+        "j",
+    )
+    .unwrap();
+    let dups = "curl-8.9.0-1.fc41.x86_64 is a duplicate with curl-8.8.0-1.fc41.x86_64\n";
+    assert_eq!(parse_dnf_duplicates(dups), vec!["curl-8.9.0-1.fc41.x86_64"]);
+    let dnf_diag = detect_dnf_interrupted_transaction(root, true, Some(dups)).unwrap();
+    assert_eq!(dnf_diag.manager, "dnf");
+    assert_eq!(dnf_diag.command, "sudo dnf5 distro-sync");
+    assert!(dnf_diag
+        .affected
+        .contains(&"curl-8.9.0-1.fc41.x86_64".to_string()));
+    assert_eq!(
+        parse_dnf_transaction_error("error: rpmdb open failed", false)
+            .unwrap()
+            .command,
+        "sudo rpm --rebuilddb"
+    );
+
+    // Pacman db.lck
+    fs::create_dir_all(root.join("var/lib/pacman")).unwrap();
+    assert!(detect_pacman_db_lock(root).is_none());
+    fs::write(root.join("var/lib/pacman/db.lck"), "").unwrap();
+    let pac_diag = detect_pacman_db_lock(root).unwrap();
+    assert_eq!(pac_diag.command, "sudo rm /var/lib/pacman/db.lck");
+    assert!(parse_pacman_lock_error(
+        "error: failed to init transaction (unable to lock database)"
+    ));
+
+    // Zypper active vs stale lock
+    fs::create_dir_all(root.join("run")).unwrap();
+    fs::write(root.join("run/zypp.pid"), "4242\n").unwrap();
+    let stale_z = detect_zypper_lock(root).unwrap();
+    assert_eq!(stale_z.command, "sudo rm /run/zypp.pid");
+    fs::create_dir_all(root.join("proc/4242")).unwrap();
+    let active_z = detect_zypper_lock(root).unwrap();
+    assert!(active_z.command.contains("ps -p 4242"));
+    assert!(parse_zypper_lock_error(
+        "System management is locked by the application with pid 991 (zypper)."
+    )
+    .unwrap()
+    .command
+    .contains("ps -p 991"));
+
+    // Unified report_recovery_diagnostics + non-APT filter
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![
+            SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([(
+                    "dpkg_unconfigured".into(),
+                    serde_json::json!(["linux-headers-generic"]),
+                )]),
+                duration_s: 0.0,
+            },
+            SourceResult {
+                source: "pacman".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([("recovery".into(), serde_json::json!([pac_diag]))]),
+                duration_s: 0.0,
+            },
+        ],
+        ..Default::default()
+    };
+    let all = report_recovery_diagnostics(&rep);
+    assert_eq!(all.len(), 2);
+    let non_apt = report_non_apt_recovery_diagnostics(&rep);
+    assert_eq!(non_apt.len(), 1);
+    assert_eq!(non_apt[0].manager, "pacman");
+}
+
+struct IsolatedPathGuard {
+    old_path: Option<std::ffi::OsString>,
+}
+
+impl IsolatedPathGuard {
+    fn set_only(bin_dir: &std::path::Path) -> Self {
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", bin_dir);
+        Self { old_path }
+    }
+}
+
+impl Drop for IsolatedPathGuard {
+    fn drop(&mut self) {
+        match &self.old_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn check_apt_or_distro_supports_dnf5_dnf_pacman_zypper_and_missing_manager() {
+    let _lock = RUNNER_ENV_LOCK.lock().await;
+    let runner = SystemUpdatesRunner::default();
+
+    // 1) dnf5 with rpm -q version lookup, advisory annotation, and journal recovery
+    {
+        let td = tempdir().unwrap();
+        let bin = td.path().join("bin");
+        let root = td.path().join("root");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(root.join("var/lib/dnf5")).unwrap();
+        fs::write(
+            root.join("var/lib/dnf5/transaction_history.sqlite-journal"),
+            "j",
+        )
+        .unwrap();
+        write_stub_exe(
+            &bin,
+            "dnf5",
+            "case \"$1\" in\n\
+             check-upgrade) printf 'curl.x86_64 8.10.0-1.fc41 updates\\n'; exit 100;;\n\
+             advisory) printf 'FEDORA-2026-9999 security High curl-8.10.0-1.fc41.x86_64 2026-01-01\\n'; exit 0;;\n\
+             check) exit 0;;\n\
+             esac",
+        );
+        write_stub_exe(&bin, "rpm", "printf 'curl\\tx86_64\\t8.9.0-1.fc41\\n'");
+        let _p = IsolatedPathGuard::set_only(&bin);
+        let res = runner.check_apt_or_distro(&root).await;
+        assert_eq!(res.source, "dnf");
+        assert!(res.available);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].current.as_deref(), Some("8.9.0-1.fc41"));
+        assert!(res.items[0].security);
+        assert!(res.info.contains_key("recovery"));
+    }
+
+    // 2) pacman: empty exit 1 is NOT an error; db.lck emits recovery
+    {
+        let td = tempdir().unwrap();
+        let bin = td.path().join("bin");
+        let root = td.path().join("root");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(root.join("var/lib/pacman")).unwrap();
+        fs::write(root.join("var/lib/pacman/db.lck"), "").unwrap();
+        write_stub_exe(&bin, "pacman", "exit 1");
+        let _p = IsolatedPathGuard::set_only(&bin);
+        let res = runner.check_apt_or_distro(&root).await;
+        assert_eq!(res.source, "pacman");
+        assert!(res.error.is_empty());
+        assert!(res.items.is_empty());
+        assert!(res.info.contains_key("recovery"));
+    }
+
+    // 3) zypper: exit 100 parses updates, exit 7 reports lock recovery
+    {
+        let td = tempdir().unwrap();
+        let bin = td.path().join("bin");
+        let root = td.path().join("root");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        write_stub_exe(
+            &bin,
+            "zypper",
+            "printf 'v | repo-oss | curl | 8.9.0-1.1 | 8.10.0-1.1 | x86_64\\n'; exit 100",
+        );
+        let _p = IsolatedPathGuard::set_only(&bin);
+        let res = runner.check_apt_or_distro(&root).await;
+        assert_eq!(res.source, "zypper");
+        assert_eq!(res.items.len(), 1);
+        assert!(res.error.is_empty());
+
+        write_stub_exe(
+            &bin,
+            "zypper",
+            "printf 'System management is locked by the application with pid 777 (zypper).\\n' >&2; exit 7",
+        );
+        let locked = runner.check_apt_or_distro(&root).await;
+        assert_eq!(locked.source, "zypper");
+        assert!(!locked.error.is_empty());
+        assert!(locked.info.contains_key("recovery"));
+    }
+
+    // 4) No package manager found
+    {
+        let td = tempdir().unwrap();
+        let empty = td.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let _p = IsolatedPathGuard::set_only(&empty);
+        let res = runner.check_apt_or_distro(&empty).await;
+        assert!(!res.available);
+    }
+}
+
+#[test]
+fn classify_packagekit_pkg_ids_matches_non_apt_sources() {
+    use asusius_sys::updates_runner::classify_packagekit_pkg_ids;
+
+    let mut pac = mk_item("pacman:mesa", "pacman", None, false, false);
+    pac.extra
+        .insert("pkg_name".into(), serde_json::json!("mesa"));
+    let mut dnf_x86 = mk_item("dnf:curl:x86_64", "dnf", None, false, false);
+    dnf_x86.name = "curl".into();
+    dnf_x86
+        .extra
+        .insert("pkg_name".into(), serde_json::json!("curl"));
+    dnf_x86
+        .extra
+        .insert("arch".into(), serde_json::json!("x86_64"));
+    let mut zyp = mk_item("zypper:openssl-3:x86_64", "zypper", None, false, false);
+    zyp.name = "openssl-3".into();
+    zyp.extra
+        .insert("pkg_name".into(), serde_json::json!("openssl-3"));
+    zyp.extra.insert("arch".into(), serde_json::json!("x86_64"));
+
+    let pk_ids = vec![
+        "mesa;1:25.0.1-1;x86_64;extra".into(),
+        "curl;8.10.0-1.fc41;i686;updates".into(),
+        "curl;8.10.0-1.fc41;x86_64;updates".into(),
+        "openssl-3;3.1.5-1.1;x86_64;repo-security".into(),
+    ];
+    let items = vec![&pac, &dnf_x86, &zyp];
+    let (upd, inst) = classify_packagekit_pkg_ids(&pk_ids, &items, &BTreeSet::new());
+    assert_eq!(
+        upd,
+        vec![
+            "mesa;1:25.0.1-1;x86_64;extra",
+            "curl;8.10.0-1.fc41;x86_64;updates",
+            "openssl-3;3.1.5-1.1;x86_64;repo-security",
+        ]
+    );
+    assert!(inst.is_empty());
 }

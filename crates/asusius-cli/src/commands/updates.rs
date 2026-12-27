@@ -78,10 +78,12 @@ pub enum UpdatesSub {
     },
 }
 
-fn norm_source(s: &str) -> &str {
-    match s.to_ascii_lowercase().as_str() {
-        "firmware" => "fwupd",
-        _ => s,
+fn norm_source(s: &str) -> String {
+    let low = s.to_ascii_lowercase();
+    if low == "firmware" {
+        "fwupd".into()
+    } else {
+        low
     }
 }
 
@@ -103,6 +105,9 @@ fn format_report_text(rep: &UpdatesReport) -> String {
                 it.available.as_deref().unwrap_or("?")
             ));
         }
+    }
+    for diag in asusius_sys::updates_runner::report_recovery_diagnostics(rep) {
+        lines.push(format!("[RECOVERY] {}: {}", diag.title, diag.command));
     }
     lines.join("\n")
 }
@@ -217,7 +222,7 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
             )
         }
         UpdatesSub::Refresh { source } => {
-            let wanted: Vec<String> = source.iter().map(|s| norm_source(s).to_string()).collect();
+            let wanted: Vec<String> = source.iter().map(|s| norm_source(s)).collect();
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -322,8 +327,7 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
                 Ok(r) => r,
                 Err(e) => return (1, format!("error: {e}")),
             };
-            let srcs_norm: Vec<String> =
-                source.iter().map(|s| norm_source(s).to_string()).collect();
+            let srcs_norm: Vec<String> = source.iter().map(|s| norm_source(s)).collect();
             let mut sel = ApplySelection {
                 excluded_repos: exclude_repo.into_iter().collect(),
                 dry_run,
@@ -398,7 +402,7 @@ pub fn run_updates(args: UpdatesArgs, sysfs: &SysfsBackend, as_json: bool) -> (i
                 .and_then(parse_since_window)
                 .map(|w| now - w);
             let src_norm = source.as_deref().map(norm_source);
-            let mut runs = store.read(src_norm, cutoff);
+            let mut runs = store.read(src_norm.as_deref(), cutoff);
             runs.truncate(limit);
             let out = if as_json {
                 serde_json::to_string_pretty(&runs).unwrap_or_default()

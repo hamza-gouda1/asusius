@@ -777,14 +777,18 @@ impl UpdatesHistoryStore {
 // Package classification & parsers (f532e93 parity)
 // ---------------------------------------------------------------------------
 
-const REBOOT_PKGS: [&str; 8] = [
+const REBOOT_PKGS: [&str; 12] = [
     "libc6",
+    "glibc",
     "systemd",
     "dbus",
     "dbus-broker",
     "linux-firmware",
+    "kernel-firmware",
     "intel-microcode",
+    "ucode-intel",
     "amd64-microcode",
+    "amd-ucode",
     "udev",
 ];
 
@@ -800,6 +804,9 @@ pub fn classify_package_kind(name: &str) -> (&'static str, bool) {
         || low.starts_with("linux-hwe")
         || low.starts_with("linux-lowlatency")
         || low.starts_with("linux-oem")
+        || matches!(low.as_str(), "linux-lts" | "linux-zen" | "linux-hardened")
+        || low == "kernel"
+        || (low.starts_with("kernel-") && !low.starts_with("kernel-firmware"))
         || low.contains("liquorix")
         || low.contains("xanmod")
     {
@@ -1086,8 +1093,18 @@ pub fn classify_packagekit_pkg_ids(
             continue;
         }
         let matched = items.iter().find(|it| {
-            let item_arch_hint = it.extra.get("arch").and_then(|v| v.as_str());
-            let (base, item_arch) = split_apt_pkg_arch(&it.name, item_arch_hint);
+            let (base, item_arch) = if it.source == "apt" {
+                let item_arch_hint = it.extra.get("arch").and_then(|v| v.as_str());
+                split_apt_pkg_arch(&it.name, item_arch_hint)
+            } else {
+                let b = it
+                    .extra
+                    .get("pkg_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&it.name);
+                let a = it.extra.get("arch").and_then(|v| v.as_str()).unwrap_or("");
+                (b.to_string(), a.to_string())
+            };
             base == pk_name && (item_arch.is_empty() || pk_arch.is_empty() || pk_arch == item_arch)
         });
         if let Some(it) = matched {
@@ -2028,61 +2045,819 @@ pub fn check_system_source(root: &Path, running_kernel: Option<&str>) -> SourceR
     }
 }
 
-pub fn parse_pacman_qu(text: &str) -> Vec<UpdateItem> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 4 && parts[2] == "->" {
-            let name = parts[0];
-            let (kind, reboot) = classify_package_kind(name);
-            out.push(UpdateItem {
-                id: format!("pacman:{name}"),
-                source: "pacman".into(),
-                name: name.into(),
-                current: Some(parts[1].into()),
-                available: Some(parts[3].into()),
-                size: None,
-                security: false,
-                description: String::new(),
-                needs_reboot: reboot,
-                apply_method: "packagekit".into(),
-                kind: kind.into(),
-                extra: BTreeMap::new(),
-            });
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+// ---------------------------------------------------------------------------
+// Distro-aware recovery diagnostics (dpkg, pacman, dnf/rpm, zypper)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageRecoveryDiagnostic {
+    pub manager: String,
+    pub code: String,
+    pub title: String,
+    pub detail: String,
+    pub command: String,
+    #[serde(default)]
+    pub affected: Vec<String>,
 }
 
-pub fn parse_dnf_check_update(text: &str) -> Vec<UpdateItem> {
+pub fn detect_pacman_db_lock(root: &Path) -> Option<PackageRecoveryDiagnostic> {
+    if fs::symlink_metadata(root.join("var/lib/pacman/db.lck")).is_ok() {
+        Some(PackageRecoveryDiagnostic {
+            manager: "pacman".into(),
+            code: "pacman-db-lock".into(),
+            title: "Pacman database is locked".into(),
+            detail: "Verify that no pacman or PackageKit process is running, then remove the stale lock file /var/lib/pacman/db.lck.".into(),
+            command: "sudo rm /var/lib/pacman/db.lck".into(),
+            affected: vec!["/var/lib/pacman/db.lck".into()],
+        })
+    } else {
+        None
+    }
+}
+
+pub fn parse_pacman_lock_error(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("unable to lock database") || low.contains("/var/lib/pacman/db.lck")
+}
+
+pub fn parse_dnf_duplicates(text: &str) -> Vec<String> {
+    let mut dups = BTreeSet::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("updating ")
+            || low.starts_with("repositories loaded")
+            || low.starts_with("last metadata")
+            || low.starts_with("error:")
+            || low.starts_with("warning:")
+        {
+            continue;
+        }
+        if let Some((left, _right)) = trimmed.split_once(" is a duplicate with ") {
+            let pkg = left.trim();
+            if !pkg.is_empty() {
+                dups.insert(pkg.to_string());
+            }
+            continue;
+        }
+        if let Some(tok) = trimmed.split_whitespace().next() {
+            if strip_rpm_nevra_to_name(tok).is_some() {
+                dups.insert(tok.to_string());
+            }
+        }
+    }
+    dups.into_iter().collect()
+}
+
+pub fn detect_dnf_interrupted_transaction(
+    root: &Path,
+    is_dnf5: bool,
+    duplicates_output: Option<&str>,
+) -> Option<PackageRecoveryDiagnostic> {
+    let mut affected = BTreeSet::new();
+    for rel_dir in ["var/lib/dnf", "var/lib/yum"] {
+        if let Ok(rd) = fs::read_dir(root.join(rel_dir)) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with("transaction-all.") {
+                    affected.insert(name);
+                }
+            }
+        }
+    }
+    for rel_journal in [
+        "var/lib/dnf/history.sqlite-journal",
+        "var/lib/dnf5/transaction_history.sqlite-journal",
+    ] {
+        if fs::symlink_metadata(root.join(rel_journal)).is_ok() {
+            affected.insert(format!("/{rel_journal}"));
+        }
+    }
+    if let Some(out) = duplicates_output {
+        for pkg in parse_dnf_duplicates(out) {
+            affected.insert(pkg);
+        }
+    }
+    if affected.is_empty() {
+        return None;
+    }
+    let command = if is_dnf5 {
+        "sudo dnf5 distro-sync"
+    } else {
+        "sudo dnf distro-sync"
+    };
+    let list: Vec<String> = affected.into_iter().collect();
+    let preview: Vec<&str> = list.iter().take(5).map(String::as_str).collect();
+    let extra_n = list.len().saturating_sub(preview.len());
+    let mut detail = format!(
+        "Previous DNF/RPM transaction appears incomplete ({}",
+        preview.join(", ")
+    );
+    if extra_n > 0 {
+        detail.push_str(&format!(" +{extra_n} more"));
+    }
+    detail.push_str("). Reconcile packages in a terminal.");
+    Some(PackageRecoveryDiagnostic {
+        manager: "dnf".into(),
+        code: "dnf-interrupted-transaction".into(),
+        title: "Interrupted DNF/RPM transaction detected".into(),
+        detail,
+        command: command.into(),
+        affected: list,
+    })
+}
+
+pub fn parse_dnf_transaction_error(
+    stderr: &str,
+    is_dnf5: bool,
+) -> Option<PackageRecoveryDiagnostic> {
+    let low = stderr.to_ascii_lowercase();
+    let is_rpmdb = low.contains("rpmdb open failed")
+        || low.contains("cannot open packages index")
+        || (low.contains("sqlite") && low.contains("rpmdb"));
+    let is_tx = low.contains("unfinished transactions") || low.contains("duplicate");
+    if !is_rpmdb && !is_tx {
+        return None;
+    }
+    let command = if is_rpmdb {
+        "sudo rpm --rebuilddb"
+    } else if is_dnf5 {
+        "sudo dnf5 distro-sync"
+    } else {
+        "sudo dnf distro-sync"
+    };
+    Some(PackageRecoveryDiagnostic {
+        manager: "dnf".into(),
+        code: "dnf-interrupted-transaction".into(),
+        title: if is_rpmdb {
+            "RPM database error detected".into()
+        } else {
+            "Interrupted DNF/RPM transaction detected".into()
+        },
+        detail: if is_rpmdb {
+            "The RPM package database could not be opened. Rebuild it in a terminal.".into()
+        } else {
+            "An unfinished transaction or duplicate packages were reported. Reconcile in a terminal."
+                .into()
+        },
+        command: command.into(),
+        affected: Vec::new(),
+    })
+}
+
+pub fn detect_zypper_lock(root: &Path) -> Option<PackageRecoveryDiagnostic> {
+    let (lock_path, display_path) = if fs::symlink_metadata(root.join("run/zypp.pid")).is_ok() {
+        (root.join("run/zypp.pid"), "/run/zypp.pid")
+    } else if fs::symlink_metadata(root.join("var/run/zypp.pid")).is_ok() {
+        (root.join("var/run/zypp.pid"), "/var/run/zypp.pid")
+    } else {
+        return None;
+    };
+    let pid = fs::read_to_string(&lock_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    if let Some(pid_str) = pid {
+        let active = root.join("proc").join(&pid_str).exists();
+        if active {
+            Some(PackageRecoveryDiagnostic {
+                manager: "zypper".into(),
+                code: "zypper-lock".into(),
+                title: "Zypper package manager is locked".into(),
+                detail: format!(
+                    "Process {pid_str} currently holds {display_path}. Wait for it to finish before retrying updates."
+                ),
+                command: format!("ps -p {pid_str} -o pid,comm,args"),
+                affected: vec![display_path.into(), format!("pid:{pid_str}")],
+            })
+        } else {
+            Some(PackageRecoveryDiagnostic {
+                manager: "zypper".into(),
+                code: "zypper-lock".into(),
+                title: "Stale zypper lock file detected".into(),
+                detail: format!(
+                    "Lock file {display_path} references PID {pid_str}, which is not running. Verify no zypper or PackageKit process is active before removing it."
+                ),
+                command: format!("sudo rm {display_path}"),
+                affected: vec![display_path.into(), format!("pid:{pid_str}")],
+            })
+        }
+    } else {
+        Some(PackageRecoveryDiagnostic {
+            manager: "zypper".into(),
+            code: "zypper-lock".into(),
+            title: "Stale zypper lock file detected".into(),
+            detail: format!(
+                "Lock file {display_path} exists without a valid running PID. Verify no zypper or PackageKit process is active before removing it."
+            ),
+            command: format!("sudo rm {display_path}"),
+            affected: vec![display_path.into()],
+        })
+    }
+}
+
+pub fn parse_zypper_lock_error(stderr: &str) -> Option<PackageRecoveryDiagnostic> {
+    let low = stderr.to_ascii_lowercase();
+    if !low.contains("system management is locked") && !low.contains("zypp.pid") {
+        return None;
+    }
+    let pid = low.split_once("with pid ").and_then(|(_, tail)| {
+        let digits: String = tail
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        (!digits.is_empty()).then_some(digits)
+    });
+    let (detail, command, affected) = if let Some(pid_str) = pid {
+        (
+            format!(
+                "Zypper reports system management is locked by process {pid_str}. Wait for it to finish before retrying."
+            ),
+            format!("ps -p {pid_str} -o pid,comm,args"),
+            vec!["/run/zypp.pid".into(), format!("pid:{pid_str}")],
+        )
+    } else {
+        (
+            "Zypper reports system management is locked (/run/zypp.pid). Verify no zypper or PackageKit process is active.".into(),
+            "sudo rm /run/zypp.pid".into(),
+            vec!["/run/zypp.pid".into()],
+        )
+    };
+    Some(PackageRecoveryDiagnostic {
+        manager: "zypper".into(),
+        code: "zypper-lock".into(),
+        title: "Zypper package manager is locked".into(),
+        detail,
+        command,
+        affected,
+    })
+}
+
+pub fn report_recovery_diagnostics(report: &UpdatesReport) -> Vec<PackageRecoveryDiagnostic> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3 && parts[0].contains('.') {
-            if let Some((name, arch)) = parts[0].rsplit_once('.') {
-                let (kind, reboot) = classify_package_kind(name);
-                let mut extra = BTreeMap::new();
-                extra.insert("arch".into(), serde_json::json!(arch));
-                extra.insert("origin".into(), serde_json::json!(parts[2]));
-                out.push(UpdateItem {
-                    id: format!("dnf:{name}:{arch}"),
-                    source: "dnf".into(),
-                    name: name.into(),
-                    current: None,
-                    available: Some(parts[1].into()),
-                    size: None,
-                    security: false,
-                    description: String::new(),
-                    needs_reboot: reboot,
-                    apply_method: "packagekit".into(),
-                    kind: kind.into(),
-                    extra,
+    let mut has_dpkg_diag = false;
+    for src in &report.sources {
+        if let Some(val) = src.info.get("recovery") {
+            if let Some(arr) = val.as_array() {
+                for entry in arr {
+                    if let Ok(diag) =
+                        serde_json::from_value::<PackageRecoveryDiagnostic>(entry.clone())
+                    {
+                        if diag.code == "dpkg-unconfigured" {
+                            has_dpkg_diag = true;
+                        }
+                        out.push(diag);
+                    }
+                }
+            } else if let Ok(diag) =
+                serde_json::from_value::<PackageRecoveryDiagnostic>(val.clone())
+            {
+                if diag.code == "dpkg-unconfigured" {
+                    has_dpkg_diag = true;
+                }
+                out.push(diag);
+            }
+        }
+        if src.source == "apt" && !has_dpkg_diag {
+            let pkgs: Vec<String> = src
+                .info
+                .get("dpkg_unconfigured")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !pkgs.is_empty() {
+                has_dpkg_diag = true;
+                let preview: Vec<&str> = pkgs.iter().take(6).map(String::as_str).collect();
+                let extra_n = pkgs.len().saturating_sub(preview.len());
+                let mut detail = preview.join(", ");
+                if extra_n > 0 {
+                    detail.push_str(&format!(" (+{extra_n} more)"));
+                }
+                out.push(PackageRecoveryDiagnostic {
+                    manager: "apt".into(),
+                    code: "dpkg-unconfigured".into(),
+                    title: format!(
+                        "{} package{} left unconfigured by a previous transaction",
+                        pkgs.len(),
+                        if pkgs.len() == 1 { "" } else { "s" }
+                    ),
+                    detail,
+                    command: "sudo dpkg --configure -a".into(),
+                    affected: pkgs,
                 });
             }
         }
     }
+    out
+}
+
+pub fn report_non_apt_recovery_diagnostics(
+    report: &UpdatesReport,
+) -> Vec<PackageRecoveryDiagnostic> {
+    report_recovery_diagnostics(report)
+        .into_iter()
+        .filter(|d| d.manager != "apt")
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Non-APT parsers: pacman, dnf/dnf5, zypper
+// ---------------------------------------------------------------------------
+
+fn is_valid_pacman_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-')
+        })
+        && name.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn is_valid_rpm_arch(arch: &str) -> bool {
+    matches!(
+        arch,
+        "x86_64"
+            | "noarch"
+            | "aarch64"
+            | "i686"
+            | "i386"
+            | "i586"
+            | "armv7hl"
+            | "armv7hnl"
+            | "ppc64le"
+            | "ppc64"
+            | "s390x"
+            | "riscv64"
+            | "loongarch64"
+            | "src"
+    )
+}
+
+fn is_valid_rpm_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'~' | b'-'))
+        && name.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_valid_rpm_version(ver: &str) -> bool {
+    !ver.is_empty()
+        && !ver.starts_with('-')
+        && ver.bytes().any(|b| b.is_ascii_digit())
+        && !ver.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub fn strip_rpm_nevra_to_name(nevra: &str) -> Option<String> {
+    let trimmed = nevra.trim();
+    let without_arch = if let Some((stem, arch)) = trimmed.rsplit_once('.') {
+        if is_valid_rpm_arch(arch) {
+            stem
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let (without_rel, _rel) = without_arch.rsplit_once('-')?;
+    let (name, _ver) = without_rel.rsplit_once('-')?;
+    is_valid_rpm_name(name).then(|| name.to_string())
+}
+
+pub fn parse_pacman_qu(text: &str) -> Vec<UpdateItem> {
+    let mut by_id: BTreeMap<String, UpdateItem> = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("warning:") || low.starts_with("error:") || trimmed.starts_with("::") {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 4 || parts[2] != "->" {
+            continue;
+        }
+        let name = parts[0];
+        if !is_valid_pacman_name(name) {
+            continue;
+        }
+        let ignored = parts[4..]
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("[ignored]"));
+        let (kind, reboot) = classify_package_kind(name);
+        let mut extra = BTreeMap::new();
+        extra.insert("pkg_name".into(), serde_json::json!(name));
+        let apply_method = if ignored {
+            extra.insert("held".into(), serde_json::json!(true));
+            extra.insert(
+                "blocker".into(),
+                serde_json::json!({
+                    "blocker": "held",
+                    "title": "Ignored in pacman.conf",
+                    "reason": format!(
+                        "Package {name} is ignored in /etc/pacman.conf (IgnorePkg/IgnoreGroup), so pacman and PackageKit skip it."
+                    ),
+                    "command": format!("sudo pacman -S {name}"),
+                    "fixable": false,
+                }),
+            );
+            "none"
+        } else {
+            "packagekit"
+        };
+        let id = format!("pacman:{name}");
+        by_id.entry(id.clone()).or_insert_with(|| UpdateItem {
+            id,
+            source: "pacman".into(),
+            name: name.into(),
+            current: Some(parts[1].into()),
+            available: Some(parts[3].into()),
+            size: None,
+            security: false,
+            description: String::new(),
+            needs_reboot: reboot,
+            apply_method: apply_method.into(),
+            kind: kind.into(),
+            extra,
+        });
+    }
+    let mut out: Vec<UpdateItem> = by_id.into_values().collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn is_dnf_ignorable_line(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("last metadata expiration check:")
+        || low.starts_with("updating and loading repositories:")
+        || low.starts_with("repositories loaded")
+        || low.starts_with("security:")
+        || low.starts_with("warning:")
+        || low.starts_with("error:")
+        || low.starts_with("failed to ")
+        || low.starts_with("waiting for process ")
+        || low.starts_with("ignoring ")
+        || low.starts_with("skipping ")
+        || low.starts_with("metadata ")
+        || (low.starts_with("package ") && low.contains("version") && low.contains("repo"))
+        || (low.starts_with("name ") && low.contains("arch") && low.contains("version"))
+}
+
+fn is_valid_dnf_repo_token(repo: &str) -> bool {
+    !repo.is_empty()
+        && !repo.starts_with('@')
+        && !repo.ends_with(['.', ',', ';', ':'])
+        && !repo.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub fn parse_dnf_check_update(text: &str) -> Vec<UpdateItem> {
+    let mut by_id: BTreeMap<String, UpdateItem> = BTreeMap::new();
+    let mut in_obsoleting = false;
+    let mut pending_pkg_arch: Option<(String, String)> = None;
+
+    let mut record = |name: &str, arch: &str, ver: &str, repo: &str| {
+        if !is_valid_rpm_name(name)
+            || !is_valid_rpm_arch(arch)
+            || !is_valid_rpm_version(ver)
+            || !is_valid_dnf_repo_token(repo)
+        {
+            return;
+        }
+        let (kind, reboot) = classify_package_kind(name);
+        let security = repo.to_ascii_lowercase().contains("security");
+        let mut extra = BTreeMap::new();
+        extra.insert("arch".into(), serde_json::json!(arch));
+        extra.insert("pkg_name".into(), serde_json::json!(name));
+        extra.insert("origin".into(), serde_json::json!(repo));
+        let id = format!("dnf:{name}:{arch}");
+        by_id.entry(id.clone()).or_insert_with(|| UpdateItem {
+            id,
+            source: "dnf".into(),
+            name: name.into(),
+            current: None,
+            available: Some(ver.into()),
+            size: None,
+            security,
+            description: String::new(),
+            needs_reboot: reboot,
+            apply_method: "packagekit".into(),
+            kind: kind.into(),
+            extra,
+        });
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            pending_pkg_arch = None;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("obsoleting packages") {
+            in_obsoleting = true;
+            pending_pkg_arch = None;
+            continue;
+        }
+        if in_obsoleting {
+            continue;
+        }
+        if is_dnf_ignorable_line(trimmed) {
+            pending_pkg_arch = None;
+            continue;
+        }
+
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if let Some((pend_name, pend_arch)) = pending_pkg_arch.take() {
+            if parts.len() == 2
+                && is_valid_rpm_version(parts[0])
+                && is_valid_dnf_repo_token(parts[1])
+            {
+                record(&pend_name, &pend_arch, parts[0], parts[1]);
+                continue;
+            }
+        }
+
+        if parts.len() == 1 && !line.starts_with([' ', '\t']) {
+            if let Some((name, arch)) = parts[0].rsplit_once('.') {
+                if is_valid_rpm_name(name) && is_valid_rpm_arch(arch) {
+                    pending_pkg_arch = Some((name.to_string(), arch.to_string()));
+                }
+            }
+            continue;
+        }
+
+        if parts.len() == 3 {
+            if let Some((name, arch)) = parts[0].rsplit_once('.') {
+                record(name, arch, parts[1], parts[2]);
+            }
+            continue;
+        }
+
+        if parts.len() == 4
+            && is_valid_rpm_name(parts[0])
+            && is_valid_rpm_arch(parts[1])
+            && is_valid_rpm_version(parts[2])
+            && is_valid_dnf_repo_token(parts[3])
+        {
+            record(parts[0], parts[1], parts[2], parts[3]);
+        }
+    }
+
+    let mut out: Vec<UpdateItem> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+pub fn parse_dnf_security_advisories(text: &str) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_dnf_ignorable_line(trimmed) {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let adv_id = parts[0];
+        if adv_id.eq_ignore_ascii_case("name")
+            || adv_id.eq_ignore_ascii_case("advisory")
+            || !adv_id.contains('-')
+            || !adv_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        {
+            continue;
+        }
+        // DNF4: `<adv_id> <severity/Sec.> <nevra>`
+        // DNF5: `<adv_id> <type> <severity> <nevra> <issued...>`
+        let nevra_cand = if parts.len() >= 4 && strip_rpm_nevra_to_name(parts[3]).is_some() {
+            parts[3]
+        } else {
+            parts[2]
+        };
+        if let Some(pkg_name) = strip_rpm_nevra_to_name(nevra_cand) {
+            map.entry(pkg_name).or_default().insert(adv_id.to_string());
+        }
+    }
+    map.into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
+}
+
+pub fn annotate_dnf_security_advisories(items: &mut [UpdateItem], advisory_text: &str) {
+    let adv_map = parse_dnf_security_advisories(advisory_text);
+    if adv_map.is_empty() {
+        return;
+    }
+    for it in items {
+        let base = it
+            .extra
+            .get("pkg_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&it.name);
+        if let Some(ids) = adv_map.get(base) {
+            it.security = true;
+            it.extra.insert("issues".into(), serde_json::json!(ids));
+        }
+    }
+}
+
+fn decode_xml_entities_strict(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let idx = tag.find(&needle)?;
+    let rest = &tag[idx + needle.len()..];
+    let end = rest.find('"')?;
+    Some(decode_xml_entities_strict(&rest[..end]))
+}
+
+fn parse_zypper_xml(xml: &str) -> Vec<UpdateItem> {
+    // Reject DOCTYPE/ENTITY declarations strictly to prevent XXE / entity expansion.
+    let low = xml.to_ascii_lowercase();
+    if low.contains("<!doctype") || low.contains("<!entity") {
+        return Vec::new();
+    }
+    let mut by_id: BTreeMap<String, UpdateItem> = BTreeMap::new();
+    let mut cursor = xml;
+    while let Some(start) = cursor.find("<update ") {
+        let after_start = &cursor[start..];
+        let Some(tag_end) = after_start.find('>') else {
+            break;
+        };
+        let open_tag = &after_start[..=tag_end];
+        let is_self_closing = open_tag.ends_with("/>");
+        let (body, next_cursor) = if is_self_closing {
+            ("", &after_start[tag_end + 1..])
+        } else if let Some(close_rel) = after_start[tag_end + 1..].find("</update>") {
+            let b_start = tag_end + 1;
+            let b_end = b_start + close_rel;
+            (&after_start[b_start..b_end], &after_start[b_end + 9..])
+        } else {
+            ("", &after_start[tag_end + 1..])
+        };
+        cursor = next_cursor;
+
+        let kind_attr = extract_xml_attr(open_tag, "kind").unwrap_or_default();
+        if !kind_attr.is_empty()
+            && !kind_attr.eq_ignore_ascii_case("package")
+            && !kind_attr.eq_ignore_ascii_case("patch")
+        {
+            continue;
+        }
+        let Some(name) = extract_xml_attr(open_tag, "name") else {
+            continue;
+        };
+        if !is_valid_rpm_name(&name) {
+            continue;
+        }
+        let available = extract_xml_attr(open_tag, "edition").unwrap_or_default();
+        if available.is_empty() {
+            continue;
+        }
+        let current = extract_xml_attr(open_tag, "edition-old").filter(|s| !s.is_empty());
+        let arch = extract_xml_attr(open_tag, "arch")
+            .filter(|a| is_valid_rpm_arch(a))
+            .unwrap_or_else(|| "noarch".into());
+        let category = extract_xml_attr(open_tag, "category").unwrap_or_default();
+        let origin = body
+            .find("<source ")
+            .and_then(|i| {
+                let s = &body[i..];
+                s.find('>').map(|e| &s[..=e])
+            })
+            .and_then(|src_tag| extract_xml_attr(src_tag, "alias"))
+            .unwrap_or_default();
+        let security = category.eq_ignore_ascii_case("security")
+            || origin.to_ascii_lowercase().contains("security");
+        let (kind, reboot) = classify_package_kind(&name);
+        let mut extra = BTreeMap::new();
+        extra.insert("arch".into(), serde_json::json!(arch));
+        extra.insert("pkg_name".into(), serde_json::json!(name));
+        if !origin.is_empty() {
+            extra.insert("origin".into(), serde_json::json!(origin));
+        }
+        let id = format!("zypper:{name}:{arch}");
+        by_id.entry(id.clone()).or_insert_with(|| UpdateItem {
+            id,
+            source: "zypper".into(),
+            name,
+            current,
+            available: Some(available),
+            size: None,
+            security,
+            description: String::new(),
+            needs_reboot: reboot,
+            apply_method: "packagekit".into(),
+            kind: kind.into(),
+            extra,
+        });
+    }
+    let mut out: Vec<UpdateItem> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+pub fn parse_zypper_lu(text: &str) -> Vec<UpdateItem> {
+    if text.trim_start().starts_with('<') {
+        return parse_zypper_xml(text);
+    }
+    let mut by_id: BTreeMap<String, UpdateItem> = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains('|') {
+            continue;
+        }
+        if trimmed.bytes().all(|b| matches!(b, b'-' | b'+' | b' ')) {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let status = cols[0];
+        let repo = cols[1];
+        let name = cols[2];
+        let current = cols[3];
+        let available = cols[4];
+        let arch = cols[5];
+        if name.eq_ignore_ascii_case("name") || status.eq_ignore_ascii_case("s") {
+            continue;
+        }
+        let status_low = status.to_ascii_lowercase();
+        if !status_low.starts_with('v') {
+            continue;
+        }
+        if !is_valid_rpm_name(name) || !is_valid_rpm_arch(arch) || available.is_empty() {
+            continue;
+        }
+        let locked = status_low.contains('l');
+        let (kind, reboot) = classify_package_kind(name);
+        let security = repo.to_ascii_lowercase().contains("security");
+        let mut extra = BTreeMap::new();
+        extra.insert("arch".into(), serde_json::json!(arch));
+        extra.insert("pkg_name".into(), serde_json::json!(name));
+        if !repo.is_empty() {
+            extra.insert("origin".into(), serde_json::json!(repo));
+        }
+        let apply_method = if locked {
+            extra.insert("held".into(), serde_json::json!(true));
+            extra.insert(
+                "blocker".into(),
+                serde_json::json!({
+                    "blocker": "held",
+                    "title": "Locked in zypper",
+                    "reason": format!(
+                        "Package {name} is locked in zypper (zypper addlock), so updates skip it."
+                    ),
+                    "command": format!("sudo zypper removelock {name}"),
+                    "fixable": false,
+                }),
+            );
+            "none"
+        } else {
+            "packagekit"
+        };
+        let id = format!("zypper:{name}:{arch}");
+        by_id.entry(id.clone()).or_insert_with(|| UpdateItem {
+            id,
+            source: "zypper".into(),
+            name: name.into(),
+            current: (!current.is_empty()).then(|| current.into()),
+            available: Some(available.into()),
+            size: None,
+            security,
+            description: String::new(),
+            needs_reboot: reboot,
+            apply_method: apply_method.into(),
+            kind: kind.into(),
+            extra,
+        });
+    }
+    let mut out: Vec<UpdateItem> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     out
 }
 
@@ -2407,7 +3182,7 @@ impl SystemUpdatesRunner {
         (refreshed, note)
     }
 
-    async fn check_apt_or_distro(&self, root: &Path) -> SourceResult {
+    pub async fn check_apt_or_distro(&self, root: &Path) -> SourceResult {
         let t0 = std::time::Instant::now();
         if which_bin("apt-get").is_some() {
             let holds = parse_dpkg_holds_file(&root.join("var/lib/dpkg/status"));
@@ -2554,16 +3329,20 @@ impl SystemUpdatesRunner {
         }
 
         if let Some(cmd) = which_bin("dnf5").or_else(|| which_bin("dnf")) {
-            let sub = if cmd.ends_with("dnf5") {
+            let is_dnf5 = cmd.ends_with("dnf5");
+            let sub = if is_dnf5 {
                 "check-upgrade"
             } else {
                 "check-update"
             };
             let mut dnf_cmd = Command::new(&cmd);
-            dnf_cmd.args([sub, "-q"]).stdin(std::process::Stdio::null());
+            dnf_cmd
+                .args([sub, "-q"])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null());
             let out = run_cmd_bounded(dnf_cmd, APT_CMD_TIMEOUT).await;
             let mut res = SourceResult {
-                source: "apt".into(),
+                source: "dnf".into(),
                 available: true,
                 reason: String::new(),
                 error: String::new(),
@@ -2572,34 +3351,207 @@ impl SystemUpdatesRunner {
                     "method".into(),
                     serde_json::json!(format!("{cmd} {sub}")),
                 )]),
-                duration_s: t0.elapsed().as_secs_f64(),
+                duration_s: 0.0,
             };
-            if let Ok(o) = out {
-                if o.status.code() == Some(100) {
-                    res.items = parse_dnf_check_update(&String::from_utf8_lossy(&o.stdout));
-                } else if !o.status.success() {
-                    res.error = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            match out {
+                Ok(o) => {
+                    if o.status.code() == Some(100) {
+                        let mut items = parse_dnf_check_update(&String::from_utf8_lossy(&o.stdout));
+                        if !items.is_empty() {
+                            if which_bin("rpm").is_some() {
+                                let names: Vec<String> = items
+                                    .iter()
+                                    .map(|i| i.name.clone())
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                                let mut rpm_cmd = Command::new("rpm");
+                                rpm_cmd
+                                    .args([
+                                        "-q",
+                                        "--qf",
+                                        "%{NAME}\t%{ARCH}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n",
+                                    ])
+                                    .args(&names)
+                                    .env("LC_ALL", "C.UTF-8")
+                                    .stdin(std::process::Stdio::null());
+                                if let Ok(rq) =
+                                    run_cmd_bounded(rpm_cmd, Duration::from_secs(10)).await
+                                {
+                                    let ver_map = parse_rpm_query_versions(
+                                        &String::from_utf8_lossy(&rq.stdout),
+                                    );
+                                    for it in &mut items {
+                                        let arch = it
+                                            .extra
+                                            .get("arch")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        if let Some(evr) = ver_map
+                                            .get(&(it.name.clone(), arch.to_string()))
+                                            .or_else(|| {
+                                                ver_map
+                                                    .iter()
+                                                    .find(|((n, _), _)| n == &it.name)
+                                                    .map(|(_, v)| v)
+                                            })
+                                        {
+                                            it.current = Some(evr.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            let mut adv_cmd = Command::new(&cmd);
+                            if is_dnf5 {
+                                adv_cmd.args(["advisory", "list", "--updates", "--security", "-q"]);
+                            } else {
+                                adv_cmd.args([
+                                    "updateinfo",
+                                    "list",
+                                    "--updates",
+                                    "--security",
+                                    "-q",
+                                ]);
+                            }
+                            adv_cmd
+                                .env("LC_ALL", "C.UTF-8")
+                                .stdin(std::process::Stdio::null());
+                            if let Ok(ao) = run_cmd_bounded(adv_cmd, Duration::from_secs(15)).await
+                            {
+                                if ao.status.success() {
+                                    annotate_dnf_security_advisories(
+                                        &mut items,
+                                        &String::from_utf8_lossy(&ao.stdout),
+                                    );
+                                }
+                            }
+                        }
+                        res.items = items;
+                    } else if !o.status.success() {
+                        res.error = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    }
+                }
+                Err(e) => {
+                    res.error = e.to_string();
                 }
             }
+            let mut dup_cmd = Command::new(&cmd);
+            dup_cmd
+                .args(["check", "--duplicates"])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null());
+            let dup_out = run_cmd_bounded(dup_cmd, Duration::from_secs(5))
+                .await
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            if let Some(diag) =
+                detect_dnf_interrupted_transaction(root, is_dnf5, dup_out.as_deref())
+                    .or_else(|| parse_dnf_transaction_error(&res.error, is_dnf5))
+            {
+                res.info
+                    .insert("recovery".into(), serde_json::json!([diag]));
+            }
+            res.duration_s = t0.elapsed().as_secs_f64();
+            crate::mem::trim_heap();
             return res;
         }
 
         if which_bin("pacman").is_some() {
             let mut pac_cmd = Command::new("pacman");
-            pac_cmd.args(["-Qu"]).stdin(std::process::Stdio::null());
+            pac_cmd
+                .args(["-Qu"])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null());
             let out = run_cmd_bounded(pac_cmd, APT_CMD_TIMEOUT).await;
             let mut res = SourceResult {
-                source: "apt".into(),
+                source: "pacman".into(),
                 available: true,
                 reason: String::new(),
                 error: String::new(),
                 items: Vec::new(),
                 info: BTreeMap::from([("method".into(), serde_json::json!("pacman -Qu"))]),
-                duration_s: t0.elapsed().as_secs_f64(),
+                duration_s: 0.0,
             };
-            if let Ok(o) = out {
-                res.items = parse_pacman_qu(&String::from_utf8_lossy(&o.stdout));
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    res.items = parse_pacman_qu(&stdout);
+                    if !o.status.success() && !stderr.trim().is_empty() {
+                        res.error = stderr.trim().to_string();
+                    }
+                }
+                Err(e) => {
+                    res.error = e.to_string();
+                }
             }
+            if let Some(diag) = detect_pacman_db_lock(root).or_else(|| {
+                parse_pacman_lock_error(&res.error).then(|| PackageRecoveryDiagnostic {
+                    manager: "pacman".into(),
+                    code: "pacman-db-lock".into(),
+                    title: "Pacman database is locked".into(),
+                    detail: "Verify that no pacman or PackageKit process is running, then remove the stale lock file /var/lib/pacman/db.lck.".into(),
+                    command: "sudo rm /var/lib/pacman/db.lck".into(),
+                    affected: vec!["/var/lib/pacman/db.lck".into()],
+                })
+            }) {
+                res.info
+                    .insert("recovery".into(), serde_json::json!([diag]));
+            }
+            res.duration_s = t0.elapsed().as_secs_f64();
+            crate::mem::trim_heap();
+            return res;
+        }
+
+        if which_bin("zypper").is_some() {
+            let mut zyp_cmd = Command::new("zypper");
+            zyp_cmd
+                .args(["--non-interactive", "--no-refresh", "list-updates"])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null());
+            let out = run_cmd_bounded(zyp_cmd, APT_CMD_TIMEOUT).await;
+            let mut res = SourceResult {
+                source: "zypper".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([(
+                    "method".into(),
+                    serde_json::json!("zypper --non-interactive --no-refresh list-updates"),
+                )]),
+                duration_s: 0.0,
+            };
+            let mut stderr_text = String::new();
+            match out {
+                Ok(o) => {
+                    let code = o.status.code();
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    stderr_text = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    if matches!(code, Some(0 | 100)) {
+                        res.items = parse_zypper_lu(&stdout);
+                    } else if code == Some(7) {
+                        res.error = if stderr_text.is_empty() {
+                            "System management is locked by another process (/run/zypp.pid).".into()
+                        } else {
+                            stderr_text.clone()
+                        };
+                    } else if !o.status.success() {
+                        res.error = stderr_text.clone();
+                    }
+                }
+                Err(e) => {
+                    res.error = e.to_string();
+                }
+            }
+            if let Some(diag) =
+                detect_zypper_lock(root).or_else(|| parse_zypper_lock_error(&stderr_text))
+            {
+                res.info
+                    .insert("recovery".into(), serde_json::json!([diag]));
+            }
+            res.duration_s = t0.elapsed().as_secs_f64();
+            crate::mem::trim_heap();
             return res;
         }
 
@@ -2817,15 +3769,18 @@ impl SystemUpdatesRunner {
         let mut errors_by_id: HashMap<String, String> = HashMap::new();
         let mut skipped_ids: HashSet<String> = HashSet::new();
 
-        // 1. APT / PackageKit
+        // 1. System packages (APT / DNF / pacman / zypper) via PackageKit
         let apt_items: Vec<&UpdateItem> = selected
             .iter()
             .copied()
-            .filter(|i| i.source == "apt" || i.apply_method.starts_with("packagekit"))
+            .filter(|i| {
+                matches!(i.source.as_str(), "apt" | "dnf" | "pacman" | "zypper")
+                    || i.apply_method.starts_with("packagekit")
+            })
             .collect();
         let mut dpkg_unconfigured: BTreeSet<String> = BTreeSet::new();
         if !apt_items.is_empty() {
-            if which_bin("dpkg").is_some() {
+            if apt_items.iter().any(|i| i.source == "apt") && which_bin("dpkg").is_some() {
                 let mut audit_cmd = Command::new("dpkg");
                 audit_cmd
                     .arg("--audit")
@@ -2841,14 +3796,20 @@ impl SystemUpdatesRunner {
                 .iter()
                 .copied()
                 .filter(|it| {
-                    let canon = canonical_apt_item_id(
-                        &it.id,
-                        it.extra.get("arch").and_then(|v| v.as_str()),
-                    );
-                    let (base, _) =
-                        split_apt_pkg_arch(&it.name, it.extra.get("arch").and_then(|v| v.as_str()));
-                    let broken =
-                        dpkg_unconfigured.contains(&it.name) || dpkg_unconfigured.contains(&base);
+                    let canon = if it.source == "apt" {
+                        canonical_apt_item_id(&it.id, it.extra.get("arch").and_then(|v| v.as_str()))
+                    } else {
+                        it.id.clone()
+                    };
+                    let broken = if it.source == "apt" {
+                        let (base, _) = split_apt_pkg_arch(
+                            &it.name,
+                            it.extra.get("arch").and_then(|v| v.as_str()),
+                        );
+                        dpkg_unconfigured.contains(&it.name) || dpkg_unconfigured.contains(&base)
+                    } else {
+                        false
+                    };
                     let already_at_target = !broken
                         && it.available.is_some()
                         && before_versions
@@ -2859,13 +3820,14 @@ impl SystemUpdatesRunner {
                 })
                 .collect();
             if !pending_apt.is_empty() {
+                let pk_source = pending_apt[0].source.as_str();
                 if is_cancelled(cancel) {
                     for it in &pending_apt {
                         skipped_ids.insert(it.id.clone());
                     }
                 } else {
                     on_progress(UpdateProgress {
-                        source: "apt".into(),
+                        source: pk_source.into(),
                         stage: "Preparing PackageKit transaction".into(),
                         fraction: 0.05,
                         line: format!("Resolving {} package(s)…", pending_apt.len()),
@@ -2880,17 +3842,23 @@ impl SystemUpdatesRunner {
                     .await
                     {
                         let mut msg = e.to_string();
-                        if !dpkg_unconfigured.is_empty() {
-                            let sample: Vec<&str> = dpkg_unconfigured
-                                .iter()
-                                .take(5)
-                                .map(String::as_str)
-                                .collect();
-                            msg.push_str(&format!(
-                                " — Interrupted package configuration detected ({} package(s): {}). Run in terminal: sudo dpkg --configure -a",
-                                dpkg_unconfigured.len(),
-                                sample.join(", ")
-                            ));
+                        if pk_source == "apt" {
+                            if !dpkg_unconfigured.is_empty() {
+                                let sample: Vec<&str> = dpkg_unconfigured
+                                    .iter()
+                                    .take(5)
+                                    .map(String::as_str)
+                                    .collect();
+                                msg.push_str(&format!(
+                                    " — Interrupted package configuration detected ({} package(s): {}). Run in terminal: sudo dpkg --configure -a",
+                                    dpkg_unconfigured.len(),
+                                    sample.join(", ")
+                                ));
+                            }
+                        } else if let Some(hint) =
+                            distro_recovery_hint_for_error(self.sysfs.root(), pk_source, &msg)
+                        {
+                            msg.push_str(&hint);
                         }
                         for it in &pending_apt {
                             if !skipped_ids.contains(&it.id) {
@@ -3298,6 +4266,52 @@ pub fn parse_apt_show_meta(txt: &str) -> HashMap<(String, String, String), (Stri
     out
 }
 
+fn parse_rpm_query_versions(stdout: &str) -> HashMap<(String, String), String> {
+    let mut out = HashMap::new();
+    for line in stdout.lines() {
+        let mut cols = line.split('\t');
+        let Some(name) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(arch) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(evr) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !name.contains(' ') && is_valid_rpm_name(name) && is_valid_rpm_arch(arch) {
+            out.insert((name.to_string(), arch.to_string()), evr.to_string());
+        }
+    }
+    out
+}
+
+fn distro_recovery_hint_for_error(root: &Path, source: &str, err: &str) -> Option<String> {
+    let diag = match source {
+        "pacman" => detect_pacman_db_lock(root).or_else(|| {
+            parse_pacman_lock_error(err).then(|| PackageRecoveryDiagnostic {
+                manager: "pacman".into(),
+                code: "pacman-db-lock".into(),
+                title: "Pacman database is locked".into(),
+                detail: String::new(),
+                command: "sudo rm /var/lib/pacman/db.lck".into(),
+                affected: Vec::new(),
+            })
+        }),
+        "dnf" => {
+            let is_dnf5 = which_bin("dnf5").is_some();
+            detect_dnf_interrupted_transaction(root, is_dnf5, None)
+                .or_else(|| parse_dnf_transaction_error(err, is_dnf5))
+        }
+        "zypper" => detect_zypper_lock(root).or_else(|| parse_zypper_lock_error(err)),
+        _ => None,
+    }?;
+    Some(format!(
+        " — {}. Run in terminal: {}",
+        diag.title, diag.command
+    ))
+}
+
 async fn capture_installed_versions(items: &[&UpdateItem]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let apt_names: Vec<String> = items
@@ -3313,6 +4327,74 @@ async fn capture_installed_versions(items: &[&UpdateItem]) -> BTreeMap<String, S
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Some((pa, ver)) = line.split_once('\t') {
                     map.insert(format!("apt:{pa}"), ver.trim().to_string());
+                }
+            }
+        }
+    }
+    let rpm_sources: BTreeSet<&str> = items
+        .iter()
+        .filter(|i| matches!(i.source.as_str(), "dnf" | "zypper"))
+        .map(|i| i.source.as_str())
+        .collect();
+    if !rpm_sources.is_empty() {
+        let rpm_names: Vec<String> = items
+            .iter()
+            .filter(|i| matches!(i.source.as_str(), "dnf" | "zypper"))
+            .map(|i| {
+                i.extra
+                    .get("pkg_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&i.name)
+                    .to_string()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !rpm_names.is_empty() {
+            let mut cmd = Command::new("rpm");
+            cmd.args([
+                "-q",
+                "--qf",
+                "%{NAME}\t%{ARCH}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n",
+            ]);
+            cmd.args(&rpm_names);
+            if let Ok(out) = cmd
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+            {
+                let versions = parse_rpm_query_versions(&String::from_utf8_lossy(&out.stdout));
+                for src in rpm_sources {
+                    for ((name, arch), evr) in &versions {
+                        map.insert(format!("{src}:{name}:{arch}"), evr.clone());
+                    }
+                }
+            }
+        }
+    }
+    let pac_names: Vec<String> = items
+        .iter()
+        .filter(|i| i.source == "pacman")
+        .map(|i| i.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !pac_names.is_empty() {
+        let mut cmd = Command::new("pacman");
+        cmd.arg("-Q").args(&pac_names);
+        if let Ok(out) = cmd
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(name), Some(ver)) = (parts.next(), parts.next()) {
+                    if is_valid_pacman_name(name) {
+                        map.insert(format!("pacman:{name}"), ver.to_string());
+                    }
                 }
             }
         }
@@ -3732,8 +4814,9 @@ where
                     };
                     if let Ok((id, _st, pct)) = msg.body().deserialize::<(String, u32, u32)>() {
                         let pname = id.split(';').next().unwrap_or(&id);
+                        let pk_source = items.first().map(|i| i.source.as_str()).unwrap_or("apt");
                         on_progress(UpdateProgress {
-                            source: "apt".into(),
+                            source: pk_source.into(),
                             stage: format!("Updating {pname}"),
                             fraction: (f64::from(pct.min(100)) / 100.0) * 0.4 + 0.05,
                             line: format!("{pname}: {pct}%"),

@@ -1307,3 +1307,124 @@ fn updates_items_outside_repos_matches_structured_repo_host_and_formats_plural_l
         vec!["apt:chatgpt:amd64"]
     );
 }
+
+#[test]
+fn gui_reports_recovery_diagnostics_and_excludes_ignored_pacman_items() {
+    use asusius_core::models::{SourceResult, UpdateItem};
+    use asusius_gui::pages::updates::{count_selected_and_security, report_recovery_diagnostics};
+    use asusius_sys::updates_runner::{ApplySelection, PackageRecoveryDiagnostic, UpdatesReport};
+    use std::collections::BTreeMap;
+
+    let ignored = UpdateItem {
+        id: "pacman:mesa".into(),
+        source: "pacman".into(),
+        name: "mesa".into(),
+        current: Some("25.0.0-1".into()),
+        available: Some("25.0.1-1".into()),
+        size: None,
+        security: false,
+        description: String::new(),
+        needs_reboot: false,
+        apply_method: "none".into(),
+        kind: "package".into(),
+        extra: BTreeMap::from([
+            ("held".into(), serde_json::json!(true)),
+            (
+                "blocker".into(),
+                serde_json::json!({"blocker": "held", "title": "Ignored in pacman.conf"}),
+            ),
+        ]),
+    };
+    let normal = UpdateItem {
+        id: "pacman:curl".into(),
+        source: "pacman".into(),
+        name: "curl".into(),
+        current: Some("8.9.0-1".into()),
+        available: Some("8.10.0-1".into()),
+        size: None,
+        security: true,
+        description: String::new(),
+        needs_reboot: false,
+        apply_method: "packagekit".into(),
+        kind: "package".into(),
+        extra: BTreeMap::new(),
+    };
+
+    let pac_diag = PackageRecoveryDiagnostic {
+        manager: "pacman".into(),
+        code: "pacman-db-lock".into(),
+        title: "Pacman database is locked".into(),
+        detail: "Remove stale /var/lib/pacman/db.lck.".into(),
+        command: "sudo rm /var/lib/pacman/db.lck".into(),
+        affected: vec!["/var/lib/pacman/db.lck".into()],
+    };
+    let dnf_diag = PackageRecoveryDiagnostic {
+        manager: "dnf".into(),
+        code: "dnf-interrupted-transaction".into(),
+        title: "Interrupted DNF/RPM transaction detected".into(),
+        detail: "Reconcile duplicates.".into(),
+        command: "sudo dnf5 distro-sync".into(),
+        affected: Vec::new(),
+    };
+    let zyp_diag = PackageRecoveryDiagnostic {
+        manager: "zypper".into(),
+        code: "zypper-lock".into(),
+        title: "Zypper package manager is locked".into(),
+        detail: "Wait for PID 123.".into(),
+        command: "ps -p 123 -o pid,comm,args".into(),
+        affected: Vec::new(),
+    };
+
+    let rep = UpdatesReport {
+        checked_ts: 1.0,
+        sources: vec![
+            SourceResult {
+                source: "apt".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([(
+                    "dpkg_unconfigured".into(),
+                    serde_json::json!(["linux-image-generic"]),
+                )]),
+                duration_s: 0.0,
+            },
+            SourceResult {
+                source: "pacman".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: vec![ignored, normal],
+                info: BTreeMap::from([("recovery".into(), serde_json::json!([pac_diag]))]),
+                duration_s: 0.0,
+            },
+            SourceResult {
+                source: "dnf".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([("recovery".into(), serde_json::json!([dnf_diag]))]),
+                duration_s: 0.0,
+            },
+            SourceResult {
+                source: "zypper".into(),
+                available: true,
+                reason: String::new(),
+                error: String::new(),
+                items: Vec::new(),
+                info: BTreeMap::from([("recovery".into(), serde_json::json!([zyp_diag]))]),
+                duration_s: 0.0,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let (selected, sec, waiting) = count_selected_and_security(&rep, &ApplySelection::default());
+    assert_eq!((selected, sec, waiting), (1, 1, 1));
+
+    let diags = report_recovery_diagnostics(&rep);
+    let managers: Vec<&str> = diags.iter().map(|d| d.manager.as_str()).collect();
+    assert_eq!(managers, vec!["apt", "pacman", "dnf", "zypper"]);
+}

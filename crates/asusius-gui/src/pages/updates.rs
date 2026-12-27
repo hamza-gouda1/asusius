@@ -65,6 +65,13 @@ pub fn report_dpkg_unconfigured(rep: &UpdatesReport) -> Vec<String> {
         .collect()
 }
 
+/// Return unified recovery diagnostics across APT and non-APT package managers.
+pub fn report_recovery_diagnostics(
+    rep: &UpdatesReport,
+) -> Vec<asusius_sys::updates_runner::PackageRecoveryDiagnostic> {
+    asusius_sys::updates_runner::report_recovery_diagnostics(rep)
+}
+
 /// Remove any diff row whose package ID is still listed as an actionable pending update
 /// targeting the same `after` version, preventing duplicate "Updated" + "Pending" display.
 pub fn reconcile_diffs_against_report(
@@ -2168,6 +2175,34 @@ fn render_page(ui: &Rc<RefCell<UiRefs>>) {
             g_dpkg.add(&r);
             add_dynamic_group(ui, g_dpkg);
         }
+
+        // Distro-aware non-APT recovery banners (pacman db lock, dnf/rpm transaction, zypper lock)
+        for diag in asusius_sys::updates_runner::report_non_apt_recovery_diagnostics(rep) {
+            let g_rec = adw::PreferencesGroup::new();
+            g_rec.set_title(&esc(&diag.title));
+            let r = adw::ActionRow::new();
+            let sub = if diag.detail.is_empty() {
+                format!("Run: {}", diag.command)
+            } else {
+                format!("{} Run: {}", diag.detail, diag.command)
+            };
+            r.set_title(&esc(&diag.manager));
+            r.set_subtitle(&esc(&sub));
+            r.set_subtitle_lines(0);
+            r.add_prefix(&gtk4::Image::from_icon_name("dialog-warning-symbolic"));
+            let copy_btn = action_button("Copy command", "suggested-action", None);
+            let toast_fn = Rc::clone(&ui.borrow().ctx.toast);
+            let cmd = diag.command.clone();
+            copy_btn.connect_clicked(move |_| {
+                if let Some(disp) = gdk::Display::default() {
+                    disp.clipboard().set_text(&cmd);
+                    toast_fn(&format!("Copied: {cmd}"));
+                }
+            });
+            r.add_suffix(&copy_btn);
+            g_rec.add(&r);
+            add_dynamic_group(ui, g_rec);
+        }
     }
 
     // Post-apply verified result summary (deduplicated against pending items)
@@ -2781,8 +2816,18 @@ fn build_history_group(
         "Every update run this app made, and updates it noticed from elsewhere (unattended-upgrades, GNOME Software, a terminal).",
     ));
 
+    let mut hist_sources: Vec<&'static str> = Vec::new();
+    for extra in ["dnf", "pacman", "zypper"] {
+        if all_runs
+            .iter()
+            .any(|r| r.items.iter().any(|i| i.source == extra))
+        {
+            hist_sources.push(extra);
+        }
+    }
+    hist_sources.extend_from_slice(HIST_SOURCES);
     let mut labels = vec!["All sources".to_string()];
-    for s in HIST_SOURCES {
+    for s in &hist_sources {
         labels.push(source_title(s).to_string());
     }
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -2791,7 +2836,7 @@ fn build_history_group(
     filt.set_focusable(true);
     a11y_name(&filt, "Filter history by source");
     if let Some(f) = hist_filter {
-        if let Some(pos) = HIST_SOURCES.iter().position(|&s| s == f) {
+        if let Some(pos) = hist_sources.iter().position(|&s| s == f) {
             filt.set_selected((pos + 1) as u32);
         }
     }
@@ -2802,7 +2847,7 @@ fn build_history_group(
         let next = if i == 0 {
             None
         } else {
-            HIST_SOURCES.get(i - 1).map(|s| (*s).to_string())
+            hist_sources.get(i - 1).map(|s| (*s).to_string())
         };
         let changed = {
             let u_ref = u.borrow();
