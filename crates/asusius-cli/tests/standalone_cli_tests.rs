@@ -367,3 +367,100 @@ fn attr_cli_list_get_set_handles_readonly_bounds_reboot_and_nb_wmi_fallback() {
         fs::Permissions::from_mode(0o644),
     );
 }
+
+#[test]
+fn kbd_idle_power_status_and_dynamic_brightness_cli() {
+    let td = tempdir().unwrap();
+    let r = td.path();
+    setup_standalone_fx608jhr(r);
+
+    // Override max_brightness to 5 to verify dynamic bound validation.
+    mk(
+        r,
+        "sys/devices/platform/asus-nb-wmi/leds/asus::kbd_backlight/max_brightness",
+        "5\n",
+    );
+    let sysfs = SysfsBackend::with_root(r);
+
+    // Dynamic brightness accepts 4 (<= 5) and rejects 6 (> 5).
+    let cli_bri_ok =
+        Cli::try_parse_from(["asusius", "kbd", "brightness", "4", "--dry-run", "--json"]).unwrap();
+    assert_eq!(run_with_sysfs(cli_bri_ok, sysfs.clone()).0, 0);
+    let cli_bri_bad =
+        Cli::try_parse_from(["asusius", "kbd", "brightness", "6", "--dry-run"]).unwrap();
+    assert_ne!(run_with_sysfs(cli_bri_bad, sysfs.clone()).0, 0);
+
+    // kbd idle dry-run validates and echoes updated AC/battery brightness settings.
+    let cli_idle = Cli::try_parse_from([
+        "asusius",
+        "kbd",
+        "idle",
+        "--enable",
+        "--ac-timeout",
+        "120",
+        "--battery-timeout",
+        "30",
+        "--ac-brightness",
+        "3",
+        "--battery-brightness",
+        "1",
+        "--dry-run",
+        "--json",
+    ])
+    .unwrap();
+    let (code_i, out_i) = run_with_sysfs(cli_idle, sysfs.clone());
+    assert_eq!(code_i, 0, "{out_i}");
+    let vi: Value = serde_json::from_str(&out_i).unwrap();
+    assert_eq!(vi["kbd_idle"]["enabled"], true);
+    assert_eq!(vi["kbd_idle"]["ac_timeout_s"], 120);
+    assert_eq!(vi["kbd_idle"]["battery_timeout_s"], 30);
+    assert_eq!(vi["kbd_idle"]["ac_brightness"], 3);
+    assert_eq!(vi["kbd_idle"]["battery_brightness"], 1);
+
+    // Invalid brightness or conflicting flags rejected.
+    let cli_idle_bad = Cli::try_parse_from([
+        "asusius",
+        "kbd",
+        "idle",
+        "--ac-brightness",
+        "4",
+        "--dry-run",
+    ])
+    .unwrap();
+    assert_ne!(run_with_sysfs(cli_idle_bad, sysfs.clone()).0, 0);
+
+    let cli_idle_conflict =
+        Cli::try_parse_from(["asusius", "kbd", "idle", "--enable", "--disable"]).unwrap();
+    assert_ne!(run_with_sysfs(cli_idle_conflict, sysfs.clone()).0, 0);
+
+    // kbd power dry-run and real fake-root write.
+    let cli_pwr_dry = Cli::try_parse_from([
+        "asusius",
+        "kbd",
+        "power",
+        "--boot",
+        "true",
+        "--awake",
+        "true",
+        "--sleep",
+        "false",
+        "--shutdown",
+        "false",
+        "--dry-run",
+        "--json",
+    ])
+    .unwrap();
+    let (code_pd, out_pd) = run_with_sysfs(cli_pwr_dry, sysfs.clone());
+    assert_eq!(code_pd, 0, "{out_pd}");
+    let vpd: Value = serde_json::from_str(&out_pd).unwrap();
+    assert_eq!(vpd["raw"], "1 1 1 0 0");
+
+    // Enriched kbd status includes idle, power_state, and hidraw_aura keys.
+    let cli_st = Cli::try_parse_from(["asusius", "kbd", "status", "--json"]).unwrap();
+    let (code_st, out_st) = run_with_sysfs(cli_st, sysfs);
+    assert_eq!(code_st, 0, "{out_st}");
+    let vst: Value = serde_json::from_str(&out_st).unwrap();
+    assert!(vst.get("idle").is_some());
+    assert!(vst.get("power_state").is_some());
+    assert_eq!(vst["hidraw_aura"], false);
+}

@@ -306,6 +306,10 @@ pub struct KbdIdleConfig {
     pub ac_timeout_s: u32,
     #[serde(default = "default_kbd_bat_s")]
     pub battery_timeout_s: u32,
+    #[serde(default)]
+    pub ac_brightness: Option<u32>,
+    #[serde(default)]
+    pub battery_brightness: Option<u32>,
 }
 
 fn default_kbd_ac_s() -> u32 {
@@ -322,6 +326,8 @@ impl Default for KbdIdleConfig {
             enabled: false,
             ac_timeout_s: default_kbd_ac_s(),
             battery_timeout_s: default_kbd_bat_s(),
+            ac_brightness: None,
+            battery_brightness: None,
         }
     }
 }
@@ -500,6 +506,21 @@ impl AppConfig {
                 return Err(AsusiusError::Config(format!(
                     "{label}: {secs} must be 0 (never) or 10-3600 seconds"
                 )));
+            }
+        }
+        for (label, bri) in [
+            ("kbd_idle.ac_brightness", self.kbd_idle.ac_brightness),
+            (
+                "kbd_idle.battery_brightness",
+                self.kbd_idle.battery_brightness,
+            ),
+        ] {
+            if let Some(level) = bri {
+                if level > 3 {
+                    return Err(AsusiusError::Config(format!(
+                        "{label}: {level} must be 0-3"
+                    )));
+                }
             }
         }
         Ok(())
@@ -1155,5 +1176,32 @@ mod tests {
             "1 0 142 42 68 1"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kbd_idle_config_defaults_and_brightness_validation() {
+        let legacy: KbdIdleConfig =
+            serde_json::from_str(r#"{"enabled":true,"ac_timeout_s":120,"battery_timeout_s":45}"#)
+                .unwrap();
+        assert!(legacy.enabled);
+        assert_eq!(legacy.ac_timeout_s, 120);
+        assert_eq!(legacy.battery_timeout_s, 45);
+        assert_eq!(legacy.ac_brightness, None);
+        assert_eq!(legacy.battery_brightness, None);
+
+        for level in 0..=3 {
+            let mut cfg = AppConfig::default();
+            cfg.kbd_idle.ac_brightness = Some(level);
+            cfg.kbd_idle.battery_brightness = Some(level);
+            assert!(cfg.validate().is_ok(), "level {level} should be valid");
+        }
+
+        let mut bad_ac = AppConfig::default();
+        bad_ac.kbd_idle.ac_brightness = Some(4);
+        assert!(bad_ac.validate().is_err());
+
+        let mut bad_bat = AppConfig::default();
+        bad_bat.kbd_idle.battery_brightness = Some(4);
+        assert!(bad_bat.validate().is_err());
     }
 }

@@ -557,6 +557,22 @@ impl SysfsBackend {
         self.kbd_dir().join("kbd_rgb_state").exists()
     }
 
+    pub fn is_kbd_rgb_state_writable(&self) -> bool {
+        let p = self.kbd_dir().join("kbd_rgb_state");
+        p.exists() && fs::OpenOptions::new().write(true).open(&p).is_ok()
+    }
+
+    pub fn is_kbd_brightness_writable(&self) -> bool {
+        let p = self.kbd_dir().join("brightness");
+        p.exists() && fs::OpenOptions::new().write(true).open(&p).is_ok()
+    }
+
+    pub fn is_battery_threshold_writable(&self) -> bool {
+        self.battery_dir()
+            .map(|b| b.join("charge_control_end_threshold"))
+            .is_some_and(|p| p.exists() && fs::OpenOptions::new().write(true).open(&p).is_ok())
+    }
+
     pub fn discover_asus_hid_devices(&self) -> Vec<crate::hid::AsusHidDevice> {
         crate::hid::discover_asus_hid_devices(&self.root)
     }

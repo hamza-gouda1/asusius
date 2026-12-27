@@ -9,13 +9,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::automation::{slugify_rule_id, AutomationRule, RuleAction, RuleTrigger};
 use asusius_core::config::{
-    config_path, runtime_dir, state_dir, update_hardware_state, write_json_atomic, AppConfig,
-    ConfigPatch,
+    config_path, load_hardware_state, runtime_dir, state_dir, update_hardware_state,
+    write_json_atomic, AppConfig, ConfigPatch,
 };
 use asusius_core::ipc::IpcOp;
 use asusius_core::models::{
     aura_direction_from_name, aura_speed_from_name, find_aura_mood, firmware_attr_display_title,
-    firmware_attr_value_label, KbdEffect, PowerLimit, Profile, AURA_MOODS,
+    firmware_attr_value_label, KbdEffect, KbdPowerZoneState, PowerLimit, Profile, AURA_MOODS,
 };
 use asusius_sys::dbus::{asusd_is_running, DbusTransport, ZbusTransport};
 use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
@@ -215,6 +215,36 @@ pub enum KbdSub {
         colour: String,
         #[arg(long, default_value_t = 2)]
         flashes: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show or configure keyboard idle timeout and AC/battery brightness
+    Idle {
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        ac_timeout: Option<u32>,
+        #[arg(long)]
+        battery_timeout: Option<u32>,
+        #[arg(long)]
+        ac_brightness: Option<String>,
+        #[arg(long)]
+        battery_brightness: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show or set keyboard lighting power states (boot/awake/sleep/shutdown)
+    Power {
+        #[arg(long)]
+        boot: Option<bool>,
+        #[arg(long)]
+        awake: Option<bool>,
+        #[arg(long)]
+        sleep: Option<bool>,
+        #[arg(long)]
+        shutdown: Option<bool>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -1116,11 +1146,16 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
     match args.sub {
         KbdSub::Status => {
             let bright = sysfs.get_kbd_brightness().ok();
+            let saved = load_hardware_state(&state_dir());
+            let has_hid_aura = sysfs.has_hid_aura();
             let out = json!({
                 "brightness": bright.map(|b| b.0),
                 "max_brightness": bright.map(|b| b.1),
                 "software_effect": cfg.effects.active,
                 "notifications_flash": cfg.effects.notifications.enabled,
+                "idle": cfg.kbd_idle,
+                "power_state": saved.kbd_rgb_state,
+                "hidraw_aura": has_hid_aura,
             });
             let text = if as_json {
                 serde_json::to_string_pretty(&out).unwrap_or_default()
@@ -1128,26 +1163,47 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 let btxt = bright
                     .map(|(v, m)| format!("{v}/{m}"))
                     .unwrap_or_else(|| "—".into());
+                let idle_bri =
+                    |v: Option<u32>| v.map_or_else(|| "unchanged".into(), |n| n.to_string());
                 format!(
-                    "brightness: {btxt}\nsoftware_effect: {}\nnotifications_flash: {}",
+                    "brightness: {btxt}\nsoftware_effect: {}\nnotifications_flash: {}\nidle: {} (ac={}s, battery={}s, ac_brightness={}, battery_brightness={})\npower_state: {}\nhidraw_aura: {}",
                     cfg.effects.active.as_deref().unwrap_or("off"),
                     if cfg.effects.notifications.enabled {
                         "on"
                     } else {
                         "off"
-                    }
+                    },
+                    if cfg.kbd_idle.enabled { "on" } else { "off" },
+                    cfg.kbd_idle.ac_timeout_s,
+                    cfg.kbd_idle.battery_timeout_s,
+                    idle_bri(cfg.kbd_idle.ac_brightness),
+                    idle_bri(cfg.kbd_idle.battery_brightness),
+                    saved.kbd_rgb_state.as_deref().unwrap_or("—"),
+                    if has_hid_aura { "present" } else { "absent" }
                 )
             };
             (0, text)
         }
         KbdSub::Brightness { level, dry_run } => {
-            if level > 3 {
-                return (1, "error: keyboard brightness must be 0..=3".into());
+            let max_bri = sysfs.get_kbd_brightness().map(|(_, m)| m).unwrap_or(3);
+            if level > max_bri {
+                return (
+                    1,
+                    format!("error: keyboard brightness must be 0..={max_bri}"),
+                );
             }
             let mut backend = "sysfs";
             if !dry_run {
                 match sysfs.set_kbd_brightness(level) {
                     Ok(()) => {}
+                    Err(asusius_core::AsusiusError::BackendUnavailable(_))
+                        if sysfs.is_hid_aura_writable() =>
+                    {
+                        if let Err(e) = sysfs.set_kbd_brightness_hid(level) {
+                            return (1, format!("error: {e}"));
+                        }
+                        backend = "hidraw (aura)";
+                    }
                     Err(asusius_core::AsusiusError::PrivilegeRequired(_)) if !sysfs.is_fake() => {
                         let pair = match sysfs.kbd_brightness_write_pair(level) {
                             Ok(p) => p,
@@ -1596,6 +1652,291 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                         "notification flash {} ({colour} x{})",
                         if dry_run { "preview" } else { "configured" },
                         cfg.effects.notifications.flashes
+                    )
+                },
+            )
+        }
+        KbdSub::Idle {
+            enable,
+            disable,
+            ac_timeout,
+            battery_timeout,
+            ac_brightness,
+            battery_brightness,
+            dry_run,
+        } => {
+            if enable && disable {
+                return (1, "error: pass only one of --enable or --disable".into());
+            }
+            let parse_opt_bri = |raw: &str| -> Result<Option<u32>, String> {
+                let t = raw.trim().to_ascii_lowercase();
+                if t == "none" || t == "unchanged" {
+                    return Ok(None);
+                }
+                let n = t.parse::<u32>().map_err(|_| {
+                    format!("invalid brightness '{raw}' (expected none, unchanged, or 0..=3)")
+                })?;
+                if n > 3 {
+                    return Err(format!("brightness {n} must be 0..=3"));
+                }
+                Ok(Some(n))
+            };
+            let mut next = cfg.kbd_idle.clone();
+            let mut mutated = false;
+            if enable {
+                next.enabled = true;
+                mutated = true;
+            } else if disable {
+                next.enabled = false;
+                mutated = true;
+            }
+            if let Some(t) = ac_timeout {
+                next.ac_timeout_s = t;
+                mutated = true;
+            }
+            if let Some(t) = battery_timeout {
+                next.battery_timeout_s = t;
+                mutated = true;
+            }
+            if let Some(ref b) = ac_brightness {
+                match parse_opt_bri(b) {
+                    Ok(v) => {
+                        next.ac_brightness = v;
+                        mutated = true;
+                    }
+                    Err(e) => return (1, format!("error: {e}")),
+                }
+            }
+            if let Some(ref b) = battery_brightness {
+                match parse_opt_bri(b) {
+                    Ok(v) => {
+                        next.battery_brightness = v;
+                        mutated = true;
+                    }
+                    Err(e) => return (1, format!("error: {e}")),
+                }
+            }
+            if !mutated {
+                let out = if as_json {
+                    serde_json::to_string_pretty(&next).unwrap_or_default()
+                } else {
+                    let fmt_b =
+                        |v: Option<u32>| v.map_or_else(|| "unchanged".into(), |n| n.to_string());
+                    format!(
+                        "idle: {}\nac_timeout_s: {}\nbattery_timeout_s: {}\nac_brightness: {}\nbattery_brightness: {}",
+                        if next.enabled { "on" } else { "off" },
+                        next.ac_timeout_s,
+                        next.battery_timeout_s,
+                        fmt_b(next.ac_brightness),
+                        fmt_b(next.battery_brightness),
+                    )
+                };
+                return (0, out);
+            }
+            let mut check = cfg.clone();
+            check.kbd_idle = next.clone();
+            if let Err(e) = check.validate() {
+                return (1, format!("error: {e}"));
+            }
+            if !dry_run {
+                let patch = ConfigPatch::SetKbdIdle {
+                    expected: None,
+                    value: next.clone(),
+                };
+                if let Err(e) = AppConfig::apply_patch(Some(&config_path()), &patch) {
+                    return (1, format!("error: {e}"));
+                }
+                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+            }
+            let payload = json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "kbd_idle": next,
+            });
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "keyboard idle {} (enabled={}, ac={}s, battery={}s)",
+                        if dry_run { "would update" } else { "updated" },
+                        next.enabled,
+                        next.ac_timeout_s,
+                        next.battery_timeout_s,
+                    )
+                },
+            )
+        }
+        KbdSub::Power {
+            boot,
+            awake,
+            sleep,
+            shutdown,
+            dry_run,
+        } => {
+            let saved = load_hardware_state(&state_dir());
+            let prev_toks: Vec<bool> = saved
+                .kbd_rgb_state
+                .as_deref()
+                .map(|s| {
+                    s.split(' ')
+                        .filter_map(|t| t.parse::<u8>().ok().map(|n| n != 0))
+                        .collect()
+                })
+                .filter(|v: &Vec<bool>| v.len() == 5)
+                .unwrap_or_default();
+            let base_boot = prev_toks.get(1).copied().unwrap_or(true);
+            let base_awake = prev_toks.get(2).copied().unwrap_or(true);
+            let base_sleep = prev_toks.get(3).copied().unwrap_or(true);
+            let base_shutdown = prev_toks.get(4).copied().unwrap_or(true);
+
+            let any_flag =
+                boot.is_some() || awake.is_some() || sleep.is_some() || shutdown.is_some();
+            let target = KbdPowerZoneState {
+                zone: 0,
+                boot: boot.unwrap_or(base_boot),
+                awake: awake.unwrap_or(base_awake),
+                sleep: sleep.unwrap_or(base_sleep),
+                shutdown: shutdown.unwrap_or(base_shutdown),
+            };
+            let raw_state = target.to_tuf_rgb_state(true);
+            if !any_flag {
+                let payload = json!({
+                    "boot": target.boot,
+                    "awake": target.awake,
+                    "sleep": target.sleep,
+                    "shutdown": target.shutdown,
+                    "raw": saved.kbd_rgb_state,
+                    "sysfs_present": sysfs.has_kbd_rgb_state_sysfs(),
+                    "hidraw_aura": sysfs.has_hid_aura(),
+                });
+                let out = if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "boot={} awake={} sleep={} shutdown={}",
+                        target.boot, target.awake, target.sleep, target.shutdown
+                    )
+                };
+                return (0, out);
+            }
+
+            let mut backend = "sysfs";
+            if !dry_run {
+                if sysfs.is_fake() {
+                    if sysfs.has_kbd_rgb_state_sysfs() {
+                        if let Err(e) = sysfs.set_kbd_rgb_state_sysfs(&raw_state) {
+                            return (1, format!("error: {e}"));
+                        }
+                    } else if sysfs.has_hid_aura() {
+                        if let Err(e) =
+                            sysfs.set_kbd_power_states_hid(std::slice::from_ref(&target))
+                        {
+                            return (1, format!("error: {e}"));
+                        }
+                        backend = "hidraw (aura)";
+                    } else {
+                        return (
+                            1,
+                            "error: kbd_rgb_state sysfs and USB HID Aura not present".into(),
+                        );
+                    }
+                    let _ = update_hardware_state(&state_dir(), |st| {
+                        st.kbd_rgb_state = Some(raw_state.clone());
+                    });
+                } else if sysfs.is_kbd_rgb_state_writable() {
+                    if let Err(e) = sysfs.set_kbd_rgb_state_sysfs(&raw_state) {
+                        return (1, format!("error: {e}"));
+                    }
+                    let _ = update_hardware_state(&state_dir(), |st| {
+                        st.kbd_rgb_state = Some(raw_state.clone());
+                    });
+                    backend = "sysfs";
+                } else {
+                    let used_asusd = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()
+                        .and_then(|rt| {
+                            rt.block_on(async {
+                                let tr = tokio::time::timeout(
+                                    Duration::from_millis(900),
+                                    ZbusTransport::system(),
+                                )
+                                .await
+                                .ok()?
+                                .ok()?;
+                                if !asusd_is_running(&tr).await {
+                                    return None;
+                                }
+                                Some(tr.set_kbd_power_states(std::slice::from_ref(&target)).await)
+                            })
+                        });
+                    match used_asusd {
+                        Some(Ok(())) => {
+                            let _ = update_hardware_state(&state_dir(), |st| {
+                                st.kbd_rgb_state = Some(raw_state.clone());
+                            });
+                            backend = "asusd (optional)";
+                        }
+                        _ if sysfs.has_kbd_rgb_state_sysfs() => {
+                            let pair = match sysfs.kbd_rgb_state_write_pair(&raw_state) {
+                                Ok(p) => p,
+                                Err(e) => return (1, format!("error: {e}")),
+                            };
+                            let res = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| e.to_string())
+                                .and_then(|rt| {
+                                    rt.block_on(write_via_helper_async(&[pair], None, true))
+                                        .map_err(|e| e.to_string())
+                                });
+                            if let Err(e) = res {
+                                return (1, format!("error: {e}"));
+                            }
+                            let _ = update_hardware_state(&state_dir(), |st| {
+                                st.kbd_rgb_state = Some(raw_state.clone());
+                            });
+                            backend = "sysfs (asusius-helper)";
+                        }
+                        _ if sysfs.is_hid_aura_writable() => {
+                            if let Err(e) =
+                                sysfs.set_kbd_power_states_hid(std::slice::from_ref(&target))
+                            {
+                                return (1, format!("error: {e}"));
+                            }
+                            let _ = update_hardware_state(&state_dir(), |st| {
+                                st.kbd_rgb_state = Some(raw_state.clone());
+                            });
+                            backend = "hidraw (aura)";
+                        }
+                        _ => {
+                            return (
+                                1,
+                                "error: kbd_rgb_state sysfs not present and optional asusd is not running".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            let payload = json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "backend": backend,
+                "raw": raw_state,
+                "state": target,
+            });
+            (
+                0,
+                if as_json {
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                } else {
+                    format!(
+                        "keyboard power states {} via {backend} (boot={} awake={} sleep={} shutdown={})",
+                        if dry_run { "would apply" } else { "applied" },
+                        target.boot, target.awake, target.sleep, target.shutdown
                     )
                 },
             )

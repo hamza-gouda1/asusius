@@ -2033,11 +2033,27 @@ async fn handle_command(
                 } else {
                     Err("no keyboard power-state backend in simulation".into())
                 }
+            } else if ctx.sysfs.is_kbd_rgb_state_writable() {
+                if let Some(first) = states.first() {
+                    write_kbd_state_sysfs(ctx, &st_dir, first).await
+                } else {
+                    Err("no keyboard power-state entries supplied".into())
+                }
             } else if let Some(d) = ctx.dbus().await {
                 if asusd_is_running(d).await {
-                    d.set_kbd_power_states(&states)
+                    let r = d
+                        .set_kbd_power_states(&states)
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string());
+                    if r.is_ok() {
+                        if let Some(first) = states.first() {
+                            let raw = first.to_tuf_rgb_state(true);
+                            let _ = update_hardware_state(&st_dir, |st| {
+                                st.kbd_rgb_state = Some(raw);
+                            });
+                        }
+                    }
+                    r
                 } else if ctx.sysfs.has_kbd_rgb_state_sysfs() {
                     if let Some(first) = states.first() {
                         write_kbd_state_sysfs(ctx, &st_dir, first).await

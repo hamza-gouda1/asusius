@@ -883,7 +883,12 @@ pub fn rgb_timer_interval(eff_cfg: &EffectsConfig, flash_needs_step: bool) -> Op
 pub fn idle_house_interval(cfg: &AppConfig, eng: &AutomationEngine) -> Duration {
     let has_enabled_rules =
         (cfg.automation.enabled || cfg.display.enabled) && eng.rules().iter().any(|r| r.enabled);
-    if cfg.game_mode.enabled || has_enabled_rules || cfg.kbd_idle.enabled {
+    if cfg.game_mode.enabled
+        || has_enabled_rules
+        || cfg.kbd_idle.enabled
+        || cfg.kbd_idle.ac_brightness.is_some()
+        || cfg.kbd_idle.battery_brightness.is_some()
+    {
         Duration::from_secs(1)
     } else {
         Duration::from_secs(10)
@@ -911,9 +916,16 @@ where
 pub struct KbdIdleController {
     dimmed: bool,
     saved_brightness: Option<u32>,
+    last_on_ac: Option<bool>,
 }
 
 impl KbdIdleController {
+    pub fn on_resume(&mut self) {
+        self.dimmed = false;
+        self.saved_brightness = None;
+        self.last_on_ac = None;
+    }
+
     pub async fn step_with_idle_ms(
         &mut self,
         cfg: &asusius_core::config::KbdIdleConfig,
@@ -921,7 +933,37 @@ impl KbdIdleController {
         idle_ms: Option<u64>,
         sysfs: &SysfsBackend,
         dbus: &dyn DbusTransport,
-    ) {
+    ) -> bool {
+        let mut wrote = false;
+        let asusd_on = asusd_is_running(dbus).await;
+
+        if let (Some(ac), Some(prev)) = (on_ac, self.last_on_ac) {
+            if prev != ac {
+                let target = if ac {
+                    cfg.ac_brightness
+                } else {
+                    cfg.battery_brightness
+                };
+                if let Some(lvl) = target {
+                    if self.dimmed {
+                        self.saved_brightness = Some(lvl);
+                    } else {
+                        let ok = (!asusd_on && sysfs.set_kbd_brightness(lvl).is_ok())
+                            || dbus.set_kbd_brightness(lvl).await.is_ok()
+                            || sysfs.set_kbd_brightness(lvl).is_ok()
+                            || (sysfs.is_hid_aura_writable()
+                                && sysfs.set_kbd_brightness_hid(lvl).is_ok());
+                        if ok {
+                            wrote = true;
+                        }
+                    }
+                }
+            }
+        }
+        if on_ac.is_some() {
+            self.last_on_ac = on_ac;
+        }
+
         let timeout_s = if !cfg.enabled {
             0
         } else {
@@ -934,7 +976,6 @@ impl KbdIdleController {
         if timeout_s == 0 {
             if self.dimmed {
                 if let Some(saved) = self.saved_brightness.take() {
-                    let asusd_on = asusd_is_running(dbus).await;
                     let cur = if let Ok((lvl, _)) = sysfs.get_kbd_brightness() {
                         Some(lvl)
                     } else if asusd_on {
@@ -944,21 +985,23 @@ impl KbdIdleController {
                     };
                     if cur == Some(0) {
                         let wrote_sysfs = !asusd_on && sysfs.set_kbd_brightness(saved).is_ok();
-                        if !wrote_sysfs && dbus.set_kbd_brightness(saved).await.is_err() {
-                            let _ = sysfs.set_kbd_brightness(saved);
+                        if wrote_sysfs
+                            || dbus.set_kbd_brightness(saved).await.is_ok()
+                            || sysfs.set_kbd_brightness(saved).is_ok()
+                        {
+                            wrote = true;
                         }
                     }
                 }
                 self.dimmed = false;
             }
-            return;
+            return wrote;
         }
 
         let Some(idle) = idle_ms else {
-            return;
+            return wrote;
         };
         let threshold_ms = u64::from(timeout_s) * 1000;
-        let asusd_on = asusd_is_running(dbus).await;
         let cur = if let Ok((lvl, _)) = sysfs.get_kbd_brightness() {
             Some(lvl)
         } else if asusd_on {
@@ -976,6 +1019,7 @@ impl KbdIdleController {
                     if ok {
                         self.saved_brightness = Some(lvl);
                         self.dimmed = true;
+                        wrote = true;
                     }
                 }
             }
@@ -984,17 +1028,21 @@ impl KbdIdleController {
                 // Only restore if still dimmed at 0 so manual edits made while idle are preserved.
                 if cur == Some(0) {
                     let wrote_sysfs = !asusd_on && sysfs.set_kbd_brightness(saved).is_ok();
-                    if !wrote_sysfs && dbus.set_kbd_brightness(saved).await.is_err() {
-                        let _ = sysfs.set_kbd_brightness(saved);
+                    if wrote_sysfs
+                        || dbus.set_kbd_brightness(saved).await.is_ok()
+                        || sysfs.set_kbd_brightness(saved).is_ok()
+                    {
+                        wrote = true;
                     }
                 }
             }
             self.dimmed = false;
         }
+        wrote
     }
 }
 
-async fn query_mutter_idle_ms(
+async fn query_session_idle_ms(
     session_conn: &mut Option<zbus::Connection>,
     backoff_until: &mut Option<std::time::Instant>,
 ) -> Option<u64> {
@@ -1014,7 +1062,9 @@ async fn query_mutter_idle_ms(
         }
     }
     let conn = session_conn.as_ref()?;
-    let proxy = match zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+    let mut conn_broken = false;
+
+    if let Ok(proxy) = zbus::proxy::Builder::<zbus::Proxy>::new(conn)
         .destination("org.gnome.Mutter.IdleMonitor")
         .path("/org/gnome/Mutter/IdleMonitor/Core")
         .interface("org.gnome.Mutter.IdleMonitor")
@@ -1022,30 +1072,35 @@ async fn query_mutter_idle_ms(
         .build()
         .await
     {
-        Ok(p) => p,
-        Err(zbus::Error::MethodError(..)) => {
-            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
-            return None;
-        }
-        Err(_) => {
-            *session_conn = None;
-            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
-            return None;
-        }
-    };
-    match proxy.call::<_, _, u64>("GetIdletime", &()).await {
-        Ok(ms) => Some(ms),
-        Err(zbus::Error::MethodError(..)) => {
-            // Peer service absent/refused — keep healthy session connection and back off 60s.
-            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
-            None
-        }
-        Err(_) => {
-            *session_conn = None;
-            *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
-            None
+        match proxy.call::<_, _, u64>("GetIdletime", &()).await {
+            Ok(ms) => return Some(ms),
+            Err(zbus::Error::MethodError(..)) => {}
+            Err(_) => conn_broken = true,
         }
     }
+
+    if !conn_broken {
+        if let Ok(ss_proxy) = zbus::proxy::Builder::<zbus::Proxy>::new(conn)
+            .destination("org.freedesktop.ScreenSaver")
+            .path("/org/freedesktop/ScreenSaver")
+            .interface("org.freedesktop.ScreenSaver")
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+        {
+            match ss_proxy.call::<_, _, u32>("GetSessionIdleTime", &()).await {
+                Ok(ms) => return Some(u64::from(ms)),
+                Err(zbus::Error::MethodError(..)) => {}
+                Err(_) => conn_broken = true,
+            }
+        }
+    }
+
+    if conn_broken {
+        *session_conn = None;
+    }
+    *backoff_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+    None
 }
 
 pub fn now_unix_s() -> f64 {
@@ -1394,6 +1449,7 @@ pub async fn run_daemon(
                     }
                 } else {
                     rgb.invalidate_cache();
+                    kbd_idle.on_resume();
                     let resume_restore = restore_saved_hardware_state(
                         st_dir,
                         &sysfs,
@@ -1471,10 +1527,17 @@ pub async fn run_daemon(
                 .with_scenario_owner(gm_owner);
                 cur_st.active_rules = active_rules;
                 cur_st.automation_holders = automation_holders;
-                if cur_cfg.kbd_idle.enabled {
-                    let idle_ms =
-                        query_mutter_idle_ms(&mut session_bus, &mut idle_backoff_until).await;
-                    kbd_idle
+                if cur_cfg.kbd_idle.enabled
+                    || cur_cfg.kbd_idle.ac_brightness.is_some()
+                    || cur_cfg.kbd_idle.battery_brightness.is_some()
+                    || kbd_idle.dimmed
+                {
+                    let idle_ms = if cur_cfg.kbd_idle.enabled {
+                        query_session_idle_ms(&mut session_bus, &mut idle_backoff_until).await
+                    } else {
+                        None
+                    };
+                    if kbd_idle
                         .step_with_idle_ms(
                             &cur_cfg.kbd_idle,
                             sysfs.on_ac(),
@@ -1482,17 +1545,10 @@ pub async fn run_daemon(
                             &sysfs,
                             dbus.as_ref(),
                         )
-                        .await;
-                } else if kbd_idle.dimmed {
-                    kbd_idle
-                        .step_with_idle_ms(
-                            &cur_cfg.kbd_idle,
-                            sysfs.on_ac(),
-                            None,
-                            &sysfs,
-                            dbus.as_ref(),
-                        )
-                        .await;
+                        .await
+                    {
+                        rgb.refresh_brightness_next_tick();
+                    }
                 }
 
                 if cur_st.profile != last_profile {
@@ -1745,10 +1801,17 @@ pub async fn run_daemon(
                     }
                 }
 
-                if cur_cfg.kbd_idle.enabled {
-                    let idle_ms =
-                        query_mutter_idle_ms(&mut session_bus, &mut idle_backoff_until).await;
-                    kbd_idle
+                if cur_cfg.kbd_idle.enabled
+                    || cur_cfg.kbd_idle.ac_brightness.is_some()
+                    || cur_cfg.kbd_idle.battery_brightness.is_some()
+                    || kbd_idle.dimmed
+                {
+                    let idle_ms = if cur_cfg.kbd_idle.enabled {
+                        query_session_idle_ms(&mut session_bus, &mut idle_backoff_until).await
+                    } else {
+                        None
+                    };
+                    if kbd_idle
                         .step_with_idle_ms(
                             &cur_cfg.kbd_idle,
                             sysfs.on_ac(),
@@ -1756,17 +1819,10 @@ pub async fn run_daemon(
                             &sysfs,
                             dbus.as_ref(),
                         )
-                        .await;
-                } else if kbd_idle.dimmed {
-                    kbd_idle
-                        .step_with_idle_ms(
-                            &cur_cfg.kbd_idle,
-                            sysfs.on_ac(),
-                            None,
-                            &sysfs,
-                            dbus.as_ref(),
-                        )
-                        .await;
+                        .await
+                    {
+                        rgb.refresh_brightness_next_tick();
+                    }
                 }
 
                 if let Some(restored_lim) =
@@ -2529,6 +2585,8 @@ mod display_auto_tests {
             enabled: true,
             ac_timeout_s: 300,
             battery_timeout_s: 30,
+            ac_brightness: None,
+            battery_brightness: None,
         };
         let sysfs = SysfsBackend::with_simulated_root(
             std::env::temp_dir().join(format!("asusius-kbd-idle-{}", std::process::id())),
@@ -2539,28 +2597,112 @@ mod display_auto_tests {
         let mut ctrl = KbdIdleController::default();
 
         // Still under battery threshold (20s < 30s) -> unchanged.
-        ctrl.step_with_idle_ms(&cfg, Some(false), Some(20_000), &sysfs, &dbus)
-            .await;
+        assert!(
+            !ctrl
+                .step_with_idle_ms(&cfg, Some(false), Some(20_000), &sysfs, &dbus)
+                .await
+        );
         assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 3);
 
         // Cross battery threshold (35s >= 30s) -> dims to 0.
-        ctrl.step_with_idle_ms(&cfg, Some(false), Some(35_000), &sysfs, &dbus)
-            .await;
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(35_000), &sysfs, &dbus)
+                .await
+        );
         assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 0);
 
         // User wakes up -> restores prior 3.
-        ctrl.step_with_idle_ms(&cfg, Some(false), Some(100), &sysfs, &dbus)
-            .await;
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(100), &sysfs, &dbus)
+                .await
+        );
         assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 3);
 
         // Dim again, then user manually raises brightness to 2 while still idle -> resume preserves 2.
-        ctrl.step_with_idle_ms(&cfg, Some(false), Some(40_000), &sysfs, &dbus)
-            .await;
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(40_000), &sysfs, &dbus)
+                .await
+        );
         assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 0);
         *dbus.kbd_brightness.lock().unwrap() = (2, 3);
-        ctrl.step_with_idle_ms(&cfg, Some(false), Some(50), &sysfs, &dbus)
-            .await;
+        assert!(
+            !ctrl
+                .step_with_idle_ms(&cfg, Some(false), Some(50), &sysfs, &dbus)
+                .await
+        );
         assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 2);
+    }
+
+    #[tokio::test]
+    async fn kbd_idle_controller_ac_battery_transitions_and_resume() {
+        let cfg = asusius_core::config::KbdIdleConfig {
+            enabled: true,
+            ac_timeout_s: 300,
+            battery_timeout_s: 30,
+            ac_brightness: Some(3),
+            battery_brightness: Some(1),
+        };
+        let sysfs = SysfsBackend::with_simulated_root(
+            std::env::temp_dir().join(format!("asusius-kbd-ac-bat-{}", std::process::id())),
+        )
+        .unwrap();
+        let dbus = MockDbusTransport::default();
+        *dbus.kbd_brightness.lock().unwrap() = (2, 3);
+        let mut ctrl = KbdIdleController::default();
+
+        // First observation records AC without overriding current manual level 2.
+        assert!(
+            !ctrl
+                .step_with_idle_ms(&cfg, Some(true), Some(100), &sysfs, &dbus)
+                .await
+        );
+        assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 2);
+
+        // AC -> battery transition applies battery_brightness=1.
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(100), &sysfs, &dbus)
+                .await
+        );
+        assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 1);
+
+        // Manual edit on battery is preserved while still on battery.
+        *dbus.kbd_brightness.lock().unwrap() = (2, 3);
+        assert!(
+            !ctrl
+                .step_with_idle_ms(&cfg, Some(false), Some(100), &sysfs, &dbus)
+                .await
+        );
+        assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 2);
+
+        // Dim while on battery (saved=2), then plug in AC while still past AC timeout -> saved updates to 3, stays 0.
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(false), Some(310_000), &sysfs, &dbus)
+                .await
+        );
+        assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 0);
+        assert!(
+            !ctrl
+                .step_with_idle_ms(&cfg, Some(true), Some(310_000), &sysfs, &dbus)
+                .await
+        );
+        assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 0);
+        // Waking up restores AC brightness (3).
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(true), Some(50), &sysfs, &dbus)
+                .await
+        );
+        assert_eq!(dbus.get_kbd_brightness().await.unwrap().0, 3);
+
+        // Dim again, then on_resume clears dimmed state and last_on_ac.
+        assert!(
+            ctrl.step_with_idle_ms(&cfg, Some(true), Some(310_000), &sysfs, &dbus)
+                .await
+        );
+        assert!(ctrl.dimmed);
+        ctrl.on_resume();
+        assert!(!ctrl.dimmed);
+        assert_eq!(ctrl.saved_brightness, None);
+        assert_eq!(ctrl.last_on_ac, None);
     }
 
     #[test]

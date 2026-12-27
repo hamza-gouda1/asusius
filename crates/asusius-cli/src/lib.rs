@@ -1251,6 +1251,9 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         let daemon_health = probe_daemon_health();
         let kbd_mode_path = sysfs.kbd_dir().join("kbd_rgb_mode");
         let kbd_rgb_mode_writable = kbd_mode_path.exists() && is_path_writable(&kbd_mode_path);
+        let kbd_rgb_state_writable = sysfs.is_kbd_rgb_state_writable();
+        let kbd_brightness_writable = sysfs.is_kbd_brightness_writable();
+        let charge_threshold_writable = sysfs.is_battery_threshold_writable();
         let prof_path = sysfs.profile_path();
         let platform_profile_writable = prof_path.exists() && is_path_writable(&prof_path);
         let dgpu_power = sysfs
@@ -1325,6 +1328,9 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "sysfs_perms": {
                 "platform_profile_writable": platform_profile_writable,
                 "kbd_rgb_mode_writable": kbd_rgb_mode_writable,
+                "kbd_rgb_state_writable": kbd_rgb_state_writable,
+                "kbd_brightness_writable": kbd_brightness_writable,
+                "charge_threshold_writable": charge_threshold_writable,
             },
             "dgpu_power": dgpu_power,
             "extension_installed": extension_installed,
@@ -1769,6 +1775,18 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
                 .get("kbd_rgb_mode_writable")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let kbd_st_w = sp
+                .get("kbd_rgb_state_writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let kbd_bri_w = sp
+                .get("kbd_brightness_writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let bat_thr_w = sp
+                .get("charge_threshold_writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let prof_w = sp
                 .get("platform_profile_writable")
                 .and_then(|v| v.as_bool())
@@ -1784,9 +1802,12 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
                 .and_then(|v| v.as_str())
                 .unwrap_or("—");
             lines.push(format!(
-                "Sysfs/GPU: platform_profile={} | kbd_rgb_mode={} | dgpu={dgpu_rt} ({dgpu_ps})",
+                "Sysfs/GPU: platform_profile={} | kbd_rgb_mode={} | kbd_rgb_state={} | kbd_brightness={} | charge_threshold={} | dgpu={dgpu_rt} ({dgpu_ps})",
                 if prof_w { "writable" } else { "root-only" },
-                if kbd_w { "writable" } else { "root-only" }
+                if kbd_w { "writable" } else { "root-only" },
+                if kbd_st_w { "writable" } else { "root-only" },
+                if kbd_bri_w { "writable" } else { "root-only" },
+                if bat_thr_w { "writable" } else { "root-only" }
             ));
         }
         if let Some(coex) = tools.get("asusd_coexistence").and_then(|v| v.as_object()) {

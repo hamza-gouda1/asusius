@@ -751,6 +751,8 @@ struct UiRefs {
     idle_sw: adw::SwitchRow,
     idle_ac_spin: adw::SpinRow,
     idle_bat_spin: adw::SpinRow,
+    idle_ac_bri_row: adw::ComboRow,
+    idle_bat_bri_row: adw::ComboRow,
     power_states: RefCell<Vec<KbdPowerZoneState>>,
     ps_boot_sw: adw::SwitchRow,
     ps_awake_sw: adw::SwitchRow,
@@ -1127,6 +1129,19 @@ impl KeyboardPage {
         idle_bat_spin.set_value(f64::from(init_idle.battery_timeout_s));
         idle_bat_spin.set_sensitive(init_idle.enabled);
 
+        let bri_choices = ["Unchanged", "Off", "Low", "Medium", "High"];
+        let idle_ac_bri_row = adw::ComboRow::new();
+        idle_ac_bri_row.set_title("On AC brightness");
+        idle_ac_bri_row.set_subtitle("Applied when plugged in");
+        idle_ac_bri_row.set_model(Some(&gtk4::StringList::new(&bri_choices)));
+        idle_ac_bri_row.set_selected(init_idle.ac_brightness.map_or(0, |v| (v + 1).min(4)));
+
+        let idle_bat_bri_row = adw::ComboRow::new();
+        idle_bat_bri_row.set_title("On battery brightness");
+        idle_bat_bri_row.set_subtitle("Applied when unplugged");
+        idle_bat_bri_row.set_model(Some(&gtk4::StringList::new(&bri_choices)));
+        idle_bat_bri_row.set_selected(init_idle.battery_brightness.map_or(0, |v| (v + 1).min(4)));
+
         let ps_boot_sw = adw::SwitchRow::new();
         ps_boot_sw.set_title("Light on boot");
         ps_boot_sw.set_visible(false);
@@ -1143,6 +1158,8 @@ impl KeyboardPage {
         g_power.add(&idle_sw);
         g_power.add(&idle_ac_spin);
         g_power.add(&idle_bat_spin);
+        g_power.add(&idle_ac_bri_row);
+        g_power.add(&idle_bat_bri_row);
         g_power.add(&ps_boot_sw);
         g_power.add(&ps_awake_sw);
         g_power.add(&ps_sleep_sw);
@@ -1223,6 +1240,8 @@ impl KeyboardPage {
             idle_sw: idle_sw.clone(),
             idle_ac_spin: idle_ac_spin.clone(),
             idle_bat_spin: idle_bat_spin.clone(),
+            idle_ac_bri_row: idle_ac_bri_row.clone(),
+            idle_bat_bri_row: idle_bat_bri_row.clone(),
             power_states: RefCell::new(Vec::new()),
             ps_boot_sw: ps_boot_sw.clone(),
             ps_awake_sw: ps_awake_sw.clone(),
@@ -1493,10 +1512,18 @@ impl KeyboardPage {
                     r
                 }
             };
+            let bri_from_idx = |idx: u32| -> Option<u32> {
+                match idx {
+                    1..=4 => Some(idx - 1),
+                    _ => None,
+                }
+            };
             let next = KbdIdleConfig {
                 enabled: u.idle_sw.is_active(),
                 ac_timeout_s: norm(u.idle_ac_spin.value()),
                 battery_timeout_s: norm(u.idle_bat_spin.value()),
+                ac_brightness: bri_from_idx(u.idle_ac_bri_row.selected()),
+                battery_brightness: bri_from_idx(u.idle_bat_bri_row.selected()),
             };
             u.idle_ac_spin.set_sensitive(next.enabled);
             u.idle_bat_spin.set_sensitive(next.enabled);
@@ -1521,6 +1548,15 @@ impl KeyboardPage {
         for sp in [&idle_ac_spin, &idle_bat_spin] {
             let ui_i = Rc::downgrade(&ui);
             sp.connect_value_notify(move |_| {
+                let Some(u) = ui_i.upgrade() else { return };
+                if !u.quiet_power.get() {
+                    save_idle(&u);
+                }
+            });
+        }
+        for combo in [&idle_ac_bri_row, &idle_bat_bri_row] {
+            let ui_i = Rc::downgrade(&ui);
+            combo.connect_selected_notify(move |_| {
                 let Some(u) = ui_i.upgrade() else { return };
                 if !u.quiet_power.get() {
                     save_idle(&u);
@@ -1752,6 +1788,15 @@ impl PageWidget for KeyboardPage {
                 .set_value(f64::from(config.kbd_idle.battery_timeout_s));
             self.ui.idle_ac_spin.set_sensitive(config.kbd_idle.enabled);
             self.ui.idle_bat_spin.set_sensitive(config.kbd_idle.enabled);
+            self.ui
+                .idle_ac_bri_row
+                .set_selected(config.kbd_idle.ac_brightness.map_or(0, |v| (v + 1).min(4)));
+            self.ui.idle_bat_bri_row.set_selected(
+                config
+                    .kbd_idle
+                    .battery_brightness
+                    .map_or(0, |v| (v + 1).min(4)),
+            );
             match power_states.as_deref() {
                 Some(states) if !states.is_empty() => {
                     *self.ui.power_states.borrow_mut() = states.to_vec();
