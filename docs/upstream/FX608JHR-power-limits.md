@@ -26,22 +26,38 @@ values, never from guesses.
 **Software**
 
 - Kernel: 7.0.13-3-liquorix-amd64 (`CONFIG_ASUS_ARMOURY=m`, `CONFIG_ASUS_WMI=m`,
-  `CONFIG_ASUS_NB_WMI=m`; modules `asus_armoury`, `asus_wmi`, `asus_nb_wmi` loaded)
-- asusctl / asusd: 6.3.5
+  `CONFIG_ASUS_WMI_DEPRECATED_ATTRS=y`, `CONFIG_ASUS_NB_WMI=m`; modules
+  `asus_armoury`, `asus_wmi`, `asus_nb_wmi` loaded)
+- Control software: `asusius 1.7.0` in direct `/sys` standalone mode (`asusd`
+  inactive and masked on this host as of 2026-12-28; previously tested with
+  `asusd 6.3.5`); hybrid graphics managed by `supergfxd 5.2.7`
 
 **What happens**
 
 The attribute directories exist under
 `/sys/class/firmware-attributes/asus-armoury/attributes/` for `ppt_pl1_spl`,
 `ppt_pl2_sppt`, `nv_dynamic_boost`, `nv_temp_target`, `nv_tgp` and
-`nv_base_tgp`. `display_name` and `type` can be read. Reading `current_value`,
-`min_value`, `max_value` or `default_value` of the PPT/NV attributes fails with
-`No such device` (ENODEV). `ppt_pl3_fppt` is not created at all. asusd logs
-`Failed to read: Io(Os { code: 19, kind: Uncategorized, message: "No such device" })`
-and reports -1 for min, max and default over D-Bus.
+`nv_base_tgp`. `ppt_pl3_fppt` is not created at all.
 
-`charge_mode`, `dgpu_disable`, `gpu_mux_mode`, `panel_overdrive` and
-`screen_auto_brightness` work normally.
+- For `ppt_pl1_spl`, `ppt_pl2_sppt`, `nv_dynamic_boost`, `nv_temp_target`, and
+  `nv_tgp`: `display_name`, `type` (`integer`), and `scalar_increment` (`1`)
+  can be read, while reading `current_value`, `min_value`, `max_value`, or
+  `default_value` fails with `No such device` (ENODEV).
+- For `nv_base_tgp`: `display_name` (`Read the base TGP value`), `type`
+  (`integer`), and `current_value` exist, and `current_value` reads `0`
+  (no `min_value`, `max_value`, or `default_value` files are exposed).
+
+Previously, with `asusd 6.3.5` running, `asusd` logged
+`Failed to read: Io(Os { code: 19, kind: Uncategorized, message: "No such device" })`
+and reported `-1` for min, max and default over D-Bus. With `asusd` inactive
+and masked (rechecked 2026-12-28 under `asusius 1.7.0`), direct sysfs reads
+reproduce the exact same kernel `ENODEV` responses directly.
+
+Working attributes verified on 2026-12-28: `charge_mode` (`enumeration`,
+`0;1;2`, current `1`), `dgpu_disable` (`enumeration`, `0;1`, current `0`),
+`gpu_mux_mode` (`enumeration`, `0;1`, current `1`), `panel_overdrive`
+(`enumeration`, `0;1`, current `1`), and `screen_auto_brightness`
+(`enumeration`, `0;1`, current `0`), with `pending_reboot` reading `0`.
 
 **Analysis**
 
@@ -52,7 +68,11 @@ without an entry gets no limits structure, so the show handlers return ENODEV.
 not cover this model).
 
 Rechecked 2026-11-01 against the upstream [asus-armoury model table](https://github.com/torvalds/linux/blob/master/drivers/platform/x86/asus-armoury.h):
-no `FX608JHR` match was present. This is a dated observation; retest after a kernel update.
+no `FX608JHR` match was present. Rechecked live hardware 2026-12-28 on
+`7.0.13-3-liquorix-amd64` with `asusd` inactive/masked and `asusius 1.7.0`
+in standalone `/sys` mode: the five PPT/NV attributes still return `ENODEV`
+and `nv_base_tgp/current_value` reads `0`. These are dated observations;
+retest after a kernel update.
 
 **Request**
 
@@ -94,14 +114,19 @@ Signed-off-by and the commit message belong to whoever submits it.
 ```bash
 cat /sys/class/dmi/id/{board_name,bios_version,bios_date,product_name}
 uname -r
-asusctl --version
+asusius --version && asusius capabilities --json
+systemctl is-active asusd; systemctl is-enabled asusd
+cat /sys/class/firmware-attributes/asus-armoury/attributes/pending_reboot
 for a in ppt_pl1_spl ppt_pl2_sppt nv_dynamic_boost nv_temp_target nv_tgp nv_base_tgp; do
-  echo "== $a"; ls /sys/class/firmware-attributes/asus-armoury/attributes/$a
-  cat /sys/class/firmware-attributes/asus-armoury/attributes/$a/display_name
-  cat /sys/class/firmware-attributes/asus-armoury/attributes/$a/current_value
+  p="/sys/class/firmware-attributes/asus-armoury/attributes/$a"
+  echo "== $a"; ls "$p"
+  for leaf in display_name type scalar_increment current_value min_value max_value default_value; do
+    [ -e "$p/$leaf" ] && printf '  %s: %s\n' "$leaf" "$(cat "$p/$leaf" 2>&1 || true)"
+  done
 done
-journalctl -u asusd --no-pager -n 80
-busctl --system introspect xyz.ljones.Asusd /xyz/ljones/asus_armoury/ppt_pl1_spl
+# Optional (only when asusd is installed and active):
+# journalctl -u asusd --no-pager -n 80
+# busctl --system introspect xyz.ljones.Asusd /xyz/ljones/asus_armoury/ppt_pl1_spl
 ```
 
 ## How asusius behaves until this is fixed
