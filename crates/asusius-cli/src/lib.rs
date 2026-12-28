@@ -52,15 +52,143 @@ pub fn should_persist_hardware_state(sysfs: &SysfsBackend) -> bool {
     !sysfs.is_fake() && !is_fake_world_env()
 }
 
-fn scenario_state_dir(sysfs: &SysfsBackend) -> PathBuf {
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(c) => out.push(c),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+fn canonicalize_via_ancestors(abs: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cur = abs;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut res = canon;
+            for seg in tail.into_iter().rev() {
+                res.push(seg);
+            }
+            return Some(normalize_lexical(&res));
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn resolve_path_canonical(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    if let Some(resolved) = canonicalize_via_ancestors(&abs) {
+        return resolved;
+    }
+    let norm = normalize_lexical(&abs);
+    if let Ok(canon) = fs::canonicalize(&norm) {
+        return canon;
+    }
+    canonicalize_via_ancestors(&norm).unwrap_or(norm)
+}
+
+pub(crate) fn paths_refer_to_same_location(a: &Path, b: &Path) -> bool {
+    resolve_path_canonical(a) == resolve_path_canonical(b)
+}
+
+fn default_host_user_dir(rel: &str) -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(rel))
+}
+
+pub(crate) fn is_host_default_state_dir(dir: &Path) -> bool {
+    default_host_user_dir(".local/state/asusius")
+        .is_some_and(|def| paths_refer_to_same_location(dir, &def))
+}
+
+pub(crate) fn is_host_default_config_dir(dir: &Path) -> bool {
+    default_host_user_dir(".config/asusius")
+        .is_some_and(|def| paths_refer_to_same_location(dir, &def))
+}
+
+pub(crate) fn fake_isolated_dir(sysfs: &SysfsBackend, subdir: &str) -> PathBuf {
+    if sysfs.is_fake() {
+        sysfs.root().join(subdir)
+    } else {
+        env::temp_dir().join(format!("asusius-{subdir}-{}", std::process::id()))
+    }
+}
+
+pub(crate) fn scenario_state_dir(sysfs: &SysfsBackend) -> PathBuf {
+    if should_persist_hardware_state(sysfs) {
+        return state_dir();
+    }
+    if is_fake_world_env() {
+        return fake_isolated_dir(sysfs, "fake-state");
+    }
     let explicit_state = ["ASUSIUS_STATE_DIR", "XDG_STATE_HOME", "ASUSIUS_FAKE_ROOT"]
         .iter()
         .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
-    if should_persist_hardware_state(sysfs) || explicit_state {
-        state_dir()
-    } else {
-        sysfs.root().join("fake-state")
+    if explicit_state {
+        let candidate = state_dir();
+        if !is_host_default_state_dir(&candidate) {
+            return candidate;
+        }
     }
+    fake_isolated_dir(sysfs, "fake-state")
+}
+
+pub(crate) fn cli_config_dir(sysfs: &SysfsBackend) -> PathBuf {
+    if should_persist_hardware_state(sysfs) {
+        return config_dir();
+    }
+    if is_fake_world_env() {
+        return fake_isolated_dir(sysfs, "fake-config");
+    }
+    let explicit_cfg = ["ASUSIUS_CONFIG_DIR", "XDG_CONFIG_HOME", "ASUSIUS_FAKE_ROOT"]
+        .iter()
+        .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
+    if explicit_cfg {
+        let candidate = config_dir();
+        if !is_host_default_config_dir(&candidate) {
+            return candidate;
+        }
+    }
+    fake_isolated_dir(sysfs, "fake-config")
+}
+
+pub(crate) fn cli_config_path(sysfs: &SysfsBackend) -> PathBuf {
+    cli_config_dir(sysfs).join("config.json")
 }
 
 #[derive(Parser, Debug)]
@@ -551,7 +679,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             (0, out)
         }
         Command::Scenarios(sargs) => {
-            let cfg = AppConfig::load(None).unwrap_or_default();
+            let cfg = AppConfig::load(Some(&cli_config_path(&sysfs))).unwrap_or_default();
             let list = cfg.all_scenarios();
             match sargs.sub {
                 ScenarioSub::List => {
@@ -571,7 +699,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                 },
                 ScenarioSub::Apply { id, dry_run } => match list.into_iter().find(|s| s.id == id) {
                     Some(s) => {
-                        if !dry_run && !sysfs.is_fake() {
+                        if !dry_run && should_persist_hardware_state(&sysfs) {
                             if let Some(res) = try_delegate_scenario_ipc(
                                 &runtime_dir().join("ipc.sock"),
                                 IpcOp::ApplyScenario,
@@ -796,7 +924,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                     None => (1, format!("error: unknown scenario '{id}'")),
                 },
                 ScenarioSub::Restore { dry_run } => {
-                    if !dry_run && !sysfs.is_fake() {
+                    if !dry_run && should_persist_hardware_state(&sysfs) {
                         if let Some(res) = try_delegate_scenario_ipc(
                             &runtime_dir().join("ipc.sock"),
                             IpcOp::RestoreScenario,
@@ -1656,11 +1784,13 @@ fn probe_daemon_health() -> Value {
 
 fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
     if dargs.reset_quirks {
-        let override_path = config_dir().join("quirks.json");
+        let override_path = cli_config_dir(sysfs).join("quirks.json");
         let existed = override_path.exists();
         if !dargs.dry_run {
             let _ = fs::remove_file(&override_path);
-            let _ = sysfs.set_profile(Profile::Balanced);
+            if !is_fake_world_env() || sysfs.is_fake() {
+                let _ = sysfs.set_profile(Profile::Balanced);
+            }
             let _ = fs::remove_file(scenario_state_dir(sysfs).join("active-scenario.json"));
         }
         let plan = json!({
@@ -2061,10 +2191,12 @@ pub(crate) fn set_profile_preferred(
         tr.set_profile(profile).await.ok()
     });
     if let Some(backend) = dbus_res {
-        let _ = commands::send_ipc_sync(
-            IpcOp::SetProfile,
-            json!({"profile": profile.as_str(), "already_applied": true}),
-        );
+        if should_persist_hardware_state(sysfs) {
+            let _ = commands::send_ipc_sync(
+                IpcOp::SetProfile,
+                json!({"profile": profile.as_str(), "already_applied": true}),
+            );
+        }
         return Ok(match backend.as_str() {
             "ppd" => "ppd",
             "asusd" => "asusd (optional)",
@@ -2073,10 +2205,12 @@ pub(crate) fn set_profile_preferred(
     }
     match sysfs.set_profile(profile) {
         Ok(()) => {
-            let _ = commands::send_ipc_sync(
-                IpcOp::SetProfile,
-                json!({"profile": profile.as_str(), "already_applied": true}),
-            );
+            if should_persist_hardware_state(sysfs) {
+                let _ = commands::send_ipc_sync(
+                    IpcOp::SetProfile,
+                    json!({"profile": profile.as_str(), "already_applied": true}),
+                );
+            }
             return Ok("sysfs");
         }
         Err(
@@ -2090,10 +2224,12 @@ pub(crate) fn set_profile_preferred(
         .map_err(|e| e.to_string())?;
     rt.block_on(write_via_helper_async(&[pair], None, true))
         .map(|()| {
-            let _ = commands::send_ipc_sync(
-                IpcOp::SetProfile,
-                json!({"profile": profile.as_str(), "already_applied": true}),
-            );
+            if should_persist_hardware_state(sysfs) {
+                let _ = commands::send_ipc_sync(
+                    IpcOp::SetProfile,
+                    json!({"profile": profile.as_str(), "already_applied": true}),
+                );
+            }
             "sysfs (asusius-helper)"
         })
         .map_err(|e| e.to_string())

@@ -319,6 +319,10 @@ fn fake_world_env_and_mcp_server_never_mutate_xdg_hardware_state() {
         orig_oneshot_bytes,
         "McpServer::new with fake sysfs root poisoned one-shot-charge.json"
     );
+    assert!(
+        !st_dir.join("agent-audit.log").exists(),
+        "McpServer::new with fake sysfs root must not append to user agent-audit.log"
+    );
 
     // 3. McpServer::with_dirs passing user's real state_dir() must not poison it.
     let mut srv_same = McpServer::with_dirs(sysfs.clone(), &xdg_cfg.join("asusius"), &st_dir);
@@ -334,6 +338,55 @@ fn fake_world_env_and_mcp_server_never_mutate_xdg_hardware_state() {
         orig_hw_bytes,
         "McpServer::with_dirs targeting user state_dir() poisoned hardware-state.json"
     );
+    assert_eq!(
+        fs::read(one_shot_charge_path(&st_dir)).unwrap(),
+        orig_oneshot_bytes,
+        "McpServer::with_dirs targeting user state_dir() poisoned one-shot-charge.json"
+    );
+
+    // 3b. Symlink to user's state_dir() must not bypass canonical state guard.
+    let state_link = td.path().join("state_link");
+    std::os::unix::fs::symlink(&st_dir, &state_link).unwrap();
+    let mut srv_link = McpServer::with_dirs(sysfs.clone(), &xdg_cfg.join("asusius"), &state_link);
+    let r3b = mcp_init_and_call(
+        &mut srv_link,
+        31,
+        "set_charge_limit",
+        json!({"percent": 55, "dry_run": false}),
+    );
+    assert_eq!(r3b["result"]["isError"], false, "{r3b}");
+    assert_eq!(
+        fs::read(hardware_state_path(&st_dir)).unwrap(),
+        orig_hw_bytes,
+        "McpServer::with_dirs via symlink poisoned hardware-state.json"
+    );
+    assert_eq!(
+        fs::read(one_shot_charge_path(&st_dir)).unwrap(),
+        orig_oneshot_bytes,
+        "McpServer::with_dirs via symlink poisoned one-shot-charge.json"
+    );
+
+    // 3c. Path with `..` segments resolving to user's state_dir() must not bypass guard.
+    fs::create_dir_all(xdg_state.join("other")).unwrap();
+    let dotdot_state = xdg_state.join("other").join("..").join("asusius");
+    let mut srv_dd = McpServer::with_dirs(sysfs.clone(), &xdg_cfg.join("asusius"), &dotdot_state);
+    let r3c = mcp_init_and_call(
+        &mut srv_dd,
+        32,
+        "set_charge_limit",
+        json!({"percent": 45, "dry_run": false}),
+    );
+    assert_eq!(r3c["result"]["isError"], false, "{r3c}");
+    assert_eq!(
+        fs::read(hardware_state_path(&st_dir)).unwrap(),
+        orig_hw_bytes,
+        "McpServer::with_dirs via `..` poisoned hardware-state.json"
+    );
+    assert_eq!(
+        fs::read(one_shot_charge_path(&st_dir)).unwrap(),
+        orig_oneshot_bytes,
+        "McpServer::with_dirs via `..` poisoned one-shot-charge.json"
+    );
 
     // 4. McpServer::with_dirs with ASUSIUS_FAKE_WORLD=1 must not create/modify even isolated state.
     env_g.set("ASUSIUS_FAKE_WORLD", "1");
@@ -348,5 +401,199 @@ fn fake_world_env_and_mcp_server_never_mutate_xdg_hardware_state() {
     assert!(
         !hardware_state_path(&isolated_st).exists(),
         "ASUSIUS_FAKE_WORLD=1 must suppress hardware-state.json writes in McpServer"
+    );
+}
+
+#[test]
+fn fake_mode_protects_host_config_quirks_and_active_scenario() {
+    let td = tempdir().unwrap();
+    let fake_sys = td.path().join("fake_sys");
+    let fake_home = td.path().join("fake_home");
+    let host_xdg_cfg = fake_home.join(".config");
+    let host_xdg_state = fake_home.join(".local").join("state");
+    let host_cfg_dir = host_xdg_cfg.join("asusius");
+    let host_state_dir = host_xdg_state.join("asusius");
+    setup_fake_sysfs(&fake_sys);
+    fs::create_dir_all(&host_cfg_dir).unwrap();
+    fs::create_dir_all(&host_state_dir).unwrap();
+
+    let orig_cfg = b"{\"version\":1,\"sentinel\":\"keep-cfg\"}\n".to_vec();
+    let orig_quirks = b"{\"sentinel\":\"keep-quirks\"}\n".to_vec();
+    let orig_active_sc = b"{\"version\":1,\"scenario_id\":\"keep-sc\"}\n".to_vec();
+    fs::write(host_cfg_dir.join("config.json"), &orig_cfg).unwrap();
+    fs::write(host_cfg_dir.join("quirks.json"), &orig_quirks).unwrap();
+    seed_mcp_access(&host_cfg_dir);
+    let orig_agent = fs::read(host_cfg_dir.join("agent.json")).unwrap();
+    let (orig_hw, orig_oneshot) = seed_user_state(&host_xdg_state);
+    fs::write(host_state_dir.join("active-scenario.json"), &orig_active_sc).unwrap();
+
+    let env_g = EnvGuard::new(&[
+        "HOME",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "ASUSIUS_STATE_DIR",
+        "ASUSIUS_CONFIG_DIR",
+        "ASUSIUS_FAKE_ROOT",
+        "ASUSIUS_FAKE_WORLD",
+    ]);
+    env_g.set("HOME", &fake_home);
+    env_g.set("XDG_STATE_HOME", &host_xdg_state);
+    env_g.set("XDG_CONFIG_HOME", &host_xdg_cfg);
+    env_g.remove("ASUSIUS_STATE_DIR");
+    env_g.remove("ASUSIUS_CONFIG_DIR");
+    env_g.remove("ASUSIUS_FAKE_ROOT");
+    env_g.remove("ASUSIUS_FAKE_WORLD");
+
+    let sysfs = SysfsBackend::with_root(&fake_sys);
+
+    // 1. Desktop-style XDG vars pointing to $HOME defaults must be isolated when sysfs is fake.
+    let host_cmds: &[&[&str]] = &[
+        &[
+            "asusius",
+            "automation",
+            "add",
+            "--name",
+            "Poison Rule",
+            "--when",
+            "battery",
+            "--do",
+            "profile=quiet",
+        ],
+        &["asusius", "kbd", "effect", "profile"],
+        &["asusius", "kbd", "mood", "bordeaux-atelier"],
+        &["asusius", "kbd", "off"],
+        &[
+            "asusius",
+            "kbd",
+            "flash",
+            "--colour",
+            "#ff0000",
+            "--flashes",
+            "2",
+        ],
+        &["asusius", "kbd", "idle", "--enable", "--ac-timeout", "30"],
+        &["asusius", "scenarios", "apply", "quiet-study"],
+        &["asusius", "scenarios", "restore"],
+        &["asusius", "doctor", "--reset-quirks"],
+        &["asusius", "agent", "grant", "control-basic", "--for", "1h"],
+        &["asusius", "agent", "revoke"],
+    ];
+    for argv in host_cmds {
+        let cli = Cli::try_parse_from(*argv).unwrap();
+        let (code, out) = run_with_sysfs(cli, sysfs.clone());
+        assert_eq!(code, 0, "cmd {argv:?} failed: {out}");
+    }
+
+    assert_eq!(
+        fs::read(host_cfg_dir.join("config.json")).unwrap(),
+        orig_cfg,
+        "fake sysfs mutated host default config.json"
+    );
+    assert_eq!(
+        fs::read(host_cfg_dir.join("quirks.json")).unwrap(),
+        orig_quirks,
+        "fake sysfs doctor --reset-quirks deleted/mutated host default quirks.json"
+    );
+    assert_eq!(
+        fs::read(host_cfg_dir.join("agent.json")).unwrap(),
+        orig_agent,
+        "fake sysfs agent grant/revoke mutated host default agent.json"
+    );
+    assert_eq!(
+        fs::read(host_state_dir.join("active-scenario.json")).unwrap(),
+        orig_active_sc,
+        "fake sysfs mutated/removed host default active-scenario.json"
+    );
+    assert_eq!(
+        fs::read(hardware_state_path(&host_state_dir)).unwrap(),
+        orig_hw,
+        "fake sysfs mutated host default hardware-state.json"
+    );
+    assert_eq!(
+        fs::read(one_shot_charge_path(&host_state_dir)).unwrap(),
+        orig_oneshot,
+        "fake sysfs mutated host default one-shot-charge.json"
+    );
+
+    // 2. Symlink to host default state dir must be rejected even when XDG_STATE_HOME points elsewhere.
+    let other_xdg_state = td.path().join("other_xdg_state");
+    let sep_cfg = td.path().join("sep_cfg");
+    fs::create_dir_all(&other_xdg_state).unwrap();
+    seed_mcp_access(&sep_cfg);
+    env_g.set("XDG_STATE_HOME", &other_xdg_state);
+
+    let host_state_link = td.path().join("host_state_link");
+    std::os::unix::fs::symlink(&host_state_dir, &host_state_link).unwrap();
+    let mut srv_host_link = McpServer::with_dirs(sysfs.clone(), &sep_cfg, &host_state_link);
+    let r_link = mcp_init_and_call(
+        &mut srv_host_link,
+        1,
+        "set_charge_limit",
+        json!({"percent": 55, "dry_run": false}),
+    );
+    assert_eq!(r_link["result"]["isError"], false, "{r_link}");
+    assert_eq!(
+        fs::read(hardware_state_path(&host_state_dir)).unwrap(),
+        orig_hw,
+        "symlink to host default state dir bypassed McpServer guard (hardware-state.json)"
+    );
+    assert_eq!(
+        fs::read(one_shot_charge_path(&host_state_dir)).unwrap(),
+        orig_oneshot,
+        "symlink to host default state dir bypassed McpServer guard (one-shot-charge.json)"
+    );
+
+    // 3. ASUSIUS_FAKE_WORLD=1 must isolate even custom XDG_CONFIG_HOME / XDG_STATE_HOME dirs.
+    let iso_xdg_cfg = td.path().join("iso_xdg_cfg");
+    let iso_xdg_state = td.path().join("iso_xdg_state");
+    let iso_cfg_dir = iso_xdg_cfg.join("asusius");
+    let iso_state_dir = iso_xdg_state.join("asusius");
+    fs::create_dir_all(&iso_cfg_dir).unwrap();
+    fs::create_dir_all(&iso_state_dir).unwrap();
+    fs::write(iso_cfg_dir.join("config.json"), &orig_cfg).unwrap();
+    fs::write(iso_cfg_dir.join("quirks.json"), &orig_quirks).unwrap();
+    fs::write(iso_state_dir.join("active-scenario.json"), &orig_active_sc).unwrap();
+
+    env_g.set("XDG_CONFIG_HOME", &iso_xdg_cfg);
+    env_g.set("XDG_STATE_HOME", &iso_xdg_state);
+    env_g.set("ASUSIUS_FAKE_WORLD", "1");
+
+    let fw_cmds: &[&[&str]] = &[
+        &[
+            "asusius",
+            "automation",
+            "add",
+            "--name",
+            "FW Rule",
+            "--when",
+            "battery",
+            "--do",
+            "profile=quiet",
+        ],
+        &["asusius", "kbd", "mood", "bordeaux-atelier"],
+        &["asusius", "kbd", "idle", "--enable"],
+        &["asusius", "scenarios", "apply", "quiet-study"],
+        &["asusius", "scenarios", "restore"],
+        &["asusius", "doctor", "--reset-quirks"],
+    ];
+    for argv in fw_cmds {
+        let cli = Cli::try_parse_from(*argv).unwrap();
+        let (code, out) = run_with_sysfs(cli, sysfs.clone());
+        assert_eq!(code, 0, "fake-world cmd {argv:?} failed: {out}");
+    }
+    assert_eq!(
+        fs::read(iso_cfg_dir.join("config.json")).unwrap(),
+        orig_cfg,
+        "ASUSIUS_FAKE_WORLD=1 mutated custom config.json"
+    );
+    assert_eq!(
+        fs::read(iso_cfg_dir.join("quirks.json")).unwrap(),
+        orig_quirks,
+        "ASUSIUS_FAKE_WORLD=1 mutated custom quirks.json"
+    );
+    assert_eq!(
+        fs::read(iso_state_dir.join("active-scenario.json")).unwrap(),
+        orig_active_sc,
+        "ASUSIUS_FAKE_WORLD=1 mutated custom active-scenario.json"
     );
 }

@@ -6,8 +6,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use asusius_core::mcp::{
-    access_path, append_owner_audit, approvals_path, audit_path, decide_approval,
-    load_approvals_file, recent_audit, revoke_all_and_cancel, AccessLevel, AgentAccess,
+    append_owner_audit, decide_approval, load_approvals_file, recent_audit, revoke_all_and_cancel,
+    AccessLevel, AgentAccess,
 };
 use asusius_sys::services::{
     refusal_reason, FakeServicesBackend, ServiceAction, ServiceScope, ServiceUnit, ServicesBackend,
@@ -168,9 +168,11 @@ fn fmt_remaining(secs: f64) -> String {
 
 pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
     let now = now_unix_s();
-    let acc_p = access_path();
-    let app_p = approvals_path();
-    let aud_p = audit_path();
+    let cfg_d = crate::cli_config_dir(sysfs);
+    let st_d = crate::scenario_state_dir(sysfs);
+    let acc_p = cfg_d.join("agent.json");
+    let app_p = st_d.join("agent-approvals.json");
+    let aud_p = st_d.join("agent-audit.log");
 
     match args.sub {
         AgentSub::Status | AgentSub::Level => {

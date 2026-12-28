@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::automation::{slugify_rule_id, AutomationRule, RuleAction, RuleTrigger};
 use asusius_core::config::{
-    config_path, load_hardware_state, runtime_dir, state_dir, update_hardware_state,
-    write_json_atomic, AppConfig, ConfigPatch, HardwareState,
+    load_hardware_state, runtime_dir, state_dir, update_hardware_state, write_json_atomic,
+    AppConfig, ConfigPatch, HardwareState,
 };
 use asusius_core::ipc::IpcOp;
 use asusius_core::models::{
@@ -794,12 +794,15 @@ fn parse_action_spec(spec: &str) -> Result<Value, String> {
 }
 
 pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
-    let mut cfg = AppConfig::load(None).unwrap_or_default();
+    let cfg_p = crate::cli_config_path(sysfs);
+    let mut cfg = AppConfig::load(Some(&cfg_p)).unwrap_or_default();
     let save_cfg = |c: &AppConfig, dry: bool| -> Result<(), String> {
         c.validate().map_err(|e| e.to_string())?;
         if !dry {
-            write_json_atomic(&config_path(), c, true).map_err(|e| e.to_string())?;
-            let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+            write_json_atomic(&cfg_p, c, true).map_err(|e| e.to_string())?;
+            if crate::should_persist_hardware_state(sysfs) {
+                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+            }
         }
         Ok(())
     };
@@ -1060,7 +1063,7 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
             (0, out)
         }
         AutomationSub::Log { tail } => {
-            let log_p = state_dir().join("automation.log");
+            let log_p = crate::scenario_state_dir(sysfs).join("automation.log");
             let content = fs::read_to_string(&log_p).unwrap_or_default();
             let all: Vec<&str> = content.lines().collect();
             let start = all.len().saturating_sub(tail);
@@ -1146,7 +1149,8 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
 }
 
 pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, String) {
-    let mut cfg = AppConfig::load(None).unwrap_or_default();
+    let cfg_p = crate::cli_config_path(sysfs);
+    let mut cfg = AppConfig::load(Some(&cfg_p)).unwrap_or_default();
     match args.sub {
         KbdSub::Status => {
             let bright = sysfs.get_kbd_brightness().ok();
@@ -1297,7 +1301,6 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 let persist_state = crate::should_persist_hardware_state(sysfs);
                 // Pause/clear any active daemon software effect so it won't overwrite manual RGB.
                 if persist_state {
-                    let cfg_p = config_path();
                     if let Ok(mut cfg) = AppConfig::load(Some(&cfg_p)) {
                         if let Some(prev_eff) = cfg
                             .effects
@@ -1534,14 +1537,16 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 cfg.effects.notifications.enabled = notif.eq_ignore_ascii_case("on");
             }
             if !dry_run {
-                if let Err(e) = write_json_atomic(&config_path(), &cfg, true) {
+                if let Err(e) = write_json_atomic(&cfg_p, &cfg, true) {
                     return (1, format!("error: {e}"));
                 }
-                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
-                if start && !sysfs.is_fake() {
-                    let _ = Command::new("systemctl")
-                        .args(["--user", "start", "asusiusd.service"])
-                        .output();
+                if crate::should_persist_hardware_state(sysfs) {
+                    let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                    if start {
+                        let _ = Command::new("systemctl")
+                            .args(["--user", "start", "asusiusd.service"])
+                            .output();
+                    }
                 }
             }
             let payload = json!({
@@ -1609,11 +1614,13 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                 }
             }
             if !dry_run {
-                if let Err(e) = write_json_atomic(&config_path(), &cfg, true) {
+                if let Err(e) = write_json_atomic(&cfg_p, &cfg, true) {
                     return (1, format!("error: {e}"));
                 }
                 let _ = sysfs.set_kbd_brightness(m.brightness);
-                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                if crate::should_persist_hardware_state(sysfs) {
+                    let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                }
             }
             let payload =
                 json!({"ok": true, "dry_run": dry_run, "mood": m.id, "brightness": m.brightness});
@@ -1634,9 +1641,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
         KbdSub::Off { dry_run } => {
             cfg.effects.active = None;
             if !dry_run {
-                let _ = write_json_atomic(&config_path(), &cfg, true);
+                let _ = write_json_atomic(&cfg_p, &cfg, true);
                 let _ = sysfs.set_kbd_brightness(0);
-                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                if crate::should_persist_hardware_state(sysfs) {
+                    let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                }
             }
             let payload =
                 json!({"ok": true, "dry_run": dry_run, "brightness": 0, "effect": Value::Null});
@@ -1660,8 +1669,10 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
             cfg.effects.notifications.colour = colour.clone();
             cfg.effects.notifications.flashes = flashes.clamp(1, 5);
             if !dry_run {
-                let _ = write_json_atomic(&config_path(), &cfg, true);
-                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                let _ = write_json_atomic(&cfg_p, &cfg, true);
+                if crate::should_persist_hardware_state(sysfs) {
+                    let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                }
             }
             let payload = json!({"ok": true, "dry_run": dry_run, "colour": colour, "flashes": cfg.effects.notifications.flashes});
             (
@@ -1764,10 +1775,12 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                     expected: None,
                     value: next.clone(),
                 };
-                if let Err(e) = AppConfig::apply_patch(Some(&config_path()), &patch) {
+                if let Err(e) = AppConfig::apply_patch(Some(&cfg_p), &patch) {
                     return (1, format!("error: {e}"));
                 }
-                let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                if crate::should_persist_hardware_state(sysfs) {
+                    let _ = send_ipc_sync(IpcOp::Reload, json!({}));
+                }
             }
             let payload = json!({
                 "ok": true,

@@ -16,8 +16,8 @@ use asusius_core::automation::{
     evaluate_rules_preview, parse_hhmm, parse_rules_from_values, WorldState, DAYS,
 };
 use asusius_core::config::{
-    clear_one_shot_charge_state, config_dir, state_dir, update_hardware_state, write_json_atomic,
-    AppConfig, KNOWN_ARMOURY_ATTRS,
+    clear_one_shot_charge_state, state_dir, update_hardware_state, write_json_atomic, AppConfig,
+    KNOWN_ARMOURY_ATTRS,
 };
 use asusius_core::mcp::{
     params_hash, AgentAccess, ApprovalEntry, ApprovalQueueFile, RateLimiter, ToolTier,
@@ -438,8 +438,12 @@ impl McpServer {
     pub fn new(sysfs: SysfsBackend) -> Self {
         let specs = build_tool_specs();
         let tools = specs.into_iter().map(|t| (t.name.to_string(), t)).collect();
-        let cfg_dir = config_dir();
-        let st_dir = state_dir();
+        let cfg_dir = crate::cli_config_dir(&sysfs);
+        let st_dir = if crate::should_persist_hardware_state(&sysfs) {
+            state_dir()
+        } else {
+            crate::fake_isolated_dir(&sysfs, "fake-state")
+        };
         Self {
             sysfs,
             access_path: cfg_dir.join("agent.json"),
@@ -1109,7 +1113,9 @@ impl McpServer {
         let persist_hw_state = if crate::is_fake_world_env() {
             false
         } else if self.sysfs.is_fake() {
-            self.explicit_dirs && st_dir != state_dir()
+            self.explicit_dirs
+                && !crate::paths_refer_to_same_location(&st_dir, &state_dir())
+                && !crate::is_host_default_state_dir(&st_dir)
         } else {
             true
         };
