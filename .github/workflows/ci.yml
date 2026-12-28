@@ -63,10 +63,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
-      - name: Validate desktop entry and AppStream metadata
+      - name: Validate desktop entry, AppStream, udev, and sysusers metadata
         run: |
           desktop-file-validate data/Asusius.desktop
           appstreamcli validate --no-net data/Asusius.metainfo.xml
+          udevadm verify packaging/udev/99-asusius.rules
+          systemd-sysusers --dry-run - < packaging/sysusers/asusius.conf
 
   brand-palette:
     runs-on: ubuntu-24.04
@@ -116,7 +118,10 @@ jobs:
           gjs -m tests/test_desktop_drag.js
           gjs -m tests/test_gesture_session.js
           gjs -m tests/test_ipc_client.js
+          gjs -m tests/test_ego_compliance.js
       - name: Validate settings schema
         run: glib-compile-schemas --strict --dry-run extension/asusius-quick@hamza-gouda/schemas
-      - name: metadata.json
-        run: python3 -c "import json; json.load(open('extension/asusius-quick@hamza-gouda/metadata.json'))"
+      - name: EGO compliance and metadata.json
+        run: |
+          python3 -c "import json; json.load(open('extension/asusius-quick@hamza-gouda/metadata.json'))"
+          python3 tools/package_ego_extension.py --check

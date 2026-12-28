@@ -71,6 +71,7 @@ export class DaemonIpcSource extends Emitter {
         this._attempt = 0;
         this._reconnectId = 0;
         this._cancellable = null;
+        this._requestCancellables = new Set();
         this._connection = null;
         this._input = null;
         this._output = null;
@@ -239,6 +240,8 @@ export class DaemonIpcSource extends Emitter {
 
     set(profile, done = null) {
         this.request('set_profile', {profile}, err => {
+            if (this._destroyed)
+                return;
             if (!err) {
                 this.profile = profile;
                 this.emit();
@@ -270,7 +273,7 @@ export class DaemonIpcSource extends Emitter {
 
     _clearReconnect() {
         if (this._reconnectId) {
-            GLib.source_remove(this._reconnectId);
+            GLib.Source.remove(this._reconnectId);
             this._reconnectId = 0;
         }
     }
@@ -301,12 +304,32 @@ export class DaemonIpcSource extends Emitter {
             return;
         }
         const cancellable = new Gio.Cancellable();
+        this._requestCancellables.add(cancellable);
         const client = new Gio.SocketClient();
         const addr = Gio.UnixSocketAddress.new(this._sockPath);
+        let conn = null;
+        let finished = false;
+        const finish = (err, data) => {
+            if (finished)
+                return;
+            finished = true;
+            this._requestCancellables.delete(cancellable);
+            try {
+                conn?.close(null);
+            } catch {
+                // ignore
+            }
+            conn = null;
+            if (!this._destroyed && !cancellable.is_cancelled())
+                done?.(err, data);
+        };
         client.connect_async(addr, cancellable, (_c, res) => {
-            let conn = null;
             try {
                 conn = client.connect_finish(res);
+                if (this._destroyed || cancellable.is_cancelled()) {
+                    finish(new Error('cancelled'));
+                    return;
+                }
                 const req = `${JSON.stringify({v: IPC_VERSION, id: `gjs-${Date.now()}`, op, params})}\n`;
                 const bytes = new TextEncoder().encode(req);
                 const inp = new Gio.DataInputStream({
@@ -314,41 +337,29 @@ export class DaemonIpcSource extends Emitter {
                     close_base_stream: true,
                 });
                 this._writeAllAsync(conn.get_output_stream(), bytes, cancellable, writeErr => {
-                    if (writeErr) {
-                        try {
-                            conn?.close(null);
-                        } catch {
-                            // ignore
-                        }
-                        done?.(writeErr);
+                    if (writeErr || this._destroyed || cancellable.is_cancelled()) {
+                        finish(writeErr ?? new Error('cancelled'));
                         return;
                     }
                     inp.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (s, r2) => {
+                        if (this._destroyed || cancellable.is_cancelled()) {
+                            finish(new Error('cancelled'));
+                            return;
+                        }
                         try {
                             const [lineBytes] = s.read_line_finish(r2);
                             const resp = lineBytes ? parseIpcFrame(new TextDecoder('utf-8').decode(lineBytes)) : null;
                             if (resp && resp.ok)
-                                done?.(null, resp.data ?? {});
+                                finish(null, resp.data ?? {});
                             else
-                                done?.(new Error(resp?.error?.message ?? 'IPC request failed'));
+                                finish(new Error(resp?.error?.message ?? 'IPC request failed'));
                         } catch (e) {
-                            done?.(e);
-                        } finally {
-                            try {
-                                conn?.close(null);
-                            } catch {
-                                // ignore
-                            }
+                            finish(e);
                         }
                     });
                 });
             } catch (e) {
-                try {
-                    conn?.close(null);
-                } catch {
-                    // ignore
-                }
-                done?.(e);
+                finish(e);
             }
         });
     }
@@ -358,6 +369,9 @@ export class DaemonIpcSource extends Emitter {
             return;
         this._destroyed = true;
         this._clearReconnect();
+        for (const c of [...this._requestCancellables])
+            c.cancel();
+        this._requestCancellables.clear();
         this._dropConnection();
         this.connected = false;
         this.available = false;

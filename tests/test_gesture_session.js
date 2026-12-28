@@ -274,5 +274,19 @@ function fixture(desktopHidden = false) {
     gs.evdevGesture('tap4', 4150);
     equal([cancelled.length, calls.at(-1)], [1, 'volume-mute'], 'second tap cancels timer and fires double-tap');
 }
+{
+    // Without timers supplied (no global setTimeout in GJS), single tap fires without throwing.
+    const calls = [];
+    const bindings = {hold4: 'pause-or-mute', 'tap4-double': 'volume-mute'};
+    const {input} = fixture();
+    const settings = {get_boolean: () => true, get_string: k => bindings[k.slice(8)] ?? 'none'};
+    const actions = {
+        'pause-or-mute': () => calls.push('pause-or-mute'),
+        'volume-mute': () => calls.push('volume-mute'),
+    };
+    const gs = new GestureSession(settings, actions, input);
+    equal(gs.evdevGesture('tap4', 100), true, 'tap4 without timers succeeds without setTimeout');
+    equal(calls, ['pause-or-mute'], 'tap4 without timers fires single-tap immediately');
+}
 
 print(`gesture session: ${passed} passed, 0 failed`);

@@ -164,9 +164,10 @@ export class GestureWatcher {
                     fn();
                     return GLib.SOURCE_REMOVE;
                 });
+                GLib.Source.set_name_by_id(id, '[asusius-quick] double-tap');
                 return id;
             },
-            cancelTimer: id => GLib.source_remove(id),
+            cancelTimer: id => GLib.Source.remove(id),
         };
         this._session = input ? new GestureSession(settings, actions, input, defaultTimers) : null;
         this._createIpc = createIpc;
@@ -240,14 +241,14 @@ export class GestureWatcher {
             this._ipc.destroy();
             this._ipc = null;
         }
-        if (!this._handler)
-            return;
-        if (this._usingFilter)
-            this._clutter.Event.remove_filter(this._handler);
-        else
-            this._stage.disconnect(this._handler);
-        this._handler = 0;
-        this._usingFilter = false;
+        if (this._handler) {
+            if (this._usingFilter)
+                this._clutter.Event.remove_filter(this._handler);
+            else
+                this._stage.disconnect(this._handler);
+            this._handler = 0;
+            this._usingFilter = false;
+        }
         this.cancel();
         this._actions.destroy?.();
     }

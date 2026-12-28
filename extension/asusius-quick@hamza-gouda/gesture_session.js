@@ -30,8 +30,8 @@ export class GestureSession {
         this._settings = settings;
         this._actions = actions;
         this._input = input;
-        this._schedule = timers.schedule ?? ((ms, fn) => setTimeout(fn, ms));
-        this._cancelTimer = timers.cancelTimer ?? (id => clearTimeout(id));
+        this._schedule = timers.schedule ?? null;
+        this._cancelTimer = timers.cancelTimer ?? null;
         this._swipe = null;
         this._pinch = null;
         this._hold = null;
@@ -45,7 +45,7 @@ export class GestureSession {
         this._hold = null;
         this._pinch = null;
         if (this._pendingTap4Timer !== null) {
-            this._cancelTimer(this._pendingTap4Timer);
+            this._cancelTimer?.(this._pendingTap4Timer);
             this._pendingTap4Timer = null;
         }
         const swipe = this._swipe;
@@ -64,13 +64,13 @@ export class GestureSession {
     _triggerTap4() {
         const doubleAction = resolveAction(this._settings, 'tap4-double');
         const singleAction = resolveAction(this._settings, 'hold4');
-        if (!doubleAction) {
+        if (!doubleAction || !this._schedule) {
             if (singleAction && this._actionAllowed(singleAction))
                 this._actions[singleAction]?.();
             return;
         }
         if (this._pendingTap4Timer !== null) {
-            this._cancelTimer(this._pendingTap4Timer);
+            this._cancelTimer?.(this._pendingTap4Timer);
             this._pendingTap4Timer = null;
             if (this._actionAllowed(doubleAction))
                 this._actions[doubleAction]?.();

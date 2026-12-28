@@ -164,6 +164,30 @@ ok(liveDone && pingReply?.pong === true, 'live Unix socket push event + ping ver
 eq(liveSrc.profile, 'performance', 'live profile updated from event stream');
 ok(liveSrc.connected === false && liveSrc.size === 0, 'live source destroyed without leaks');
 
+// 5. Pending request() is cancelled cleanly on destroy() and never invokes late callback.
+{
+    const cancelSrc = new DaemonIpcSource({
+        sockPath: liveSock,
+        statusPath: statusFile,
+        autoConnect: false,
+    });
+    let lateCalled = false;
+    cancelSrc.request('status', {}, () => { lateCalled = true; });
+    ok(cancelSrc._requestCancellables.size === 1, 'pending request registers cancellable');
+    cancelSrc.destroy();
+    ok(cancelSrc._requestCancellables.size === 0, 'destroy cancels and clears pending request cancellables');
+    const waitLoop = GLib.MainLoop.new(null, false);
+    let waitId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
+        waitId = 0;
+        waitLoop.quit();
+        return GLib.SOURCE_REMOVE;
+    });
+    waitLoop.run();
+    if (waitId)
+        GLib.Source.remove(waitId);
+    ok(!lateCalled, 'cancelled request callback does not fire after destroy');
+}
+
 try {
     GLib.unlink(missingSock);
 } catch { /* ignore */ }

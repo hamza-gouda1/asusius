@@ -1000,3 +1000,71 @@ for needle in [
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn ego_extension_zip_is_deterministic_and_review_compliant() {
+    let root = repo_root();
+    let script = root.join("tools/package_ego_extension.py");
+    let td1 = tempdir().unwrap();
+    let td2 = tempdir().unwrap();
+
+    for out_dir in [td1.path(), td2.path()] {
+        let out = Command::new("python3")
+            .args([
+                script.to_str().unwrap(),
+                "--source",
+                root.join("extension/asusius-quick@hamza-gouda")
+                    .to_str()
+                    .unwrap(),
+                "--out",
+                out_dir.to_str().unwrap(),
+                "--check",
+            ])
+            .output()
+            .expect("package_ego_extension.py failed to execute");
+        assert!(
+            out.status.success(),
+            "EGO packager failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let z1 = td1
+        .path()
+        .join("asusius-quick@hamza-gouda.shell-extension.zip");
+    let z2 = td2
+        .path()
+        .join("asusius-quick@hamza-gouda.shell-extension.zip");
+    assert_eq!(
+        fs::read(&z1).unwrap(),
+        fs::read(&z2).unwrap(),
+        "EGO extension zip must be byte-for-byte deterministic"
+    );
+
+    let py = r#"
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    names = sorted(zf.namelist())
+    assert "metadata.json" in names
+    assert "extension.js" in names
+    assert "schemas/org.gnome.shell.extensions.asusius-quick.gschema.xml" in names
+    assert "schemas/gschemas.compiled" not in names, "EGO zip must omit gschemas.compiled"
+    assert not any(n.startswith(".") or "/." in n or n.startswith("asusius-quick@") for n in names), names
+    meta = json.loads(zf.read("metadata.json").decode("utf-8"))
+    assert "version" not in meta, "EGO zip metadata.json must omit manual version"
+    assert meta["uuid"] == "asusius-quick@hamza-gouda"
+    assert len([n for n in names if n.endswith(".js")]) == 11, names
+"#;
+    let chk = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(&z1)
+        .output()
+        .expect("python3 zip verification");
+    assert!(
+        chk.status.success(),
+        "EGO zip validation failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+}

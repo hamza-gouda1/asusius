@@ -142,7 +142,11 @@ export function createGestureInput(main, options = {}) {
     let keyboard = null;
     let lastMediaMode = null;
     let lastMediaAt = 0;
+    let destroyed = false;
+    const cancellable = new Gio.Cancellable();
     const emitMedia = action => {
+        if (destroyed)
+            return;
         const key = MEDIA_KEYS[action];
         if (!key)
             return;
@@ -159,6 +163,8 @@ export function createGestureInput(main, options = {}) {
         }
     };
     const pauseOrMute = () => {
+        if (destroyed)
+            return;
         const bus = Gio.DBus.session;
         const nowMs = Math.floor(GLib.get_monotonic_time() / 1000);
         bus.call(
@@ -170,14 +176,18 @@ export function createGestureInput(main, options = {}) {
             null,
             Gio.DBusCallFlags.NONE,
             1000,
-            null,
+            cancellable,
             (conn, res) => {
+                if (destroyed || cancellable.is_cancelled())
+                    return;
                 let names = [];
                 try {
                     const reply = conn.call_finish(res);
                     const all = reply.get_child_value(0).deep_unpack();
                     names = all.filter(n => n.startsWith('org.mpris.MediaPlayer2.'));
                 } catch {
+                    if (destroyed || cancellable.is_cancelled())
+                        return;
                     emitMedia('volume-mute');
                     lastMediaMode = 'mute';
                     lastMediaAt = nowMs;
@@ -202,13 +212,17 @@ export function createGestureInput(main, options = {}) {
                         null,
                         Gio.DBusCallFlags.NONE,
                         500,
-                        null,
+                        cancellable,
                         (c2, r2) => {
+                            if (destroyed || cancellable.is_cancelled())
+                                return;
                             try {
                                 const val = c2.call_finish(r2).get_child_value(0).unpack().unpack();
                                 if (typeof val === 'string')
                                     statuses.push(val);
                             } catch {
+                                if (destroyed || cancellable.is_cancelled())
+                                    return;
                                 // ignore unresponsive player
                             }
                             remaining--;
@@ -243,6 +257,8 @@ export function createGestureInput(main, options = {}) {
         pauseOrMute,
         cycleProfile: options.cycleProfile ?? (() => {}),
         destroy: () => {
+            destroyed = true;
+            cancellable.cancel();
             keyboard = null;
         },
     };

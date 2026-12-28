@@ -113,6 +113,7 @@ class QuickTileHider {
                     toggle.hide();
                 return GLib.SOURCE_REMOVE;
             });
+            GLib.Source.set_name_by_id(this._hideIdleId, '[asusius-quick] hide stock tile');
         });
         this._destroyId = toggle.connect('destroy', () => this._onToggleDestroyed());
         toggle.hide();
@@ -120,7 +121,7 @@ class QuickTileHider {
 
     _onToggleDestroyed() {
         if (this._hideIdleId) {
-            GLib.source_remove(this._hideIdleId);
+            GLib.Source.remove(this._hideIdleId);
             this._hideIdleId = 0;
         }
         this._visibilityId = 0;
@@ -135,7 +136,7 @@ class QuickTileHider {
             return;
 
         if (this._hideIdleId) {
-            GLib.source_remove(this._hideIdleId);
+            GLib.Source.remove(this._hideIdleId);
             this._hideIdleId = 0;
         }
         const toggle = this._toggle;
@@ -159,6 +160,8 @@ class QuickTileHider {
             this._settingsId = 0;
         }
         this._restore();
+        this._settings = null;
+        this._quickSettings = null;
     }
 }
 
@@ -299,6 +302,11 @@ class AsusiusProfileToggle extends QuickMenuToggle {
             obj.disconnect(id);
         this._ids = [];
         this._announcer = null;
+        this._model = null;
+        this._asusd = null;
+        this._gpu = null;
+        this._daemonFallback = null;
+        this._items?.clear();
         this.menu?.close(false);
         super.destroy();
     }
@@ -325,7 +333,8 @@ export default class AsusiusQuickExtension extends Extension {
             // The schema id is passed explicitly: a session that cached the extension's
             // pre-gestures metadata (without "settings-schema") would otherwise hand
             // getSettings() an undefined id here.
-            const settings = this.getSettings('org.gnome.shell.extensions.asusius-quick');
+            this._settings = this.getSettings('org.gnome.shell.extensions.asusius-quick');
+            const settings = this._settings;
 
             this._asusd = new AsusdProfileSource();
             this._ppd = new PpdProfileSource();
@@ -352,7 +361,7 @@ export default class AsusiusQuickExtension extends Extension {
                     GLib.Source.set_name_by_id(id, '[asusius-quick] profile osd');
                     return id;
                 },
-                cancel: id => GLib.source_remove(id),
+                cancel: id => GLib.Source.remove(id),
                 show: profile => {
                     const icon = Gio.ThemedIcon.new_from_names([ICONS[profile] ?? ICONS.balanced, APP_SYMBOLIC_ICON]);
                     const label = LABELS[profile] ?? profile;
@@ -468,5 +477,6 @@ export default class AsusiusQuickExtension extends Extension {
         this._asusd = null;
         this._ppd?.destroy();
         this._ppd = null;
+        this._settings = null;
     }
 }
