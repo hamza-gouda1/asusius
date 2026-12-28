@@ -39,6 +39,7 @@
             postInstall = ''
               mkdir -p $out/libexec
               mv $out/bin/asusius-helper $out/libexec/asusius-helper
+              chmod 0755 $out/libexec/asusius-helper
               ln -s asusius $out/bin/asusius-mcp
               install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
                 $out/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
@@ -61,6 +62,10 @@
                 $out/lib/systemd/user/asusiusd.service
               install -Dm0644 data/quirks/models.json \
                 $out/share/asusius/quirks/models.json
+              install -Dm0644 packaging/udev/99-asusius.rules \
+                $out/lib/udev/rules.d/99-asusius.rules
+              install -Dm0644 packaging/sysusers/asusius.conf \
+                $out/lib/sysusers.d/asusius.conf
               mkdir -p $out/share/gnome-shell/extensions/asusius-quick@hamza-gouda
               cp -r extension/asusius-quick@hamza-gouda/. \
                 $out/share/gnome-shell/extensions/asusius-quick@hamza-gouda/

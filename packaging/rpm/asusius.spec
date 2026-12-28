@@ -1,3 +1,5 @@
+%bcond_with network
+
 Name:           asusius
 Version:        1.6.0
 Release:        1%{?dist}
@@ -10,11 +12,15 @@ Source0:        %{url}/releases/download/v%{version}/%{name}-%{version}.tar.gz
 BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  glib2-devel
+BuildRequires:  systemd-rpm-macros
+BuildRequires:  desktop-file-utils
+BuildRequires:  appstream
 BuildRequires:  pkgconfig(gtk4)
 BuildRequires:  pkgconfig(libadwaita-1)
 BuildRequires:  pkgconfig(cairo)
 BuildRequires:  pkgconfig(pangocairo)
 
+Requires(pre):  shadow-utils
 Requires:       gtk4
 Requires:       libadwaita
 Requires:       cairo
@@ -25,6 +31,10 @@ Requires:       polkit
 Suggests:       asusctl
 Suggests:       cardwire
 Suggests:       supergfxctl
+Suggests:       power-profiles-daemon
+Suggests:       fwupd
+Suggests:       flatpak
+Suggests:       gnome-shell
 
 %description
 Asusius provides a pure-Rust GTK 4 / Libadwaita control centre, live telemetry,
@@ -37,9 +47,14 @@ MCP agent server for ASUS TUF and ROG laptops.
 
 %build
 # Offline RPM builds require vendored Cargo sources configured in .cargo/config.toml.
-export CARGO_NET_OFFLINE=true
+export ASUSIUS_HELPER_BIN=%{_libexecdir}/asusius-helper
 export CARGO_INCREMENTAL=0
+%if %{with network}
+cargo build --release --workspace --locked
+%else
+export CARGO_NET_OFFLINE=true
 cargo build --release --workspace --locked --offline
+%endif
 
 %install
 install -Dm0755 target/release/asusius %{buildroot}%{_bindir}/asusius
@@ -49,6 +64,8 @@ install -Dm0755 target/release/asusius-helper %{buildroot}%{_libexecdir}/asusius
 ln -s asusius %{buildroot}%{_bindir}/asusius-mcp
 
 install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
+    %{buildroot}%{_datadir}/polkit-1/actions/io.github.hamzagouda.asusius.policy
+sed -i 's|/usr/libexec/asusius-helper|%{_libexecdir}/asusius-helper|g' \
     %{buildroot}%{_datadir}/polkit-1/actions/io.github.hamzagouda.asusius.policy
 install -Dm0644 data/Asusius.desktop \
     %{buildroot}%{_datadir}/applications/io.github.hamzagouda.Asusius.desktop
@@ -67,12 +84,40 @@ install -Dm0644 data/quirks/models.json \
     %{buildroot}%{_datadir}/asusius/quirks/models.json
 install -Dm0644 packaging/udev/99-asusius.rules \
     %{buildroot}%{_udevrulesdir}/99-asusius.rules
+install -Dm0644 packaging/sysusers/asusius.conf \
+    %{buildroot}%{_sysusersdir}/asusius.conf
 
 mkdir -p %{buildroot}%{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 cp -a extension/asusius-quick@hamza-gouda/. \
     %{buildroot}%{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda/
+rm -f %{buildroot}%{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas/gschemas.compiled
 glib-compile-schemas \
     %{buildroot}%{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas
+
+%check
+desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.hamzagouda.Asusius.desktop
+appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.hamzagouda.Asusius.metainfo.xml
+
+%pre
+if ! getent group asusius >/dev/null 2>&1; then
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        printf 'g asusius -\n' | systemd-sysusers - >/dev/null 2>&1 || true
+    fi
+    if ! getent group asusius >/dev/null 2>&1 && command -v groupadd >/dev/null 2>&1; then
+        groupadd -r asusius || getent group asusius >/dev/null 2>&1
+    fi
+fi
+exit 0
+
+%post
+%systemd_user_post asusiusd.service
+if [ -d /run/udev ] && command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    udevadm trigger --subsystem-match=leds --subsystem-match=hidraw --subsystem-match=platform-profile --subsystem-match=power_supply >/dev/null 2>&1 || true
+fi
+
+%preun
+%systemd_user_preun asusiusd.service
 
 %files
 %license LICENSE
@@ -81,7 +126,7 @@ glib-compile-schemas \
 %{_bindir}/asusius-gui
 %{_bindir}/asusius-mcp
 %{_bindir}/asusiusd
-%{_libexecdir}/asusius-helper
+%attr(0755,root,root) %{_libexecdir}/asusius-helper
 %{_datadir}/polkit-1/actions/io.github.hamzagouda.asusius.policy
 %{_datadir}/applications/io.github.hamzagouda.Asusius.desktop
 %{_metainfodir}/io.github.hamzagouda.Asusius.metainfo.xml
@@ -90,6 +135,7 @@ glib-compile-schemas \
 %{_userunitdir}/asusiusd.service
 %{_datadir}/asusius/quirks/models.json
 %{_udevrulesdir}/99-asusius.rules
+%{_sysusersdir}/asusius.conf
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog

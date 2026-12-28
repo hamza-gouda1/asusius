@@ -746,6 +746,7 @@ fn udev_rules_are_least_privilege_and_packaged_everywhere() {
         "packaging/deb/build-deb.sh",
         "packaging/rpm/asusius.spec",
         "packaging/arch/PKGBUILD",
+        "flake.nix",
         "install.sh",
     ] {
         assert!(
@@ -753,4 +754,249 @@ fn udev_rules_are_least_privilege_and_packaged_everywhere() {
             "{manifest} does not install/reference 99-asusius.rules"
         );
     }
+}
+
+#[test]
+fn sysusers_group_and_helper_permissions_parity_across_distros() {
+    let sysusers = read_repo("packaging/sysusers/asusius.conf");
+    assert!(
+        sysusers.lines().any(|l| l.trim() == "g asusius -"),
+        "packaging/sysusers/asusius.conf must declare `g asusius -`"
+    );
+
+    for manifest in [
+        "packaging/deb/build-deb.sh",
+        "packaging/rpm/asusius.spec",
+        "packaging/arch/PKGBUILD",
+        "flake.nix",
+        "install.sh",
+    ] {
+        let text = read_repo(manifest);
+        assert!(
+            text.contains("asusius.conf"),
+            "{manifest} does not install/reference asusius.conf"
+        );
+        assert!(
+            text.contains("0755") && text.contains("asusius-helper"),
+            "{manifest} must install asusius-helper with 0755 permissions"
+        );
+    }
+
+    let postinst = read_repo("packaging/deb/postinst");
+    assert!(postinst.contains("getent group asusius"));
+    assert!(postinst.contains("systemd-sysusers"));
+    assert!(postinst.contains("groupadd --system asusius"));
+    for subsys in ["leds", "hidraw", "platform-profile", "power_supply"] {
+        assert!(
+            postinst.contains(&format!("--subsystem-match={subsys}")),
+            "deb postinst missing udevadm trigger for {subsys}"
+        );
+    }
+
+    let spec = read_repo("packaging/rpm/asusius.spec");
+    for required in [
+        "BuildRequires:  systemd-rpm-macros",
+        "BuildRequires:  desktop-file-utils",
+        "BuildRequires:  appstream",
+        "Requires(pre):  shadow-utils",
+        "ASUSIUS_HELPER_BIN=%{_libexecdir}/asusius-helper",
+        "%{_sysusersdir}/asusius.conf",
+        "%attr(0755,root,root) %{_libexecdir}/asusius-helper",
+        "%check",
+        "desktop-file-validate",
+        "appstreamcli validate --no-net",
+        "%pre",
+        "getent group asusius",
+        "groupadd -r asusius",
+        "%post",
+        "%systemd_user_post asusiusd.service",
+        "%preun",
+        "%systemd_user_preun asusiusd.service",
+    ] {
+        assert!(spec.contains(required), "asusius.spec missing {required:?}");
+    }
+    for subsys in ["leds", "hidraw", "platform-profile", "power_supply"] {
+        assert!(
+            spec.contains(&format!("--subsystem-match={subsys}")),
+            "asusius.spec missing udevadm trigger for {subsys}"
+        );
+    }
+
+    let deb_ctrl = read_repo("packaging/deb/control");
+    assert!(deb_ctrl.contains("pkexec | policykit-1"));
+    for sugg in [
+        "asusctl",
+        "cardwire",
+        "supergfxctl",
+        "power-profiles-daemon",
+        "fwupd",
+        "flatpak",
+    ] {
+        assert!(
+            deb_ctrl.contains(sugg),
+            "deb/control missing Suggests {sugg}"
+        );
+    }
+
+    let arch_install = read_repo("packaging/arch/asusius.install");
+    assert!(
+        !arch_install.contains("groupadd") && !arch_install.contains("useradd"),
+        "arch asusius.install should delegate group creation to ALPM sysusers.d hook"
+    );
+    assert!(arch_install.contains("usermod -aG asusius"));
+    assert!(arch_install.contains("/usr/lib/sysusers.d/asusius.conf"));
+
+    let policy_path = repo_root().join("packaging/polkit/io.github.hamzagouda.asusius.policy");
+    let xml_check = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys, xml.etree.ElementTree as ET; \
+             root = ET.parse(sys.argv[1]).getroot(); \
+             ann = root.find('.//annotate[@key=\"org.freedesktop.policykit.exec.path\"]'); \
+             assert ann is not None and ann.text == '/usr/libexec/asusius-helper', ann; \
+             assert root.findtext('.//allow_any') == 'auth_admin'; \
+             assert root.findtext('.//allow_inactive') == 'auth_admin'; \
+             assert root.findtext('.//allow_active') == 'auth_admin_keep'",
+        )
+        .arg(&policy_path)
+        .output()
+        .expect("python3 polkit XML check");
+    assert!(
+        xml_check.status.success(),
+        "polkit policy XML invalid: {}",
+        String::from_utf8_lossy(&xml_check.stderr)
+    );
+}
+
+#[test]
+fn arch_pkgbuild_and_srcinfo_are_in_lockstep() {
+    let root = repo_root();
+    let py = r#"
+import re, sys
+from pathlib import Path
+
+pkgbuild = Path(sys.argv[1]).read_text(encoding="utf-8")
+srcinfo = Path(sys.argv[2]).read_text(encoding="utf-8")
+
+def parse_pkgbuild_scalar(name):
+    m = re.search(rf"^{name}=(.*)$", pkgbuild, re.M)
+    assert m, f"missing {name} in PKGBUILD"
+    return m.group(1).strip().strip("'\"")
+
+def parse_pkgbuild_array(name):
+    m = re.search(rf"^{name}=\((.*?)\)", pkgbuild, re.M | re.S)
+    assert m, f"missing {name} array in PKGBUILD"
+    body = m.group(1)
+    return re.findall(r"'([^']*)'|\"([^\"]*)\"", body)
+
+def flatten(pairs):
+    return [a or b for a, b in pairs]
+
+def parse_srcinfo():
+    out = {}
+    for line in srcinfo.splitlines():
+        s = line.strip()
+        if not s or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        out.setdefault(k.strip(), []).append(v.strip())
+    return out
+
+si = parse_srcinfo()
+pkgver = parse_pkgbuild_scalar("pkgver")
+pkgrel = parse_pkgbuild_scalar("pkgrel")
+pkgname = parse_pkgbuild_scalar("pkgname")
+url = parse_pkgbuild_scalar("url")
+install = parse_pkgbuild_scalar("install").replace("$pkgname", pkgname)
+
+assert si["pkgver"] == [pkgver], (si.get("pkgver"), pkgver)
+assert si["pkgrel"] == [pkgrel], (si.get("pkgrel"), pkgrel)
+assert si["url"] == [url], (si.get("url"), url)
+assert si["install"] == [install], (si.get("install"), install)
+assert si["arch"] == flatten(parse_pkgbuild_array("arch")), "arch mismatch"
+assert si["license"] == flatten(parse_pkgbuild_array("license")), "license mismatch"
+assert si["makedepends"] == flatten(parse_pkgbuild_array("makedepends")), "makedepends mismatch"
+assert si["depends"] == flatten(parse_pkgbuild_array("depends")), "depends mismatch"
+assert si["optdepends"] == flatten(parse_pkgbuild_array("optdepends")), "optdepends mismatch"
+assert si["options"] == flatten(parse_pkgbuild_array("options")), "options mismatch"
+assert si["sha256sums"] == flatten(parse_pkgbuild_array("sha256sums")), "sha256sums mismatch"
+
+expanded_sources = [
+    s.replace("$url", url).replace("$pkgver", pkgver).replace("$pkgname", pkgname)
+    for s in flatten(parse_pkgbuild_array("source"))
+]
+assert si["source"] == expanded_sources, (si.get("source"), expanded_sources)
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(root.join("packaging/arch/PKGBUILD"))
+        .arg(root.join("packaging/arch/.SRCINFO"))
+        .output()
+        .expect("python3 PKGBUILD/.SRCINFO check");
+    assert!(
+        out.status.success(),
+        "PKGBUILD/.SRCINFO mismatch: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn flatpak_manifest_is_valid_yaml_with_correct_dbus_bus_scopes() {
+    let manifest = repo_root().join("packaging/flatpak/io.github.hamzagouda.Asusius.yml");
+    let py = r#"
+import sys, yaml
+from pathlib import Path
+
+data = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert data["id"] == "io.github.hamzagouda.Asusius"
+assert data["command"] == "asusius-gui"
+args = set(data["finish-args"])
+
+system_services = [
+    "xyz.ljones.Asusd",
+    "org.opengamingcollective.cardwire",
+    "org.supergfxctl.Daemon",
+    "org.freedesktop.UPower",
+    "org.freedesktop.UPower.PowerProfiles",
+    "net.hadess.PowerProfiles",
+    "org.freedesktop.PackageKit",
+    "org.freedesktop.fwupd",
+]
+for svc in system_services:
+    assert f"--system-talk-name={svc}" in args, f"missing --system-talk-name={svc}"
+    assert f"--talk-name={svc}" not in args, f"system service {svc} wrongly on session bus --talk-name"
+
+session_services = [
+    "org.freedesktop.Flatpak",
+    "org.gnome.Mutter.DisplayConfig",
+    "org.gnome.Mutter.IdleMonitor",
+    "org.freedesktop.ScreenSaver",
+]
+for svc in session_services:
+    assert f"--talk-name={svc}" in args, f"missing session --talk-name={svc}"
+
+cmds = "\n".join(data["modules"][0]["build-commands"])
+for needle in [
+    "target/release/asusius-gui",
+    "target/release/asusius ",
+    "target/release/asusiusd",
+    "data/Asusius.desktop",
+    "data/Asusius.metainfo.xml",
+    "data/quirks/models.json",
+    "LICENSE",
+]:
+    assert needle in cmds, f"flatpak build-commands missing {needle!r}"
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(&manifest)
+        .output()
+        .expect("python3 flatpak YAML check");
+    assert!(
+        out.status.success(),
+        "flatpak manifest invalid: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

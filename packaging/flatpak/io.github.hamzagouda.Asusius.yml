@@ -13,17 +13,23 @@ finish-args:
   - --filesystem=/sys:ro
   - --filesystem=/proc:ro
   - --filesystem=xdg-run/asusius:create
-  # Optional fallback D-Bus access (asusd is not required on 6.12+ kernels).
-  - --talk-name=xyz.ljones.Asusd
-  - --talk-name=org.opengamingcollective.cardwire
-  - --talk-name=org.supergfxctl.Daemon
-  - --talk-name=org.freedesktop.UPower
-  - --talk-name=org.freedesktop.UPower.PowerProfiles
-  - --talk-name=net.hadess.PowerProfiles
-  - --talk-name=org.freedesktop.PackageKit
+  # System-bus services (asusd is optional on 6.12+ kernels).
+  - --system-talk-name=xyz.ljones.Asusd
+  - --system-talk-name=org.opengamingcollective.cardwire
+  - --system-talk-name=org.supergfxctl.Daemon
+  - --system-talk-name=org.freedesktop.UPower
+  - --system-talk-name=org.freedesktop.UPower.PowerProfiles
+  - --system-talk-name=net.hadess.PowerProfiles
+  - --system-talk-name=org.freedesktop.PackageKit
+  - --system-talk-name=org.freedesktop.fwupd
+  # Session-bus services.
   - --talk-name=org.freedesktop.Flatpak
-  # Note: Direct root sysfs writes via pkexec and local system-bus daemons require
-  # host helper installation (/usr/libexec/asusius-helper) or native distro packages.
+  - --talk-name=org.gnome.Mutter.DisplayConfig
+  - --talk-name=org.gnome.Mutter.IdleMonitor
+  - --talk-name=org.freedesktop.ScreenSaver
+  # Note: Direct root sysfs writes via pkexec, host udev rules (99-asusius.rules),
+  # the `asusius` system group, hidraw Aura access, and /usr/libexec/asusius-helper
+  # require native distro packages or manual host-side installation.
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:
@@ -46,6 +52,7 @@ modules:
       - install -d ${FLATPAK_DEST}/share/icons/hicolor/scalable/actions
       - install -m0644 data/icons/hicolor/scalable/actions/asusius-*-symbolic.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/actions/
       - install -Dm0644 data/quirks/models.json ${FLATPAK_DEST}/share/asusius/quirks/models.json
+      - install -Dm0644 LICENSE ${FLATPAK_DEST}/share/licenses/io.github.hamzagouda.Asusius/LICENSE
     sources:
       # Generate offline Flathub Cargo sources with:
       # flatpak-cargo-generator Cargo.lock -o cargo-sources.json

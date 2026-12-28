@@ -8,8 +8,13 @@ post_install() {
   echo "   (On Wayland, log out and back in first if GNOME Shell was already running.)"
   echo "   Modern kernels (6.12+) expose profiles, fan curves, TUF RGB, battery limit,"
   echo "   and asus-armoury controls directly via /sys and asusius-helper (no asusd needed)."
-  echo "   Direct passwordless TUF keyboard RGB works for members of 'input' (or optional"
-  echo "   'asusius' group for profile/charge-limit writes) via /usr/lib/udev/rules.d/99-asusius.rules."
+  echo "   The 'asusius' system group is created automatically via"
+  echo "   /usr/lib/sysusers.d/asusius.conf (ALPM sysusers hook)."
+  echo "   Direct passwordless TUF keyboard RGB works for members of 'input', and"
+  echo "   /usr/lib/udev/rules.d/99-asusius.rules grants 'asusius' group access for"
+  echo "   asus::kbd_backlight, allow-listed USB HID Aura hidraw, platform_profile,"
+  echo "   and charge_control_end_threshold. Opt in (then log out and back in):"
+  echo "     sudo usermod -aG asusius \"\$USER\""
   echo "   Optional: for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting:"
   echo "     sudo systemctl enable --now asusd"
 }
@@ -17,6 +22,9 @@ post_install() {
 post_upgrade() {
   echo ":: Asusius upgraded. Restart the user daemon and GNOME session if needed:"
   echo "     systemctl --user try-restart asusiusd.service"
+  echo "   Ensure your user is in the 'asusius' group if you want passwordless"
+  echo "   USB HID Aura hidraw, platform_profile, or charge-limit writes:"
+  echo "     sudo usermod -aG asusius \"\$USER\"  # then log out and back in"
 }
 
 post_remove() {

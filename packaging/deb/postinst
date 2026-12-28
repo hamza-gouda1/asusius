@@ -4,6 +4,14 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+    if ! getent group asusius >/dev/null 2>&1; then
+        if command -v systemd-sysusers >/dev/null 2>&1 && [ -f /usr/lib/sysusers.d/asusius.conf ]; then
+            systemd-sysusers /usr/lib/sysusers.d/asusius.conf || true
+        fi
+        if ! getent group asusius >/dev/null 2>&1 && command -v groupadd >/dev/null 2>&1; then
+            groupadd --system asusius || getent group asusius >/dev/null 2>&1
+        fi
+    fi
     if command -v glib-compile-schemas >/dev/null 2>&1 && \
        [ -d /usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas ]; then
         glib-compile-schemas /usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas || true
@@ -14,9 +22,9 @@ if [ "$1" = "configure" ]; then
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi
-    if command -v udevadm >/dev/null 2>&1; then
+    if [ -d /run/udev ] && command -v udevadm >/dev/null 2>&1; then
         udevadm control --reload-rules || true
-        udevadm trigger --subsystem-match=leds --subsystem-match=platform-profile --subsystem-match=power_supply || true
+        udevadm trigger --subsystem-match=leds --subsystem-match=hidraw --subsystem-match=platform-profile --subsystem-match=power_supply || true
     fi
 fi
 

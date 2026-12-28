@@ -78,6 +78,10 @@ grep -q "my own" "$HOME/.local/bin/asusius" || fail "dry run touched launcher"
 
 "$ROOT/install.sh" --system --no-copilot-key --no-mic-key >"$T/out.txt"
 grep -q "sudo install -Dm0755" "$T/out.txt" || fail "--system did not print sudo commands"
+grep -Fq "99-asusius.rules" "$T/out.txt" || fail "--system did not print 99-asusius.rules"
+grep -Fq "asusius.conf" "$T/out.txt" || fail "--system did not print asusius.conf"
+grep -Fq "systemd-sysusers" "$T/out.txt" || fail "--system did not print systemd-sysusers"
+grep -Fq -- "-s hidraw" "$T/out.txt" || fail "--system did not include hidraw udev trigger"
 "$ROOT/install.sh" --no-copilot-key --no-mic-key >/dev/null   # second run = idempotent
 
 [ -x "$XDG_DATA_HOME/asusius/bin/asusius" ] || fail "asusius binary missing"

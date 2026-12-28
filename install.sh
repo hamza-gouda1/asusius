@@ -883,13 +883,16 @@ only accepts an allow-list of exact sysfs paths and validated values. Run:
 
   sudo install -Dm0755 "$helper_src" /usr/libexec/asusius-helper
   sudo install -Dm0644 "$ROOT/packaging/polkit/io.github.hamzagouda.asusius.policy" /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
-  # Optional least-privilege udev rule for direct passwordless sysfs writes (no asusd/pkexec):
+  # Optional least-privilege udev rule + system group for direct passwordless sysfs/hidraw writes (no asusd/pkexec):
+  sudo install -Dm0644 "$ROOT/packaging/sysusers/asusius.conf" /usr/lib/sysusers.d/asusius.conf
+  sudo systemd-sysusers /usr/lib/sysusers.d/asusius.conf
+  sudo usermod -aG asusius "\$USER"  # log out and back in for direct hidraw/profile/battery writes
   sudo install -Dm0644 "$ROOT/packaging/udev/99-asusius.rules" /usr/lib/udev/rules.d/99-asusius.rules
-  sudo udevadm control --reload-rules && sudo udevadm trigger -s leds -s platform-profile -s power_supply
+  sudo udevadm control --reload-rules && sudo udevadm trigger -s leds -s hidraw -s platform-profile -s power_supply
 
 Remove again with:
 
-  sudo rm -f /usr/libexec/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy /usr/lib/udev/rules.d/99-asusius.rules
+  sudo rm -f /usr/libexec/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy /usr/lib/udev/rules.d/99-asusius.rules /usr/lib/sysusers.d/asusius.conf
 SYS
 }
 
@@ -1203,7 +1206,7 @@ do_uninstall() {
     done
     if [ "${#found_helpers[@]}" -gt 0 ]; then
         say "WARNING: root-level helper still installed: ${found_helpers[*]}"
-        say "  remove it with: sudo rm -f /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy /usr/lib/udev/rules.d/99-asusius.rules"
+        say "  remove it with: sudo rm -f /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy /usr/lib/udev/rules.d/99-asusius.rules /usr/lib/sysusers.d/asusius.conf"
     fi
     say "done. Original files and managed shortcuts were restored; app configuration was retained."
 }

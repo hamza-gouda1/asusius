@@ -94,9 +94,17 @@ install -Dm0644 "$ROOT/data/quirks/models.json" \
     "$PKG_DIR/usr/share/asusius/quirks/models.json"
 install -Dm0644 "$ROOT/packaging/udev/99-asusius.rules" \
     "$PKG_DIR/usr/lib/udev/rules.d/99-asusius.rules"
+install -Dm0644 "$ROOT/packaging/sysusers/asusius.conf" \
+    "$PKG_DIR/usr/lib/sysusers.d/asusius.conf"
+install -Dm0644 "$ROOT/LICENSE" \
+    "$PKG_DIR/usr/share/doc/asusius/copyright"
 
 cp -r "$ROOT/extension/asusius-quick@hamza-gouda/." \
     "$PKG_DIR/usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/"
+rm -f "$PKG_DIR/usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas/gschemas.compiled"
+if command -v glib-compile-schemas >/dev/null 2>&1; then
+    glib-compile-schemas "$PKG_DIR/usr/share/gnome-shell/extensions/asusius-quick@hamza-gouda/schemas"
+fi
 
 mkdir -p "$OUT_DIR"
 find "$PKG_DIR" -type d -exec chmod 0755 {} +
