@@ -5,7 +5,6 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use asusius_core::config::{config_dir, state_dir};
 use asusius_core::mcp::{
     access_path, append_owner_audit, approvals_path, audit_path, decide_approval,
     load_approvals_file, recent_audit, revoke_all_and_cancel, AccessLevel, AgentAccess,
@@ -385,7 +384,7 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
             (0, out)
         }
         AgentSub::Schema => {
-            let _ = McpServer::with_dirs(sysfs.clone(), &config_dir(), &state_dir());
+            let _ = McpServer::new(sysfs.clone());
             let tools: Vec<Value> = build_tool_specs()
                 .into_iter()
                 .map(|t| {

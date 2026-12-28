@@ -430,6 +430,7 @@ pub struct McpServer {
     pub init_done: bool,
     pub protocol: String,
     pub rate_limiter: RateLimiter,
+    explicit_dirs: bool,
     tools: BTreeMap<String, ToolSpec>,
 }
 
@@ -451,6 +452,7 @@ impl McpServer {
             init_done: false,
             protocol: MCP_LATEST_PROTOCOL.into(),
             rate_limiter: RateLimiter::new(GLOBAL_RATE_PER_MIN),
+            explicit_dirs: false,
             tools,
         }
     }
@@ -461,6 +463,7 @@ impl McpServer {
         s.config_path = cfg_dir.join("config.json");
         s.approvals_path = st_dir.join("agent-approvals.json");
         s.audit_path = st_dir.join("agent-audit.log");
+        s.explicit_dirs = true;
         s
     }
 
@@ -1103,6 +1106,13 @@ impl McpServer {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(state_dir);
+        let persist_hw_state = if crate::is_fake_world_env() {
+            false
+        } else if self.sysfs.is_fake() {
+            self.explicit_dirs && st_dir != state_dir()
+        } else {
+            true
+        };
         match tool {
             "set_platform_profile" => {
                 let raw = args
@@ -1111,20 +1121,24 @@ impl McpServer {
                     .unwrap_or("balanced");
                 let p = Profile::parse(raw).map_err(|e| e.to_string())?;
                 let backend = crate::set_profile_preferred(&self.sysfs, p)?;
-                let _ = update_hardware_state(&st_dir, |st| {
-                    st.profile = Some(p);
-                });
+                if persist_hw_state {
+                    let _ = update_hardware_state(&st_dir, |st| {
+                        st.profile = Some(p);
+                    });
+                }
                 Ok(json!({"ok": true, "profile": p.as_str(), "backend": backend}))
             }
             "set_charge_limit" => {
                 let pct = args.get("percent").and_then(|v| v.as_i64()).unwrap_or(80);
                 let backend = crate::set_battery_threshold_preferred(&self.sysfs, pct)?;
-                if pct < 100 {
-                    clear_one_shot_charge_state(&st_dir);
+                if persist_hw_state {
+                    if pct < 100 {
+                        clear_one_shot_charge_state(&st_dir);
+                    }
+                    let _ = update_hardware_state(&st_dir, |st| {
+                        st.battery_limit = Some(pct);
+                    });
                 }
-                let _ = update_hardware_state(&st_dir, |st| {
-                    st.battery_limit = Some(pct);
-                });
                 Ok(json!({"ok": true, "percent": pct, "backend": backend}))
             }
             "set_keyboard_brightness" => {
@@ -1132,16 +1146,18 @@ impl McpServer {
                 self.sysfs
                     .set_kbd_brightness(level)
                     .map_err(|e| e.to_string())?;
-                let _ = update_hardware_state(&st_dir, |st| {
-                    st.kbd_brightness = Some(level);
-                });
+                if persist_hw_state {
+                    let _ = update_hardware_state(&st_dir, |st| {
+                        st.kbd_brightness = Some(level);
+                    });
+                }
                 Ok(json!({"ok": true, "level": level, "backend": "sysfs"}))
             }
             "set_power_limit" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let val = args.get("value").and_then(|v| v.as_i64()).unwrap_or(0);
                 self.sysfs.set_limit(name, val).map_err(|e| e.to_string())?;
-                if KNOWN_ARMOURY_ATTRS.contains(&name) {
+                if persist_hw_state && KNOWN_ARMOURY_ATTRS.contains(&name) {
                     let _ = update_hardware_state(&st_dir, |st| {
                         st.armoury_attrs.insert(name.to_string(), val);
                     });

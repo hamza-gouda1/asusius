@@ -11,7 +11,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asusius_core::analytics::{summarize_samples, AnalyticsStore};
@@ -34,6 +34,34 @@ use crate::mcp_server::McpServer;
 pub use commands::updates::{UpdatesArgs, UpdatesSub};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn is_fake_world_env() -> bool {
+    env::var("ASUSIUS_FAKE_WORLD").ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty()
+            && !matches!(
+                t.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+    })
+}
+
+/// Returns `true` only when hardware mutations target real host hardware
+/// (neither a fake sysfs root nor `ASUSIUS_FAKE_WORLD=1`).
+pub fn should_persist_hardware_state(sysfs: &SysfsBackend) -> bool {
+    !sysfs.is_fake() && !is_fake_world_env()
+}
+
+fn scenario_state_dir(sysfs: &SysfsBackend) -> PathBuf {
+    let explicit_state = ["ASUSIUS_STATE_DIR", "XDG_STATE_HOME", "ASUSIUS_FAKE_ROOT"]
+        .iter()
+        .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
+    if should_persist_hardware_state(sysfs) || explicit_state {
+        state_dir()
+    } else {
+        sysfs.root().join("fake-state")
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "asusius", version = VERSION, about = "ASUS TUF/ROG control")]
@@ -418,9 +446,11 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                         match set_profile_preferred(&sysfs, p) {
                             Ok(b) => {
                                 backend = b;
-                                let _ = update_hardware_state(&state_dir(), |st| {
-                                    st.profile = Some(p);
-                                });
+                                if should_persist_hardware_state(&sysfs) {
+                                    let _ = update_hardware_state(&state_dir(), |st| {
+                                        st.profile = Some(p);
+                                    });
+                                }
                             }
                             Err(e) => return (1, format!("error: {e}")),
                         }
@@ -455,12 +485,14 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                     match set_battery_threshold_preferred(&sysfs, percent) {
                         Ok(b) => {
                             backend = b;
-                            if percent < 100 {
-                                clear_one_shot_charge_state(&state_dir());
+                            if should_persist_hardware_state(&sysfs) {
+                                if percent < 100 {
+                                    clear_one_shot_charge_state(&state_dir());
+                                }
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.battery_limit = Some(percent);
+                                });
                             }
-                            let _ = update_hardware_state(&state_dir(), |st| {
-                                st.battery_limit = Some(percent);
-                            });
                         }
                         Err(e) => return (1, format!("error: {e}")),
                     }
@@ -593,7 +625,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                             ..Default::default()
                         };
                         if !dry_run {
-                            let snap_path = state_dir().join("active-scenario.json");
+                            let snap_path = scenario_state_dir(&sysfs).join("active-scenario.json");
                             if let Err(e) =
                                 asusius_core::config::save_recovery_snapshot(&snap_path, &snap)
                             {
@@ -783,7 +815,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                             }
                         }
                     }
-                    let snap_path = state_dir().join("active-scenario.json");
+                    let snap_path = scenario_state_dir(&sysfs).join("active-scenario.json");
                     if !snap_path.exists() {
                         let out = if as_json {
                             serde_json::to_string_pretty(
@@ -1124,7 +1156,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
                     serde_json::to_string_pretty(&snippet).unwrap_or_default(),
                 );
             }
-            let mut srv = McpServer::with_dirs(sysfs, &config_dir(), &state_dir());
+            let mut srv = McpServer::new(sysfs);
             (srv.serve_stdio(), String::new())
         }
     }
@@ -1590,7 +1622,7 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
         if !dargs.dry_run {
             let _ = fs::remove_file(&override_path);
             let _ = sysfs.set_profile(Profile::Balanced);
-            let _ = fs::remove_file(state_dir().join("active-scenario.json"));
+            let _ = fs::remove_file(scenario_state_dir(sysfs).join("active-scenario.json"));
         }
         let plan = json!({
             "action": "reset_quirks",

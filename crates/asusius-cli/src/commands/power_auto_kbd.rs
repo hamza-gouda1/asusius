@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use asusius_core::automation::{slugify_rule_id, AutomationRule, RuleAction, RuleTrigger};
 use asusius_core::config::{
     config_path, load_hardware_state, runtime_dir, state_dir, update_hardware_state,
-    write_json_atomic, AppConfig, ConfigPatch,
+    write_json_atomic, AppConfig, ConfigPatch, HardwareState,
 };
 use asusius_core::ipc::IpcOp;
 use asusius_core::models::{
@@ -403,7 +403,9 @@ pub fn run_attr(args: AttrArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, St
                     }
                     Err(e) => return (1, format!("error: {e}")),
                 }
-                if asusius_core::config::KNOWN_ARMOURY_ATTRS.contains(&norm.as_str()) {
+                if crate::should_persist_hardware_state(sysfs)
+                    && asusius_core::config::KNOWN_ARMOURY_ATTRS.contains(&norm.as_str())
+                {
                     let _ = update_hardware_state(&state_dir(), |st| {
                         st.armoury_attrs.insert(norm.clone(), value);
                     });
@@ -501,7 +503,9 @@ pub fn run_limit(args: LimitArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
                     }
                     Err(e) => return (1, format!("error: {e}")),
                 }
-                if asusius_core::config::KNOWN_ARMOURY_ATTRS.contains(&found.name.as_str()) {
+                if crate::should_persist_hardware_state(sysfs)
+                    && asusius_core::config::KNOWN_ARMOURY_ATTRS.contains(&found.name.as_str())
+                {
                     let _ = update_hardware_state(&state_dir(), |st| {
                         st.armoury_attrs.insert(found.name.clone(), target);
                     });
@@ -1146,7 +1150,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
     match args.sub {
         KbdSub::Status => {
             let bright = sysfs.get_kbd_brightness().ok();
-            let saved = load_hardware_state(&state_dir());
+            let saved = if crate::should_persist_hardware_state(sysfs) {
+                load_hardware_state(&state_dir())
+            } else {
+                HardwareState::default()
+            };
             let has_hid_aura = sysfs.has_hid_aura();
             let out = json!({
                 "brightness": bright.map(|b| b.0),
@@ -1224,9 +1232,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                     }
                     Err(e) => return (1, format!("error: {e}")),
                 }
-                let _ = update_hardware_state(&state_dir(), |st| {
-                    st.kbd_brightness = Some(level);
-                });
+                if crate::should_persist_hardware_state(sysfs) {
+                    let _ = update_hardware_state(&state_dir(), |st| {
+                        st.kbd_brightness = Some(level);
+                    });
+                }
             }
             let payload =
                 json!({"ok": true, "dry_run": dry_run, "brightness": level, "backend": backend});
@@ -1284,39 +1294,42 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
             let mut backend = "sysfs";
             let mut cleared_effect: Option<String> = None;
             if !dry_run {
+                let persist_state = crate::should_persist_hardware_state(sysfs);
                 // Pause/clear any active daemon software effect so it won't overwrite manual RGB.
-                let cfg_p = config_path();
-                if let Ok(mut cfg) = AppConfig::load(Some(&cfg_p)) {
-                    if let Some(prev_eff) = cfg
-                        .effects
-                        .active
-                        .take()
-                        .filter(|s| !s.is_empty() && s != "off")
-                    {
-                        let patch = ConfigPatch::SetEffects {
-                            value: cfg.effects,
-                            expected: None,
-                        };
-                        if AppConfig::apply_patch(Some(&cfg_p), &patch).is_ok() {
-                            if send_ipc_sync(IpcOp::Reload, json!({})).is_ok() {
-                                // Wait briefly for asusiusd to restore prior hardware state before
-                                // writing the new effect so restore_saved cannot race and overwrite it.
-                                for _ in 0..10 {
-                                    match send_ipc_sync(IpcOp::Status, json!({})) {
-                                        Ok(st)
-                                            if st
-                                                .pointer("/effects/running")
-                                                .and_then(|v| v.as_bool())
-                                                == Some(false) =>
-                                        {
-                                            break;
+                if persist_state {
+                    let cfg_p = config_path();
+                    if let Ok(mut cfg) = AppConfig::load(Some(&cfg_p)) {
+                        if let Some(prev_eff) = cfg
+                            .effects
+                            .active
+                            .take()
+                            .filter(|s| !s.is_empty() && s != "off")
+                        {
+                            let patch = ConfigPatch::SetEffects {
+                                value: cfg.effects,
+                                expected: None,
+                            };
+                            if AppConfig::apply_patch(Some(&cfg_p), &patch).is_ok() {
+                                if send_ipc_sync(IpcOp::Reload, json!({})).is_ok() {
+                                    // Wait briefly for asusiusd to restore prior hardware state before
+                                    // writing the new effect so restore_saved cannot race and overwrite it.
+                                    for _ in 0..10 {
+                                        match send_ipc_sync(IpcOp::Status, json!({})) {
+                                            Ok(st)
+                                                if st
+                                                    .pointer("/effects/running")
+                                                    .and_then(|v| v.as_bool())
+                                                    == Some(false) =>
+                                            {
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                            _ => std::thread::sleep(Duration::from_millis(25)),
                                         }
-                                        Err(_) => break,
-                                        _ => std::thread::sleep(Duration::from_millis(25)),
                                     }
                                 }
+                                cleared_effect = Some(prev_eff);
                             }
-                            cleared_effect = Some(prev_eff);
                         }
                     }
                 }
@@ -1325,10 +1338,12 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                         if let Err(e) = sysfs.set_kbd_effect_sysfs(&eff, true) {
                             return (1, format!("error: {e}"));
                         }
-                        if let Ok(mode_str) = eff.to_tuf_rgb_mode(true) {
-                            let _ = update_hardware_state(&state_dir(), |st| {
-                                st.kbd_rgb_mode = Some(mode_str);
-                            });
+                        if persist_state {
+                            if let Ok(mode_str) = eff.to_tuf_rgb_mode(true) {
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.kbd_rgb_mode = Some(mode_str);
+                                });
+                            }
                         }
                     } else if sysfs.has_hid_aura() {
                         if let Err(e) = sysfs.set_kbd_effect_hid(&eff, true) {
@@ -1344,9 +1359,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                     if let Err(e) = sysfs.set_kbd_effect_sysfs(&eff, true) {
                         return (1, format!("error: {e}"));
                     }
-                    let _ = update_hardware_state(&state_dir(), |st| {
-                        st.kbd_rgb_mode = Some(mode_str);
-                    });
+                    if persist_state {
+                        let _ = update_hardware_state(&state_dir(), |st| {
+                            st.kbd_rgb_mode = Some(mode_str);
+                        });
+                    }
                     backend = "sysfs";
                 } else {
                     let mode_str_opt = eff.to_tuf_rgb_mode(true).ok();
@@ -1371,10 +1388,12 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                         });
                     match used_asusd {
                         Some(Ok(())) => {
-                            if let Some(mode_str) = mode_str_opt {
-                                let _ = update_hardware_state(&state_dir(), |st| {
-                                    st.kbd_rgb_mode = Some(mode_str);
-                                });
+                            if persist_state {
+                                if let Some(mode_str) = mode_str_opt {
+                                    let _ = update_hardware_state(&state_dir(), |st| {
+                                        st.kbd_rgb_mode = Some(mode_str);
+                                    });
+                                }
                             }
                             backend = "asusd (optional)";
                         }
@@ -1404,9 +1423,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             if let Err(e) = res {
                                 return (1, format!("error: {e}"));
                             }
-                            let _ = update_hardware_state(&state_dir(), |st| {
-                                st.kbd_rgb_mode = Some(mode_str);
-                            });
+                            if persist_state {
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.kbd_rgb_mode = Some(mode_str);
+                                });
+                            }
                             backend = "sysfs (asusius-helper)";
                         }
                         _ if sysfs.is_hid_aura_writable() => {
@@ -1775,7 +1796,12 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
             shutdown,
             dry_run,
         } => {
-            let saved = load_hardware_state(&state_dir());
+            let persist_state = crate::should_persist_hardware_state(sysfs);
+            let saved = if persist_state {
+                load_hardware_state(&state_dir())
+            } else {
+                HardwareState::default()
+            };
             let prev_toks: Vec<bool> = saved
                 .kbd_rgb_state
                 .as_deref()
@@ -1842,16 +1868,20 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             "error: kbd_rgb_state sysfs and USB HID Aura not present".into(),
                         );
                     }
-                    let _ = update_hardware_state(&state_dir(), |st| {
-                        st.kbd_rgb_state = Some(raw_state.clone());
-                    });
+                    if persist_state {
+                        let _ = update_hardware_state(&state_dir(), |st| {
+                            st.kbd_rgb_state = Some(raw_state.clone());
+                        });
+                    }
                 } else if sysfs.is_kbd_rgb_state_writable() {
                     if let Err(e) = sysfs.set_kbd_rgb_state_sysfs(&raw_state) {
                         return (1, format!("error: {e}"));
                     }
-                    let _ = update_hardware_state(&state_dir(), |st| {
-                        st.kbd_rgb_state = Some(raw_state.clone());
-                    });
+                    if persist_state {
+                        let _ = update_hardware_state(&state_dir(), |st| {
+                            st.kbd_rgb_state = Some(raw_state.clone());
+                        });
+                    }
                     backend = "sysfs";
                 } else {
                     let used_asusd = tokio::runtime::Builder::new_current_thread()
@@ -1875,9 +1905,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                         });
                     match used_asusd {
                         Some(Ok(())) => {
-                            let _ = update_hardware_state(&state_dir(), |st| {
-                                st.kbd_rgb_state = Some(raw_state.clone());
-                            });
+                            if persist_state {
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.kbd_rgb_state = Some(raw_state.clone());
+                                });
+                            }
                             backend = "asusd (optional)";
                         }
                         _ if sysfs.has_kbd_rgb_state_sysfs() => {
@@ -1896,9 +1928,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             if let Err(e) = res {
                                 return (1, format!("error: {e}"));
                             }
-                            let _ = update_hardware_state(&state_dir(), |st| {
-                                st.kbd_rgb_state = Some(raw_state.clone());
-                            });
+                            if persist_state {
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.kbd_rgb_state = Some(raw_state.clone());
+                                });
+                            }
                             backend = "sysfs (asusius-helper)";
                         }
                         _ if sysfs.is_hid_aura_writable() => {
@@ -1907,9 +1941,11 @@ pub fn run_kbd(args: KbdArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, Stri
                             {
                                 return (1, format!("error: {e}"));
                             }
-                            let _ = update_hardware_state(&state_dir(), |st| {
-                                st.kbd_rgb_state = Some(raw_state.clone());
-                            });
+                            if persist_state {
+                                let _ = update_hardware_state(&state_dir(), |st| {
+                                    st.kbd_rgb_state = Some(raw_state.clone());
+                                });
+                            }
                             backend = "hidraw (aura)";
                         }
                         _ => {
