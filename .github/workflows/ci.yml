@@ -67,8 +67,9 @@ jobs:
         run: |
           desktop-file-validate data/Asusius.desktop
           appstreamcli validate --no-net data/Asusius.metainfo.xml
-          udevadm verify packaging/udev/99-asusius.rules
           systemd-sysusers --dry-run - < packaging/sysusers/asusius.conf
+          sudo systemd-sysusers - < packaging/sysusers/asusius.conf
+          udevadm verify packaging/udev/99-asusius.rules
 
   brand-palette:
     runs-on: ubuntu-24.04

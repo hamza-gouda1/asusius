@@ -38,7 +38,12 @@ function stripComments(src) {
 // 1. metadata.json checks
 const meta = JSON.parse(readText('metadata.json'));
 ok(meta.uuid === 'asusius-quick@hamza-gouda', 'metadata uuid matches directory');
-ok(!String(meta.uuid).toLowerCase().includes('gnome.org'), 'metadata uuid avoids gnome.org');
+const uuidDomain = String(meta.uuid).split('@').slice(1).join('@').toLowerCase();
+const uuidLabels = uuidDomain.split('.');
+const usesGnomeNamespace = uuidLabels.length >= 2 &&
+    uuidLabels[uuidLabels.length - 2] === 'gnome' &&
+    uuidLabels[uuidLabels.length - 1] === 'org';
+ok(!usesGnomeNamespace, 'metadata uuid avoids gnome.org namespace');
 ok(typeof meta.url === 'string' && meta.url.startsWith('https://'), 'metadata url is https');
 ok(Array.isArray(meta['shell-version']) && meta['shell-version'].length > 0, 'shell-version non-empty');
 ok(meta['shell-version'].every(v => {
