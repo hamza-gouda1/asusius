@@ -1194,7 +1194,7 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
                         vadj.set_value((vadj.upper() - vadj.page_size()).max(0.0));
                     }
                     settle_frames(ctrl, 220).await;
-                    let ap = out_dir.join("dark-11-performance-armoury.png");
+                    let ap = out_dir.join(format!("dark-{:02}-performance-armoury.png", idx + 1));
                     if let Err(e) = capture_window_png_retry(ctrl, &ap).await {
                         eprintln!("Screenshot failed {}: {e}", ap.display());
                         ok = false;
@@ -1213,7 +1213,7 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
                     let orig = vadj.value();
                     vadj.set_value((vadj.upper() - vadj.page_size()).max(0.0));
                     settle_frames(ctrl, 220).await;
-                    let kp = out_dir.join("dark-17-keyboard-idle.png");
+                    let kp = out_dir.join(format!("dark-{:02}-keyboard-idle.png", idx + 1));
                     if let Err(e) = capture_window_png_retry(ctrl, &kp).await {
                         eprintln!("Screenshot failed {}: {e}", kp.display());
                         ok = false;

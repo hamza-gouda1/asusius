@@ -28,9 +28,9 @@ values, never from guesses.
 - Kernel: 7.0.13-3-liquorix-amd64 (`CONFIG_ASUS_ARMOURY=m`, `CONFIG_ASUS_WMI=m`,
   `CONFIG_ASUS_WMI_DEPRECATED_ATTRS=y`, `CONFIG_ASUS_NB_WMI=m`; modules
   `asus_armoury`, `asus_wmi`, `asus_nb_wmi` loaded)
-- Control software: `asusius 1.7.0` in direct `/sys` standalone mode (`asusd`
-  inactive and masked on this host as of 2026-12-28; previously tested with
-  `asusd 6.3.5`); hybrid graphics managed by `supergfxd 5.2.7`
+- Control software: `asusius 1.7.0` release build in direct `/sys` standalone
+  mode (`asusd` inactive and masked on this host as of 2026-12-28; previously
+  tested with `asusd 6.3.5`); hybrid graphics managed by `supergfxd 5.2.7`
 
 **What happens**
 
@@ -50,8 +50,8 @@ The attribute directories exist under
 Previously, with `asusd 6.3.5` running, `asusd` logged
 `Failed to read: Io(Os { code: 19, kind: Uncategorized, message: "No such device" })`
 and reported `-1` for min, max and default over D-Bus. With `asusd` inactive
-and masked (rechecked 2026-12-28 under `asusius 1.7.0`), direct sysfs reads
-reproduce the exact same kernel `ENODEV` responses directly.
+and masked (rechecked 2026-12-28 against the `v1.7.0` standalone `/sys` code),
+direct sysfs reads observe the same kernel `ENODEV` responses without `asusd`.
 
 Working attributes verified on 2026-12-28: `charge_mode` (`enumeration`,
 `0;1;2`, current `1`), `dgpu_disable` (`enumeration`, `0;1`, current `0`),
@@ -69,10 +69,9 @@ not cover this model).
 
 Rechecked 2026-11-01 against the upstream [asus-armoury model table](https://github.com/torvalds/linux/blob/master/drivers/platform/x86/asus-armoury.h):
 no `FX608JHR` match was present. Rechecked live hardware 2026-12-28 on
-`7.0.13-3-liquorix-amd64` with `asusd` inactive/masked and `asusius 1.7.0`
-in standalone `/sys` mode: the five PPT/NV attributes still return `ENODEV`
-and `nv_base_tgp/current_value` reads `0`. These are dated observations;
-retest after a kernel update.
+`7.0.13-3-liquorix-amd64` with `asusd` inactive/masked: the five PPT/NV
+attributes still return `ENODEV` and `nv_base_tgp/current_value` reads `0`.
+These are dated observations; retest after a kernel update.
 
 **Request**
 
@@ -114,6 +113,7 @@ Signed-off-by and the commit message belong to whoever submits it.
 ```bash
 cat /sys/class/dmi/id/{board_name,bios_version,bios_date,product_name}
 uname -r
+# Run with the installed v1.7.0 (or built target/release/asusius) binary:
 asusius --version && asusius capabilities --json
 systemctl is-active asusd; systemctl is-enabled asusd
 cat /sys/class/firmware-attributes/asus-armoury/attributes/pending_reboot
