@@ -9,6 +9,33 @@ Nothing is downloaded by the installer; `./install.sh` verifies GTK 4 / Libadwai
 - **Arch Linux**: `sudo pacman -S rust pkgconf gtk4 libadwaita pango cairo glib2`
 - **openSUSE**: `sudo zypper install cargo rust pkg-config gtk4-devel libadwaita-devel pango-devel cairo-devel glib2-tools`
 
+## Distribution packages
+
+All native distro packages ship `asusius`, `asusius-gui`, `asusiusd`, `asusius-helper` (`0755`),
+`asusius-mcp`, the polkit policy, `packaging/udev/99-asusius.rules`, `packaging/sysusers/asusius.conf`,
+and the GNOME Shell extension:
+
+- **Debian / Ubuntu (`.deb`):** `sudo apt install ./asusius_1.6.0_amd64.deb` — `postinst` creates the
+  `asusius` system group idempotently (via `systemd-sysusers` with `groupadd --system` fallback),
+  compiles the extension schema, refreshes icon/desktop caches, and reloads/triggers `udev` for
+  `leds`, `hidraw`, `platform-profile`, and `power_supply`.
+- **Fedora / COPR (RPM):** `packaging/rpm/asusius.spec` creates the `asusius` system group in `%pre`,
+  installs `/usr/lib/sysusers.d/asusius.conf` and `/usr/lib/udev/rules.d/99-asusius.rules`, validates
+  desktop/AppStream metadata in `%check`, and triggers `systemd_user_*` and `udevadm` in `%post`/`%preun`.
+- **Arch Linux (AUR):** `packaging/arch/PKGBUILD` installs `/usr/lib/sysusers.d/asusius.conf` and
+  `/usr/lib/udev/rules.d/99-asusius.rules` (ALPM hooks create the `asusius` group and reload udev
+  automatically; `options=('!lto')` keeps `ring` linking cleanly in `extra-x86_64-build`).
+- **Flatpak:** `packaging/flatpak/io.github.hamzagouda.Asusius.yml` talks to system D-Bus daemons
+  (`--system-talk-name`) and session display/idle interfaces (`--talk-name`). Host-side
+  `99-asusius.rules`, the `asusius` group, `hidraw`, and `/usr/libexec/asusius-helper` (`pkexec`)
+  require native distro packages or manual host setup.
+
+For passwordless direct writes to `asus::kbd_backlight`, allow-listed USB HID Aura `hidraw`
+devices, `platform_profile`, and `charge_control_end_threshold`, add your user to the `asusius`
+group and log out and back in:
+
+    sudo usermod -aG asusius "$USER"
+
 ## User install (no root)
 
     ./install.sh --dry-run     # see what would happen
@@ -33,6 +60,10 @@ tests. `XDG_CONFIG_HOME` is respected for the user unit.
 
 Targets GNOME Shell 45–49 (hardware-tested on GNOME Shell 46). On Wayland, a newly copied
 extension appears only after you log out and back in; if GNOME Shell already lists it, `./install.sh` enables it for you. It talks to `power-profiles-daemon` (kernel `platform_profile`) first and keeps `xyz.ljones.Asusd` as an optional fallback. It never sets colours: it follows the shell theme.
+To verify and build a deterministic `extensions.gnome.org` bundle (flat zip, `"version"` stripped,
+raw schema XML only per GNOME 44+ rules), run:
+
+    python3 tools/package_ego_extension.py --out dist --check
 
 When the profile changes outside its menu, for example with **Fn+F5** or from another app, it shows the new profile
 (Quiet, Balanced or Performance) in an on-screen display like the volume keys do. The value it
@@ -108,6 +139,12 @@ needed for older kernels or USB HID lighting (ROG per-key RGB, AniMe Matrix, Sla
     sudo install -Dm0755 ~/.local/share/asusius/bin/asusius-helper /usr/libexec/asusius-helper
     sudo install -Dm0644 packaging/polkit/io.github.hamzagouda.asusius.policy \
         /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
+    # Optional least-privilege udev rule + system group (no asusd/pkexec for supported nodes):
+    sudo install -Dm0644 packaging/sysusers/asusius.conf /usr/lib/sysusers.d/asusius.conf
+    sudo systemd-sysusers /usr/lib/sysusers.d/asusius.conf
+    sudo usermod -aG asusius "$USER"  # log out and back in for direct hidraw/profile/battery writes
+    sudo install -Dm0644 packaging/udev/99-asusius.rules /usr/lib/udev/rules.d/99-asusius.rules
+    sudo udevadm control --reload-rules && sudo udevadm trigger -s leds -s hidraw -s platform-profile -s power_supply
 
 The helper accepts only `write <path> <value>` (or `write-batch`) for: `platform_profile`,
 `platform-profile-<N>/profile` (ASUS drivers), `throttle_thermal_policy` (`0|1|2`),
@@ -120,5 +157,5 @@ and `kbd_rgb_*`, and `asus_custom_fan_curve` / `asus` enable hwmon nodes (includ
 ## Uninstall
 
     ./uninstall.sh
-    # If you previously installed the optional root helper (--system), remove it with:
-    sudo rm -f /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy
+    # If you previously installed the optional root helper / udev / sysusers files (--system), remove them with:
+    sudo rm -f /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/share/polkit-1/actions/io.github.hamzagouda.asusius.policy /usr/lib/udev/rules.d/99-asusius.rules /usr/lib/sysusers.d/asusius.conf

@@ -3,7 +3,7 @@
 Reviewed on 2026-12-19. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
 
 - **Pure-Rust unit, property, and contract suites** (`cargo test --workspace --locked` + `--features qa` `stage4_qa_tests`): state-machine, hardware sysfs/D-Bus fixture, MCP, IPC, update runner, and soak evaluator tests.
-- **Source/parity, packaging metadata, shell, and GJS extension checks:** `parity_gates`, `stage5_packaging_tests` (version sync, contrast, icons, palette sync), `desktop-file-validate`, `appstreamcli validate --no-net`, `shellcheck -S warning`, temporary-home round-trip installer tests (`tests/test_install.sh`), `glib-compile-schemas --strict --dry-run`, and 6 GJS ES-module extension suites (`tests/test_*.js`).
+- **Source/parity, packaging metadata, shell, and GJS extension checks:** `parity_gates`, `stage5_packaging_tests` (version sync, contrast, icons, palette sync, udev/sysusers/helper parity, `PKGBUILD`/`.SRCINFO` lockstep, Flatpak D-Bus bus scopes, deterministic EGO zip), `desktop-file-validate`, `appstreamcli validate --no-net`, `udevadm verify packaging/udev/99-asusius.rules`, `systemd-sysusers --dry-run - < packaging/sysusers/asusius.conf`, `shellcheck -S warning`, temporary-home round-trip installer tests (`tests/test_install.sh`), `glib-compile-schemas --strict --dry-run`, `python3 tools/package_ego_extension.py --check`, and 7 GJS ES-module extension suites (`tests/test_*.js`, including `tests/test_ego_compliance.js`).
 - **Headless Mutter UI & memory QA** (`asusius-gui --features qa` under isolated Wayland `mutter --headless`): all 21 pages checked across desktop/tablet/narrow viewports (`1280x800`, `700x700`, `420x640`, `390x700`, and `390x700 @ 125%` text scale) for allocation overflow, widget collisions, unexpected horizontal scroll, accessible icon-button names, zero NVIDIA mappings, and zero stderr warnings, plus single-sweep measurement and multi-sweep soak gates.
 - **Tooling & provenance checks:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, Rust `1.89` MSRV `cargo check --workspace --locked`, and build provenance attestation.
 - **Hardware checks on ASUS TUF Gaming F16 (`FX608JHR`):** read-only telemetry, idle `asusiusd` footprint, profile/charge limit persistence, dGPU sleep/wake isolation, and recorded D-Bus/Aura round-trips. Real live PackageKit/fwupd flashes and untested laptop models are called out explicitly below.
@@ -41,6 +41,110 @@ Publish the `dist/asusius-X.Y.Z.tar.gz` and `dist/SHA256SUMS` assets via the `Re
 workflow (or upload directly), then pin `sha256sums` in `packaging/arch/PKGBUILD` before updating
 the AUR package. Keep new development under `[Unreleased]`; published tags and archives remain
 immutable.
+
+## Distribution & Registry Publish Runbook
+
+All external uploads (AUR, Fedora COPR, `extensions.gnome.org`, APT repo, GitHub Releases) require
+explicit maintainer approval on the verified, audited commit.
+
+### 1. Arch AUR (`packaging/arch/`)
+
+1. Pin `sha256sums` in `packaging/arch/PKGBUILD` from the published `dist/SHA256SUMS`.
+2. Regenerate `.SRCINFO` from `PKGBUILD`:
+   ```sh
+   (cd packaging/arch && makepkg --printsrcinfo > .SRCINFO)
+   ```
+3. Build and lint in a clean Arch chroot (`devtools` + `namcap`):
+   ```sh
+   (cd packaging/arch && extra-x86_64-build)
+   namcap packaging/arch/PKGBUILD packaging/arch/asusius-*.pkg.tar.zst
+   tar -tf packaging/arch/asusius-*.pkg.tar.zst | grep -E 'asusius-helper|99-asusius\.rules|asusius\.conf|gschemas\.compiled'
+   ```
+4. Commit `PKGBUILD`, `.SRCINFO`, and `asusius.install` to the AUR git remote only after approval.
+
+### 2. Fedora RPM / COPR (`packaging/rpm/asusius.spec`)
+
+1. Stage the tagged tarball and vendored Cargo sources (offline mock/COPR build):
+   ```sh
+   mkdir -p ~/rpmbuild/SOURCES
+   cp dist/asusius-X.Y.Z.tar.gz ~/rpmbuild/SOURCES/
+   # Optional vendoring inside the unpacked tarball:
+   # cargo vendor vendor && tar -cJf ~/rpmbuild/SOURCES/asusius-X.Y.Z-vendor.tar.xz vendor .cargo/config.toml
+   ```
+2. Build the SRPM and test in a clean `mock` chroot:
+   ```sh
+   rpmbuild -bs packaging/rpm/asusius.spec
+   mock -r fedora-41-x86_64 --rebuild ~/rpmbuild/SRPMS/asusius-X.Y.Z-1.*.src.rpm
+   rpmlint packaging/rpm/asusius.spec /var/lib/mock/fedora-41-x86_64/result/asusius-*.rpm
+   rpm -qlvp /var/lib/mock/fedora-41-x86_64/result/asusius-*.x86_64.rpm | grep -E 'asusius-helper|99-asusius\.rules|asusius\.conf'
+   ```
+   (Pass `--with network` to `rpmbuild` only when building without vendored Cargo crates.)
+3. Submit the verified SRPM to COPR only after approval:
+   ```sh
+   copr-cli build <owner>/asusius ~/rpmbuild/SRPMS/asusius-X.Y.Z-1.*.src.rpm
+   ```
+
+### 3. GNOME Extensions (`extensions.gnome.org`)
+
+1. Audit and build two independent bundles to confirm deterministic output:
+   ```sh
+   python3 tools/package_ego_extension.py --out dist/ego1 --check
+   python3 tools/package_ego_extension.py --out dist/ego2 --check
+   cmp -s dist/ego1/asusius-quick@hamza-gouda.shell-extension.zip \
+          dist/ego2/asusius-quick@hamza-gouda.shell-extension.zip
+   unzip -l dist/ego1/asusius-quick@hamza-gouda.shell-extension.zip
+   ```
+   Confirm flat layout (no wrapper folder), raw `schemas/org.gnome.shell.extensions.asusius-quick.gschema.xml`
+   only (no `gschemas.compiled` per GNOME 44+ rules), and no `"version"` field inside zipped `metadata.json`.
+2. Smoke-test in a nested Wayland shell (`dbus-run-session -- gnome-shell --nested --wayland`) before upload.
+3. Upload `asusius-quick@hamza-gouda.shell-extension.zip` to `extensions.gnome.org` only after approval.
+
+### 4. Debian `.deb` & Signed APT Repository (`packaging/deb/`)
+
+1. Build and inspect the `.deb`:
+   ```sh
+   bash packaging/deb/build-deb.sh dist
+   dpkg-deb --info dist/asusius_X.Y.Z_amd64.deb
+   dpkg-deb --contents dist/asusius_X.Y.Z_amd64.deb | grep -E 'asusius-helper|99-asusius\.rules|asusius\.conf|gschemas\.compiled|copyright'
+   lintian dist/asusius_X.Y.Z_amd64.deb
+   ```
+2. Generate APT repository metadata and sign with the maintainer's GPG key:
+   ```sh
+   APT_DIR=dist/apt
+   mkdir -p "$APT_DIR/pool/main/a/asusius" "$APT_DIR/dists/stable/main/binary-amd64"
+   cp dist/asusius_X.Y.Z_amd64.deb "$APT_DIR/pool/main/a/asusius/"
+   (cd "$APT_DIR" && dpkg-scanpackages --multiversion pool/ > dists/stable/main/binary-amd64/Packages)
+   gzip -9knf "$APT_DIR/dists/stable/main/binary-amd64/Packages"
+   apt-ftparchive -o APT::FTPArchive::Release::Origin="Asusius" \
+     -o APT::FTPArchive::Release::Suite="stable" \
+     -o APT::FTPArchive::Release::Codename="stable" \
+     -o APT::FTPArchive::Release::Architectures="amd64" \
+     -o APT::FTPArchive::Release::Components="main" \
+     release "$APT_DIR/dists/stable" > "$APT_DIR/dists/stable/Release"
+   gpg --armor --export "$APT_KEY_ID" > "$APT_DIR/asusius-archive-keyring.asc"
+   gpg --batch --yes -abs -u "$APT_KEY_ID" -o "$APT_DIR/dists/stable/Release.gpg" "$APT_DIR/dists/stable/Release"
+   gpg --batch --yes --clearsign -u "$APT_KEY_ID" -o "$APT_DIR/dists/stable/InRelease" "$APT_DIR/dists/stable/Release"
+   gpg --verify "$APT_DIR/dists/stable/Release.gpg" "$APT_DIR/dists/stable/Release"
+   ```
+3. Publish `$APT_DIR` over HTTPS only after approval; users configure deb822 `/etc/apt/sources.list.d/asusius.sources`:
+   ```text
+   Types: deb
+   URIs: https://<repo-host>/apt
+   Suites: stable
+   Components: main
+   Architectures: amd64
+   Signed-By: /etc/apt/keyrings/asusius-archive-keyring.asc
+   ```
+
+### 5. Flatpak (`packaging/flatpak/io.github.hamzagouda.Asusius.yml`)
+
+```sh
+flatpak-cargo-generator Cargo.lock -o cargo-sources.json
+flatpak-builder --force-clean --sandbox build-flatpak packaging/flatpak/io.github.hamzagouda.Asusius.yml
+flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest packaging/flatpak/io.github.hamzagouda.Asusius.yml
+```
+Note: `99-asusius.rules`, the `asusius` group, USB `hidraw`, and `/usr/libexec/asusius-helper` (`pkexec`)
+cannot be provisioned inside a Flatpak sandbox and require native distro packages or manual host setup.
 
 ### GitHub maintenance notes (resolved in `v0.2.1`)
 
