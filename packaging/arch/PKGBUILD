@@ -21,7 +21,7 @@ makedepends=('cargo' 'glib2' 'pkgconf')
 options=('!lto')
 install="$pkgname.install"
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('4280d3932365ee81bc1ac9e6313e18fc24f187f533f3c3d63ee16f6537339ba2')
 
 prepare() {
   cd "$pkgname-$pkgver"
