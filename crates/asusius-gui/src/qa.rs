@@ -17,6 +17,7 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::shell::{build_main_window_qa, init_app_theme_and_actions};
@@ -1113,6 +1114,38 @@ async fn settle_frames(ctrl: &crate::shell::QaWindowController, wait_ms: u64) {
     glib::timeout_future(Duration::from_millis(60)).await;
 }
 
+fn find_scrolled_window(root: &gtk4::Widget) -> Option<gtk4::ScrolledWindow> {
+    let mut stack = vec![root.clone()];
+    while let Some(w) = stack.pop() {
+        if let Ok(sw) = w.clone().downcast::<gtk4::ScrolledWindow>() {
+            return Some(sw);
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
+    }
+    None
+}
+
+fn find_expander_row(root: &gtk4::Widget, needle_lower: &str) -> Option<adw::ExpanderRow> {
+    let mut stack = vec![root.clone()];
+    while let Some(w) = stack.pop() {
+        if let Ok(exp) = w.clone().downcast::<adw::ExpanderRow>() {
+            if exp.title().to_ascii_lowercase().contains(needle_lower) {
+                return Some(exp);
+            }
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
+    }
+    None
+}
+
 async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path) -> bool {
     if let Err(e) = fs::create_dir_all(out_dir) {
         eprintln!(
@@ -1148,6 +1181,47 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
         if let Err(e) = capture_window_png_retry(ctrl, &p).await {
             eprintln!("Screenshot failed {}: {e}", p.display());
             ok = false;
+        }
+        if entry.key == "performance" {
+            if let Some(root) = ctrl.active_widget() {
+                if let Some(exp) = find_expander_row(&root, "firmware controls") {
+                    exp.set_expanded(true);
+                    settle_frames(ctrl, 160).await;
+                    let sw = find_scrolled_window(&root);
+                    let orig = sw.as_ref().map(|s| s.vadjustment().value()).unwrap_or(0.0);
+                    if let Some(ref s) = sw {
+                        let vadj = s.vadjustment();
+                        vadj.set_value((vadj.upper() - vadj.page_size()).max(0.0));
+                    }
+                    settle_frames(ctrl, 220).await;
+                    let ap = out_dir.join("dark-11-performance-armoury.png");
+                    if let Err(e) = capture_window_png_retry(ctrl, &ap).await {
+                        eprintln!("Screenshot failed {}: {e}", ap.display());
+                        ok = false;
+                    }
+                    if let Some(ref s) = sw {
+                        s.vadjustment().set_value(orig);
+                    }
+                    exp.set_expanded(false);
+                    settle_frames(ctrl, 80).await;
+                }
+            }
+        } else if entry.key == "keyboard" {
+            if let Some(root) = ctrl.active_widget() {
+                if let Some(sw) = find_scrolled_window(&root) {
+                    let vadj = sw.vadjustment();
+                    let orig = vadj.value();
+                    vadj.set_value((vadj.upper() - vadj.page_size()).max(0.0));
+                    settle_frames(ctrl, 220).await;
+                    let kp = out_dir.join("dark-17-keyboard-idle.png");
+                    if let Err(e) = capture_window_png_retry(ctrl, &kp).await {
+                        eprintln!("Screenshot failed {}: {e}", kp.display());
+                        ok = false;
+                    }
+                    vadj.set_value(orig);
+                    settle_frames(ctrl, 80).await;
+                }
+            }
         }
     }
 
