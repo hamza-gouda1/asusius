@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.6.0</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
+  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.7.0</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
 </p>
 
 ## Install
@@ -34,7 +34,7 @@
 **Debian / Ubuntu (`.deb` from GitHub Releases):**
 
 ```sh
-curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.6.0/asusius_1.6.0_amd64.deb && sudo apt install ./asusius_1.6.0_amd64.deb
+curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.7.0/asusius_1.7.0_amd64.deb && sudo apt install ./asusius_1.7.0_amd64.deb
 ```
 
 **From source (user-level under `~/.local`, zero root):**
@@ -187,18 +187,18 @@ Development without hardware: `ASUSIUS_FAKE_WORLD=1 asusius-gui` or
 - Real `fwupd` firmware flashing is never executed automatically in tests; verified `fwupd` updates
   display restart/confirmation states distinctly from confirmed version bumps.
 
-## Measured Footprint (`v1.6.0`)
+## Measured Footprint (`v1.7.0`)
 
 Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, Cairo renderer;
 [PERFORMANCE.md](docs/PERFORMANCE.md)):
 
 | Component | Binary Size | Memory / Runtime Footprint | Notes |
 | --- | --- | --- | --- |
-| `asusius-gui` | `6.40 MiB` | `105/105` Mutter QA (`0` stderr); `--measure` `73.34 MiB` peak RSS / `31.90 MiB` PSS / `19.53 MiB` `Pss_Anon` / `0.00 MiB` swap | Zero toggle-card bounce, `dpkg --audit` banner, `asusd.ron` coexistence warning |
-| `asusiusd` | `3.90 MiB` | `10.7 MiB` cgroup (`0` restarts, `0` `/dev/nvidia*` FDs) | Direct writable `kbd_rgb_mode` preference, immediate `SetProfile` sync, serialized background refreshes |
-| `asusius` CLI / MCP | `4.69 MiB` | `37.8–47.1 ms` warm `profile set` (PPD D-Bus `24.1–35.8 ms`) | Multiarch `:i386` & kept-back updates, `asusd.ron` conflict check in `doctor` |
-| `asusius-helper` | `319 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, paired with least-privilege `99-asusius.rules` |
-| **QA Verification** | — | **`3,468` verified checks passing** | `2,572` workspace Rust tests, `791` GJS checks, `105/105` Mutter UI QA |
+| `asusius-gui` | `6.52 MiB` | `105/105` Mutter QA (`0` stderr); `--measure` `73.79 MiB` peak RSS / `37.00 MiB` PSS / `20.23 MiB` `Pss_Anon` / `0.00 MiB` swap; 5-sweep `--soak` `74.55 MiB` / `+0.37 MiB` drift | Expanded `asus-armoury` controls, AC/battery keyboard idle, refreshed `quickstart.gif` |
+| `asusiusd` | `4.02 MiB` | Direct `hidraw` Aura + cross-DE idle fallback | `0` `/dev/nvidia*` FDs idle, optional (not required for `platform_profile`/PPD) |
+| `asusius` CLI / MCP | `4.86 MiB` | Pure-Rust CLI & stdio MCP server | Isolated fake-sysfs state writes, standalone battery diagnostics, non-APT updates parity |
+| `asusius-helper` | `321 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, paired with least-privilege `99-asusius.rules` |
+| **QA Verification** | — | **`3,819` verified checks passing** | `2,625` workspace Rust tests, `64` QA unit tests, `1,025` GJS checks (7 suites), `105/105` Mutter UI QA |
 
 ## Agent access
 
@@ -267,12 +267,16 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
     cargo test -p asusius-gui --features qa --test stage4_qa_tests --locked
     shellcheck -S warning install.sh uninstall.sh tests/test_install.sh packaging/deb/build-deb.sh packaging/deb/postinst && bash tests/test_install.sh
     desktop-file-validate data/Asusius.desktop && appstreamcli validate --no-net data/Asusius.metainfo.xml
+    udevadm verify packaging/udev/99-asusius.rules
+    systemd-sysusers --dry-run - < packaging/sysusers/asusius.conf
     gjs -m tests/test_quick_profiles.js
     gjs -m tests/test_gestures.js
     gjs -m tests/test_desktop_drag.js
     gjs -m tests/test_app_drag.js
     gjs -m tests/test_gesture_session.js
     gjs -m tests/test_ipc_client.js
+    gjs -m tests/test_ego_compliance.js
+    python3 tools/package_ego_extension.py --check
 
 ## Credits and license
 

@@ -47,6 +47,22 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.7.0" date="2026-12-28">
+      <description>
+        <p>Expanded standalone direct /sys and USB HID hardware coverage with asus-armoury
+        metadata and bounds validation, firmware attribute CLI commands and multi-value
+        Performance controls, direct hidraw Aura discovery and packet lighting (excluding
+        LampArray PID 0x19B6), AC/battery keyboard idle brightness and power-state controls
+        with cross-DE idle fallback, and a broader DMI quirks catalog for Zenbook, ProArt,
+        Vivobook, ROG Ally, and 2025/2026 models. Hardened non-APT updates parsing and
+        recovery parity (dnf4/dnf5, pacman, zypper), deb822/IPv6/proxy/NO_PROXY preflight,
+        and PackageKit/fwupd transaction guards backed by mock end-to-end tests. Added
+        sysusers group parity across packaging targets, GNOME Extensions teardown hardening
+        and a deterministic zip bundler, a multi-registry publish runbook, standalone battery
+        charge-limit diagnostics in doctor and asusiusd, CLI/MCP fake-sysfs hardware-state
+        isolation, and a refreshed pure-Rust walkthrough demo and screenshots.</p>
+      </description>
+    </release>
     <release version="1.6.0" date="2026-12-25">
       <description>
         <p>Eliminated mode-switching UI bounce and keyboard RGB LedMode desync with immediate

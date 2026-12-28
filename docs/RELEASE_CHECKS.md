@@ -1,6 +1,6 @@
 # Release checks
 
-Reviewed on 2026-12-19. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
+Reviewed on 2026-12-28. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
 
 - **Pure-Rust unit, property, and contract suites** (`cargo test --workspace --locked` + `--features qa` `stage4_qa_tests`): state-machine, hardware sysfs/D-Bus fixture, MCP, IPC, update runner, and soak evaluator tests.
 - **Source/parity, packaging metadata, shell, and GJS extension checks:** `parity_gates`, `stage5_packaging_tests` (version sync, contrast, icons, palette sync, udev/sysusers/helper parity, `PKGBUILD`/`.SRCINFO` lockstep, Flatpak D-Bus bus scopes, deterministic EGO zip), `desktop-file-validate`, `appstreamcli validate --no-net`, `udevadm verify packaging/udev/99-asusius.rules`, `systemd-sysusers --dry-run - < packaging/sysusers/asusius.conf`, `shellcheck -S warning`, temporary-home round-trip installer tests (`tests/test_install.sh`), `glib-compile-schemas --strict --dry-run`, `python3 tools/package_ego_extension.py --check`, and 7 GJS ES-module extension suites (`tests/test_*.js`, including `tests/test_ego_compliance.js`).
@@ -24,11 +24,13 @@ comparison with another application.
 
 Before tagging, move shipped changes from `[Unreleased]` to a dated version section in
 `CHANGELOG.md` and update the AppStream `<releases>` version/date to the publication date.
-Verify version sync across `Cargo.toml`, `Cargo.lock`, `packaging/arch/PKGBUILD`,
-`packaging/arch/.SRCINFO`, `packaging/deb/control`, `packaging/rpm/asusius.spec`,
-`flake.nix`, `data/Asusius.metainfo.xml`, and `CHANGELOG.md` via `cargo test --workspace`,
-plus desktop/AppStream validation, `shellcheck`, `tests/test_install.sh`, and all 6 `gjs`
-extension tests on the exact commit to be tagged (and confirm green CI on GitHub first).
+Verify version sync across `Cargo.toml`, `Cargo.lock`, `extension/asusius-quick@hamza-gouda/metadata.json`,
+`packaging/arch/PKGBUILD`, `packaging/arch/.SRCINFO`, `packaging/deb/control`,
+`packaging/rpm/asusius.spec`, `flake.nix`, `data/Asusius.metainfo.xml`, and `CHANGELOG.md` via
+`cargo test --workspace`, plus desktop/AppStream validation, `udevadm verify`,
+`systemd-sysusers --dry-run`, `shellcheck`, `tests/test_install.sh`,
+`python3 tools/package_ego_extension.py --check`, and all 7 `gjs` extension tests on the exact
+commit to be tagged (and confirm green CI on GitHub first).
 
 Then create a new annotated tag (`git tag -a vX.Y.Z -m "Asusius vX.Y.Z"`), build the clean
 deterministic source archive:
@@ -151,6 +153,14 @@ cannot be provisioned inside a Flatpak sandbox and require native distro package
 - **`v0.2.0` GitHub Release (`7b0caa3`)**: superseded by **`v0.2.1`**, with `v0.2.0`
   release notes updated to reference `asusius-0.2.0.tar.gz` and its matching SHA-256.
 - **GitHub Issue `#3`**: updated to instruct testers to run `asusius capabilities --json`.
+
+### Audit & release polish notes (`v1.7.0`, 2026-12-28)
+
+- Expanded standalone direct `/sys` and USB HID hardware coverage across `asus-armoury` metadata/bounds and `asus-nb-wmi` fallbacks, firmware attribute CLI commands and multi-value `PerformancePage` controls, direct `hidraw` Aura discovery/packet lighting (vendor interface protocol `00` udev guard, excluding LampArray PID `0x19B6`), AC/battery keyboard idle brightness and power-state controls with cross-DE idle fallback, and DMI quirks for Zenbook, ProArt, Vivobook, ROG Ally, and 2025/2026 models.
+- Hardened non-APT updates parsing and recovery parity (`dnf4`/`dnf5`, `pacman`, `zypper`), `deb822`/IPv6/proxy/`NO_PROXY` preflight checks, and `PackageKitBackend`/`fwupd` transaction guards (including battery threshold clamping to `100` and whitespace-bounded XML attribute matching) backed by mock end-to-end tests.
+- Added `systemd-sysusers` group parity across Debian, RPM, Arch, Nix, and `install.sh`, hardened GNOME Shell extension teardown with a deterministic `tools/package_ego_extension.py` bundler and `tests/test_ego_compliance.js`, and documented the multi-registry publish runbook (AUR, COPR, EGO, APT, Flatpak).
+- Refreshed `docs/demo/quickstart.gif` (7-frame `960x600`, `325.3 KiB`) and RGB-optimized `docs/screenshots/*.png` from the live pure-Rust UI, and updated `docs/upstream/FX608JHR-power-limits.md` against the `2026-12-28` read-only hardware check (`asusd` inactive/masked, numeric limits left blank).
+- Isolated `asusius-cli` and `McpServer` hardware-state writes (`hardware-state.json`, `one-shot-charge.json`, `active-scenario.json`, and `kbd hw` config/IPC reloads) from fake sysfs roots and `ASUSIUS_FAKE_WORLD=1` with regression coverage in `crates/asusius-cli/tests/state_isolation_tests.rs`, and added standalone battery charge-limit gap and privilege-deferral diagnostics to `asusius doctor` and `asusiusd`.
 
 ### Audit & release polish notes (`v1.5.0`, 2026-12-13)
 

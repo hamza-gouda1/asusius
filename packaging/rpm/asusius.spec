@@ -1,7 +1,7 @@
 %bcond_with network
 
 Name:           asusius
-Version:        1.6.0
+Version:        1.7.0
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -139,6 +139,8 @@ fi
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Mon Dec 28 2026 Hamza Gouda <hraafat357@gmail.com> - 1.7.0-1
+- Expand standalone direct /sys and USB HID hardware coverage (asus-armoury metadata/bounds and asus-nb-wmi fallback, firmware attribute CLI commands and multi-value Performance controls, direct hidraw Aura discovery and packet backend excluding 0x19B6 with vendor-interface udev guard, AC/battery keyboard idle brightness and power-state controls with cross-DE idle fallback, and expanded DMI quirks catalog for Zenbook, ProArt, Vivobook, ROG Ally, and 2025/2026 models); harden non-APT updates parsing/recovery parity (dnf4/dnf5, pacman, zypper), deb822/IPv6/proxy/NO_PROXY preflight, and PackageKit/fwupd transaction guards with mock e2e tests; isolate CLI/MCP hardware-state writes from fake sysfs roots and ASUSIUS_FAKE_WORLD=1 and warn on standalone battery charge-limit gaps/privilege deferral in doctor and asusiusd; add sysusers group parity across distro targets, EGO teardown hardening with deterministic zip bundler, and AUR/COPR/EGO/APT/Flatpak publish runbook; refresh pure-Rust quickstart.gif and UI screenshots and update FX608JHR power-limits probe
 * Fri Dec 25 2026 Hamza Gouda <hraafat357@gmail.com> - 1.6.0-1
 - Eliminate mode-switching UI bounce and RGB LedMode desync with a 2 s self-healing TTL cache, immediate IPC SetProfile status sync (skipping redundant writes when already applied), immediate GUI ProfileChanged emission with pending-profile poll guard, CLI IPC notifications, and serialized background metadata refreshes; fix all four Updates page bugs (multiarch :i386 ID/show/policy/PackageKit matching, dpkg --audit and orphan Conf warnings with copyable repair command, kept-back/phased waiting items with policy version backfill, and unconditional post-apply cache reconciliation/deduplication); add Standalone Phase 2 least-privilege udev rules (99-asusius.rules) with direct writable kbd_rgb_mode preference and asusd.ron coexistence conflict warnings in doctor and PerformancePage; refresh yanked serde 1.0.229 to 1.0.230
 
