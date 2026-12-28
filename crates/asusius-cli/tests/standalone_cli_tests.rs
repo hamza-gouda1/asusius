@@ -464,3 +464,39 @@ fn kbd_idle_power_status_and_dynamic_brightness_cli() {
     assert!(vst.get("power_state").is_some());
     assert_eq!(vst["hidraw_aura"], false);
 }
+
+#[test]
+fn standalone_battery_diagnostics_warn_on_unset_limit_and_root_only_node() {
+    use asusius_cli::check_standalone_battery_diagnostics;
+    use asusius_core::config::update_hardware_state;
+
+    let td = tempdir().unwrap();
+    let st_dir = td.path().join("state");
+    let sys_root = td.path().join("sysroot");
+    fs::create_dir_all(&st_dir).unwrap();
+    mk(
+        &sys_root,
+        "etc/asusd/asusd.ron",
+        "(\n    charge_control_end_threshold: 80,\n)\n",
+    );
+
+    // 1. asusd active -> no standalone warnings.
+    assert!(check_standalone_battery_diagnostics(true, &st_dir, &sys_root, false).is_empty());
+
+    // 2. asusd inactive + battery_limit None + asusd.ron 80 -> warning with exact CLI command.
+    let w1 = check_standalone_battery_diagnostics(false, &st_dir, &sys_root, true);
+    assert_eq!(w1.len(), 1, "{w1:?}");
+    assert!(w1[0].contains("battery_limit: None") && w1[0].contains("asusius battery limit 80"));
+
+    // 3. asusd inactive + battery_limit Some(80) + root-only threshold -> privilege warning.
+    update_hardware_state(&st_dir, |st| {
+        st.battery_limit = Some(80);
+    })
+    .unwrap();
+    let w2 = check_standalone_battery_diagnostics(false, &st_dir, &sys_root, false);
+    assert_eq!(w2.len(), 1, "{w2:?}");
+    assert!(w2[0].contains("root-only") && w2[0].contains("99-asusius.rules"));
+
+    // 4. asusd inactive + battery_limit Some(80) + writable threshold -> clean.
+    assert!(check_standalone_battery_diagnostics(false, &st_dir, &sys_root, true).is_empty());
+}

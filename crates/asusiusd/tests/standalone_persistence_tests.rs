@@ -273,3 +273,66 @@ async fn restore_applies_boot_sound_and_mini_led_and_skips_readonly_charge_mode(
         fs::Permissions::from_mode(0o644),
     );
 }
+
+#[test]
+fn standalone_battery_restore_warnings_flag_missing_limit_and_deferred_privilege() {
+    use asusiusd::{standalone_battery_restore_warnings, HardwareRestoreReport};
+
+    let td = tempdir().unwrap();
+    let st_dir = td.path().join("state");
+    let sys_root = td.path().join("sysroot");
+    fs::create_dir_all(&st_dir).unwrap();
+    mk(
+        &sys_root,
+        "etc/asusd/asusd.ron",
+        "(\n    charge_control_end_threshold: 80,\n)\n",
+    );
+
+    // 1. Both battery_limit: None vs asusd.ron 80 and deferred charge_control_end_threshold warn.
+    let rep_def = HardwareRestoreReport {
+        deferred_privilege: vec!["/sys/class/power_supply/BAT0/charge_control_end_threshold".into()],
+        ..Default::default()
+    };
+    let w = standalone_battery_restore_warnings(&st_dir, &sys_root, &rep_def);
+    assert_eq!(w.len(), 2, "expected 2 warnings, got {w:?}");
+    assert!(w[0].contains("battery_limit: None") && w[0].contains("asusius battery limit 80"));
+    assert!(w[1].contains("deferred") && w[1].contains("99-asusius.rules"));
+
+    // 2. When asusd is active, no standalone warnings are emitted.
+    let rep_active = HardwareRestoreReport {
+        skipped_asusd_active: true,
+        deferred_privilege: rep_def.deferred_privilege.clone(),
+        ..Default::default()
+    };
+    assert!(standalone_battery_restore_warnings(&st_dir, &sys_root, &rep_active).is_empty());
+
+    // 3. When asusd.ron is 100 and nothing deferred, no warning is emitted.
+    mk(
+        &sys_root,
+        "etc/asusd/asusd.ron",
+        "(\n    charge_control_end_threshold: 100,\n)\n",
+    );
+    assert!(standalone_battery_restore_warnings(
+        &st_dir,
+        &sys_root,
+        &HardwareRestoreReport::default()
+    )
+    .is_empty());
+
+    // 4. Saved battery_limit without privilege deferral emits no warning.
+    mk(
+        &sys_root,
+        "etc/asusd/asusd.ron",
+        "(\n    charge_control_end_threshold: 80,\n)\n",
+    );
+    update_hardware_state(&st_dir, |st| {
+        st.battery_limit = Some(80);
+    })
+    .unwrap();
+    assert!(standalone_battery_restore_warnings(
+        &st_dir,
+        &sys_root,
+        &HardwareRestoreReport::default()
+    )
+    .is_empty());
+}

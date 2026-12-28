@@ -95,6 +95,26 @@ fn parse_ron_ident_value(text: &str, key: &str) -> Option<String> {
     (!val.is_empty()).then_some(val)
 }
 
+fn parse_ron_i64(text: &str, key: &str) -> Option<i64> {
+    let tail = find_ron_field_value(text, key)?;
+    let val: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    val.parse::<i64>().ok()
+}
+
+/// Pure parser for `/etc/asusd/asusd.ron` `charge_control_end_threshold` (validated to `20..=100`).
+pub fn parse_asusd_ron_charge_limit(text: &str) -> Option<i64> {
+    parse_ron_i64(text, "charge_control_end_threshold").filter(|v| (20..=100).contains(v))
+}
+
+/// Read `<root>/etc/asusd/asusd.ron` and return its configured battery charge limit when valid.
+pub fn read_asusd_ron_charge_limit(root: &Path) -> Option<i64> {
+    let text = fs::read_to_string(root.join("etc/asusd/asusd.ron")).ok()?;
+    parse_asusd_ron_charge_limit(&text)
+}
+
 /// Pure parser for `/etc/asusd/asusd.ron` AC/battery profile override flags.
 pub fn parse_asusd_ron_coexistence(text: &str) -> AsusdCoexistenceWarning {
     AsusdCoexistenceWarning {

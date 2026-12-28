@@ -1204,6 +1204,9 @@ pub async fn run_daemon(
             boot_restore.deferred_privilege.len()
         );
     }
+    for warn in standalone_battery_restore_warnings(st_dir, sysfs.root(), &boot_restore) {
+        eprintln!("asusiusd: [warn] {warn}");
+    }
     if !boot_restore.errors.is_empty() {
         eprintln!(
             "asusiusd: hardware restore notes: {}",
@@ -1495,6 +1498,13 @@ pub async fn run_daemon(
                         false,
                     )
                     .await;
+                    for warn in standalone_battery_restore_warnings(
+                        st_dir,
+                        sysfs.root(),
+                        &resume_restore,
+                    ) {
+                        eprintln!("asusiusd: [warn] {warn}");
+                    }
                     if !resume_restore.errors.is_empty() {
                         eprintln!(
                             "asusiusd: resume hardware restore notes: {}",
@@ -2326,6 +2336,37 @@ pub struct HardwareRestoreReport {
     pub deferred_privilege: Vec<String>,
     pub skipped_unchanged: usize,
     pub errors: Vec<String>,
+}
+
+/// Return actionable standalone battery charge-limit warnings after a boot/resume restore.
+pub fn standalone_battery_restore_warnings(
+    st_dir: &Path,
+    sysfs_root: &Path,
+    report: &HardwareRestoreReport,
+) -> Vec<String> {
+    if report.skipped_asusd_active {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if load_hardware_state(st_dir).battery_limit.is_none() {
+        if let Some(lim) =
+            asusius_sys::sysfs::read_asusd_ron_charge_limit(sysfs_root).filter(|&v| v < 100)
+        {
+            warnings.push(format!(
+                "asusd is inactive and hardware-state.json has battery_limit: None, while /etc/asusd/asusd.ron sets charge_control_end_threshold={lim}% — run `asusius battery limit {lim}` so Asusius persists it across reboots"
+            ));
+        }
+    }
+    if report
+        .deferred_privilege
+        .iter()
+        .any(|p| p.contains("charge_control_end_threshold"))
+    {
+        warnings.push(
+            "standalone battery charge-limit restore was deferred (charge_control_end_threshold is root-only under asusiusd NoNewPrivileges=yes) — install 99-asusius.rules and join group asusius, or apply from GUI/CLI".into(),
+        );
+    }
+    warnings
 }
 
 /// Restore saved standalone hardware state on boot or resume when `asusd` is absent (or disabled

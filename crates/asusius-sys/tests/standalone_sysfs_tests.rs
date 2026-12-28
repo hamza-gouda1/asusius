@@ -460,3 +460,43 @@ fn hidraw_aura_discovery_excludes_lamparray_19b6_and_writes_packets() {
     assert!(!s2.has_hid_aura());
     assert!(!s2.probe()[&Capability::KbdRgb].available);
 }
+
+#[test]
+fn parse_and_read_asusd_ron_charge_limit_handles_valid_and_invalid_values() {
+    use asusius_sys::sysfs::{parse_asusd_ron_charge_limit, read_asusd_ron_charge_limit};
+
+    assert_eq!(
+        parse_asusd_ron_charge_limit(
+            "(\n    charge_control_end_threshold: 80,\n    base_charge_control_end_threshold: 80,\n)"
+        ),
+        Some(80)
+    );
+    assert_eq!(
+        parse_asusd_ron_charge_limit("(\n    charge_control_end_threshold: 100,\n)"),
+        Some(100)
+    );
+    assert_eq!(
+        parse_asusd_ron_charge_limit("(\n    base_charge_control_end_threshold: 80,\n)"),
+        None
+    );
+    assert_eq!(
+        parse_asusd_ron_charge_limit("(\n    charge_control_end_threshold: 10,\n)"),
+        None
+    );
+    assert_eq!(
+        parse_asusd_ron_charge_limit("(\n    charge_control_end_threshold: 105,\n)"),
+        None
+    );
+
+    let td = tempdir().unwrap();
+    mk(
+        td.path(),
+        "etc/asusd/asusd.ron",
+        "(\n    charge_control_end_threshold: 75,\n)\n",
+    );
+    assert_eq!(read_asusd_ron_charge_limit(td.path()), Some(75));
+    assert_eq!(
+        read_asusd_ron_charge_limit(&td.path().join("missing")),
+        None
+    );
+}

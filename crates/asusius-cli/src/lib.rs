@@ -1330,9 +1330,16 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             .filter(|s| s == "active")
             .or_else(|| probe_systemctl_active("tuned-ppd.service", false));
         let asusd_active = probe_systemctl_active("asusd.service", false);
-        let asusd_coexistence = (asusd_active.as_deref() == Some("active"))
+        let asusd_is_active = asusd_active.as_deref() == Some("active");
+        let asusd_coexistence = asusd_is_active
             .then(|| asusius_sys::sysfs::read_asusd_coexistence_warning(sysfs.root()))
             .flatten();
+        let standalone_battery_warnings = check_standalone_battery_diagnostics(
+            asusd_is_active,
+            &state_dir(),
+            sysfs.root(),
+            charge_threshold_writable,
+        );
         let hidraw_aura: Vec<Value> = sysfs
             .discover_asus_hid_devices()
             .into_iter()
@@ -1356,6 +1363,7 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "helper_status": helper_status,
             "daemon_health": daemon_health,
             "asusd_coexistence": asusd_coexistence,
+            "standalone_battery_warnings": standalone_battery_warnings,
             "hidraw_aura": hidraw_aura,
             "sysfs_perms": {
                 "platform_profile_writable": platform_profile_writable,
@@ -1553,6 +1561,37 @@ pub fn inspect_helper_parity(
         "polkit_policy_matches": policy_matches,
         "fix_cmd": fix_cmd,
     })
+}
+
+pub fn check_standalone_battery_diagnostics(
+    asusd_active: bool,
+    st_dir: &Path,
+    sysfs_root: &Path,
+    charge_threshold_writable: bool,
+) -> Vec<String> {
+    if asusd_active {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    let saved = asusius_core::config::load_hardware_state(st_dir);
+    match saved.battery_limit {
+        None => {
+            if let Some(lim) =
+                asusius_sys::sysfs::read_asusd_ron_charge_limit(sysfs_root).filter(|&v| v < 100)
+            {
+                warnings.push(format!(
+                    "asusd is inactive and hardware-state.json has battery_limit: None, while /etc/asusd/asusd.ron sets charge_control_end_threshold={lim}% — run `asusius battery limit {lim}` so Asusius persists it across reboots"
+                ));
+            }
+        }
+        Some(lim) if !charge_threshold_writable => {
+            warnings.push(format!(
+                "charge_control_end_threshold is root-only; asusiusd will defer restoring battery_limit={lim}% on boot/resume — install 99-asusius.rules and join group asusius"
+            ));
+        }
+        Some(_) => {}
+    }
+    warnings
 }
 
 fn is_path_writable(path: &Path) -> bool {
@@ -1859,6 +1898,14 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
                     "  [warn] /etc/asusd/asusd.ron has {} enabled — may fight mode switches and fans (disable in asusd.ron or run Asusius standalone)",
                     flags.join(", ")
                 ));
+            }
+        }
+        if let Some(warns) = tools
+            .get("standalone_battery_warnings")
+            .and_then(|v| v.as_array())
+        {
+            for w in warns.iter().filter_map(|v| v.as_str()) {
+                lines.push(format!("  [warn] {w}"));
             }
         }
     }
