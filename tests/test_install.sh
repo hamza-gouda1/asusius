@@ -9,6 +9,19 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export HOME=$T/home XDG_DATA_HOME=$T/home/.local/share XDG_STATE_HOME=$T/home/.local/state
 unset ASUSIUS_BIN_DIR DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
+# Isolate runtime dir and trap any unguarded gnome-extensions call (without a
+# session bus, real gnome-extensions falls back to $XDG_RUNTIME_DIR/bus).
+mkdir -m 700 "$T/run"
+mkdir -p "$T/guard-bin"
+export XDG_RUNTIME_DIR=$T/run
+export ASUSIUS_GUARD_EXT_LOG=$T/guard-ext.log
+cat >"$T/guard-bin/gnome-extensions" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$ASUSIUS_GUARD_EXT_LOG"
+exit 0
+STUB
+chmod +x "$T/guard-bin/gnome-extensions"
+export PATH="$T/guard-bin:$PATH"
 # never talk to the real systemd user manager from the tests
 export ASUSIUS_NO_SYSTEMD=1 ASUSIUS_SKIP_DEP_CHECK=1 ASUSIUS_SKIP_RUST_BUILD=1
 REPO_VER=$(awk '
@@ -410,10 +423,23 @@ export ASUSIUS_TEST_EXT_LOG=$T/ext.log
 XDG_CURRENT_DESKTOP="ubuntu:GNOME" "$ROOT/install.sh" --no-hotkey --no-daemon >/dev/null
 [ -f "$XDG_DATA_HOME/gnome-shell/extensions/asusius-quick@hamza-gouda/extension.js" ] \
     || fail "ubuntu:GNOME did not install GNOME extension"
-PATH="$T/ext-bin:$PATH" "$ROOT/uninstall.sh" >/dev/null
+env -u GSETTINGS_BACKEND DBUS_SESSION_BUS_ADDRESS="unix:path=$T/run/stub-bus" PATH="$T/ext-bin:$PATH" "$ROOT/uninstall.sh" >/dev/null
 grep -qx -- 'disable asusius-quick@hamza-gouda' "$ASUSIUS_TEST_EXT_LOG" \
     || fail "uninstall did not disable managed GNOME extension"
 echo "desktop token and extension disable tests passed"
+
+# Headless / keyfile-backend uninstall must clean up extension-enabled.state without touching gnome-extensions.
+XDG_CURRENT_DESKTOP="ubuntu:GNOME" "$ROOT/install.sh" --no-hotkey --no-daemon >/dev/null
+printf 'enabled\n' >"$XDG_STATE_HOME/asusius/backup/extension-enabled.state"
+"$ROOT/uninstall.sh" >/dev/null
+[ ! -e "$XDG_STATE_HOME/asusius/backup/extension-enabled.state" ] \
+    || fail "headless uninstall left stale extension-enabled.state"
+
+XDG_CURRENT_DESKTOP="ubuntu:GNOME" "$ROOT/install.sh" --no-hotkey --no-daemon >/dev/null
+printf 'disabled\n' >"$XDG_STATE_HOME/asusius/backup/extension-enabled.state"
+DBUS_SESSION_BUS_ADDRESS="unix:path=$T/run/stub-bus" GSETTINGS_BACKEND=keyfile "$ROOT/uninstall.sh" >/dev/null
+[ ! -e "$XDG_STATE_HOME/asusius/backup/extension-enabled.state" ] \
+    || fail "keyfile-backend uninstall left stale extension-enabled.state"
 
 # B6: failed upgrade (missing binaries or missing helper) must leave previous binaries runnable.
 export HOME=$T/b6-home XDG_DATA_HOME=$T/b6-home/.local/share XDG_STATE_HOME=$T/b6-home/.local/state XDG_CONFIG_HOME=$T/b6-home/.config
@@ -536,3 +562,9 @@ if [ "$HAVE_KB" = 1 ]; then
         || fail "E2 uninstall reset foreign $KBP/asusius-personal/ keys"
 fi
 echo "E2 installer verification and scoped GNOME ownership tests passed"
+
+# Regression guard: uninstall without an active DBUS_SESSION_BUS_ADDRESS must
+# never invoke gnome-extensions (which would otherwise fall back to
+# $XDG_RUNTIME_DIR/bus and disable the live desktop extension).
+[ ! -s "$ASUSIUS_GUARD_EXT_LOG" ] \
+    || fail "unexpected gnome-extensions call without session bus: $(cat "$ASUSIUS_GUARD_EXT_LOG")"

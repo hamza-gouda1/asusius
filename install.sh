@@ -1187,13 +1187,16 @@ do_uninstall() {
     done
     restore_asset metainfo "$DATA_HOME/metainfo/$APP_ID.metainfo.xml"
     restore_asset package "$APP_DIR"
-    if [ "$DRY" = 0 ] && [ -e "$BACKUP_DIR/assets/extension/managed" ] && command -v gnome-extensions >/dev/null 2>&1; then
-        local ext_was_enabled=0
-        if [ -e "$BACKUP_DIR/extension-enabled.state" ] && [ "$(sed -n '1p' "$BACKUP_DIR/extension-enabled.state")" = "enabled" ]; then
-            ext_was_enabled=1
-        fi
-        if [ "$ext_was_enabled" = 0 ]; then
-            gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1 || true
+    if [ "$DRY" = 0 ] && [ -e "$BACKUP_DIR/assets/extension/managed" ]; then
+        if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${GSETTINGS_BACKEND:-}" ] \
+                && command -v gnome-extensions >/dev/null 2>&1; then
+            local ext_was_enabled=0
+            if [ -e "$BACKUP_DIR/extension-enabled.state" ] && [ "$(sed -n '1p' "$BACKUP_DIR/extension-enabled.state")" = "enabled" ]; then
+                ext_was_enabled=1
+            fi
+            if [ "$ext_was_enabled" = 0 ]; then
+                gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1 || true
+            fi
         fi
         rm -f "$BACKUP_DIR/extension-enabled.state"
     fi
