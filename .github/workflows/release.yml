@@ -82,8 +82,9 @@ jobs:
           gjs -m tests/test_ipc_client.js
           gjs -m tests/test_ego_compliance.js
           python3 tools/package_ego_extension.py --check
-          udevadm verify packaging/udev/99-asusius.rules
           systemd-sysusers --dry-run - < packaging/sysusers/asusius.conf
+          sudo systemd-sysusers - < packaging/sysusers/asusius.conf
+          udevadm verify packaging/udev/99-asusius.rules
 
   publish:
     needs: verify
