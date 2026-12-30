@@ -4,6 +4,15 @@ All notable changes to this project. Format follows Keep a Changelog; versions f
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-30
+
+### Added
+- **Full-Width Dashboard Telemetry & Sleeping dGPU Thermal Rail (`asusius-gui`)**: Replaced compact corner Dashboard sparklines with full-width, baseline-anchored hairline sparklines and brass endpoint markers (`sparkline_effective_t0`, zero-alloc `SeriesRing::first_finite_since`). Added `MemoryAllocationRack` (segmented Active / Cache / Swap / Available bar with ruler ticks and `Geist Mono` micro-scale). Balanced the `Temperatures` hero with a responsive divider, 60 s thermal range, `D3cold` badge, and a WCAG AA resting thermal rail with measured `sleeping_rail_layout_y` tick clearance so `20°–100°` labels never clip.
+- **Couture Quiet Rims, Morning Parchment Parity & Showcase Refresh (`asusius-gui`, `docs/screenshots/`)**: Added subtle `inset 0 1px 0` specular top highlights and `1px` hairline borders across cards and controls, replaced thick `2px` active outlines on power profiles and scenarios with burgundy washes and inset brass bottom stitches (`0px` hover jump), kept Regular-weight `Geist Mono` tabular numerals without bold monospace font bloat, brought Morning light mode up to warm parchment tokens (`#F6F2EA` / `#EFE9DF` / `#7A1F2B` / `#73531D`), refined Services/Processes hairline dividers and `compute_sidebar_scroll_target` snapping so the `Updates` badge stays unclipped, and refreshed `docs/screenshots/` plus light-mode QA captures.
+
+### Fixed
+- **Uninstall Session D-Bus Guard & Test Isolation (`install.sh`, `tests/test_install.sh`)**: Guarded `gnome-extensions` calls during `do_uninstall()` on an active session D-Bus with symmetric `GSETTINGS_BACKEND` handling and unconditional `extension-enabled.state` cleanup, and isolated `XDG_RUNTIME_DIR` plus a `guard-bin` stub in `tests/test_install.sh` so test runs never disable live GNOME Shell extensions.
+
 ## [1.7.0] - 2026-12-28
 
 ### Added

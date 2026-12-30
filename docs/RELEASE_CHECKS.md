@@ -1,6 +1,6 @@
 # Release checks
 
-Reviewed on 2026-12-28. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
+Reviewed on 2026-12-30. The automated test suite runs against fake hardware (`ASUSIUS_FAKE_ROOT`, `ASUSIUS_FAKE_WORLD=1`) and recorded system-service transactions; no package updates, firmware flashes or real desktop settings were modified by automated tests.
 
 - **Pure-Rust unit, property, and contract suites** (`cargo test --workspace --locked` + `--features qa` `stage4_qa_tests`): state-machine, hardware sysfs/D-Bus fixture, MCP, IPC, update runner, and soak evaluator tests.
 - **Source/parity, packaging metadata, shell, and GJS extension checks:** `parity_gates`, `stage5_packaging_tests` (version sync, contrast, icons, palette sync, udev/sysusers/helper parity, `PKGBUILD`/`.SRCINFO` lockstep, Flatpak D-Bus bus scopes, deterministic EGO zip), `desktop-file-validate`, `appstreamcli validate --no-net`, `udevadm verify packaging/udev/99-asusius.rules`, `systemd-sysusers --dry-run - < packaging/sysusers/asusius.conf`, `shellcheck -S warning`, temporary-home round-trip installer tests (`tests/test_install.sh`), `glib-compile-schemas --strict --dry-run`, `python3 tools/package_ego_extension.py --check`, and 7 GJS ES-module extension suites (`tests/test_*.js`, including `tests/test_ego_compliance.js`).
@@ -153,6 +153,12 @@ cannot be provisioned inside a Flatpak sandbox and require native distro package
 - **`v0.2.0` GitHub Release (`7b0caa3`)**: superseded by **`v0.2.1`**, with `v0.2.0`
   release notes updated to reference `asusius-0.2.0.tar.gz` and its matching SHA-256.
 - **GitHub Issue `#3`**: updated to instruct testers to run `asusius capabilities --json`.
+
+### Audit & release polish notes (`v1.8.0`, 2026-12-30)
+
+- Upgraded the pure-Rust GTK 4 cockpit UI with full-width, baseline-anchored Dashboard sparklines (`sparkline_effective_t0`, zero-alloc `SeriesRing::first_finite_since`), a segmented `MemoryAllocationRack`, a balanced `Temperatures` hero with a WCAG AA sleeping RTX 5050 `D3cold` thermal rail and measured `sleeping_rail_layout_y` tick clearance (`20°–100°` unclipped), Couture Quiet `inset 0 1px 0` specular card rims and inset brass active-profile indicators (`0px` hover jump), warm Morning parchment light-mode parity, hairline table dividers, `compute_sidebar_scroll_target` snapping, and refreshed dark/light showcase screenshots (`docs/screenshots/`).
+- Kept Regular-weight `Geist Mono` tabular numerals without loading bold monospace font faces; Ubuntu 24.04 CI `Full UI QA` (`e74531e`) passed `105/105` (`--measure` `54.47 MiB` RSS / `38.82 MiB` PSS / `14.68 MiB` `Pss_Anon` / `0.00 MiB` swap; 5-sweep `--soak` `55.52 MiB` / `+0.54 MiB` drift).
+- Guarded `uninstall.sh` `gnome-extensions` calls on an active session D-Bus with symmetric `GSETTINGS_BACKEND` handling and unconditional `extension-enabled.state` cleanup, and isolated `XDG_RUNTIME_DIR` plus a `guard-bin` stub in `tests/test_install.sh`.
 
 ### Audit & release polish notes (`v1.7.0`, 2026-12-28)
 

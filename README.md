@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.7.0</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
+  <a href="docs/QUICKSTART.md">Two-minute hardware-free quickstart</a> · <a href="CHANGELOG.md">Changelog (<code>v1.8.0</code>)</a> · <a href="docs/demo/quickstart.gif">Animated walkthrough</a>
 </p>
 
 ## Install
@@ -34,7 +34,7 @@
 **Debian / Ubuntu (`.deb` from GitHub Releases):**
 
 ```sh
-curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.7.0/asusius_1.7.0_amd64.deb && sudo apt install ./asusius_1.7.0_amd64.deb
+curl -fLO https://github.com/hamza-gouda1/asusius/releases/download/v1.8.0/asusius_1.8.0_amd64.deb && sudo apt install ./asusius_1.8.0_amd64.deb
 ```
 
 **From source (user-level under `~/.local`, zero root):**
@@ -187,18 +187,18 @@ Development without hardware: `ASUSIUS_FAKE_WORLD=1 asusius-gui` or
 - Real `fwupd` firmware flashing is never executed automatically in tests; verified `fwupd` updates
   display restart/confirmation states distinctly from confirmed version bumps.
 
-## Measured Footprint (`v1.7.0`)
+## Measured Footprint (`v1.8.0`)
 
-Verified on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, Cairo renderer;
-[PERFORMANCE.md](docs/PERFORMANCE.md)):
+Verified on Ubuntu 24.04 (`Full UI QA` CI runner for Mutter memory/audit gates) and local
+ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland; [PERFORMANCE.md](docs/PERFORMANCE.md)):
 
 | Component | Binary Size | Memory / Runtime Footprint | Notes |
 | --- | --- | --- | --- |
-| `asusius-gui` | `6.52 MiB` | `105/105` Mutter QA (`0` stderr); `--measure` `73.79 MiB` peak RSS / `37.00 MiB` PSS / `20.23 MiB` `Pss_Anon` / `0.00 MiB` swap; 5-sweep `--soak` `74.55 MiB` / `+0.37 MiB` drift | Expanded `asus-armoury` controls, AC/battery keyboard idle, refreshed `quickstart.gif` |
-| `asusiusd` | `4.02 MiB` | Direct `hidraw` Aura + cross-DE idle fallback | `0` `/dev/nvidia*` FDs idle, optional (not required for `platform_profile`/PPD) |
+| `asusius-gui` | `6.54 MiB` | `105/105` Mutter QA (`0` stderr); CI `--measure` `54.47 MiB` peak RSS / `38.82 MiB` PSS / `14.68 MiB` `Pss_Anon` / `0.00 MiB` swap; 5-sweep `--soak` `55.52 MiB` / `+0.54 MiB` drift | Full-width sparklines, `MemoryAllocationRack`, balanced `Temperatures` hero + sleeping `D3cold` rail, Couture Quiet rims, Morning parchment parity |
+| `asusiusd` | `4.01 MiB` | Direct `hidraw` Aura + cross-DE idle fallback | `0` `/dev/nvidia*` FDs idle, optional (not required for `platform_profile`/PPD) |
 | `asusius` CLI / MCP | `4.86 MiB` | Pure-Rust CLI & stdio MCP server | Isolated fake-sysfs state writes, standalone battery diagnostics, non-APT updates parity |
 | `asusius-helper` | `321 KiB` | On-demand `pkexec` target | Static `#![forbid(unsafe_code)]`, paired with least-privilege `99-asusius.rules` |
-| **QA Verification** | — | **`3,819` verified checks passing** | `2,625` workspace Rust tests, `64` QA unit tests, `1,025` GJS checks (7 suites), `105/105` Mutter UI QA |
+| **QA Verification** | — | **`3,837` verified checks passing** | `2,643` workspace Rust tests, `64` QA unit tests, `1,025` GJS checks (7 suites), `105/105` Mutter UI QA |
 
 ## Agent access
 

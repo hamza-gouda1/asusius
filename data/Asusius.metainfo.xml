@@ -47,6 +47,18 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.8.0" date="2026-12-30">
+      <description>
+        <p>Refined the pure-Rust GTK 4 cockpit with full-width baseline-anchored Dashboard
+        sparklines, a segmented Memory allocation rack, a balanced Temperatures hero with a
+        WCAG AA sleeping dGPU thermal rail and measured tick layout, Couture Quiet specular
+        rims and brass active-profile indicators, warm Morning parchment light-mode parity,
+        clean hairline table dividers, unclipped sidebar scroll snapping, and refreshed
+        dark/light showcase screenshots. Hardened install.sh and uninstall.sh to guard
+        gnome-extensions calls on active session D-Bus and isolated tests/test_install.sh
+        so headless runs never modify live desktop extensions.</p>
+      </description>
+    </release>
     <release version="1.7.0" date="2026-12-28">
       <description>
         <p>Expanded standalone direct /sys and USB HID hardware coverage with asus-armoury

@@ -15,7 +15,7 @@ All native distro packages ship `asusius`, `asusius-gui`, `asusiusd`, `asusius-h
 `asusius-mcp`, the polkit policy, `packaging/udev/99-asusius.rules`, `packaging/sysusers/asusius.conf`,
 and the GNOME Shell extension:
 
-- **Debian / Ubuntu (`.deb`):** `sudo apt install ./asusius_1.7.0_amd64.deb` — `postinst` creates the
+- **Debian / Ubuntu (`.deb`):** `sudo apt install ./asusius_1.8.0_amd64.deb` — `postinst` creates the
   `asusius` system group idempotently (via `systemd-sysusers` with `groupadd --system` fallback),
   compiles the extension schema, refreshes icon/desktop caches, and reloads/triggers `udev` for
   `leds`, `hidraw`, `platform-profile`, and `power_supply`.

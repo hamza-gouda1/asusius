@@ -7,6 +7,16 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 - **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 - **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
 
+### v1.8.0 Verified Footprint & QA (2026-12-30)
+
+Production binaries built on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, `--release`); headless Mutter QA metrics measured on the clean Ubuntu 24.04 `Full UI QA` CI runner (commit `e74531e`, run `52761131843`, identical GUI code):
+
+- **Production binaries (without `qa` feature):** `asusius-gui` `6.54 MiB` (`6,862,192` B), `asusius` `4.86 MiB` (`5,096,888` B), `asusiusd` `4.01 MiB` (`4,209,936` B), `asusius-helper` `321 KiB` (`328,472` B, static `#![forbid(unsafe_code)]`).
+- **Headless Mutter UI QA (`--qa-audit`, Ubuntu 24.04 CI):** `105/105` page/viewport/scale checks passed across all 21 pages (`57.25 MiB` RSS, `42.49 MiB` PSS, `19.21 MiB` `Pss_Anon`, `0.00 MiB` swap, `0` NVIDIA maps, `0` stderr bytes).
+- **1-sweep `--measure` (Ubuntu 24.04 CI):** Peak RSS `54.47 MiB`, Peak PSS `38.82 MiB`, Peak `Pss_Anon` `14.68 MiB`, `SwapPss` `0.00 MiB`, drift `+0.00 MiB`, `0` violations, `0` stderr bytes.
+- **5-sweep `--soak` (Ubuntu 24.04 CI):** Peak RSS `55.52 MiB`, Peak PSS `39.81 MiB`, Peak `Pss_Anon` `15.55 MiB`, `SwapPss` `0.00 MiB`, drift `+0.54 MiB`, `0` violations, `0` stderr bytes.
+- **Automated test suite (`v1.8.0`):** `2,643` workspace Rust tests (`1` ignored hardware test, `0` failed) + `64` `--features qa` `stage4_qa_tests` (`1` ignored live `/` benchmark, `0` failed) = `2,707` Rust tests, `1,025` GNOME Shell GJS assertions across 7 test scripts (`51 + 602 + 25 + 42 + 49 + 27 + 229`), and `105` headless Mutter UI QA checks (`3,837` verified checks passing).
+
 ### v1.7.0 Verified Footprint & QA (2026-12-28)
 
 Measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, kernel `7.0.13-3-liquorix-amd64`, Cairo renderer, `--release`):
