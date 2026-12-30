@@ -1,7 +1,7 @@
 %bcond_with network
 
 Name:           asusius
-Version:        1.8.0
+Version:        1.9.0
 Release:        1%{?dist}
 Summary:        Control centre, daemon, CLI, and MCP server for ASUS TUF and ROG laptops
 
@@ -139,6 +139,9 @@ fi
 %{_datadir}/gnome-shell/extensions/asusius-quick@hamza-gouda
 
 %changelog
+* Wed Dec 30 2026 Hamza Gouda <hraafat357@gmail.com> - 1.9.0-1
+- Overhaul telemetry charts, focus rings, Memory and Storage observability, and hover latency across all 21 GUI pages (explicit :focus:focus-visible allowlist and non-focusable structural containers, zero-alloc pointer scrubbing with transient hover-only ImageSurface static cache, unit-first Extended Wilkinson ticks, right-anchored warm-up X-axis, asymmetric Y hysteresis, CVD-safe teal accent, 6-segment MemoryCompositionBar, unstacked RAM history with truthful scrubbed Swap used and PSI floor, linked Storage throughput/await charts with visible SMART strip and two-way analyzer, split dGPU temp/power and clock charts, full 60 s CoreGrid, temp_mem binding, and °F/rpm consistency); add read-only System specifications section to About page; fix window lifecycle Rc cycles, temp-unit sync, D3cold hwmon/PCI safety guards, lexical helper validation, portable O_NOFOLLOW writes, pure-Rust IPv6 redaction, APT Remv conflict parsing, snapd validation, UTF-8 RGB panic, IPC lag timeout, flock-serialized MCP approvals, and CLI redaction; harden GNOME extension IPC timeout/backoff/async fallback (v13) and release CI checks; update SECURITY.md, UI.md, CONTRIBUTING.md, HARDWARE_TEST.md, PR template, and audit ledger
+
 * Wed Dec 30 2026 Hamza Gouda <hraafat357@gmail.com> - 1.8.0-1
 - Upgrade pure-Rust GTK 4 UI to full-width Dashboard sparklines, segmented MemoryAllocationRack, balanced Temperatures hero with sleeping RTX 5050 D3cold thermal rail and unclipped tick layout, Couture Quiet inset specular rims and brass active profile indicators, Morning parchment light-mode parity, refined table dividers and sidebar scroll snapping, and refreshed showcase screenshots; guard uninstall.sh gnome-extensions calls on session D-Bus and isolate tests/test_install.sh XDG_RUNTIME_DIR to protect live desktop extensions
 

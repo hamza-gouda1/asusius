@@ -7,6 +7,16 @@ The control centre (`asusius-gui`) and background service (`asusiusd`) are compi
 - **GUI memory ceilings:** Peak RSS `<= 75 MiB`, Peak PSS `<= 48 MiB`, Peak `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, multi-sweep drift `<= 5 MiB`, and `0` NVIDIA/CUDA library mappings.
 - **Background service idle budget (`asusiusd`):** `0.00%` 30 s idle CPU, `< 10 MiB` RSS, `0` open `/dev/nvidia*` file descriptors when the dGPU is in `D3cold`.
 
+### v1.9.0 Verified Footprint & QA (2026-12-30)
+
+Production binaries and local isolated headless Mutter QA (`ASUSIUS_FAKE_WORLD=1`, matching `.github/workflows/ui-qa.yml` isolation) measured on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, `--release`):
+
+- **Production binaries (without `qa` feature):** `asusius-gui` `6.61 MiB` (`6,932,400` B), `asusius` `4.88 MiB` (`5,111,864` B), `asusiusd` `4.02 MiB` (`4,216,528` B), `asusius-helper` `321 KiB` (`328,952` B, static `#![forbid(unsafe_code)]`).
+- **Headless Mutter UI QA (`--qa-audit`, local FX608JHR):** `105/105` page/viewport/scale checks passed across all 21 pages (`0` collisions, `0` horizontal overflows, `0` missing accessible names, `0` NVIDIA mappings, `0` stderr bytes).
+- **1-sweep `--measure` (local FX608JHR):** Peak RSS `74.30 MiB`, Peak PSS `50.13 MiB`, Peak `Pss_Anon` `20.73 MiB`, `SwapPss` `0.00 MiB`, drift `+0.00 MiB`, `0` NVIDIA maps, `0` stderr bytes. (Host shared-library pages account for `PSS - Pss_Anon = 29.40 MiB` vs `24.14 MiB` on the clean Ubuntu 24.04 `Full UI QA` CI runner.)
+- **5-sweep `--soak` (local FX608JHR):** Peak RSS `75.31 MiB`, Peak PSS `51.09 MiB`, Peak `Pss_Anon` `21.84 MiB`, `SwapPss` `0.00 MiB`, drift `+0.27 MiB`, `0` NVIDIA maps, `0` stderr bytes.
+- **Automated test suite (`v1.9.0`):** `2,670` workspace Rust tests (`1` ignored hardware test, `0` failed) + `64` `--features qa` `stage4_qa_tests` (`1` ignored live `/` benchmark, `0` failed) = `2,734` Rust tests, `1,028` GNOME Shell GJS assertions across 7 test scripts (`51 + 602 + 25 + 42 + 49 + 30 + 229`), and `105` headless Mutter UI QA checks (`3,867` verified checks passing).
+
 ### v1.8.0 Verified Footprint & QA (2026-12-30)
 
 Production binaries built on ASUS TUF Gaming F16 (`FX608JHR`, Ubuntu 24.04.5 LTS Wayland, `--release`); headless Mutter QA metrics measured on the clean Ubuntu 24.04 `Full UI QA` CI runner (commit `e74531e`, run `52761131843`, identical GUI code):

@@ -47,6 +47,26 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.9.0" date="2026-12-30">
+      <description>
+        <p>Overhauled telemetry charts, hover latency, focus-ring hygiene, Memory, and Storage
+        across all 21 pure-Rust GTK 4 pages: scoped :focus:focus-visible outlines eliminating
+        window-edge rings on focus return, zero-alloc pointer scrubbing with transient
+        hover-only Cairo ImageSurface static caching, unit-first Extended Wilkinson ticks,
+        truthful cold-start X-axes and asymmetric Y hysteresis, a CVD-safe teal chart accent,
+        a 6-segment MemoryCompositionBar and unstacked RAM history with truthful scrubbed Swap
+        used and PSI floor, linked Storage throughput and await latency charts with SMART
+        health and two-way analyzer interaction, split dGPU temp/power and clock charts, full
+        60 s per-core CPU sparklines, dedicated temp_mem binding, and consistent °F/exact RPM
+        readouts. Added a read-only System specifications section on the About page without
+        waking D3cold GPUs or exposing serials. Hardened window lifecycle Rc cleanup, D3cold
+        safety guards, lexical helper path validation, portable O_NOFOLLOW atomic writes,
+        pure-Rust IPv6 redaction, APT removal-conflict detection, snapd change ID validation,
+        UTF-8 RGB parsing, IPC lag timeouts, flock-serialized MCP approvals, recursive CLI
+        JSON redaction, and GNOME Shell extension IPC (v13) timeout, backoff, and async
+        fallback handling.</p>
+      </description>
+    </release>
     <release version="1.8.0" date="2026-12-30">
       <description>
         <p>Refined the pure-Rust GTK 4 cockpit with full-width baseline-anchored Dashboard
