@@ -25,6 +25,6 @@ pkgbase = asusius
 	optdepends = flatpak: Flatpak update checks and installation in the Updates page
 	options = !lto
 	source = https://github.com/hamza-gouda1/asusius/releases/download/v1.8.0/asusius-1.8.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 4edbe2f648746a5a3b423a29d82d1f007886570a821adff3de95140047d763d4
 
 pkgname = asusius
