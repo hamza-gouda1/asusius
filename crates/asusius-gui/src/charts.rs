@@ -1175,7 +1175,9 @@ fn render_static_layer(
             if show_ceiling_lbl {
                 let ceil_txt = format_chart_val(st, ymax);
                 if st.cfg.compact {
-                    draw_text_aligned(cr, &layout, &ceil_txt, w, top_y, lbl_rgba, "right", "middle");
+                    draw_text_aligned(
+                        cr, &layout, &ceil_txt, w, top_y, lbl_rgba, "right", "middle",
+                    );
                 } else if st.cfg.monitor {
                     draw_text_aligned(
                         cr,
@@ -1233,7 +1235,12 @@ fn render_static_layer(
         if elapsed > 1.0 && elapsed < st.cfg.window_s * 0.92 {
             let start_frac = (1.0 - elapsed / st.cfg.window_s).clamp(0.0, 1.0);
             let sx = (gl + start_frac * pw).round() + 0.5;
-            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, if dark { 0.04 } else { 0.035 });
+            cr.set_source_rgba(
+                pal.grid.r,
+                pal.grid.g,
+                pal.grid.b,
+                if dark { 0.04 } else { 0.035 },
+            );
             cr.rectangle(gl, gt, (sx - gl).max(0.0), ph);
             let _ = cr.fill();
 
@@ -1266,7 +1273,12 @@ fn render_static_layer(
                     cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.26);
                     cr.set_line_width(0.8);
                     let _ = cr.stroke();
-                    cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, if dark { 0.82 } else { 0.92 });
+                    cr.set_source_rgba(
+                        pal.dim.r,
+                        pal.dim.g,
+                        pal.dim.b,
+                        if dark { 0.82 } else { 0.92 },
+                    );
                     cr.move_to((bx + 5.0).round(), (by + 2.0).round());
                     pangocairo::functions::show_layout(cr, &layout);
                 }
@@ -1412,11 +1424,7 @@ fn render_static_layer(
                         col.r,
                         col.g,
                         col.b,
-                        if st.cfg.stacked {
-                            top_a * 0.62
-                        } else {
-                            0.02
-                        },
+                        if st.cfg.stacked { top_a * 0.62 } else { 0.02 },
                     );
                 }
                 let _ = cr.set_source(&grad);
@@ -2525,7 +2533,9 @@ pub struct MemoryComposition {
 
 /// Partition Linux memory into 6 non-overlapping buckets summing strictly to `total_bytes`,
 /// avoiding `Shmem` / `Dirty` double-counting inside `Cached`.
-pub fn compute_memory_composition(m: &asusius_sys::sampler::MemSample) -> Option<MemoryComposition> {
+pub fn compute_memory_composition(
+    m: &asusius_sys::sampler::MemSample,
+) -> Option<MemoryComposition> {
     if m.total_bytes == 0 {
         return None;
     }
@@ -2872,11 +2882,26 @@ mod tests {
     #[test]
     fn psi_pressure_classification_matches_kernel_and_lmkd_bands() {
         assert_eq!(classify_psi_pressure(None, None), ("Unavailable", "dim"));
-        assert_eq!(classify_psi_pressure(Some(0.2), Some(0.0)), ("Healthy", "ok"));
-        assert_eq!(classify_psi_pressure(Some(7.0), Some(0.2)), ("Elevated", "warn"));
-        assert_eq!(classify_psi_pressure(Some(2.0), Some(1.5)), ("Elevated", "warn"));
-        assert_eq!(classify_psi_pressure(Some(30.0), Some(2.0)), ("Thrashing", "err"));
-        assert_eq!(classify_psi_pressure(Some(10.0), Some(12.0)), ("Thrashing", "err"));
+        assert_eq!(
+            classify_psi_pressure(Some(0.2), Some(0.0)),
+            ("Healthy", "ok")
+        );
+        assert_eq!(
+            classify_psi_pressure(Some(7.0), Some(0.2)),
+            ("Elevated", "warn")
+        );
+        assert_eq!(
+            classify_psi_pressure(Some(2.0), Some(1.5)),
+            ("Elevated", "warn")
+        );
+        assert_eq!(
+            classify_psi_pressure(Some(30.0), Some(2.0)),
+            ("Thrashing", "err")
+        );
+        assert_eq!(
+            classify_psi_pressure(Some(10.0), Some(12.0)),
+            ("Thrashing", "err")
+        );
     }
 
     #[test]

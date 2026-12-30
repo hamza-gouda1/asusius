@@ -70,7 +70,11 @@ impl IfaceCard {
         let rates_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
         rates_row.set_homogeneous(true);
 
-        let make_rate_col = |caption: &str, role: &'static str, pat: Option<&'static [f64]>, filled: bool| -> (gtk4::Box, gtk4::Label) {
+        let make_rate_col = |caption: &str,
+                             role: &'static str,
+                             pat: Option<&'static [f64]>,
+                             filled: bool|
+         -> (gtk4::Box, gtk4::Label) {
             let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             let cap_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             cap_row.append(&legend_swatch_style(role, pat, filled));

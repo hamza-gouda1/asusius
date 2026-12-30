@@ -2780,7 +2780,11 @@ impl HistoryChart {
             move |_, x, _| {
                 let changed = {
                     let mut st = st_m.borrow_mut();
-                    if st.empty || st.sample_times.is_empty() || x < HC_LEFT_PAD || x > st.plot_right {
+                    if st.empty
+                        || st.sample_times.is_empty()
+                        || x < HC_LEFT_PAD
+                        || x > st.plot_right
+                    {
                         st.hover_t.take().is_some()
                     } else {
                         let t0 = st.t_end - st.span_s;

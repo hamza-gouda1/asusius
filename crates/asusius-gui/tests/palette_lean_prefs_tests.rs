@@ -94,11 +94,19 @@ fn cvd_teal_series_meets_wcag_aa_on_dark_and_light_cards() {
     let dark_bg = hex_to_rgb(DARK_HEX.bg_2).unwrap();
     let light_bg = hex_to_rgb(MORNING_TASTE_HEX.bg_2).unwrap();
     let d_ratio = wcag_contrast_ratio(
-        (DARK_PALETTE.teal.r, DARK_PALETTE.teal.g, DARK_PALETTE.teal.b),
+        (
+            DARK_PALETTE.teal.r,
+            DARK_PALETTE.teal.g,
+            DARK_PALETTE.teal.b,
+        ),
         dark_bg,
     );
     let l_ratio = wcag_contrast_ratio(
-        (LIGHT_PALETTE.teal.r, LIGHT_PALETTE.teal.g, LIGHT_PALETTE.teal.b),
+        (
+            LIGHT_PALETTE.teal.r,
+            LIGHT_PALETTE.teal.g,
+            LIGHT_PALETTE.teal.b,
+        ),
         light_bg,
     );
     assert!(d_ratio >= 4.5, "dark teal contrast {d_ratio:.2} < 4.5");

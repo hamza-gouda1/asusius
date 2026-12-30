@@ -174,7 +174,9 @@ pub fn axis_span_scaled(
                 }
             }
             let data_hi = clean_hi.max(0.0);
-            let prev_max = prev_span.map(|(_, pm)| pm).filter(|&pm| pm.is_finite() && pm > 0.0);
+            let prev_max = prev_span
+                .map(|(_, pm)| pm)
+                .filter(|&pm| pm.is_finite() && pm > 0.0);
             let ceil = match prev_max {
                 Some(pm) if data_hi <= pm * 0.95 && data_hi >= pm * 0.45 && pm >= min_span => pm,
                 _ => (data_hi * 1.12).max(min_span),
@@ -253,8 +255,13 @@ pub fn axis_span_scaled(
                         ymax = pmax;
                         step = nice_step_wilkinson(ymax - ymin, target);
                     } else if clean_hi > pmax * 0.95 {
-                        let (na, nb, ns) =
-                            nice_range(clean_lo.min(pmin), clean_hi * 1.12, floor, min_span, target);
+                        let (na, nb, ns) = nice_range(
+                            clean_lo.min(pmin),
+                            clean_hi * 1.12,
+                            floor,
+                            min_span,
+                            target,
+                        );
                         ymin = na;
                         ymax = nb;
                         step = ns;

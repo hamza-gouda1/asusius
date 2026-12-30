@@ -1125,8 +1125,9 @@ fn apply_ram_view(rc: &Rc<RefCell<MemPageInner>>) {
                 .filter(|&g| g > 0.0);
             st.ram_chart.set_y_fixed(total_gib.map(|g| (0.0, g)));
             st.ram_chart.set_reference_lines(Vec::new());
-            st.chart_note
-                .set_text("File cache covers the file-backed LRU. These kernel counters can overlap.");
+            st.chart_note.set_text(
+                "File cache covers the file-backed LRU. These kernel counters can overlap.",
+            );
         }
     }
     sync_charts(rc);
@@ -1251,13 +1252,7 @@ fn rebuild_legend(rc: &Rc<RefCell<MemPageInner>>) {
         {
             let (row, val) = readout_row(col, pat, filled, name);
             uvals.push(val);
-            legend_box.attach(
-                &row,
-                (i as i32) % usage_cols,
-                (i as i32) / usage_cols,
-                1,
-                1,
-            );
+            legend_box.attach(&row, (i as i32) % usage_cols, (i as i32) / usage_cols, 1, 1);
         }
         rc.borrow_mut().usage_vals = uvals;
     }
@@ -1302,9 +1297,10 @@ fn refresh_readout(rc: &Rc<RefCell<MemPageInner>>) {
     st.latest_btn.set_opacity(if pinned { 1.0 } else { 0.0 });
 
     let (badge_txt, badge_tone) = match (pinned, at_latest, sel_ts, last_ts) {
-        (true, false, Some(s), Some(l)) => {
-            (format!("Pin · -{}", fmt_duration((l - s).max(0.0))), "accent")
-        }
+        (true, false, Some(s), Some(l)) => (
+            format!("Pin · -{}", fmt_duration((l - s).max(0.0))),
+            "accent",
+        ),
         (true, true, _, _) => ("Pinned".to_string(), "accent"),
         (false, false, Some(s), Some(l)) => {
             (format!("-{}", fmt_duration((l - s).max(0.0))), "accent")
