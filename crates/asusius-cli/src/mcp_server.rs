@@ -29,8 +29,7 @@ use asusius_core::mcp::{
 };
 use asusius_core::models::{Capability, FanCurve, KbdEffect, Profile};
 use asusius_core::sanitize::{clean, untrusted};
-use asusius_sys::culprits::detect_dgpu_culprits_with;
-use asusius_sys::nvml::NvidiaSmiFallbackProvider;
+use asusius_sys::culprits::detect_dgpu_culprits_fd_free;
 use asusius_sys::procs::ProcessWalker;
 use asusius_sys::sysfs::SysfsBackend;
 use serde_json::{json, Value};
@@ -964,13 +963,7 @@ impl McpServer {
                 (json!({"runs": runs}), false, "allowed")
             }
             "get_dgpu_culprits" => {
-                let rep =
-                    if self.sysfs.is_fake() || std::env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
-                        detect_dgpu_culprits_with(&self.sysfs, &asusius_sys::nvml::NoopNvml)
-                    } else {
-                        let prov = NvidiaSmiFallbackProvider::default();
-                        detect_dgpu_culprits_with(&self.sysfs, &prov)
-                    };
+                let rep = detect_dgpu_culprits_fd_free(&self.sysfs);
                 (
                     serde_json::to_value(rep).unwrap_or_else(|_| json!({})),
                     false,
@@ -1589,12 +1582,7 @@ impl McpServer {
 
     fn tool_telemetry(&self) -> Value {
         let (pct, st, w) = self.sysfs.read_battery_snapshot();
-        let culprits = if self.sysfs.is_fake() || std::env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
-            detect_dgpu_culprits_with(&self.sysfs, &asusius_sys::nvml::NoopNvml)
-        } else {
-            let prov = NvidiaSmiFallbackProvider::default();
-            detect_dgpu_culprits_with(&self.sysfs, &prov)
-        };
+        let culprits = detect_dgpu_culprits_fd_free(&self.sysfs);
         json!({
             "cpu_temp_c": self.sysfs.read_cpu_temp_c(),
             "fan_rpm": self.sysfs.read_fan_rpms(),

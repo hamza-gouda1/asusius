@@ -23,9 +23,9 @@ use asusius_core::ipc::{IpcOp, IpcRequest};
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::QuirkRegistry;
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
-use asusius_sys::culprits::detect_dgpu_culprits_with;
+use asusius_sys::culprits::detect_dgpu_culprits_fd_free;
 use asusius_sys::dbus::{asusd_is_running, DbusTransport, ZbusTransport};
-use asusius_sys::nvml::{DgpuStateMachine, NvidiaSmiFallbackProvider};
+use asusius_sys::nvml::DgpuStateMachine;
 use asusius_sys::sysfs::{write_via_helper_async, SysfsBackend};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
@@ -404,12 +404,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
         }
         Command::Telemetry => {
             let (pct, st, w) = sysfs.read_battery_snapshot();
-            let culprits = if sysfs.is_fake() || env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
-                detect_dgpu_culprits_with(&sysfs, &asusius_sys::nvml::NoopNvml)
-            } else {
-                let prov = NvidiaSmiFallbackProvider::default();
-                detect_dgpu_culprits_with(&sysfs, &prov)
-            };
+            let culprits = detect_dgpu_culprits_fd_free(&sysfs);
             let cpu_temp_c = sysfs.read_cpu_temp_c();
             let fan_rpm = sysfs.read_fan_rpms();
             let profile = sysfs.get_profile().ok().map(|p| p.as_str().to_string());
@@ -647,12 +642,7 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             }
         },
         Command::Culprits => {
-            let rep = if sysfs.is_fake() || env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
-                detect_dgpu_culprits_with(&sysfs, &asusius_sys::nvml::NoopNvml)
-            } else {
-                let prov = NvidiaSmiFallbackProvider::default();
-                detect_dgpu_culprits_with(&sysfs, &prov)
-            };
+            let rep = detect_dgpu_culprits_fd_free(&sysfs);
             let out = if as_json {
                 serde_json::to_string_pretty(&rep).unwrap_or_default()
             } else if !rep.present {

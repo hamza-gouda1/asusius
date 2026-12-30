@@ -45,6 +45,21 @@ pub fn detect_dgpu_culprits(sysfs: &SysfsBackend) -> DgpuCulpritReport {
     detect_dgpu_culprits_with(sysfs, &DynamicNvml)
 }
 
+/// Detect dGPU wake culprits without mapping `libnvidia-ml.so.1` into the caller.
+/// Skips `nvidia-smi` when running against a fake sysfs root or `ASUSIUS_FAKE_WORLD`.
+pub fn detect_dgpu_culprits_fd_free(sysfs: &SysfsBackend) -> DgpuCulpritReport {
+    if sysfs.is_fake() || std::env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
+        return detect_dgpu_culprits_with(sysfs, &crate::nvml::NoopNvml);
+    }
+    let prov = crate::nvml::NvidiaSmiFallbackProvider::with_config(
+        "nvidia-smi",
+        sysfs.root(),
+        std::time::Duration::from_millis(1500),
+        2.0,
+    );
+    detect_dgpu_culprits_with(sysfs, &prov)
+}
+
 pub fn detect_dgpu_culprits_with(
     sysfs: &SysfsBackend,
     nvml: &dyn NvmlProvider,
@@ -282,5 +297,27 @@ fn read_proc_cmdline(pdir: &Path) -> Option<String> {
         None
     } else {
         Some(clean(&parts.join(" "), 160))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fd_free_culprits_skips_nvidia_smi_on_fake_active_dgpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("sys/bus/pci/devices/0000:01:00.0");
+        fs::create_dir_all(dev.join("power")).unwrap();
+        fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+        fs::write(dev.join("class"), "0x030000\n").unwrap();
+        fs::write(dev.join("power/runtime_status"), "active\n").unwrap();
+
+        let sysfs = SysfsBackend::with_root(dir.path());
+        assert!(sysfs.is_fake());
+        let rep = detect_dgpu_culprits_fd_free(&sysfs);
+        assert!(rep.present);
+        assert!(rep.dgpu_active);
+        assert_eq!(rep.power_w, None);
     }
 }
