@@ -62,6 +62,7 @@ link:focus:focus-visible,
 menubutton > button:focus:focus-visible,
 dropdown > button:focus:focus-visible,
 expander-widget:focus:focus-visible > box > title,
+expander > title:focus:focus-visible,
 tabbar tabbox > tabboxchild:focus-within:focus-visible,
 columnview:focus:focus-visible,
 entry:focus-within,
@@ -113,8 +114,19 @@ scale:focus:focus-visible > trough {
 3. **Transient hover-only static-layer `ImageSurface`:**
    - Key: `(data_serial, width_px, height_px, scale_factor, is_dark, window_bits)`.
    - While `hover_active || external_cache_hint`: render gridlines, reference lines, ticks, curves, and gradients once into an `ImageSurface` at device scale; on each crosshair frame, `blit` the cached surface + draw only the pixel-snapped (`Antialias::None`, `x.floor() + 0.5`) crosshair, dots, and floating tooltip pill.
-   - On `leave` (when unpinned) and `unmap`: set `static_cache = None` immediately so idle memory returns to `0.00 MiB`.
+   - On `leave` (when unpinned) and `unmap`: set `static_cache = None` immediately so idle memory returns to `0.00 MiB`. Attach `connect_unmap` and `connect_destroy` **unconditionally** (outside `if hover_enabled`) and clear caches + callbacks so `Rc<RefCell<...>>` cycles break on page or window disposal.
 4. **Zero-CLS readouts:**
    - Never toggle `set_visible()` on hover pills/badges. Keep a fixed-width slot (`width_chars`, `xalign`) and update text/tone in place with string-equality guards (`if lbl.text() != next`).
    - Apply `font-feature-settings: "tnum"` (and `font-variant-numeric: tabular-nums`) once in CSS so live digits never jitter horizontally.
    - Use **regular-weight** monospace only (`font-weight: 400`) under strict RAM budgets so GTK/fontconfig does not map a second bold monospace `.ttf` face (+~1.5 MiB RSS).
+
+---
+
+## Part 3 — Widget & Window `Rc` Lifecycle Hygiene
+
+1. **Cycle-free linked hover (`WeakChart`):** Sibling charts sharing a hover crosshair (e.g., `Memory` RAM/PSI/Swap, `Storage` Throughput/Latency, `dGPU` Temp/Power and clocks) store weak references (`WeakChart`), never strong `Rc` cross-references. Disposing any page releases its charts immediately even while other pages stay live.
+2. **Weak `WindowState` in closures & async loops:** Window actions, `close_request`, and `spawn_local` IPC/event loops capture `Rc::downgrade(&state)` (and a weak window handle), exiting cleanly when `win.upgrade().is_none()`.
+3. **Explicit `connect_destroy` teardown:**
+   - `win.connect_destroy` drains `park_timers`, invokes `on_disposed()` on live pages, clears the page map, and sends `GuiCommand::Shutdown`.
+   - Custom Cairo canvases (`Chart`, `FanCurveCanvas`, `DiskUsageChart`) clear stored callbacks and transient surfaces inside `connect_destroy` unconditionally (not gated on hover flags).
+4. **Cross-page preference sync:** Broadcast mutable global preferences (e.g., `°C` / `°F` via `on_temp_unit_changed`) to all live pages and initialize newly constructed pages from `load_prefs()`.

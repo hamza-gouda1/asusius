@@ -20,14 +20,14 @@ Authoritative visual, semantic, and interaction specification for every telemetr
 ## 1. Memory (`pages/memory.rs`)
 - **3-second hero question:** *"Am I running out of RAM right now (experiencing pressure/thrashing), or is Linux usefully caching files?"*
 - **Summary KPIs (4 cards):** `In use` (`MemTotal - MemAvailable`, % of RAM), `Available` (+ cached bytes), `Memory pressure` (`some avg10` + semantic pill: `Healthy` / `Elevated` / `Thrashing`), `Swap used` (of total + zram/zswap compression ratio when active).
-- **Memory Composition Bar (non-overlapping, sums strictly to `MemTotal`):** `Apps (Anon)` (`primary`) | `Shared / GPU (Shmem)` (`teal`) | `Kernel / Wired` (`mauve`) | `Compressed` (`rose`, shown if > 0) | `Reclaimable Cache` (`gold`) | `Free` (hollow dashed bay), with vertical brass tick dividing `In use | Available`.
+- **Memory Composition Bar (non-overlapping, sums strictly to `MemTotal`):** `Apps (Anon)` (`primary`) | `Shared / GPU (Shmem)` (`teal`) | `Kernel / Wired` (`mauve`) | `Compressed` (`rose`, shown if > 0) | `Reclaimable Cache` (`gold`, computed as `max(0, Cached - Shmem)` clamped to `available_bytes` so `Shmem` is never double-counted) | `Free` (hollow dashed bay), with vertical brass tick dividing `In use | Available`.
 - **RAM History (`Usage` default):** Unstacked `[0, MemTotal]` (`BinaryCapacity`), dashed `MemTotal` ceiling line, `In use` (`2.0 px` `primary`, subtle `12%` wash), `Reclaimable cache` (`1.75 px` `gold`, dashed `[5,3]`), open canvas headroom above. Inline readout row: `In use`, `Reclaimable cache`, `Available` (`total - used`).
 - **RAM History (`Breakdown` mode):** Fixed `[0, MemTotal]`, 4 disjoint toggleable lines with dash redundancy: `Anonymous` (`primary`), `File cache` (`gold` dashed), `Shared / tmpfs` (`teal` dotted), `Kernel slab` (`slate` dash-dot).
 - **Pressure & Swap (`96 px` charts):**
   - `Memory stalls`: PSI `some` (`primary`) + `full` (`gold` dashed), minimum floor **`10%`**, `5%` amber reference line.
   - `Swap activity`: `Swap in` (`teal`) + `Swap out` (`gold` dashed), `BinaryBytes` (`64 KiB/s` floor).
   - `Swap used` readout reads from `store.mem_swap_used_gib` at the scrubbed timestamp (100% truthful).
-- **Interaction:** Bidirectional linked hover/pin across `ram_chart`, `psi_chart`, and `swap_chart`; permanently visible fixed-width `sample_badge` (`Live` ↔ `-12s` / `Pinned · -12s`, zero CLS).
+- **Interaction:** Bidirectional linked hover/pin across `ram_chart`, `psi_chart`, and `swap_chart` using cycle-free `WeakChart` references; permanently visible fixed-width `sample_badge` (`Live` ↔ `-12s` / `Pinned · -12s`, zero CLS).
 
 ## 2. Storage (`pages/storage.rs`)
 - **3-second hero question:** *"Is my drive fast and responsive right now, and is my SSD physically healthy (endurance, thermals, zero media errors)?"*
@@ -36,14 +36,14 @@ Authoritative visual, semantic, and interaction specification for every telemetr
 - **Synchronized small-multiples (linked crosshair):**
   - `Throughput` (`145 px`): `Read` (`primary`, subtle wash) + `Write` (`gold` dashed `[5,3]`), `BinaryBytes` (`1 MiB/s` floor).
   - `Latency` (`96 px`): `Avg latency` (`teal`, `ms`), `2 ms` floor, `1 ms` (NVMe nominal) and `10 ms` (warning) dashed reference guides.
-- **NVMe Health & Endurance Strip:** `Write endurance used %` (explicitly labeled so never confused with free disk space), `Available spare %`, `Media errors` (`0` ok / `>0` err), `Power-on hours` (`smart_power_on_hours`), `Thermal limit` (`WCTEMP` / `CCTEMP`). Honest `"Requires privileged nvme smart-log"` note inside `Device details` when unavailable.
+- **NVMe Health & Endurance Strip:** Honest `"Online"` status badge when SMART is unavailable vs SMART-verified `"Healthy"`. `Write endurance used %` (explicitly labeled so never confused with free disk space), `Available spare %`, `Media errors` (`0` ok / `>0` err), `Power-on hours` (`smart_power_on_hours`), `Thermal limit` (`WCTEMP` / `CCTEMP`). Honest `"Requires privileged nvme smart-log"` note inside `Device details` when unavailable.
 - **File systems:** Show parent disk badge (`nvme0n1p2` → `nvme0n1`) with `fs_type · source`, warn above `85%`.
 - **Disk usage analyzer:** Fixed depth-2 treemap contrast (`0.65` blend), tooltip updates gated on `changed`, **two-way interaction** (hovering folder row highlights map tile; clicking row drills in).
 
 ## 3. Processor (`pages/cpu.rs`)
 - **Hero question:** *"How hard is the CPU working, at what real clock/power, and is it throttled?"*
 - **Utilisation chart:** Stacked `User` (`primary`), `System` (`gold`), `I/O wait` (`teal`), fixed `0–100%`, hover tooltip includes `Total`.
-- **CoreGrid:** Per-core rings at `TELEMETRY_RING_CAP` (`>= 120` samples at 2 Hz = full `60 s` tile, zero blank left gap).
+- **CoreGrid:** Per-core rings at `TELEMETRY_RING_CAP = 260` (`130 s` at 2 Hz, giving a full `60 s` tile with zero blank left gap).
 - **Clock & Temp:** Asymmetric hysteresis on Clock GHz; `FahrenheitFromCelsius` on Temp when `°F`.
 
 ## 4. NVIDIA dGPU (`pages/dgpu.rs`) & Intel iGPU (`pages/igpu.rs`)
@@ -55,7 +55,7 @@ Authoritative visual, semantic, and interaction specification for every telemetr
 - **iGPU:** Hysteresis on clock chart; zero-lag hover on both charts.
 
 ## 5. Fans & Temperatures (`pages/fanmon.rs`) & Fan Curves (`pages/fans.rs`)
-- **Data accuracy:** `"Memory"` trace binds strictly to `store.temp_mem` (`memory_temp_c` / `dimm_temp_c`), never `store.temp_pkg`.
+- **Data accuracy:** `"Memory"` trace binds strictly to `store.temp_mem` (`memory_temp_c` / `dimm_temp_c`), never `store.temp_pkg`; GPU temperature binds to `store.temp_gpu` with honest `"Unavailable"` / `"Sleeping"` labels.
 - **CVD-safe 4-series temps:** `CPU` (`primary` solid), `GPU` (`gold` dashed), `NVMe` (`teal` dotted), `Memory` (`muted` dash-dot).
 - **Units & tooltips:** Initialize `temp_unit` from `load_prefs().temp_unit`; use `FahrenheitFromCelsius` in `°F` mode; fan hover tooltips show exact RPM (`2,450 rpm`) while Y-axis stays compact (`0, 2k, 4k, 6k`).
 - **`FanCurveCanvas`:** Respect `°F` in X-axis ticks (`70°..210°`) and selected-point tooltip bubble.
@@ -68,6 +68,18 @@ Authoritative visual, semantic, and interaction specification for every telemetr
 - **`wear_chart`:** Valid `"sage"` palette key (not `"green"`).
 - **`HistoryChart`:** Cached sorted `sample_times`, crisp `0 W` dashed baseline on Power band, fill anchored to `py_zero`, lightweight coalesced pointer hover guide.
 - **Dashboard:** Sleeping GPU thermal rail respects `°F` (`70°..210°` vs `20°..100°`); sparklines benefit from asymmetric hysteresis.
+
+## 8. About (`pages/about.rs`) — System Specifications Blueprint
+- **Hero question:** *"What hardware, firmware, memory, storage, and software stack is Asusius running on — without waking the dGPU or leaking serials?"*
+- **Read-only `System specifications` group:**
+  - **Processor:** CPU model, core/thread topology, cache summary.
+  - **Memory:** usable RAM, swap total, and zram (`orig_bytes`, `compr_bytes`, `mem_used_total` compression ratio).
+  - **Graphics:** iGPU/dGPU models and driver versions (reads `/sys/module/nvidia/version` without waking D3cold or polling suspended devices).
+  - **Storage:** drive models, capacities, and interface — **never** serial numbers or WWNs.
+  - **Display:** active monitors/resolution/refresh via GDK on hardware, or `FetchDisplayState` in fake mode.
+  - **Battery health:** design vs full capacity, wear/health %, cycle count via `FetchBatteryAnalytics`.
+  - **OS / Kernel / Session:** distro, kernel release, desktop/display server.
+- **Fake-mode & export safety:** Guard `status.json` fallback behind `!is_fake_mode()`; replay cached `(last_dmi, last_caps)` in `navigate_to()`. Echo only safe, redacted specification fields in plain-text diagnostics and snapshot JSON.
 
 ---
 
