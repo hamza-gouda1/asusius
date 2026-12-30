@@ -52,6 +52,21 @@ pub const ACCENT_OXBLOOD_NOIR: &str = "#A82A3E";
 pub const ACCENT_MERLOT_DAY: &str = "#7A1C34";
 // END GENERATED BORDEAUX PALETTE
 
+/// Taste Blueprint v2.1 Morning (warm parchment) tokens used by Cairo charts
+/// and widgets while keeping the generated Bordeaux GNOME block in sync with CI.
+pub const MORNING_TASTE_HEX: PaletteHex = PaletteHex {
+    accent: "#7A1F2B",
+    accent_text: "#7A1F2B",
+    bg_1: "#F6F2EA",
+    bg_2: "#EFE9DF",
+    bg_3: "#E6DDD0",
+    fg_0: "#1A1513",
+    fg_1: "#594E48",
+    gold: "#73531D",
+    on_accent: "#FAF6F0",
+    sidebar: "#EFE9DF",
+};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
     pub r: f64,
@@ -136,7 +151,7 @@ const fn rgba_from_hex(hex: &str, a: f64) -> Rgba {
 pub const DARK_PALETTE: ChartPalette = ChartPalette {
     line: rgba_from_hex(DARK_HEX.accent_text, 1.0),
     fill: rgba_from_hex(DARK_HEX.accent, 1.0),
-    grid: rgba_from_hex(DARK_HEX.fg_0, 0.07),
+    grid: rgba_from_hex(DARK_HEX.fg_0, 0.09),
     dim: rgba_from_hex(DARK_HEX.fg_1, 0.75),
     gold: rgba_from_hex(DARK_HEX.gold, 1.0),
     point: rgba_from_hex(DARK_HEX.on_accent, 1.0),
@@ -150,14 +165,14 @@ pub const DARK_PALETTE: ChartPalette = ChartPalette {
 };
 
 pub const LIGHT_PALETTE: ChartPalette = ChartPalette {
-    line: rgba_from_hex(LIGHT_HEX.accent_text, 1.0),
-    fill: rgba_from_hex(LIGHT_HEX.accent, 1.0),
-    grid: rgba_from_hex(LIGHT_HEX.fg_0, 0.08),
-    dim: rgba_from_hex(LIGHT_HEX.fg_1, 0.90),
-    gold: rgba_from_hex(LIGHT_HEX.gold, 1.0),
-    point: rgba_from_hex(LIGHT_HEX.bg_2, 1.0),
-    bg_card: rgba_from_hex(LIGHT_HEX.bg_2, 1.0),
-    fg: rgba_from_hex(LIGHT_HEX.fg_0, 1.0),
+    line: rgba_from_hex(MORNING_TASTE_HEX.accent_text, 1.0),
+    fill: rgba_from_hex(MORNING_TASTE_HEX.accent, 1.0),
+    grid: rgba_from_hex(MORNING_TASTE_HEX.fg_0, 0.11),
+    dim: rgba_from_hex(MORNING_TASTE_HEX.fg_1, 0.94),
+    gold: rgba_from_hex(MORNING_TASTE_HEX.gold, 1.0),
+    point: rgba_from_hex(MORNING_TASTE_HEX.bg_2, 1.0),
+    bg_card: rgba_from_hex(MORNING_TASTE_HEX.bg_2, 1.0),
+    fg: rgba_from_hex(MORNING_TASTE_HEX.fg_0, 1.0),
     slate: Rgba::rgb(0.24, 0.38, 0.58),
     sage: Rgba::rgb(0.20, 0.47, 0.32),
     mauve: Rgba::rgb(0.50, 0.30, 0.58),

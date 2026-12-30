@@ -9,7 +9,7 @@ use asusius_gui::lean::{
 };
 use asusius_gui::palette::{
     hex_to_rgb, wcag_contrast_ratio, ACCENT_BORDEAUX, ACCENT_MERLOT_DAY, ACCENT_OXBLOOD_NOIR,
-    DARK_HEX, LIGHT_HEX,
+    DARK_HEX, LIGHT_HEX, LIGHT_PALETTE, MORNING_TASTE_HEX,
 };
 use asusius_gui::prefs::UiPrefs;
 use tempfile::tempdir;
@@ -58,6 +58,35 @@ wcag_pair_cases! {
     wcag_light_accent_text_bg2 => (LIGHT_HEX.accent_text, LIGHT_HEX.bg_2, 4.5),
     wcag_light_gold_bg1 => (LIGHT_HEX.gold, LIGHT_HEX.bg_1, 3.5),
     wcag_light_gold_bg2 => (LIGHT_HEX.gold, LIGHT_HEX.bg_2, 3.5),
+
+    wcag_morning_taste_fg0_bg1 => (MORNING_TASTE_HEX.fg_0, MORNING_TASTE_HEX.bg_1, 7.0),
+    wcag_morning_taste_fg0_bg2 => (MORNING_TASTE_HEX.fg_0, MORNING_TASTE_HEX.bg_2, 7.0),
+    wcag_morning_taste_fg0_bg3 => (MORNING_TASTE_HEX.fg_0, MORNING_TASTE_HEX.bg_3, 7.0),
+    wcag_morning_taste_fg0_sidebar => (MORNING_TASTE_HEX.fg_0, MORNING_TASTE_HEX.sidebar, 7.0),
+    wcag_morning_taste_fg1_bg1 => (MORNING_TASTE_HEX.fg_1, MORNING_TASTE_HEX.bg_1, 4.5),
+    wcag_morning_taste_fg1_bg2 => (MORNING_TASTE_HEX.fg_1, MORNING_TASTE_HEX.bg_2, 4.5),
+    wcag_morning_taste_fg1_sidebar => (MORNING_TASTE_HEX.fg_1, MORNING_TASTE_HEX.sidebar, 4.5),
+    wcag_morning_taste_on_accent => (MORNING_TASTE_HEX.on_accent, MORNING_TASTE_HEX.accent, 4.5),
+    wcag_morning_taste_accent_text_bg1 => (MORNING_TASTE_HEX.accent_text, MORNING_TASTE_HEX.bg_1, 4.5),
+    wcag_morning_taste_accent_text_bg2 => (MORNING_TASTE_HEX.accent_text, MORNING_TASTE_HEX.bg_2, 4.5),
+    wcag_morning_taste_gold_bg1 => (MORNING_TASTE_HEX.gold, MORNING_TASTE_HEX.bg_1, 4.5),
+    wcag_morning_taste_gold_bg2 => (MORNING_TASTE_HEX.gold, MORNING_TASTE_HEX.bg_2, 4.5),
+}
+
+#[test]
+fn light_palette_dim_meets_wcag_aa_on_morning_parchment_card() {
+    let bg = hex_to_rgb(MORNING_TASTE_HEX.bg_2).unwrap();
+    let d = LIGHT_PALETTE.dim;
+    let blended = (
+        d.r * d.a + bg.0 * (1.0 - d.a),
+        d.g * d.a + bg.1 * (1.0 - d.a),
+        d.b * d.a + bg.2 * (1.0 - d.a),
+    );
+    let ratio = wcag_contrast_ratio(blended, bg);
+    assert!(
+        ratio >= 4.5,
+        "LIGHT_PALETTE.dim on MORNING_TASTE_HEX.bg_2 contrast {ratio:.2} < 4.5"
+    );
 }
 
 #[test]

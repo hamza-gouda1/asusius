@@ -11,19 +11,27 @@
 .navigation-sidebar > row:first-child .sidebar-section { margin-top: 4px; }
 
 /* dashboard cards: the FlowBoxChild is the click target */
-flowboxchild.card-child { padding: 0; border-radius: 16px; outline-offset: 2px; }
+flowboxchild.card-child { padding: 0; border-radius: 12px; outline-offset: 2px; }
 flowboxchild.card-child:hover > .metric-card,
 flowboxchild.card-child:focus-visible > .metric-card {
-  border-color: alpha(@accent_bg_color, 0.48);
-  background-color: mix(@card_bg_color, @accent_bg_color, 0.045);
-  box-shadow: inset 0 1px 0 alpha(@gold_color, 0.16);
+  border-color: alpha(@gold_color, 0.42);
+  background-color: mix(@card_bg_color, @accent_bg_color, 0.035);
+  box-shadow: inset 0 1px 0 @rim_highlight, inset 0 -2px 0 alpha(@gold_color, 0.65);
 }
-flowboxchild.card-child:active > .metric-card { background-color: mix(@card_bg_color, @accent_bg_color, 0.08); }
-.metric-card { padding: 16px 18px 14px 18px; }
-.metric-card .stat-value { font-size: 2.0em; font-weight: 600; font-feature-settings: "tnum"; }
+flowboxchild.card-child:active > .metric-card { background-color: mix(@card_bg_color, @accent_bg_color, 0.07); }
+.metric-card {
+  padding: 16px 18px 14px 18px;
+  transition: background-color 220ms ease, border-color 220ms ease, box-shadow 220ms ease;
+}
+.metric-card .stat-value:not(.stat-status) { font-size: 2.0em; font-weight: 600; letter-spacing: -0.02em; }
 .metric-card .stat-value.stat-status { font-size: 1.25em; font-weight: 600; }
-.hero-temp-val { font-size: 2.1em; font-weight: 600; font-feature-settings: "tnum"; }
+.hero-temp-val { font-size: 2.05em; font-weight: 600; letter-spacing: -0.02em; }
 .hero-temp-status { font-size: 1.25em; font-weight: 600; color: alpha(@window_fg_color, 0.80); }
+.hero-therm-sep {
+  background-color: @tile_border;
+  min-width: 1px;
+  min-height: 1px;
+}
 .preset-row-label { font-size: 0.88em; font-weight: 600; opacity: 0.80; }
 .card-go { opacity: 0.45; -gtk-icon-size: 14px; }
 flowboxchild.card-child:hover .card-go,
@@ -45,7 +53,7 @@ flowboxchild.card-child:focus-visible .card-go { opacity: 0.85; }
 .stat-caption { font-size: 0.85em; font-weight: 400; opacity: 0.72; }
 .stat-cell-value {
   font-feature-settings: "tnum";
-  font-size: 1.0em; font-weight: 500;
+  font-size: 0.90em; font-weight: 400;
 }
 button.legend-row {
   background: transparent;
@@ -116,18 +124,42 @@ button.legend-row:not(:checked) {
 .gpu-procs-head { padding: 0 4px 4px 4px; }
 .gpu-procs-row { padding: 5px 4px; border-top: 1px solid alpha(@window_fg_color, 0.06); }
 
-/* process table */
+/* process & services tables */
 .proc-frame {
-  border-radius: 14px; border: 1px solid @tile_border; background-color: @card_bg_color;
+  border-radius: 12px;
+  border: 1px solid @tile_border;
+  background-color: @card_bg_color;
+  box-shadow: inset 0 1px 0 @rim_highlight;
 }
 columnview.proc-table { background-color: transparent; }
-columnview.proc-table > listview > row { padding: 0; min-height: 30px; }
-columnview.proc-table > listview > row > cell { padding: 3px 8px; }
-columnview.proc-table > header > button { padding: 6px 8px; font-size: 0.85em; }
+columnview.proc-table > header {
+  border-bottom: 1px solid @tile_border;
+  background-color: alpha(@window_fg_color, 0.028);
+}
+columnview.proc-table > listview > row {
+  padding: 0;
+  min-height: 36px;
+  border-bottom: 1px solid alpha(@window_fg_color, 0.075);
+  transition: background-color 180ms ease;
+}
+columnview.proc-table > listview > row:last-child { border-bottom: none; }
+columnview.proc-table > listview > row:hover { background-color: alpha(@window_fg_color, 0.045); }
+columnview.proc-table > listview > row:selected {
+  background-color: alpha(@accent_bg_color, 0.12);
+  box-shadow: inset 3px 0 0 @gold_color;
+}
+columnview.proc-table > listview > row > cell { padding: 5px 10px; }
+columnview.proc-table > header > button { padding: 6px 10px; font-size: 0.85em; }
 /* Adwaita draws column titles at 40 % alpha (about 2.5:1): lift to AA */
 columnview.proc-table > header > button > box { color: alpha(currentColor, 0.78); }
 columnview.proc-table > header > button:hover > box { color: currentColor; }
-columnview.proc-table label { font-feature-settings: "tnum"; font-size: 0.95em; }
+columnview.proc-table label { font-size: 0.94em; }
+columnview.proc-table label.numeric {
+  font-family: "@MONO@", monospace;
+  font-weight: 400;
+  font-feature-settings: "tnum";
+  font-size: 0.90em;
+}
 
 /* a standalone check button is an accessible target: at least 36 px high */
 checkbutton.tall-check { min-height: 36px; }

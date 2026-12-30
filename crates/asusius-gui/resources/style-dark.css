@@ -29,6 +29,10 @@
 @define-color tile_border alpha(#F3ECEE, 0.06);
 /* END GENERATED BORDEAUX PALETTE */
 
+/* Taste Blueprint v2.1 Night specular rim & hairline rule overrides */
+@define-color tile_border alpha(#F2ECE4, 0.11);
+@define-color rim_highlight alpha(#F2ECE4, 0.09);
+
 *:focus-visible {
   outline-color: alpha(@gold_color, 0.90);
   outline-width: 2px;
@@ -44,23 +48,32 @@ checkbutton check:checked, checkbutton radio:checked { color: @gold_color; }
 .profile-card.profile-card-active,
 .profile-card:checked,
 button.scenario-active {
-  border-color: alpha(@accent_color, 0.72);
+  background-color: alpha(@accent_bg_color, 0.24);
+  border: 1px solid alpha(@gold_color, 0.30);
+  box-shadow: inset 0 1px 0 @rim_highlight, inset 0 -2px 0 alpha(@gold_color, 0.88);
+}
+.profile-card.profile-card-active .card-icon-badge,
+.profile-card:checked .card-icon-badge {
+  background-color: alpha(@accent_bg_color, 0.78);
+  color: @accent_fg_color;
 }
 flowboxchild.card-child:hover > .metric-card,
 flowboxchild.card-child:focus-visible > .metric-card {
-  border-color: alpha(@accent_color, 0.55);
+  border-color: alpha(@gold_color, 0.38);
+  box-shadow: inset 0 1px 0 @rim_highlight, inset 0 -2px 0 alpha(@gold_color, 0.65);
 }
-.tile, .curve-frame {
-  box-shadow: inset 0 1px 0 alpha(@gold_color, 0.07);
+.tile, .curve-frame, .proc-frame {
+  box-shadow: inset 0 1px 0 @rim_highlight;
+}
+columnview.proc-table > listview > row:selected {
+  background-color: alpha(@accent_bg_color, 0.28);
 }
 .navigation-sidebar > row:selected { background-color: alpha(@accent_bg_color, 0.38); }
-.profile-chip { background-color: alpha(@accent_bg_color, 0.35); }
-.profile-chip:hover { background-color: alpha(@accent_bg_color, 0.48); }
-.profile-card:checked { background-color: alpha(@accent_bg_color, 0.30); }
-.profile-card:checked .card-icon-badge {
-  background-color: alpha(@accent_bg_color, 0.38);
-  color: @window_fg_color;
+.profile-chip {
+  background-color: alpha(@accent_bg_color, 0.35);
+  border-color: alpha(@gold_color, 0.24);
 }
+.profile-chip:hover { background-color: alpha(@accent_bg_color, 0.48); }
 .pill.accent { background-color: alpha(@accent_bg_color, 0.4); color: @window_fg_color; }
 .linked > button { border-color: alpha(@window_fg_color, 0.18); }
 .linked > button.toggle:checked {
