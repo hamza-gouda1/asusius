@@ -29,14 +29,15 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec, LiveLegend, Meter};
+use crate::chartmath::AxisScaleKind;
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartRefLine, ChartSeriesSpec, Meter};
 use crate::pages::{
     a11y_name, action_button, confirm_dialog, esc, hero_header, monitor_note, monitor_panel,
     monitor_scroll_page, pill_label, set_pill_tone, stat_strip, PageContext,
 };
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_bytes, fmt_rate_bps, fmt_temp};
+use crate::viewmodels::{fmt_bytes, fmt_rate_bps, fmt_temp, fmt_thousands};
 use crate::widgets::{DiskChartMode, DiskUsageChart};
 
 const SCAN_HEIGHT_WIDE: i32 = 340;
@@ -63,14 +64,48 @@ enum ScanMsg {
     },
 }
 
+fn set_text_if_changed(lbl: &gtk4::Label, next: &str) {
+    if lbl.text() != next {
+        lbl.set_text(next);
+    }
+}
+
+/// Derive parent physical block device name from a partition source path
+/// (e.g. `"/dev/nvme0n1p2"` -> `"nvme0n1"`, `"/dev/sda1"` -> `"sda"`).
+pub fn parent_block_device(source: &str) -> Option<String> {
+    let dev = source.strip_prefix("/dev/")?;
+    if dev.is_empty() {
+        return None;
+    }
+    if let Some(base) = dev
+        .strip_prefix("nvme")
+        .or_else(|| dev.strip_prefix("mmcblk"))
+    {
+        if let Some(pos) = base.rfind('p') {
+            if base[pos + 1..].chars().all(|c| c.is_ascii_digit()) && pos < base.len() - 1 {
+                let prefix_len = dev.len() - base.len() + pos;
+                return Some(dev[..prefix_len].to_string());
+            }
+        }
+        return Some(dev.to_string());
+    }
+    let trimmed = dev.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !trimmed.is_empty()
+        && (trimmed.starts_with("sd") || trimmed.starts_with("vd") || trimmed.starts_with("hd"))
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 struct DrivePanel {
     panel: gtk4::Box,
     health_pill: gtk4::Label,
-    rate_legend: LiveLegend,
     top_vals: Vec<gtk4::Label>,
     rate_chart: Chart,
-    busy_chart: Chart,
-    io_vals: Vec<gtk4::Label>,
+    await_chart: Chart,
+    smart_strip: gtk4::Box,
+    smart_vals: Vec<gtk4::Label>,
     detail_vals: BTreeMap<&'static str, gtk4::Label>,
 }
 
@@ -100,24 +135,38 @@ impl DrivePanel {
             d.name,
             d.model.as_deref().unwrap_or(kind_fallback)
         );
-        let rate_legend = LiveLegend::new(&[("Read", "primary", None), ("Write", "gold", None)]);
         let health_pill = pill_label("Healthy", "ok");
-        let hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        hdr_suffix.append(&rate_legend.flow);
-        hdr_suffix.append(&health_pill);
-        let (panel, _) = monitor_panel(&title, None, Some(hdr_suffix.upcast_ref()));
+        let (panel, _) = monitor_panel(&title, None, Some(health_pill.upcast_ref()));
 
+        // Single unified KPI strip (no duplicate Read/Write header readout)
         let (top_strip, top_vals) = stat_strip(
             &[
                 ("Read", "–"),
                 ("Write", "–"),
+                ("Avg latency", "–"),
+                ("Active time", "–"),
                 ("Temperature", "–"),
-                ("Capacity", "–"),
             ],
             2,
-            4,
+            5,
         );
+        if let Some(p) = top_vals[2].parent() {
+            p.set_tooltip_text(Some(
+                "Average request latency (await). NVMe healthy < 1 ms; > 10 ms signals saturation or thermal throttling.",
+            ));
+        }
+        if let Some(p) = top_vals[3].parent() {
+            p.set_tooltip_text(Some(
+                "Share of time at least one I/O was in flight (%util) and queue depth. Parallel NVMe SSDs can hit 100% active time at low latency.",
+            ));
+        }
         panel.append(&top_strip);
+
+        let rate_leg = legend_widget(&[
+            ("Read", "primary", Some(&[])),
+            ("Write", "gold", Some(&[5.0, 3.0])),
+        ]);
+        panel.append(&rate_leg);
 
         let rate_chart = Chart::new(
             ChartConfig {
@@ -125,65 +174,120 @@ impl DrivePanel {
                 sample_interval_s: 0.5,
                 y_fixed: None,
                 y_floor: Some(0.0),
-                min_span: 10_000_000.0,
+                min_span: 1_048_576.0,
                 unit_suffix: " B/s".into(),
                 monitor: true,
+                tooltip: true,
+                scale_kind: AxisScaleKind::BinaryBytes,
                 ..ChartConfig::default()
             },
             vec![
                 ChartSeriesSpec::new("Read", "primary", true, false),
-                ChartSeriesSpec::new("Write", "gold", false, false),
+                ChartSeriesSpec::new("Write", "gold", false, false).with_pattern(vec![5.0, 3.0]),
             ],
             420,
-            150,
+            145,
         );
         rate_chart.set_formatter(fmt_rate_bps);
         panel.append(rate_chart.widget());
 
-        let busy_leg = legend_widget(&[("Busy %", "slate", None)]);
-        panel.append(&busy_leg);
-        let busy_chart = Chart::new(
+        let await_leg = legend_widget(&[("Avg latency (ms)", "teal", Some(&[]))]);
+        panel.append(&await_leg);
+        let await_chart = Chart::new(
             ChartConfig {
                 window_s: 120.0,
                 sample_interval_s: 0.5,
-                y_fixed: Some((0.0, 100.0)),
+                y_fixed: None,
                 y_floor: Some(0.0),
-                min_span: 10.0,
-                unit_suffix: "%".into(),
+                min_span: 2.0,
+                unit_suffix: " ms".into(),
                 monitor: true,
+                tooltip: true,
+                scale_kind: AxisScaleKind::Decimal,
                 ..ChartConfig::default()
             },
-            vec![ChartSeriesSpec::new("Busy", "slate", true, false)],
+            vec![ChartSeriesSpec::new("Latency", "teal", true, false)],
             420,
-            80,
+            96,
         );
-        panel.append(busy_chart.widget());
+        await_chart.set_formatter(|v| {
+            if v >= 10.0 || (v - v.round()).abs() < 0.05 {
+                format!("{v:.0} ms")
+            } else {
+                format!("{v:.1} ms")
+            }
+        });
+        await_chart.set_reference_lines(vec![
+            ChartRefLine {
+                value: 1.0,
+                label: Some("1 ms".into()),
+                color: "teal",
+                dashed: true,
+            },
+            ChartRefLine {
+                value: 10.0,
+                label: Some("10 ms warn".into()),
+                color: "gold",
+                dashed: true,
+            },
+        ]);
+        panel.append(await_chart.widget());
 
-        let (io_strip, io_vals) = stat_strip(
-            &[("Busy %", "–"), ("Read IOPS", "–"), ("Write IOPS", "–")],
+        // Bidirectional linked hover crosshair between Throughput & Latency charts
+        {
+            let other = await_chart.clone();
+            rate_chart.set_on_hover_ts(move |ts| {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            });
+        }
+        {
+            let other = rate_chart.clone();
+            await_chart.set_on_hover_ts(move |ts| {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            });
+        }
+
+        // NVMe SMART Health & Endurance strip (shown when SMART / temp thresholds are reported)
+        let (smart_strip, smart_vals) = stat_strip(
+            &[
+                ("Write endurance used", "–"),
+                ("Available spare", "–"),
+                ("Media errors", "–"),
+                ("Power-on hours", "–"),
+                ("Thermal limit", "–"),
+            ],
             2,
-            3,
+            5,
         );
-        panel.append(&io_strip);
+        if let Some(p) = smart_vals[0].parent() {
+            p.set_tooltip_text(Some(
+                "NVMe Percentage Used: rated TBW write wear consumed (not filesystem space used).",
+            ));
+        }
+        smart_strip.set_visible(false);
+        panel.append(&smart_strip);
 
         let det_list = gtk4::ListBox::new();
         det_list.set_selection_mode(gtk4::SelectionMode::None);
+        det_list.set_focusable(false);
         det_list.add_css_class("boxed-list");
         let det_exp = adw::ExpanderRow::new();
         det_exp.set_title(&esc("Device details"));
-        det_exp.set_subtitle(&esc("Controller, scheduler, SMART wear & serial"));
+        det_exp.set_subtitle(&esc("Capacity, controller, scheduler, SMART & serial"));
         det_exp.set_expanded(false);
 
         let mut detail_vals = BTreeMap::new();
         for (key, cap) in [
             ("kind", "Type"),
+            ("capacity", "Capacity"),
             ("sched", "Scheduler"),
             ("qdepth", "Queue depth"),
-            ("await", "Avg wait"),
             ("fw", "Firmware"),
             ("serial", "Serial / WWN"),
             ("boot_io", "Read / Written since boot"),
-            ("smart", "SMART details"),
+            ("smart", "SMART status"),
         ] {
             let (row, val) = make_drive_detail_row(cap);
             det_exp.add_row(&row);
@@ -195,49 +299,100 @@ impl DrivePanel {
         Self {
             panel,
             health_pill,
-            rate_legend,
             top_vals,
             rate_chart,
-            busy_chart,
-            io_vals,
+            await_chart,
+            smart_strip,
+            smart_vals,
             detail_vals,
         }
     }
 
     fn update(&self, d: &DiskSample, temp_unit: &str) {
-        let r_s = fmt_rate_bps(d.read_bps);
-        let w_s = fmt_rate_bps(d.write_bps);
-        self.rate_legend.set_values(&[&r_s, &w_s]);
+        let r_s = format!("{} · {:.0}/s", fmt_rate_bps(d.read_bps), d.read_iops);
+        let w_s = format!("{} · {:.0}/s", fmt_rate_bps(d.write_bps), d.write_iops);
+        let lat_s = d
+            .await_ms
+            .map(|ms| format!("{ms:.2} ms"))
+            .unwrap_or_else(|| "–".into());
+        let act_s = format!("{:.0}% · QD {}", d.busy_pct, d.queue_depth);
+        let tmp_s = fmt_temp(d.temp_c, temp_unit);
 
-        self.top_vals[0].set_text(&r_s);
-        self.top_vals[1].set_text(&w_s);
-        self.top_vals[2].set_text(&fmt_temp(d.temp_c, temp_unit));
-        self.top_vals[3].set_text(
-            &d.capacity_bytes
-                .map(fmt_bytes)
-                .unwrap_or_else(|| "–".into()),
-        );
+        set_text_if_changed(&self.top_vals[0], &r_s);
+        set_text_if_changed(&self.top_vals[1], &w_s);
+        set_text_if_changed(&self.top_vals[2], &lat_s);
+        set_text_if_changed(&self.top_vals[3], &act_s);
+        set_text_if_changed(&self.top_vals[4], &tmp_s);
 
-        self.io_vals[0].set_text(&format!("{:.0}%", d.busy_pct));
-        self.io_vals[1].set_text(&format!("{:.0}/s", d.read_iops));
-        self.io_vals[2].set_text(&format!("{:.0}/s", d.write_iops));
-
-        let (health_label, health_tone) = match (d.temp_c, d.temp_max_c, d.temp_crit_c) {
-            (Some(t), _, Some(c)) if t >= c => ("Critical temp", "err"),
-            (Some(t), Some(m), _) if t >= m => ("Warm", "warn"),
+        let (health_label, health_tone) = match (
+            d.smart_media_errors,
+            d.temp_c,
+            d.temp_max_c,
+            d.temp_crit_c,
+            d.smart_percentage_used,
+        ) {
+            (Some(e), _, _, _, _) if e > 0 => ("Media errors", "err"),
+            (_, Some(t), _, Some(c), _) if t >= c => ("Critical temp", "err"),
+            (_, _, _, _, Some(u)) if u >= 80 => ("High wear", "warn"),
+            (_, Some(t), Some(m), _, _) if t >= m => ("Warm", "warn"),
             _ => match d.nvme_state.as_deref() {
                 Some("live") => ("Healthy", "ok"),
                 Some(other) => (other, "dim"),
                 None => ("OK", "ok"),
             },
         };
-        set_pill_tone(&self.health_pill, health_label, health_tone);
+        if self.health_pill.text() != health_label {
+            set_pill_tone(&self.health_pill, health_label, health_tone);
+        }
+
+        let has_smart = d.smart_percentage_used.is_some()
+            || d.smart_available_spare.is_some()
+            || d.smart_media_errors.is_some()
+            || d.smart_power_on_hours.is_some()
+            || d.temp_max_c.is_some()
+            || d.temp_crit_c.is_some();
+        self.smart_strip.set_visible(has_smart);
+        if has_smart {
+            set_text_if_changed(
+                &self.smart_vals[0],
+                &d.smart_percentage_used
+                    .map(|u| format!("{u}%"))
+                    .unwrap_or_else(|| "–".into()),
+            );
+            set_text_if_changed(
+                &self.smart_vals[1],
+                &d.smart_available_spare
+                    .map(|s| format!("{s}%"))
+                    .unwrap_or_else(|| "–".into()),
+            );
+            set_text_if_changed(
+                &self.smart_vals[2],
+                &d.smart_media_errors
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "–".into()),
+            );
+            set_text_if_changed(
+                &self.smart_vals[3],
+                &d.smart_power_on_hours
+                    .map(|h| format!("{} h", fmt_thousands(h)))
+                    .unwrap_or_else(|| "–".into()),
+            );
+            let lim_txt = match (d.temp_max_c, d.temp_crit_c) {
+                (Some(w), Some(c)) => format!(
+                    "{} / {}",
+                    fmt_temp(Some(w), temp_unit),
+                    fmt_temp(Some(c), temp_unit)
+                ),
+                (Some(w), None) => fmt_temp(Some(w), temp_unit),
+                (None, Some(c)) => fmt_temp(Some(c), temp_unit),
+                (None, None) => "–".into(),
+            };
+            set_text_if_changed(&self.smart_vals[4], &lim_txt);
+        }
 
         let set_det = |k: &str, v: &str| {
             if let Some(lbl) = self.detail_vals.get(k) {
-                if lbl.text() != v {
-                    lbl.set_text(v);
-                }
+                set_text_if_changed(lbl, v);
             }
         };
 
@@ -248,14 +403,14 @@ impl DrivePanel {
             None => "–",
         };
         set_det("kind", kind);
-        set_det("sched", d.scheduler.as_deref().unwrap_or("–"));
-        set_det("qdepth", &d.queue_depth.to_string());
         set_det(
-            "await",
-            &d.await_ms
-                .map(|ms| format!("{ms:.2} ms"))
+            "capacity",
+            &d.capacity_bytes
+                .map(fmt_bytes)
                 .unwrap_or_else(|| "–".into()),
         );
+        set_det("sched", d.scheduler.as_deref().unwrap_or("–"));
+        set_det("qdepth", &d.queue_depth.to_string());
         let fw_txt = match (&d.firmware_rev, &d.nvme_transport) {
             (Some(fw), Some(tr)) => format!("{fw} ({tr})"),
             (Some(fw), None) => fw.clone(),
@@ -289,8 +444,11 @@ impl DrivePanel {
         if let Some(errs) = d.smart_media_errors {
             smart_parts.push(format!("{errs} media errors"));
         }
+        if let Some(hrs) = d.smart_power_on_hours {
+            smart_parts.push(format!("{} h", fmt_thousands(hrs)));
+        }
         let smart_txt = if smart_parts.is_empty() {
-            health_label.to_string()
+            "Requires privileged nvme smart-log".to_string()
         } else {
             smart_parts.join(" · ")
         };
@@ -354,6 +512,9 @@ struct StorageInner {
     ctx: PageContext,
     sub_lbl: gtk4::Label,
     disks_box: gtk4::Box,
+    drive_switcher: gtk4::Box,
+    selected_drive: Option<String>,
+    switcher_key: Vec<String>,
     drives: BTreeMap<String, DrivePanel>,
     fs_rows_box: gtk4::Box,
     fs_slots: BTreeMap<String, MountSlot>,
@@ -416,11 +577,70 @@ impl StorageInner {
                 ) {
                     dp.rate_chart.sync_from_rings(&[rr, wr]);
                 }
-                if let Some(br) = store.disk_busy.get(name) {
-                    dp.busy_chart.sync_from_rings(&[br]);
+                if let Some(ar) = store.disk_await_ms.get(name) {
+                    dp.await_chart.sync_from_rings(&[ar]);
                 }
             }
         };
+    }
+
+    fn apply_drive_filter(&self) {
+        for (name, dp) in &self.drives {
+            let show = self
+                .selected_drive
+                .as_deref()
+                .is_none_or(|sel| sel == name.as_str());
+            dp.panel.set_visible(show);
+        }
+    }
+
+    fn rebuild_drive_switcher(
+        &mut self,
+        names: &[String],
+        weak_self: &std::rc::Weak<RefCell<Self>>,
+    ) {
+        while let Some(c) = self.drive_switcher.first_child() {
+            self.drive_switcher.remove(&c);
+        }
+        if names.len() <= 1 {
+            self.drive_switcher.set_visible(false);
+            self.selected_drive = None;
+            return;
+        }
+        let linked = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        linked.add_css_class("linked");
+        let all_btn = gtk4::ToggleButton::with_label("All drives");
+        all_btn.set_active(self.selected_drive.is_none());
+        let w_all = weak_self.clone();
+        all_btn.connect_toggled(move |b| {
+            if b.is_active() {
+                if let Some(rc) = w_all.upgrade() {
+                    let mut st = rc.borrow_mut();
+                    st.selected_drive = None;
+                    st.apply_drive_filter();
+                }
+            }
+        });
+        linked.append(&all_btn);
+        for name in names {
+            let tb = gtk4::ToggleButton::with_label(name);
+            tb.set_group(Some(&all_btn));
+            tb.set_active(self.selected_drive.as_deref() == Some(name.as_str()));
+            let w_d = weak_self.clone();
+            let dname = name.clone();
+            tb.connect_toggled(move |b| {
+                if b.is_active() {
+                    if let Some(rc) = w_d.upgrade() {
+                        let mut st = rc.borrow_mut();
+                        st.selected_drive = Some(dname.clone());
+                        st.apply_drive_filter();
+                    }
+                }
+            });
+            linked.append(&tb);
+        }
+        self.drive_switcher.append(&linked);
+        self.drive_switcher.set_visible(true);
     }
 
     fn update_folder_row(&self) {
@@ -648,6 +868,34 @@ impl StorageInner {
             row.append(&mod_lbl);
             row.append(&menu_btn);
 
+            // Two-way analyzer interaction: hover highlights map tile, left-click drills in
+            {
+                let dmap_h = self.dmap.downgrade();
+                let motion = gtk4::EventControllerMotion::new();
+                motion.connect_enter(move |_, _, _| {
+                    if let Some(d) = dmap_h.upgrade() {
+                        d.set_external_highlight(Some(c_idx));
+                    }
+                });
+                let dmap_l = self.dmap.downgrade();
+                motion.connect_leave(move |_| {
+                    if let Some(d) = dmap_l.upgrade() {
+                        d.set_external_highlight(None);
+                    }
+                });
+                row.add_controller(motion);
+
+                let dmap_c = self.dmap.downgrade();
+                let click = gtk4::GestureClick::new();
+                click.set_button(1);
+                click.connect_released(move |_, _, _, _| {
+                    if let Some(d) = dmap_c.upgrade() {
+                        d.drill(c_idx);
+                    }
+                });
+                name_lbl.add_controller(click);
+            }
+
             self.list_box.append(&row);
             self.row_for_idx.insert(c_idx, row.clone());
 
@@ -856,15 +1104,32 @@ impl StorageInner {
                 dp.update(d, &self.temp_unit);
             }
         }
+        let mut names: Vec<String> = snap.disks.iter().map(|d| d.name.clone()).collect();
+        names.sort();
+        if self.switcher_key != names {
+            if self
+                .selected_drive
+                .as_ref()
+                .is_some_and(|sel| !names.contains(sel))
+            {
+                self.selected_drive = None;
+            }
+            self.switcher_key = names.clone();
+            self.rebuild_drive_switcher(&names, weak_self);
+        }
+        self.apply_drive_filter();
         self.sync_drive_charts();
 
         let n_disks = snap.disks.len();
-        self.sub_lbl.set_text(&format!(
-            "{n_disks} physical disk{} · read {} · write {}",
-            if n_disks == 1 { "" } else { "s" },
-            fmt_rate_bps(tot_r),
-            fmt_rate_bps(tot_w)
-        ));
+        set_text_if_changed(
+            &self.sub_lbl,
+            &format!(
+                "{n_disks} physical disk{} · read {} · write {}",
+                if n_disks == 1 { "" } else { "s" },
+                fmt_rate_bps(tot_r),
+                fmt_rate_bps(tot_w)
+            ),
+        );
 
         let key: Vec<(String, u64)> = snap
             .mounts
@@ -919,12 +1184,15 @@ impl StorageInner {
                 fmt_bytes(m.total_bytes),
                 fmt_bytes(m.avail_bytes)
             );
-            let meta_txt = format!("{} · {}", m.fs_type, m.source);
+            let meta_txt = match parent_block_device(&m.source) {
+                Some(parent) => format!("{} · {} · on {}", m.fs_type, m.source, parent),
+                None => format!("{} · {}", m.fs_type, m.source),
+            };
 
             if let Some(slot) = self.fs_slots.get(&m.mount_point) {
-                slot.usage_lbl.set_text(&usage_txt);
-                slot.meta_lbl.set_text(&meta_txt);
-                slot.meter.set_fraction(frac, frac > 0.9);
+                set_text_if_changed(&slot.usage_lbl, &usage_txt);
+                set_text_if_changed(&slot.meta_lbl, &meta_txt);
+                slot.meter.set_fraction(frac, frac > 0.85);
             } else {
                 let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
                 let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -967,7 +1235,7 @@ impl StorageInner {
 
                 let meter = Meter::new(220, 8);
                 meter.widget().set_hexpand(true);
-                meter.set_fraction(frac, frac > 0.9);
+                meter.set_fraction(frac, frac > 0.85);
                 row.append(meter.widget());
 
                 self.fs_rows_box.append(&row);
@@ -1505,6 +1773,10 @@ impl StoragePage {
         let (header_box, _title_lbl, sub_lbl, _pills) = hero_header("Storage", "");
         body.append(&header_box);
 
+        let drive_switcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        drive_switcher.set_visible(false);
+        body.append(&drive_switcher);
+
         let disks_box = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
         body.append(&disks_box);
 
@@ -1706,6 +1978,9 @@ impl StoragePage {
             ctx,
             sub_lbl,
             disks_box,
+            drive_switcher,
+            selected_drive: None,
+            switcher_key: Vec::new(),
             drives: BTreeMap::new(),
             fs_rows_box,
             fs_slots: BTreeMap::new(),
@@ -2102,5 +2377,26 @@ mod tests {
         let scan = asusius_sys::disk::scan_disk(td.path(), None).unwrap();
         assert!(!trash_allowed_for(&scan, 0));
         assert!(!trash_allowed_for(&scan, 999));
+    }
+
+    #[test]
+    fn parent_block_device_and_treemap_contrast_helpers() {
+        assert_eq!(
+            parent_block_device("/dev/nvme0n1p2").as_deref(),
+            Some("nvme0n1")
+        );
+        assert_eq!(
+            parent_block_device("/dev/nvme1n1p1").as_deref(),
+            Some("nvme1n1")
+        );
+        assert_eq!(
+            parent_block_device("/dev/mmcblk0p3").as_deref(),
+            Some("mmcblk0")
+        );
+        assert_eq!(parent_block_device("/dev/sda1").as_deref(), Some("sda"));
+        assert_eq!(parent_block_device("/dev/vda2").as_deref(), Some("vda"));
+        assert_eq!(parent_block_device("tmpfs"), None);
+        assert!((crate::widgets::treemap_blend_factor(1) - 0.91).abs() < 1e-9);
+        assert!((crate::widgets::treemap_blend_factor(2) - 0.65).abs() < 1e-9);
     }
 }

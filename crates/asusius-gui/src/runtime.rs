@@ -391,6 +391,7 @@ pub struct SharedTelemetryStore {
     pub disk_read_bps: BTreeMap<String, SeriesRing>,
     pub disk_write_bps: BTreeMap<String, SeriesRing>,
     pub disk_busy: BTreeMap<String, SeriesRing>,
+    pub disk_await_ms: BTreeMap<String, SeriesRing>,
     pub disk_read_total: SeriesRing,
     pub disk_write_total: SeriesRing,
     disk_last_seen: BTreeMap<String, f64>,
@@ -456,6 +457,7 @@ impl Default for SharedTelemetryStore {
             disk_read_bps: BTreeMap::new(),
             disk_write_bps: BTreeMap::new(),
             disk_busy: BTreeMap::new(),
+            disk_await_ms: BTreeMap::new(),
             disk_read_total: SeriesRing::new(TELEMETRY_RING_CAP),
             disk_write_total: SeriesRing::new(TELEMETRY_RING_CAP),
             disk_last_seen: BTreeMap::new(),
@@ -616,6 +618,13 @@ impl SharedTelemetryStore {
                 .entry(d.name.clone())
                 .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP))
                 .push(t, d.busy_pct);
+            push_opt_ring(
+                self.disk_await_ms
+                    .entry(d.name.clone())
+                    .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP)),
+                t,
+                d.await_ms,
+            );
         }
         for stale in collect_stale_series_keys(&self.disk_last_seen, t) {
             self.disk_last_seen.remove(&stale);
@@ -624,6 +633,7 @@ impl SharedTelemetryStore {
             self.disk_read_bps.remove(&stale);
             self.disk_write_bps.remove(&stale);
             self.disk_busy.remove(&stale);
+            self.disk_await_ms.remove(&stale);
         }
         self.disk_read_total.push(t, total_disk_r);
         self.disk_write_total.push(t, total_disk_w);

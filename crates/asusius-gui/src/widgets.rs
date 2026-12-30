@@ -1504,15 +1504,19 @@ impl DiskUsageChart {
                     let eff = idx.or(st.kb_sel);
                     let changed = eff != st.sel;
                     st.sel = eff;
-                    let tip = idx.and_then(|i| disk_tooltip(&st, i));
+                    let tip = if changed {
+                        idx.and_then(|i| disk_tooltip(&st, i))
+                    } else {
+                        None
+                    };
                     (changed, tip, idx)
                 };
-                if let Some(ref text) = tip {
-                    area.set_tooltip_text(Some(text));
-                } else {
-                    area.set_tooltip_text(None);
-                }
                 if changed {
+                    if let Some(ref text) = tip {
+                        area.set_tooltip_text(Some(text));
+                    } else {
+                        area.set_tooltip_text(None);
+                    }
                     if let Some(cb) = st_m.borrow().on_hover.as_ref() {
                         cb(hover_cb_idx);
                     }
@@ -1795,6 +1799,19 @@ impl DiskUsageChart {
 
     pub fn set_on_hover(&self, cb: impl Fn(Option<usize>) + 'static) {
         self.state.borrow_mut().on_hover = Some(Box::new(cb));
+    }
+
+    pub fn set_external_highlight(&self, idx: Option<usize>) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            let eff = idx.or(st.hovered).or(st.kb_sel);
+            let c = eff != st.sel;
+            st.sel = eff;
+            c
+        };
+        if changed && self.area.is_mapped() {
+            self.area.queue_draw();
+        }
     }
 
     pub fn set_trash_handlers(
@@ -2437,6 +2454,14 @@ fn draw_disk_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut DiskChartState)
     }
 }
 
+pub fn treemap_blend_factor(depth: usize) -> f64 {
+    if depth <= 1 {
+        0.91
+    } else {
+        0.65
+    }
+}
+
 fn draw_tree_treemap(cr: &cairo::Context, w: f64, h: f64, st: &DiskChartState) {
     let Some(ref tree) = st.tree else {
         return;
@@ -2460,11 +2485,7 @@ fn draw_tree_treemap(cr: &cairo::Context, w: f64, h: f64, st: &DiskChartState) {
             continue;
         }
         let col = slice_color(t.hue);
-        let blended = blend_rgb(
-            (col.r, col.g, col.b),
-            bg,
-            if t.depth == 1 { 0.91 } else { 0.65 },
-        );
+        let blended = blend_rgb((col.r, col.g, col.b), bg, treemap_blend_factor(t.depth));
         cr.set_source_rgb(blended.0, blended.1, blended.2);
         let rad = 2.0_f64.min(t.w * 0.25).min(t.h * 0.25).max(0.0);
         rounded_rect(
@@ -2498,7 +2519,7 @@ fn draw_tree_treemap(cr: &cairo::Context, w: f64, h: f64, st: &DiskChartState) {
         }
         let name = tree.node_name(t.node_idx);
         let col = slice_color(t.hue);
-        let blended = blend_rgb((col.r, col.g, col.b), bg, 0.91);
+        let blended = blend_rgb((col.r, col.g, col.b), bg, treemap_blend_factor(t.depth));
         let (ink, contrast) = pick_contrast_ink_with_ratio(blended);
         let lx = t.x + 6.0;
         let ly = t.y + 4.0;
