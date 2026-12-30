@@ -427,7 +427,7 @@ pub fn append_owner_audit(
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .custom_flags(0o400000)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .mode(0o600)
         .open(path)?;
     writeln!(f, "{line}")?;

@@ -885,7 +885,7 @@ impl NvmlProvider for NvidiaSmiFallbackProvider {
             .and_then(|s| s.lines().next().and_then(parse_nvidia_smi_csv));
         if let Some(ref mut s) = snap {
             s.sample_age_s = Some(0.0);
-            if pci_runtime_is_active(&self.sysfs_root, pci_addr) != Some(false) {
+            if pci_runtime_is_active(&self.sysfs_root, pci_addr) == Some(true) {
                 if let Some(po) = run_cmd_with_timeout(
                     &self.smi_bin,
                     &[

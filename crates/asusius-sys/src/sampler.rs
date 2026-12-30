@@ -805,9 +805,16 @@ impl TelemetrySampler {
         let (mem_total, swap_total) = self.read_mem_totals();
 
         let devs = self.sysfs.display_devices();
-        let igpu = devs.iter().find(|d| {
-            d.vendor.eq_ignore_ascii_case("0x8086") || d.vendor.eq_ignore_ascii_case("0x1002")
-        });
+        let igpu = devs
+            .iter()
+            .filter(|d| {
+                d.vendor.eq_ignore_ascii_case("0x8086") || d.vendor.eq_ignore_ascii_case("0x1002")
+            })
+            .min_by_key(|d| {
+                let boot = read_trimmed(&d.dir.join("boot_vga")).as_deref() == Some("1");
+                let bus0 = d.addr.starts_with("0000:00:");
+                (!boot, !bus0, d.addr.clone())
+            });
         let dgpu = devs
             .iter()
             .find(|d| d.vendor.eq_ignore_ascii_case("0x10de"));
@@ -1536,9 +1543,19 @@ impl TelemetrySampler {
     }
 
     fn sample_igpu(&mut self, root: &Path, now_s: f64, _dt: f64) -> IgpuSample {
-        let Some(dev) = self.sysfs.display_devices().into_iter().find(|d| {
-            d.vendor.eq_ignore_ascii_case("0x8086") || d.vendor.eq_ignore_ascii_case("0x1002")
-        }) else {
+        let Some(dev) = self
+            .sysfs
+            .display_devices()
+            .into_iter()
+            .filter(|d| {
+                d.vendor.eq_ignore_ascii_case("0x8086") || d.vendor.eq_ignore_ascii_case("0x1002")
+            })
+            .min_by_key(|d| {
+                let boot = read_trimmed(&d.dir.join("boot_vga")).as_deref() == Some("1");
+                let bus0 = d.addr.starts_with("0000:00:");
+                (!boot, !bus0, d.addr.clone())
+            })
+        else {
             return IgpuSample::default();
         };
         let igpu_name = lookup_pci_device_name(&dev.vendor, &dev.device);
@@ -1617,15 +1634,23 @@ impl TelemetrySampler {
             }
         }
 
-        let temp_c = read_pci_hwmon_temp(&dev.dir);
-        let pcie_link = match (
-            read_trimmed(&dev.dir.join("current_link_speed")),
-            read_trimmed(&dev.dir.join("current_link_width")),
-        ) {
-            (Some(spd), Some(wid)) if !spd.is_empty() && !wid.is_empty() => {
-                Some(format!("{spd} x{wid}"))
+        let rt_active = match read_trimmed(&dev.dir.join("power/runtime_status")).as_deref() {
+            Some(s) => s == "active",
+            None => true,
+        };
+        let temp_c = rt_active.then(|| read_pci_hwmon_temp(&dev.dir)).flatten();
+        let pcie_link = if rt_active {
+            match (
+                read_trimmed(&dev.dir.join("current_link_speed")),
+                read_trimmed(&dev.dir.join("current_link_width")),
+            ) {
+                (Some(spd), Some(wid)) if !spd.is_empty() && !wid.is_empty() => {
+                    Some(format!("{spd} x{wid}"))
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
 
         let (clients, engines, client_count) = self.sample_drm_fdinfo(root, &dev.addr, now_s);
@@ -1633,7 +1658,7 @@ impl TelemetrySampler {
             .get("Render")
             .copied()
             .or_else(|| {
-                if is_amd {
+                if is_amd && rt_active {
                     read_i64(&dev.dir.join("gpu_busy_percent")).map(|v| v.clamp(0, 100) as f64)
                 } else {
                     None
@@ -1846,6 +1871,12 @@ impl TelemetrySampler {
             let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).collect();
             dirs.sort();
             for d in dirs {
+                // Skip suspended PCI hwmon nodes so reading temp*_input never wakes a D3cold dGPU.
+                if let Some(rt) = read_trimmed(&d.join("device/power/runtime_status")) {
+                    if rt != "active" {
+                        continue;
+                    }
+                }
                 let src = read_trimmed(&d.join("name")).unwrap_or_default();
                 let mut indices = Vec::new();
                 if let Ok(hd) = fs::read_dir(&d) {
@@ -2247,29 +2278,44 @@ impl TelemetrySampler {
             .map(|(rem, _)| *rem - dt)
             .unwrap_or(-1.0);
         if age > 0.0 {
-            if let Some((_, s)) = self.cached_nvme_smart.get_mut(name) {
-                // Decrement remaining TTL cleanly without cloning strings.
-                let summary = s.clone();
-                self.cached_nvme_smart.get_mut(name).unwrap().0 = age;
-                return Some(summary);
+            if let Some((rem, s)) = self.cached_nvme_smart.get_mut(name) {
+                *rem = age;
+                return Some(s.clone());
             }
         }
         let dev = format!("/dev/{name}");
         let res = std::process::Command::new("nvme")
             .args(["smart-log", &dev, "-o", "json"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|txt| parse_nvme_smart_json(&txt));
-        if let Some(ref summary) = res {
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let (summary_opt, ttl) = match res {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                // Avoid repeated failing subprocess spawns when `nvme` is absent or denied.
+                (None, 3600.0)
+            }
+            Ok(o) if o.status.success() => (
+                String::from_utf8(o.stdout)
+                    .ok()
+                    .and_then(|txt| parse_nvme_smart_json(&txt)),
+                120.0,
+            ),
+            Ok(o) if o.status.code() == Some(13) || o.status.code() == Some(1) => (None, 600.0),
+            _ => (None, 120.0),
+        };
+        if let Some(ref summary) = summary_opt {
             self.cached_nvme_smart
-                .insert(name.to_string(), (120.0, summary.clone()));
+                .insert(name.to_string(), (ttl, summary.clone()));
         } else {
             self.cached_nvme_smart
-                .insert(name.to_string(), (120.0, NvmeSmartSummary::default()));
+                .insert(name.to_string(), (ttl, NvmeSmartSummary::default()));
         }
-        res.filter(|s| {
+        summary_opt.filter(|s| {
             s.percentage_used.is_some()
                 || s.available_spare.is_some()
                 || s.media_errors.is_some()
@@ -2792,5 +2838,40 @@ impl FakeWorld {
                 charge_limit: Some(80),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod d3cold_guard_tests {
+    use super::*;
+
+    #[test]
+    fn sample_fans_sensors_skips_suspended_hwmon_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let suspended = root.join("sys/class/hwmon/hwmon0");
+        fs::create_dir_all(suspended.join("device/power")).unwrap();
+        fs::write(suspended.join("name"), "nouveau\n").unwrap();
+        fs::write(suspended.join("temp1_input"), "55000\n").unwrap();
+        fs::write(suspended.join("device/power/runtime_status"), "suspended\n").unwrap();
+
+        let active = root.join("sys/class/hwmon/hwmon1");
+        fs::create_dir_all(active.join("device/power")).unwrap();
+        fs::write(active.join("name"), "nvme\n").unwrap();
+        fs::write(active.join("temp1_input"), "41000\n").unwrap();
+        fs::write(active.join("device/power/runtime_status"), "active\n").unwrap();
+
+        let mut sampler = TelemetrySampler::with_nvml(
+            SysfsBackend::with_root(root),
+            Box::new(crate::nvml::NoopNvml),
+            None,
+        );
+        let fans = sampler.sample_fans_sensors(root);
+        assert_eq!(fans.nvme_temp_c, Some(41.0));
+        assert!(
+            fans.readings.iter().all(|r| r.source != "nouveau"),
+            "suspended hwmon must not be read: {:?}",
+            fans.readings
+        );
     }
 }

@@ -551,7 +551,7 @@ impl SysfsBackend {
             if let Ok(base) = fs::canonicalize(&self.root) {
                 if let Ok(rel) = real.strip_prefix(&base) {
                     if let Some(s) = rel.to_str() {
-                        if s.starts_with("sys/devices/platform/") {
+                        if s.starts_with("sys/devices/") {
                             return s.to_string();
                         }
                     }
@@ -1356,7 +1356,7 @@ impl SysfsBackend {
         let voltage_v = bat
             .as_deref()
             .and_then(|b| read_i64(&b.join("voltage_now")))
-            .map(|uv| (uv.abs() as f64) / 1_000_000.0);
+            .map(|uv| (uv.unsigned_abs() as f64) / 1_000_000.0);
         match self.get_battery_health() {
             Ok(h) => {
                 let full_val = h.full_value();
@@ -1414,12 +1414,12 @@ impl SysfsBackend {
         let status = read_trimmed(&bat.join("status"));
         let power_uw = read_i64(&bat.join("power_now"));
         let watts = if let Some(pw) = power_uw {
-            Some((pw.abs() as f64) / 1_000_000.0)
+            Some((pw.unsigned_abs() as f64) / 1_000_000.0)
         } else if let (Some(c_ua), Some(v_uv)) = (
             read_i64(&bat.join("current_now")),
             read_i64(&bat.join("voltage_now")),
         ) {
-            Some(((c_ua.abs() as f64) * (v_uv.abs() as f64)) / 1e12)
+            Some(((c_ua.unsigned_abs() as f64) * (v_uv.unsigned_abs() as f64)) / 1e12)
         } else {
             None
         };

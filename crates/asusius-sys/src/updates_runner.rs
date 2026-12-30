@@ -113,7 +113,17 @@ pub fn item_is_waiting(item: &UpdateItem) -> bool {
         .get("blocker")
         .and_then(|b| b.get("blocker"))
         .and_then(|v| v.as_str())
-        .is_some_and(|s| matches!(s, "held" | "held-dependency" | "phased" | "rollout"))
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "held" | "held-dependency" | "phased" | "rollout" | "conflict"
+            )
+        })
+        || item
+            .extra
+            .get("apply_method")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m == "none")
 }
 
 pub fn item_repo(item: &UpdateItem) -> Option<&str> {
@@ -168,7 +178,8 @@ fn contains_host_boundary(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        off = start + 1;
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        off = start + step;
     }
     false
 }
@@ -1239,9 +1250,12 @@ pub fn parse_apt_sim_output(
     let mut inst_names = BTreeSet::new();
     let mut kept_back = BTreeSet::new();
     let mut deferred_phasing = BTreeSet::new();
+    let mut removals = Vec::new();
+    let mut remv_pkgs = BTreeSet::new();
     let mut in_kept = false;
     let mut in_deferred = false;
     let mut in_new = false;
+    let mut in_removed = false;
     let mut new_pkgs = Vec::new();
 
     for line in sim_text.lines() {
@@ -1250,18 +1264,28 @@ pub fn parse_apt_sim_output(
             in_kept = true;
             in_deferred = false;
             in_new = false;
+            in_removed = false;
             continue;
         }
         if line.starts_with("The following upgrades have been deferred due to phasing:") {
             in_deferred = true;
             in_kept = false;
             in_new = false;
+            in_removed = false;
             continue;
         }
         if line.starts_with("The following NEW packages will be installed:") {
             in_new = true;
             in_kept = false;
             in_deferred = false;
+            in_removed = false;
+            continue;
+        }
+        if line.starts_with("The following packages will be REMOVED:") {
+            in_removed = true;
+            in_kept = false;
+            in_deferred = false;
+            in_new = false;
             continue;
         }
         if in_kept {
@@ -1291,6 +1315,27 @@ pub fn parse_apt_sim_output(
             }
             in_new = false;
         }
+        if in_removed {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                for tok in trimmed.split_whitespace() {
+                    let clean = tok.trim_end_matches('*').to_string();
+                    remv_pkgs.insert(clean.clone());
+                    removals.push(clean);
+                }
+                continue;
+            }
+            in_removed = false;
+        }
+        if let Some(rest) = line.strip_prefix("Remv ") {
+            if let Some(pkg) = rest.split_whitespace().next() {
+                let clean = pkg.trim_end_matches('*').to_string();
+                remv_pkgs.insert(clean.clone());
+                if !removals.contains(&clean) {
+                    removals.push(clean);
+                }
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("Inst ") {
             if let Some(item) = parse_apt_inst_line(rest, holds, safe_upgrade_names, &new_pkgs) {
                 let (base, _) =
@@ -1307,6 +1352,24 @@ pub fn parse_apt_sim_output(
         if deferred_phasing.contains(&item.name) || deferred_phasing.contains(&base) {
             item.extra.insert("held".into(), serde_json::json!(true));
             item.extra.insert("phased".into(), serde_json::json!(true));
+        } else if !removals.is_empty()
+            && (remv_pkgs.contains(&item.name)
+                || remv_pkgs.contains(&base)
+                || safe_upgrade_names
+                    .is_some_and(|s| !s.contains(&item.name) && !s.contains(&base)))
+        {
+            let facts = AptBlockerFacts {
+                kept_back: true,
+                removals: removals.clone(),
+                ..Default::default()
+            };
+            if let Some(bl) = classify_apt_blocker(&base, &facts) {
+                item.extra.insert(
+                    "blocker".into(),
+                    serde_json::to_value(bl).unwrap_or_default(),
+                );
+            }
+            item.extra.insert("held".into(), serde_json::json!(true));
         } else if kept_back.contains(&item.name)
             || kept_back.contains(&base)
             || holds.contains(&item.name)
@@ -3515,6 +3578,7 @@ impl SystemUpdatesRunner {
             let holds = parse_dpkg_holds_file(&root.join("var/lib/dpkg/status"));
 
             let mut safe_names = BTreeSet::new();
+            let mut safe_ok = false;
             let mut safe_cmd = Command::new("apt-get");
             safe_cmd
                 .args(["-s", "-o", "Debug::NoLocking=1", "upgrade"])
@@ -3522,6 +3586,7 @@ impl SystemUpdatesRunner {
                 .stdin(std::process::Stdio::null());
             if let Ok(s) = run_cmd_bounded(safe_cmd, APT_CMD_TIMEOUT).await {
                 if s.status.success() {
+                    safe_ok = true;
                     let stxt = String::from_utf8_lossy(&s.stdout);
                     for it in parse_apt_sim_output(&stxt, &holds, None) {
                         safe_names.insert(it.name);
@@ -3555,15 +3620,8 @@ impl SystemUpdatesRunner {
             match dist_out {
                 Ok(out) if out.status.success() => {
                     let txt = String::from_utf8_lossy(&out.stdout);
-                    let mut items = parse_apt_sim_output(
-                        &txt,
-                        &holds,
-                        if safe_names.is_empty() {
-                            None
-                        } else {
-                            Some(&safe_names)
-                        },
-                    );
+                    let mut items =
+                        parse_apt_sim_output(&txt, &holds, safe_ok.then_some(&safe_names));
                     if !items.is_empty() {
                         let pkg_names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
                         let mut policy_cmd = Command::new("apt-cache");
@@ -4246,17 +4304,35 @@ impl SystemUpdatesRunner {
                     i.extra
                         .get("ref")
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|r| {
+                            !r.is_empty()
+                                && !r.starts_with('-')
+                                && !r.chars().any(char::is_whitespace)
+                        })
                         .map(ToString::to_string)
                 })
                 .collect();
+            if refs.is_empty() {
+                for it in &fp_items {
+                    errors_by_id.insert(it.id.clone(), "missing or invalid Flatpak ref".into());
+                }
+                continue;
+            }
             on_progress(UpdateProgress {
                 source: "flatpak".into(),
                 stage: format!("Updating Flatpak ({inst})"),
                 fraction: 0.6,
-                line: format!("flatpak update --{inst} {}", refs.join(" ")),
+                line: format!("flatpak update --{inst} -- {}", refs.join(" ")),
             });
             let mut cmd = Command::new("flatpak");
-            cmd.args(["update", "-y", "--noninteractive", &format!("--{inst}")]);
+            cmd.args([
+                "update",
+                "-y",
+                "--noninteractive",
+                &format!("--{inst}"),
+                "--",
+            ]);
             cmd.args(&refs);
             if let Err(e) = stream_command_progress(
                 cmd,
@@ -5432,5 +5508,39 @@ impl UpdatesRunner for FakeUpdatesRunner {
                 1_700_000_000,
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+
+    #[test]
+    fn contains_host_boundary_handles_multibyte_utf8_without_panic() {
+        assert!(!contains_host_boundary("abécd", "é"));
+        assert!(contains_host_boundary("https://é/pool", "é"));
+    }
+
+    #[test]
+    fn parse_apt_sim_output_marks_removals_as_waiting_conflict() {
+        let sim = "\
+The following packages will be REMOVED:
+  old-pkg*
+Inst risky-pkg [1.0] (2.0 Ubuntu:24.04/noble [amd64])
+Remv old-pkg [1.0]
+";
+        let holds = BTreeSet::new();
+        let safe = BTreeSet::new();
+        let items = parse_apt_sim_output(sim, &holds, Some(&safe));
+        assert_eq!(items.len(), 1);
+        assert!(item_is_waiting(&items[0]), "removal update must wait");
+        assert_eq!(
+            items[0]
+                .extra
+                .get("blocker")
+                .and_then(|b| b.get("blocker"))
+                .and_then(|v| v.as_str()),
+            Some("conflict")
+        );
     }
 }

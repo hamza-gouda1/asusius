@@ -714,20 +714,24 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T, sync: bool) -> Re
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| AsusiusError::Validation(format!("JSON encode failed: {e}")))?
         + "\n";
+    let seq = {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("asusius"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = parent.join(tmp_name);
     {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(0o400000)
+            .create_new(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .mode(0o600)
             .open(&tmp_path)?;
         f.write_all(body.as_bytes())?;
@@ -998,7 +1002,7 @@ pub fn acquire_private_lock(path: &Path) -> Result<Option<File>> {
         .write(true)
         .create(true)
         .truncate(false)
-        .custom_flags(0o400000)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .mode(0o600)
         .open(path)?;
     match flock(&f, FlockOperation::NonBlockingLockExclusive) {
@@ -1017,7 +1021,7 @@ pub fn acquire_private_lock_blocking(path: &Path) -> Result<File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .custom_flags(0o400000)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .mode(0o600)
         .open(path)?;
     flock(&f, FlockOperation::LockExclusive)

@@ -88,7 +88,8 @@ impl SnapdClient {
             stream.flush().await?;
 
             let mut raw = Vec::new();
-            stream.read_to_end(&mut raw).await?;
+            const MAX_SNAPD_BYTES: u64 = 16 * 1024 * 1024;
+            stream.take(MAX_SNAPD_BYTES).read_to_end(&mut raw).await?;
             parse_http_json_response(&raw)
         })
         .await
@@ -183,12 +184,14 @@ impl SnapdClient {
     }
 
     pub async fn abort_change(&self, change_id: &str) -> Result<Value> {
+        validate_snapd_change_id(change_id)?;
         let body = serde_json::json!({"action": "abort"});
         let path = format!("/v2/changes/{change_id}");
         self.request("POST", &path, Some(&body), true).await
     }
 
     pub async fn get_change(&self, change_id: &str) -> Result<Value> {
+        validate_snapd_change_id(change_id)?;
         let path = format!("/v2/changes/{change_id}");
         self.request("GET", &path, None, false).await
     }
@@ -403,4 +406,31 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
         };
     }
     Ok(out)
+}
+
+fn validate_snapd_change_id(change_id: &str) -> Result<()> {
+    if change_id.is_empty()
+        || !change_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AsusiusError::Validation(format!(
+            "invalid snapd change id: {change_id:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod change_id_tests {
+    use super::validate_snapd_change_id;
+
+    #[test]
+    fn snapd_change_id_rejects_path_traversal_and_newlines() {
+        assert!(validate_snapd_change_id("42").is_ok());
+        assert!(validate_snapd_change_id("chg_abc-123").is_ok());
+        assert!(validate_snapd_change_id("").is_err());
+        assert!(validate_snapd_change_id("../snaps").is_err());
+        assert!(validate_snapd_change_id("42\r\nHost: evil").is_err());
+    }
 }

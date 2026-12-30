@@ -39,7 +39,8 @@ static INSTRUCTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CAMEL_RE: LazyLock<Regex> = LazyLock::new(|| ascii_re(r"([a-z])([A-Z])"));
 static SEP_RE: LazyLock<Regex> = LazyLock::new(|| ascii_re(r"[_\-.+/\\]+"));
 
-static HOME_SEG_RE: LazyLock<Regex> = LazyLock::new(|| bounded_re(r#"(/home/)([^/\s'"]+)"#));
+static HOME_SEG_RE: LazyLock<Regex> =
+    LazyLock::new(|| bounded_re(r#"(/(?:var/)?home/)([^/\s'"]+)"#));
 static MAC_RE: LazyLock<Regex> =
     LazyLock::new(|| ascii_re(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b"));
 static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -48,8 +49,6 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
     ascii_re(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 });
-static IPV6_RE: LazyLock<Regex> =
-    LazyLock::new(|| ascii_re(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b"));
 static SERIAL_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
     bounded_re(
         r"(?i)\b(serial(?:_number)?|board_serial|product_serial|chassis_serial|product_uuid|machine-id)\s*[:=]\s*[^\s,;]+",
@@ -198,20 +197,130 @@ pub fn redact_hardware_report(text: &str, ctx: &RedactContext) -> String {
         let trimmed = host.trim();
         if trimmed.len() >= 2 && trimmed != "localhost" {
             s = replace_bounded(&s, trimmed, "<hostname>", |c| {
-                c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'
+                c.is_ascii_alphanumeric() || c == '_' || c == '-'
             });
         }
     }
     for tok in &ctx.serial_tokens {
         let t = tok.trim();
-        if t.len() >= 4 {
+        let low = t.to_ascii_lowercase();
+        if t.len() >= 4
+            && !matches!(
+                low.as_str(),
+                "none" | "null" | "0000" | "default string" | "to be filled by o.e.m." | "asus"
+            )
+        {
             s = s.replace(t, "<serial>");
         }
     }
     s = SERIAL_KV_RE.replace_all(&s, "$1=<redacted>").into_owned();
     s = UUID_RE.replace_all(&s, "<uuid>").into_owned();
     s = MAC_RE.replace_all(&s, "<mac>").into_owned();
+    s = redact_ipv6(&s);
     s = IPV4_RE.replace_all(&s, "<ip>").into_owned();
-    s = IPV6_RE.replace_all(&s, "<ip6>").into_owned();
     s
+}
+
+/// Replaces valid RFC 4291 IPv6 literals (including compressed `::` and optional `%zone`)
+/// with `<ip6>` without corrupting PCI BDFs (`0000:01:00.0`) or `HH:MM:SS` timestamps.
+pub fn redact_ipv6(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        let is_start = ch.is_ascii_hexdigit() || ch == ':';
+        let prev_ok = if i == 0 {
+            true
+        } else {
+            let pb = bytes[i - 1];
+            !pb.is_ascii_alphanumeric() && pb != b'_'
+        };
+        if is_start && prev_ok {
+            let mut end = i;
+            let mut colons = 0usize;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_hexdigit() || b == b'.' {
+                    end += 1;
+                } else if b == b':' {
+                    colons += 1;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if colons >= 2 {
+                // Trim trailing sentence punctuation (e.g. `fe80::1.`).
+                let mut addr_end = end;
+                while addr_end > i && bytes[addr_end - 1] == b'.' {
+                    addr_end -= 1;
+                }
+                let candidate = &input[i..addr_end];
+                let next_ok = if end >= bytes.len() {
+                    true
+                } else {
+                    let nb = bytes[end];
+                    !nb.is_ascii_alphanumeric() && nb != b'_'
+                };
+                if next_ok && candidate.parse::<std::net::Ipv6Addr>().is_ok() {
+                    out.push_str("<ip6>");
+                    let mut after = addr_end;
+                    // Consume optional IPv6 zone identifier (e.g. `%wlp0s20f3`).
+                    if after < bytes.len() && bytes[after] == b'%' {
+                        let mut zend = after + 1;
+                        while zend < bytes.len() {
+                            let zb = bytes[zend];
+                            if zb.is_ascii_alphanumeric() || zb == b'_' || zb == b'-' || zb == b'.'
+                            {
+                                zend += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if zend > after + 1 {
+                            after = zend;
+                        }
+                    }
+                    i = after;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_hardware_report_handles_ipv6_bdf_fqdn_var_home_and_placeholders() {
+        let ctx = RedactContext {
+            home: Some("/var/home/alice".into()),
+            user: Some("alice".into()),
+            hostname: Some("myhost".into()),
+            serial_tokens: vec!["Default string".into(), "SN998877".into()],
+        };
+        let raw = "path=/var/home/alice/.local host=myhost.local pci=0000:01:00.0 time=12:34:56 \
+                   ip6a=fe80::1%eth0 ip6b=::1 ip6c=2001:db8::1 full=fe80:0000:0000:0000:0202:b3ff:fe1e:8329 \
+                   note=Default string sn=SN998877";
+        let out = redact_hardware_report(raw, &ctx);
+        assert!(out.contains("path=~/.local"), "{out}");
+        assert!(out.contains("host=<hostname>.local"), "{out}");
+        assert!(out.contains("pci=0000:01:00.0"), "{out}");
+        assert!(out.contains("time=12:34:56"), "{out}");
+        assert!(out.contains("ip6a=<ip6>"), "{out}");
+        assert!(out.contains("ip6b=<ip6>"), "{out}");
+        assert!(out.contains("ip6c=<ip6>"), "{out}");
+        assert!(out.contains("full=<ip6>"), "{out}");
+        assert!(out.contains("note=Default string"), "{out}");
+        assert!(out.contains("sn=<serial>"), "{out}");
+        assert!(!out.contains("alice"), "{out}");
+        assert!(!out.contains("myhost"), "{out}");
+        assert!(!out.contains("SN998877"), "{out}");
+    }
 }

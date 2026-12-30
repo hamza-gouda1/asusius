@@ -253,6 +253,15 @@ fn match_rule(rel: &str) -> Option<RuleKind> {
         {
             Some(RuleKind::KbdRgbState)
         }
+        ["sys", "devices", .., "leds", led, "brightness"] if is_led_name(led) => {
+            Some(RuleKind::KbdBrightness)
+        }
+        ["sys", "devices", .., "leds", led, "kbd_rgb_mode"] if is_led_name(led) => {
+            Some(RuleKind::KbdRgbMode)
+        }
+        ["sys", "devices", .., "leds", led, "kbd_rgb_state"] if is_led_name(led) => {
+            Some(RuleKind::KbdRgbState)
+        }
         ["sys", "devices", "virtual", "hwmon", hwmon, leaf]
             if is_hwmon_dir(hwmon) && is_fan_leaf(leaf) =>
         {
@@ -575,6 +584,9 @@ fn validate_target(root: &Path, path: &str, value: &str) -> Result<ValidatedTarg
     }
     let lexical = lexical_normalize_rel(path)
         .ok_or_else(|| HelperError::Rejected("path must be absolute".into()))?;
+    if !lexical.starts_with("sys/") {
+        return Err(HelperError::Rejected("path is not under /sys".into()));
+    }
     let base = fs::canonicalize(root).map_err(|_| HelperError::Rejected("invalid root".into()))?;
     let sys_root = base.join("sys");
 
@@ -906,6 +918,41 @@ mod cpu_tuning_tests {
             )]
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_non_sys_symlink_and_accepts_usb_hid_asus_led() {
+        let root = std::env::temp_dir().join(format!("asusius-helper-led-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("sys/devices/platform/asus-nb-wmi/boot_sound");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "1\n").unwrap();
+        let tmp_dir = root.join("tmp");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let link = tmp_dir.join("boot_sound");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = match validate_target(&root, "/tmp/boot_sound", "0") {
+            Err(e) => e,
+            Ok(_) => panic!("expected symlink outside /sys to be rejected"),
+        };
+        assert!(
+            format!("{err}").contains("not under /sys"),
+            "unexpected error: {err}"
+        );
+
+        let usb_led = root.join(
+            "sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/leds/asus::kbd_backlight/brightness",
+        );
+        fs::create_dir_all(usb_led.parent().unwrap()).unwrap();
+        fs::write(&usb_led, "1\n").unwrap();
+        assert!(validate_target(
+            &root,
+            "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/leds/asus::kbd_backlight/brightness",
+            "2"
+        )
+        .is_ok());
 
         let _ = fs::remove_dir_all(&root);
     }
