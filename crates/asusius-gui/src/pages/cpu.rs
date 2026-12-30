@@ -15,7 +15,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::chartmath::SeriesRing;
+use crate::chartmath::{AxisScaleKind, SeriesRing};
 use crate::charts::{
     legend_widget, Chart, ChartConfig, ChartSeriesSpec, CoreGrid, CoreGridInfo, LiveLegend,
 };
@@ -188,7 +188,7 @@ impl CpuPage {
         let util_legend = LiveLegend::new(&[
             ("User", "primary", None),
             ("System", "gold", None),
-            ("I/O wait", "slate", None),
+            ("I/O wait", "teal", None),
         ]);
         let (util_panel, _) = monitor_panel(
             "Utilisation",
@@ -227,12 +227,13 @@ impl CpuPage {
                 monitor: true,
                 tooltip: true,
                 use_max: true,
+                show_stacked_total: true,
                 ..ChartConfig::default()
             },
             vec![
                 ChartSeriesSpec::new("User", "primary", true, false),
                 ChartSeriesSpec::new("System", "gold", true, false),
-                ChartSeriesSpec::new("I/O wait", "slate", true, false),
+                ChartSeriesSpec::new("I/O wait", "teal", true, false),
             ],
             420,
             230,
@@ -336,6 +337,11 @@ impl CpuPage {
                 monitor: true,
                 tooltip: true,
                 use_max: true,
+                scale_kind: if temp_unit == "F" {
+                    AxisScaleKind::FahrenheitFromCelsius
+                } else {
+                    AxisScaleKind::Decimal
+                },
                 ..ChartConfig::default()
             },
             vec![ChartSeriesSpec::new("Pkg", "rose", true, false)],
@@ -741,6 +747,11 @@ impl PageWidget for CpuPage {
             lbl.set_text(&format!("Package {sym}"));
         }
         let u_c = unit.to_string();
+        self.temp_chart.set_scale_kind(if u_c == "F" {
+            AxisScaleKind::FahrenheitFromCelsius
+        } else {
+            AxisScaleKind::Decimal
+        });
         self.temp_chart
             .set_formatter(move |v| format!("{:.0}°", temp_value(v, &u_c)));
         if let Some(ref snap) = self.last_snap.clone() {

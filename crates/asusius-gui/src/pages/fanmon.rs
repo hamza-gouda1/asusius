@@ -13,12 +13,13 @@ use std::rc::Rc;
 use asusius_sys::sampler::{StaticSystemInfo, TelemetrySnapshot};
 use gtk4::prelude::*;
 
-use crate::chartmath::SeriesRing;
+use crate::chartmath::{AxisScaleKind, SeriesRing};
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
     action_button, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell,
     stat_strip, PageContext,
 };
+use crate::prefs::load_prefs;
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_rpm, fmt_temp, gpu_vendor_title, temp_value};
 
@@ -159,6 +160,7 @@ impl FanCard {
             150,
         );
         chart.set_formatter(fmt_rpm_axis);
+        chart.set_hover_formatter(|v| fmt_rpm(Some(v.round().max(0.0) as u32)));
         panel.append(chart.widget());
 
         let (strip, vals) = stat_strip(&[("2-min peak", "–"), ("Session peak", "–")], 1, 2);
@@ -242,12 +244,14 @@ impl FanMonPage {
         missing_note.set_visible(false);
         body.append(&missing_note);
 
-        // Temperatures 4-series panel + All sensors grid
+        let temp_unit = load_prefs().temp_unit;
+
+        // Temperatures 4-series panel + All sensors grid (CVD-safe Bordeaux/Brass/Teal/Muted)
         let temp_legend = legend_widget(&[
-            ("CPU package", "rose", Some(&[])),
+            ("CPU package", "primary", Some(&[])),
             ("GPU", "gold", Some(&[6.0, 3.0])),
-            ("NVMe", "slate", Some(&[2.0, 2.0])),
-            ("Memory", "sage", Some(&[6.0, 2.0, 2.0, 2.0])),
+            ("NVMe", "teal", Some(&[2.0, 3.0])),
+            ("Memory", "muted", Some(&[8.0, 3.0, 2.0, 3.0])),
         ]);
         let (temp_panel, _) = monitor_panel("Temperatures", None, None);
         let temp_chart = Chart::new(
@@ -259,19 +263,24 @@ impl FanMonPage {
                 min_span: 20.0,
                 unit_suffix: "°C".into(),
                 monitor: true,
+                scale_kind: if temp_unit == "F" {
+                    AxisScaleKind::FahrenheitFromCelsius
+                } else {
+                    AxisScaleKind::Decimal
+                },
                 ..ChartConfig::default()
             },
             vec![
-                ChartSeriesSpec::new("CPU", "rose", false, false),
+                ChartSeriesSpec::new("CPU", "primary", false, false),
                 ChartSeriesSpec::new("GPU", "gold", false, true).with_pattern(vec![6.0, 3.0]),
-                ChartSeriesSpec::new("NVMe", "slate", false, true).with_pattern(vec![2.0, 2.0]),
-                ChartSeriesSpec::new("Memory", "sage", false, true)
-                    .with_pattern(vec![6.0, 2.0, 2.0, 2.0]),
+                ChartSeriesSpec::new("NVMe", "teal", false, true).with_pattern(vec![2.0, 3.0]),
+                ChartSeriesSpec::new("Memory", "muted", false, true)
+                    .with_pattern(vec![8.0, 3.0, 2.0, 3.0]),
             ],
             420,
             170,
         );
-        Self::apply_temp_chart_formatter(&temp_chart, "C");
+        Self::apply_temp_chart_formatter(&temp_chart, &temp_unit);
         temp_panel.append(&temp_legend);
         temp_panel.append(temp_chart.widget());
         temp_panel.append(&monitor_note(
@@ -300,7 +309,7 @@ impl FanMonPage {
             sensors_known: BTreeSet::new(),
             session_peak_cpu: 0.0,
             session_peak_gpu: 0.0,
-            temp_unit: "C".into(),
+            temp_unit,
             last_snap: None,
             dgpu_name: None,
         };
@@ -310,6 +319,11 @@ impl FanMonPage {
 
     fn apply_temp_chart_formatter(chart: &Chart, unit: &str) {
         let u = unit.to_string();
+        chart.set_scale_kind(if u == "F" {
+            AxisScaleKind::FahrenheitFromCelsius
+        } else {
+            AxisScaleKind::Decimal
+        });
         chart.set_formatter(move |v| {
             let conv = temp_value(v, &u);
             let sym = if u == "F" { "°F" } else { "°C" };
@@ -339,7 +353,7 @@ impl FanMonPage {
                 &store.temp_cpu,
                 &store.dgpu_temp,
                 &store.temp_ssd,
-                &store.temp_pkg,
+                &store.temp_mem,
             ]);
         }
         (cpu_win_peak, gpu_win_peak)

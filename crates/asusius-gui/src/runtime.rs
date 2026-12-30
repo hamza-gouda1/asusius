@@ -385,6 +385,7 @@ pub struct SharedTelemetryStore {
     pub temp_gpu: SeriesRing,
     pub temp_pkg: SeriesRing,
     pub temp_ssd: SeriesRing,
+    pub temp_mem: SeriesRing,
 
     pub disk_read: BTreeMap<String, SeriesRing>,
     pub disk_write: BTreeMap<String, SeriesRing>,
@@ -452,6 +453,7 @@ impl Default for SharedTelemetryStore {
             temp_gpu: SeriesRing::new(TELEMETRY_RING_CAP),
             temp_pkg: SeriesRing::new(TELEMETRY_RING_CAP),
             temp_ssd: SeriesRing::new(TELEMETRY_RING_CAP),
+            temp_mem: SeriesRing::new(TELEMETRY_RING_CAP),
             disk_read: BTreeMap::new(),
             disk_write: BTreeMap::new(),
             disk_read_bps: BTreeMap::new(),
@@ -491,7 +493,7 @@ impl SharedTelemetryStore {
             let ring = self
                 .cores
                 .entry(i as u32)
-                .or_insert_with(|| SeriesRing::new(90));
+                .or_insert_with(|| SeriesRing::new(TELEMETRY_RING_CAP));
             ring.push(t, c.total_pct);
         }
 
@@ -591,6 +593,11 @@ impl SharedTelemetryStore {
         );
         push_opt_ring(&mut self.temp_pkg, t, snap.cpu.temp_c);
         push_opt_ring(&mut self.temp_ssd, t, snap.fans.nvme_temp_c);
+        push_opt_ring(
+            &mut self.temp_mem,
+            t,
+            snap.fans.memory_temp_c.or(snap.mem.dimm_temp_c),
+        );
 
         let mut total_disk_r = 0.0_f64;
         let mut total_disk_w = 0.0_f64;
@@ -4577,6 +4584,61 @@ mod tests {
                 .unwrap()
                 .trim(),
             "1"
+        );
+    }
+
+    #[test]
+    fn telemetry_store_tracks_memory_temp_and_full_per_core_history() {
+        use asusius_sys::sampler::CpuCoreTick;
+
+        let mut store = SharedTelemetryStore::default();
+
+        // When only cpu.temp_c is present, temp_mem must stay empty (never mirror CPU package).
+        let mut s_cpu_only = TelemetrySnapshot::default();
+        s_cpu_only.cpu.temp_c = Some(71.0);
+        s_cpu_only.cpu.per_core = vec![CpuCoreTick {
+            total_pct: 12.0,
+            ..Default::default()
+        }];
+        store.record(1.0, &s_cpu_only);
+        assert!(store.temp_mem.is_empty());
+        assert_eq!(store.temp_pkg.latest().map(|(_, v)| v), Some(71.0));
+
+        // Falls back to mem.dimm_temp_c when fans.memory_temp_c is absent.
+        let mut s_dimm = TelemetrySnapshot::default();
+        s_dimm.cpu.temp_c = Some(72.0);
+        s_dimm.mem.dimm_temp_c = Some(44.5);
+        s_dimm.cpu.per_core = vec![CpuCoreTick {
+            total_pct: 15.0,
+            ..Default::default()
+        }];
+        store.record(2.0, &s_dimm);
+        assert_eq!(store.temp_mem.latest().map(|(_, v)| v), Some(44.5));
+
+        // Prefers fans.memory_temp_c when both exist.
+        let mut s_fans = TelemetrySnapshot::default();
+        s_fans.fans.memory_temp_c = Some(48.0);
+        s_fans.mem.dimm_temp_c = Some(45.0);
+        s_fans.cpu.per_core = vec![CpuCoreTick {
+            total_pct: 20.0,
+            ..Default::default()
+        }];
+        store.record(3.0, &s_fans);
+        assert_eq!(store.temp_mem.latest().map(|(_, v)| v), Some(48.0));
+
+        // Per-core ring must hold at least 120 samples (no truncation at legacy 90 cap).
+        for i in 4..=140 {
+            let mut s = TelemetrySnapshot::default();
+            s.cpu.per_core = vec![CpuCoreTick {
+                total_pct: (i % 100) as f64,
+                ..Default::default()
+            }];
+            store.record(i as f64, &s);
+        }
+        assert!(
+            store.cores[&0].len() >= 120,
+            "expected >= 120 per-core samples, got {}",
+            store.cores[&0].len()
         );
     }
 }

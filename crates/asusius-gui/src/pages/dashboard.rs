@@ -1209,6 +1209,7 @@ impl DashboardPage {
         }
 
         let temp_unit = load_prefs().temp_unit;
+        hero_dgpu_chart.set_temp_unit(&temp_unit);
 
         let mut page = Self {
             root: monitor_scroll_page(&root_box),
@@ -1950,6 +1951,7 @@ impl PageWidget for DashboardPage {
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
         if self.temp_unit != temp_unit {
             self.temp_unit = temp_unit.to_string();
+            self.hero_dgpu_chart.set_temp_unit(&self.temp_unit);
             self.sync_temp_labels();
         }
         let dgpu_awake = snap.dgpu.present

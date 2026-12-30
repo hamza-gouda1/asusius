@@ -398,13 +398,14 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
         pangocairo::functions::show_layout(cr, &layout);
     }
 
-    for temp in [20, 40, 60, 80, 100] {
-        let x = (pl + ((f64::from(temp) - 20.0) / 90.0) * pw).round() + 0.5;
+    for temp_c in [20, 40, 60, 80, 100] {
+        let x = (pl + ((f64::from(temp_c) - 20.0) / 90.0) * pw).round() + 0.5;
         cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
         cr.move_to(x, pt_m);
         cr.line_to(x, pt_m + ph);
         let _ = cr.stroke();
-        layout.set_text(&format!("{temp}°"));
+        let disp = temp_value(f64::from(temp_c), &st.temp_unit).round();
+        layout.set_text(&format!("{disp:.0}°"));
         let (lw, _) = layout.pixel_size();
         cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, pal.dim.a);
         cr.move_to((x - (lw as f64) * 0.5).round(), (pt_m + ph + 6.0).round());
@@ -524,7 +525,8 @@ fn draw_fan_curve(cr: &cairo::Context, w: f64, h: f64, st: &FanCanvasState) {
         let pt = st.points[st.selected];
         let (px, py) = pts[st.selected];
         layout.set_font_description(Some(&sans_font_desc(10.0, true)));
-        layout.set_text(&format!("{}° · {:.0}%", pt.temp, pwm_to_pct(pt.pwm)));
+        let disp_pt = temp_value(pt.temp as f64, &st.temp_unit).round();
+        layout.set_text(&format!("{disp_pt:.0}° · {:.0}%", pwm_to_pct(pt.pwm)));
         let (tw, th) = layout.pixel_size();
         let (twf, thf) = (f64::from(tw), f64::from(th));
         let (bx, by) = bubble_rect(px, py, twf, thf, pl, pt_m, pl + pw, pt_m + ph);
@@ -2715,7 +2717,9 @@ struct HistoryChartState {
     empty: bool,
     plot_right: f64,
     kb_t: Option<f64>,
+    hover_t: Option<f64>,
     cursor_idx: Option<usize>,
+    sample_times: Vec<f64>,
     gap_step: [f64; 3],
 }
 
@@ -2759,17 +2763,60 @@ impl HistoryChart {
             empty: true,
             plot_right: HC_LEFT_PAD + 100.0,
             kb_t: None,
+            hover_t: None,
             cursor_idx: None,
+            sample_times: Vec::new(),
             gap_step: [f64::INFINITY; 3],
         }));
 
         connect_style_redraw(&area);
 
-        // Native tooltip readout for pointer hover and keyboard cursor
+        // Coalesced pointer hover vertical guide (zero allocs)
+        let motion = gtk4::EventControllerMotion::new();
+        let st_m = Rc::clone(&state);
+        motion.connect_motion(glib::clone!(
+            #[weak]
+            area,
+            move |_, x, _| {
+                let changed = {
+                    let mut st = st_m.borrow_mut();
+                    if st.empty || st.sample_times.is_empty() || x < HC_LEFT_PAD || x > st.plot_right {
+                        st.hover_t.take().is_some()
+                    } else {
+                        let t0 = st.t_end - st.span_s;
+                        let width = (st.plot_right - HC_LEFT_PAD).max(1.0);
+                        let raw = t0 + (x - HC_LEFT_PAD) * st.span_s / width;
+                        let snapped = nearest_time(&st.sample_times, raw);
+                        if st.hover_t != Some(snapped) {
+                            st.hover_t = Some(snapped);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if changed {
+                    area.queue_draw();
+                }
+            }
+        ));
+        let st_l = Rc::clone(&state);
+        motion.connect_leave(glib::clone!(
+            #[weak]
+            area,
+            move |_| {
+                if st_l.borrow_mut().hover_t.take().is_some() {
+                    area.queue_draw();
+                }
+            }
+        ));
+        area.add_controller(motion);
+
+        // Native tooltip readout for pointer hover and keyboard cursor (uses cached sample_times)
         let st_t = Rc::clone(&state);
         area.connect_query_tooltip(move |_, x, _y, keyboard, tooltip| {
             let st = st_t.borrow();
-            if st.empty {
+            if st.empty || st.sample_times.is_empty() {
                 return false;
             }
             if !keyboard && (f64::from(x) < HC_LEFT_PAD || f64::from(x) > st.plot_right) {
@@ -2777,22 +2824,18 @@ impl HistoryChart {
             }
             let t0 = st.t_end - st.span_s;
             let width = (st.plot_right - HC_LEFT_PAD).max(1.0);
-            let times = collect_sample_times(&st.series, t0, st.t_end);
-            if times.is_empty() {
-                return false;
-            }
             let target_t = if keyboard {
                 st.kb_t
-                    .unwrap_or_else(|| *times.last().unwrap_or(&st.t_end))
+                    .unwrap_or_else(|| *st.sample_times.last().unwrap_or(&st.t_end))
             } else {
                 let raw = t0 + (f64::from(x) - HC_LEFT_PAD) * st.span_s / width;
-                let nearest = nearest_time(&times, raw);
+                let nearest = nearest_time(&st.sample_times, raw);
                 if (nearest - raw).abs() > st.span_s * 10.0 / width {
                     return false;
                 }
                 nearest
             };
-            let snapped = nearest_time(&times, target_t);
+            let snapped = nearest_time(&st.sample_times, target_t);
             let text = format_history_tooltip(&st.series, snapped);
             tooltip.set_text(Some(&text));
             true
@@ -2916,9 +2959,13 @@ impl HistoryChart {
             st.series = series;
             st.states = states;
             st.empty = !has_pts;
+            st.sample_times = collect_sample_times(&st.series, t_end - span, t_end);
             if st.empty || st.kb_t.is_some_and(|t| t < t_end - span || t > t_end) {
                 st.kb_t = None;
                 st.cursor_idx = None;
+            }
+            if st.empty {
+                st.hover_t = None;
             }
             self.area.set_focusable(!st.empty);
             self.area.set_can_focus(!st.empty);
@@ -3286,6 +3333,22 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
 
         if let Some((lo, hi)) = axes[i] {
             let vspan = (hi - lo).max(1e-6);
+            // Draw crisp dashed 0 W reference baseline when Power band spans negative & positive
+            if i == 1 && lo < 0.0 && hi > 0.0 {
+                let y0 = (band_y + (1.0 - (0.0 - lo) / vspan) * band_h).floor() + 0.5;
+                cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.45);
+                cr.set_line_width(1.0);
+                cr.set_dash(&[3.0, 3.0], 0.0);
+                cr.move_to(HC_LEFT_PAD, y0);
+                cr.line_to(plot_r, y0);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+            let base_y = if i == 1 && lo < 0.0 && hi > 0.0 {
+                band_y + (1.0 - (0.0 - lo) / vspan) * band_h
+            } else {
+                band_y + band_h
+            };
             let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
             let mut cur_run: Vec<(f64, f64)> = Vec::new();
             let mut prev_t: Option<f64> = None;
@@ -3317,7 +3380,6 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
                 if run.is_empty() {
                     continue;
                 }
-                let base_y = band_y + band_h;
                 cr.move_to(run[0].0, run[0].1);
                 for &(px, py) in run.iter().skip(1) {
                     cr.line_to(px, py);
@@ -3326,10 +3388,10 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
                     cr.line_to(run.last().unwrap().0, base_y);
                     cr.line_to(run[0].0, base_y);
                     cr.close_path();
-                    let grad = cairo::LinearGradient::new(0.0, band_y, 0.0, base_y);
-                    let top_a = if dark { 0.30 } else { 0.18 };
+                    let grad = cairo::LinearGradient::new(0.0, band_y, 0.0, band_y + band_h);
+                    let top_a = if dark { 0.24 } else { 0.14 };
                     grad.add_color_stop_rgba(0.0, col.r, col.g, col.b, top_a);
-                    grad.add_color_stop_rgba(1.0, col.r, col.g, col.b, top_a * 0.2);
+                    grad.add_color_stop_rgba(1.0, col.r, col.g, col.b, top_a * 0.18);
                     let _ = cr.set_source(&grad);
                     let _ = cr.fill();
 
@@ -3338,7 +3400,7 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
                         cr.line_to(px, py);
                     }
                     cr.set_source_rgb(col.r, col.g, col.b);
-                    cr.set_line_width(1.4);
+                    cr.set_line_width(1.6);
                     cr.set_line_join(cairo::LineJoin::Round);
                     cr.set_line_cap(cairo::LineCap::Round);
                     let _ = cr.stroke();
@@ -3381,12 +3443,15 @@ fn draw_history_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut HistoryChart
         pangocairo::functions::show_layout(cr, &layout);
     }
 
-    if let Some(kt) = st.kb_t.filter(|&t| t >= t0 && t <= t1) {
-        let kx = (HC_LEFT_PAD + ((kt - t0) / span) * pw).round() + 0.5;
-        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.80);
-        cr.set_line_width(1.2);
+    if let Some(kt) = st.kb_t.or(st.hover_t).filter(|&t| t >= t0 && t <= t1) {
+        let kx = (HC_LEFT_PAD + ((kt - t0) / span) * pw).floor() + 0.5;
+        let _ = cr.save();
+        cr.set_antialias(cairo::Antialias::None);
+        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.72);
+        cr.set_line_width(1.0);
         cr.move_to(kx, plot_top);
         cr.line_to(kx, bot_y);
         let _ = cr.stroke();
+        let _ = cr.restore();
     }
 }

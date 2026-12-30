@@ -75,7 +75,7 @@ impl ChartSeriesSpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChartRefLine {
     pub value: f64,
     pub label: Option<String>,
@@ -447,6 +447,9 @@ impl Chart {
 
     pub fn set_reference_lines(&self, lines: Vec<ChartRefLine>) {
         let mut st = self.state.borrow_mut();
+        if st.ref_lines == lines {
+            return;
+        }
         st.ref_lines = lines;
         st.data_serial = st.data_serial.wrapping_add(1);
         st.static_cache = None;

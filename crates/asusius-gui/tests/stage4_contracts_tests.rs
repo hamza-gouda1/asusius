@@ -545,3 +545,21 @@ fn embedded_png_app_icon_is_valid_and_compact() {
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(png.len() < 32_768);
 }
+
+#[test]
+fn monitor_chart_palette_and_series_contracts() {
+    let battery_src = include_str!("../src/pages/battery.rs");
+    assert!(
+        battery_src.contains("ChartSeriesSpec::new(\"Health\", \"sage\", true, false)"),
+        "battery wear_chart should use palette key 'sage'"
+    );
+    assert!(
+        !battery_src.contains("ChartSeriesSpec::new(\"Health\", \"green\""),
+        "battery wear_chart must not use undefined palette key 'green'"
+    );
+    let fanmon_src = include_str!("../src/pages/fanmon.rs");
+    assert!(
+        fanmon_src.contains("&store.temp_mem"),
+        "fanmon Memory series should bind to &store.temp_mem"
+    );
+}

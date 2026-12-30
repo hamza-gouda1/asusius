@@ -19,17 +19,19 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
+use crate::chartmath::AxisScaleKind;
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartRefLine, ChartSeriesSpec};
 use crate::pages::{
     action_button, clear_pref_group_rows, confirm_dialog, esc, hero_header, monitor_note,
     monitor_panel, monitor_scroll_page, pill_label, set_pill_tone, stat_cell, stat_strip,
     PageContext,
 };
+use crate::prefs::load_prefs;
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{
     classify_dgpu_culprits, fmt_bytes, fmt_duration, fmt_percent, fmt_rpm, fmt_temp, fmt_watts,
-    gpu_vendor_title,
+    gpu_vendor_title, temp_value,
 };
 
 const DGPU_LOST_TEXT: &str = "GPU unavailable: the NVIDIA driver lost the GPU (runtime power error). A restart usually recovers it.";
@@ -279,8 +281,10 @@ pub struct DgpuPage {
     top_strip_vals: Vec<gtk4::Label>,
     util_chart: Chart,
     vram_chart: Chart,
-    clocks_chart: Chart,
-    thermals_chart: Chart,
+    gr_clock_chart: Chart,
+    mem_clock_chart: Chart,
+    temp_chart: Chart,
+    power_chart: Chart,
     video_panel: gtk4::Box,
     video_chart: Chart,
     stats: StatCells,
@@ -476,39 +480,88 @@ impl DgpuPage {
         vram_panel.append(vram_chart.widget());
         awake_box.append(&vram_panel);
 
-        // Clocks MHz panel
-        let clocks_legend = legend_widget(&[
-            ("Graphics MHz", "primary", None),
-            ("Memory MHz", "gold", None),
-        ]);
-        let (clocks_panel, _) = monitor_panel("Clocks", None, Some(clocks_legend.upcast_ref()));
-        let clocks_chart = Chart::new(
+        let temp_unit = load_prefs().temp_unit;
+
+        // Split Clocks panel (Graphics vs Memory on independent scales)
+        let (clocks_panel, _) = monitor_panel("Clocks", None, None);
+        clocks_panel.append(&legend_widget(&[("Graphics MHz", "primary", Some(&[]))]));
+        let gr_clock_chart = Chart::new(
             monitor_chart_cfg(None, Some(0.0), 1000.0, " MHz", false),
-            vec![
-                ChartSeriesSpec::new("Graphics", "primary", true, false),
-                ChartSeriesSpec::new("Memory", "gold", false, false),
-            ],
+            vec![ChartSeriesSpec::new("Graphics", "primary", true, false)],
             420,
-            125,
+            96,
         );
-        clocks_panel.append(clocks_chart.widget());
+        clocks_panel.append(gr_clock_chart.widget());
+        clocks_panel.append(&legend_widget(&[("Memory MHz", "gold", Some(&[]))]));
+        let mem_clock_chart = Chart::new(
+            monitor_chart_cfg(None, Some(0.0), 1000.0, " MHz", false),
+            vec![ChartSeriesSpec::new("Memory", "gold", true, false)],
+            420,
+            96,
+        );
+        clocks_panel.append(mem_clock_chart.widget());
+        {
+            let other = mem_clock_chart.clone();
+            gr_clock_chart.set_on_hover_ts(move |ts| {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            });
+        }
+        {
+            let other = gr_clock_chart.clone();
+            mem_clock_chart.set_on_hover_ts(move |ts| {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            });
+        }
         awake_box.append(&clocks_panel);
 
-        // Temperature & Power panel
-        let therm_legend =
-            legend_widget(&[("°C", "rose", Some(&[])), ("W", "gold", Some(&[5.0, 3.0]))]);
-        let (therm_panel, _) =
-            monitor_panel("Temperature & Power", None, Some(therm_legend.upcast_ref()));
-        let thermals_chart = Chart::new(
-            monitor_chart_cfg(None, Some(0.0), 40.0, "", false),
-            vec![
-                ChartSeriesSpec::new("Temp °C", "rose", false, false),
-                ChartSeriesSpec::new("Power W", "gold", false, true).with_pattern(vec![5.0, 3.0]),
-            ],
+        // Split Temperature & Power panel (independent units & scales, °F-aware)
+        let (therm_panel, _) = monitor_panel("Temperature & Power", None, None);
+        therm_panel.append(&legend_widget(&[("Temperature", "rose", Some(&[]))]));
+        let mut temp_cfg = monitor_chart_cfg(Some((20.0, 100.0)), Some(0.0), 20.0, "°", false);
+        temp_cfg.scale_kind = if temp_unit == "F" {
+            AxisScaleKind::FahrenheitFromCelsius
+        } else {
+            AxisScaleKind::Decimal
+        };
+        let temp_chart = Chart::new(
+            temp_cfg,
+            vec![ChartSeriesSpec::new("Temp", "rose", true, false)],
             420,
-            125,
+            105,
         );
-        therm_panel.append(thermals_chart.widget());
+        Self::apply_temp_formatter(&temp_chart, &temp_unit);
+        therm_panel.append(temp_chart.widget());
+        therm_panel.append(&legend_widget(&[("Power (W)", "gold", Some(&[]))]));
+        let power_chart = Chart::new(
+            monitor_chart_cfg(None, Some(0.0), 25.0, " W", false),
+            vec![ChartSeriesSpec::new("Power", "gold", true, false)],
+            420,
+            105,
+        );
+        power_chart.set_formatter(|v| {
+            if (v - v.round()).abs() < 0.05 {
+                format!("{v:.0} W")
+            } else {
+                format!("{v:.1} W")
+            }
+        });
+        therm_panel.append(power_chart.widget());
+        {
+            let other = power_chart.clone();
+            temp_chart.set_on_hover_ts(move |ts| {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            });
+        }
+        {
+            let other = temp_chart.clone();
+            power_chart.set_on_hover_ts(move |ts| {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            });
+        }
         awake_box.append(&therm_panel);
 
         // Processes panel
@@ -581,15 +634,17 @@ impl DgpuPage {
             top_strip_vals,
             util_chart,
             vram_chart,
-            clocks_chart,
-            thermals_chart,
+            gr_clock_chart,
+            mem_clock_chart,
+            temp_chart,
+            power_chart,
             video_panel,
             video_chart,
             stats,
             procs,
             culprits_grp,
             culprit_rows: vec![init_w],
-            temp_unit: "C".into(),
+            temp_unit,
             last_snap: None,
             last_active_dgpu: None,
             last_active_ts: None,
@@ -605,16 +660,30 @@ impl DgpuPage {
         page
     }
 
+    fn apply_temp_formatter(chart: &Chart, unit: &str) {
+        let u = unit.to_string();
+        chart.set_scale_kind(if u == "F" {
+            AxisScaleKind::FahrenheitFromCelsius
+        } else {
+            AxisScaleKind::Decimal
+        });
+        chart.set_formatter(move |v| {
+            let conv = temp_value(v, &u);
+            let sym = if u == "F" { "°F" } else { "°C" };
+            format!("{conv:.0}{sym}")
+        });
+    }
+
     fn sync_charts(&mut self) {
         let store_arc = self.ctx.hub.telemetry_store();
         if let Ok(store) = store_arc.lock() {
             let _ = store.latest_mono_t;
             self.util_chart.sync_from_rings(&[&store.dgpu_util]);
             self.vram_chart.sync_from_rings(&[&store.dgpu_vram_pct]);
-            self.clocks_chart
-                .sync_from_rings(&[&store.dgpu_gr_mhz, &store.dgpu_mem_mhz]);
-            self.thermals_chart
-                .sync_from_rings(&[&store.dgpu_temp, &store.dgpu_power]);
+            self.gr_clock_chart.sync_from_rings(&[&store.dgpu_gr_mhz]);
+            self.mem_clock_chart.sync_from_rings(&[&store.dgpu_mem_mhz]);
+            self.temp_chart.sync_from_rings(&[&store.dgpu_temp]);
+            self.power_chart.sync_from_rings(&[&store.dgpu_power]);
             self.video_chart
                 .sync_from_rings(&[&store.dgpu_enc, &store.dgpu_dec]);
             if !store.dgpu_enc.is_empty() || !store.dgpu_dec.is_empty() {
@@ -664,8 +733,19 @@ impl DgpuPage {
 
         self.stats.set("temp", &fmt_temp(d.temp_c, &self.temp_unit));
         let power_txt = match d.power_limit_w {
-            Some(lim) => format!("{} (Limit {})", fmt_watts(d.power_w), fmt_watts(Some(lim))),
-            None => format!("{} (Limit N/A)", fmt_watts(d.power_w)),
+            Some(lim) => {
+                self.power_chart.set_reference_lines(vec![ChartRefLine {
+                    value: lim,
+                    label: Some(format!("Limit {lim:.0} W")),
+                    color: "muted",
+                    dashed: true,
+                }]);
+                format!("{} (Limit {})", fmt_watts(d.power_w), fmt_watts(Some(lim)))
+            }
+            None => {
+                self.power_chart.set_reference_lines(Vec::new());
+                format!("{} (Limit N/A)", fmt_watts(d.power_w))
+            }
         };
         self.stats.set("power", &power_txt);
         self.stats.set(
@@ -923,7 +1003,10 @@ impl PageWidget for DgpuPage {
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
-        self.temp_unit = temp_unit.to_string();
+        if self.temp_unit != temp_unit {
+            self.temp_unit = temp_unit.to_string();
+            Self::apply_temp_formatter(&self.temp_chart, &self.temp_unit);
+        }
         self.last_snap = Some(snap.clone());
         self.sync_charts();
         self.apply_snapshot(snap);
@@ -931,6 +1014,7 @@ impl PageWidget for DgpuPage {
 
     fn on_temp_unit_changed(&mut self, unit: &str) {
         self.temp_unit = unit.to_string();
+        Self::apply_temp_formatter(&self.temp_chart, &self.temp_unit);
         if let Some(snap) = self.last_snap.clone() {
             self.apply_snapshot(&snap);
         }

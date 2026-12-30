@@ -1110,7 +1110,7 @@ impl BatteryPage {
         };
         let wear_chart = Chart::sparkline(
             wear_cfg,
-            vec![ChartSeriesSpec::new("Health", "green", true, false)],
+            vec![ChartSeriesSpec::new("Health", "sage", true, false)],
             38,
         );
         wear_chart.set_empty_state(ChartEmptyState::ReadingSensors);

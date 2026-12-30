@@ -16,7 +16,8 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
+use crate::chartmath::AxisScaleKind;
+use crate::charts::{legend_swatch_style, legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
     a11y_name, esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_strip,
     PageContext,
@@ -69,23 +70,26 @@ impl IfaceCard {
         let rates_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
         rates_row.set_homogeneous(true);
 
-        let make_rate_col = |caption: &str| -> (gtk4::Box, gtk4::Label) {
+        let make_rate_col = |caption: &str, role: &'static str, pat: Option<&'static [f64]>, filled: bool| -> (gtk4::Box, gtk4::Label) {
             let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            let cap_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            cap_row.append(&legend_swatch_style(role, pat, filled));
             let cap = gtk4::Label::new(Some(caption));
             cap.add_css_class("stat-caption");
             cap.set_xalign(0.0);
+            cap_row.append(&cap);
             let val = gtk4::Label::new(Some("–"));
             val.add_css_class("stat-value");
             val.add_css_class("numeric");
             val.set_xalign(0.0);
             val.set_wrap(true);
             val.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-            col.append(&cap);
+            col.append(&cap_row);
             col.append(&val);
             (col, val)
         };
-        let (rx_col, rx_big) = make_rate_col("Receive");
-        let (tx_col, tx_big) = make_rate_col("Send");
+        let (rx_col, rx_big) = make_rate_col("Receive", "primary", None, true);
+        let (tx_col, tx_big) = make_rate_col("Send", "gold", Some(&[5.0, 3.0]), false);
         rates_row.append(&rx_col);
         rates_row.append(&tx_col);
         panel.append(&rates_row);
@@ -96,14 +100,23 @@ impl IfaceCard {
                 sample_interval_s: 0.5,
                 y_fixed: None,
                 y_floor: Some(0.0),
-                min_span: 100_000.0,
-                unit_suffix: " B/s".into(),
+                min_span: if use_bits { 125_000.0 } else { 65_536.0 },
+                unit_suffix: if use_bits {
+                    " b/s".into()
+                } else {
+                    " B/s".into()
+                },
                 monitor: true,
+                scale_kind: if use_bits {
+                    AxisScaleKind::DecimalBits
+                } else {
+                    AxisScaleKind::BinaryBytes
+                },
                 ..ChartConfig::default()
             },
             vec![
                 ChartSeriesSpec::new("Receive", "primary", true, false),
-                ChartSeriesSpec::new("Send", "gold", false, false),
+                ChartSeriesSpec::new("Send", "gold", false, false).with_pattern(vec![5.0, 3.0]),
             ],
             360,
             110,
@@ -149,6 +162,11 @@ impl IfaceCard {
     }
 
     fn set_unit_mode(&self, use_bits: bool) {
+        self.chart.set_scale_kind(if use_bits {
+            AxisScaleKind::DecimalBits
+        } else {
+            AxisScaleKind::BinaryBytes
+        });
         self.chart.set_formatter(if use_bits {
             fmt_rate_bits
         } else {
@@ -350,7 +368,10 @@ impl NetworkPage {
         pills_box.append(&virtual_chk);
         body.append(&header_box);
 
-        let agg_legend = legend_widget(&[("Receive", "primary", None), ("Send", "gold", None)]);
+        let agg_legend = legend_widget(&[
+            ("Receive", "primary", Some(&[])),
+            ("Send", "gold", Some(&[5.0, 3.0])),
+        ]);
         let (agg_panel, _) = monitor_panel(
             "All physical interfaces",
             None,
@@ -363,14 +384,15 @@ impl NetworkPage {
                 sample_interval_s: 0.5,
                 y_fixed: None,
                 y_floor: Some(0.0),
-                min_span: 1_000_000.0,
+                min_span: 1_048_576.0,
                 unit_suffix: " B/s".into(),
                 monitor: true,
+                scale_kind: AxisScaleKind::BinaryBytes,
                 ..ChartConfig::default()
             },
             vec![
                 ChartSeriesSpec::new("Receive", "primary", true, false),
-                ChartSeriesSpec::new("Send", "gold", false, false),
+                ChartSeriesSpec::new("Send", "gold", false, false).with_pattern(vec![5.0, 3.0]),
             ],
             420,
             170,
@@ -440,6 +462,11 @@ impl NetworkPage {
                 let use_bits = b.is_active();
                 let mut st = in_rc.borrow_mut();
                 st.use_bits = use_bits;
+                st.agg_chart.set_scale_kind(if use_bits {
+                    AxisScaleKind::DecimalBits
+                } else {
+                    AxisScaleKind::BinaryBytes
+                });
                 st.agg_chart.set_formatter(if use_bits {
                     fmt_rate_bits
                 } else {
