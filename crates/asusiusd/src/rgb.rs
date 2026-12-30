@@ -196,7 +196,7 @@ pub fn parse_param_rgb(v: Option<&Value>, fallback: [u8; 3]) -> [u8; 3] {
     }
     if let Some(hex_str) = val.as_str() {
         let s = hex_str.trim().trim_start_matches('#');
-        if s.len() == 6 {
+        if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
             if let (Ok(r), Ok(g), Ok(b)) = (
                 u8::from_str_radix(&s[0..2], 16),
                 u8::from_str_radix(&s[2..4], 16),
@@ -1658,6 +1658,17 @@ mod tests {
         assert_eq!(
             &written[asusius_sys::hid::AURA_REPORT_LEN..asusius_sys::hid::AURA_REPORT_LEN + 2],
             &[0x5A, 0xB5]
+        );
+    }
+
+    #[test]
+    fn parse_param_rgb_handles_6byte_non_ascii_without_panic() {
+        let fb = [1, 2, 3];
+        assert_eq!(parse_param_rgb(Some(&serde_json::json!("日本語")), fb), fb);
+        assert_eq!(parse_param_rgb(Some(&serde_json::json!("ééé")), fb), fb);
+        assert_eq!(
+            parse_param_rgb(Some(&serde_json::json!("#1a2B3c")), fb),
+            [0x1a, 0x2b, 0x3c]
         );
     }
 }

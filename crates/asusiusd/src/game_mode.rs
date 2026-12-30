@@ -330,6 +330,8 @@ impl GameModeController {
             if matches!(rec, GameModeTransition::RecoveredCrash(_)) {
                 return rec;
             }
+            // Never overwrite an unresolved crash-recovery snapshot with a new Game Mode session.
+            return GameModeTransition::Unchanged;
         }
         let on_ac = sysfs.on_ac();
         let disallowed_battery = cfg.require_ac && on_ac == Some(false);
@@ -358,6 +360,18 @@ impl GameModeController {
                     );
                     if write_json_atomic(&self.snapshot_path, &snap, true).is_ok() {
                         self.apply_scenario(sc, &mut snap, sysfs, dbus).await;
+                        let any_applied = self.last_apply_plan.as_ref().is_some_and(|p| {
+                            p.steps
+                                .iter()
+                                .any(|s| s.status == ScenarioFieldStatus::Applied)
+                        });
+                        if !any_applied {
+                            let _ = fs::remove_file(&self.snapshot_path);
+                            return GameModeTransition::Failed(format!(
+                                "No settings could be applied for preset '{}'.",
+                                sc.name
+                            ));
+                        }
                         let _ = write_json_atomic(&self.snapshot_path, &snap, true);
                         self.active = Some(snap);
                         return GameModeTransition::Activated(sc.id.clone());
@@ -436,6 +450,14 @@ impl GameModeController {
         dbus: &dyn DbusTransport,
         now_s: f64,
     ) -> GameModeTransition {
+        if self.pending_recovery && self.active.is_none() {
+            let rec = self.recover_on_startup(sysfs, dbus).await;
+            if !matches!(rec, GameModeTransition::RecoveredCrash(_)) {
+                return GameModeTransition::Failed(
+                    "Couldn't recover the previous interrupted preset; refusing to overwrite its recovery snapshot.".into(),
+                );
+            }
+        }
         let mut had_prev = false;
         if let Some(prev) = self.active.take() {
             let prev_rep = self.apply_restore(&prev, sysfs, dbus).await;

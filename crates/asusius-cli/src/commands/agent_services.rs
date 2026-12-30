@@ -243,8 +243,12 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
                 None => None,
             };
             let mut acc = AgentAccess::load_or_default(&acc_p);
-            acc.enabled = lvl != AccessLevel::None;
-            acc.level = lvl;
+            if enable_high_risk && disable_high_risk {
+                return (
+                    1,
+                    "error: cannot pass both --enable-high-risk and --disable-high-risk".into(),
+                );
+            }
             if enable_high_risk {
                 acc.high_risk_tools = true;
             } else if disable_high_risk {
@@ -253,6 +257,15 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
             if let Some(s) = dur_s {
                 if let Err(e) = acc.grant_standing(lvl, s, now) {
                     return (1, format!("error: {e}"));
+                }
+                acc.enabled = acc.effective_level(now) != AccessLevel::None;
+            } else {
+                acc.enabled = lvl != AccessLevel::None;
+                acc.level = lvl;
+                if let Some(sg) = acc.standing_grant.as_ref() {
+                    if sg.level > lvl || lvl == AccessLevel::None {
+                        acc.standing_grant = None;
+                    }
                 }
             }
             if let Err(e) = acc.save(&acc_p) {
@@ -372,9 +385,19 @@ pub fn run_agent(args: AgentArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, 
             } else {
                 rows.iter()
                     .map(|r| {
+                        let ts_disp = r
+                            .get("time")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                r.get("ts")
+                                    .and_then(|v| v.as_f64())
+                                    .map(|t| format!("{t:.0}"))
+                            })
+                            .unwrap_or_else(|| "-".into());
                         format!(
                             "{} {:<16} {:<10} {}",
-                            r.get("time").and_then(|v| v.as_str()).unwrap_or("-"),
+                            ts_disp,
                             r.get("client").and_then(|v| v.as_str()).unwrap_or("-"),
                             r.get("decision").and_then(|v| v.as_str()).unwrap_or("-"),
                             r.get("tool").and_then(|v| v.as_str()).unwrap_or("-")

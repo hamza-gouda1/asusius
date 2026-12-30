@@ -440,6 +440,7 @@ pub fn revoke_all_and_cancel(
     audit_p: &Path,
     now_s: f64,
 ) -> Result<usize> {
+    let _lock = crate::config::acquire_private_lock_blocking(&approvals_lock_path(approvals_p))?;
     let mut acc = AgentAccess::load_or_default(access_p);
     acc.revoke_all(now_s);
     acc.save(access_p)?;
@@ -500,16 +501,84 @@ pub fn save_approvals_file(path: &Path, q: &ApprovalQueueFile) -> Result<()> {
 }
 
 pub fn expire_approvals(q: &mut ApprovalQueueFile, now_s: f64) {
+    if !now_s.is_finite() {
+        for r in &mut q.requests {
+            if matches!(r.status.as_str(), "pending" | "approved") {
+                r.status = "expired".into();
+            }
+        }
+        return;
+    }
     for r in &mut q.requests {
-        if (r.status == "pending" && now_s >= r.expires_at)
-            || (r.status == "approved" && r.use_by.map(|u| now_s >= u).unwrap_or(false))
-        {
+        let pending_expired = r.status == "pending"
+            && (!r.expires_at.is_finite() || now_s >= r.expires_at || now_s < r.created_at);
+        let approved_expired =
+            r.status == "approved" && r.use_by.is_none_or(|u| !u.is_finite() || now_s >= u);
+        if pending_expired || approved_expired {
             r.status = "expired".into();
         }
     }
 }
 
+pub fn prune_approval_history(q: &mut ApprovalQueueFile, max_terminal: usize) {
+    let mut terminal_indices: Vec<usize> = q
+        .requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !matches!(r.status.as_str(), "pending" | "approved"))
+        .map(|(i, _)| i)
+        .collect();
+    if terminal_indices.len() > max_terminal {
+        let drop_count = terminal_indices.len() - max_terminal;
+        terminal_indices.truncate(drop_count);
+        let drop_set: std::collections::BTreeSet<usize> = terminal_indices.into_iter().collect();
+        let mut idx = 0usize;
+        q.requests.retain(|_| {
+            let keep = !drop_set.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+}
+
+pub fn generate_approval_id() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return hex_lower(&buf);
+        }
+    }
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    hex_lower(&(ns ^ (pid << 32) ^ seq.wrapping_mul(0x9e3779b97f4a7c15)).to_le_bytes())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+pub fn approvals_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("agent-approvals.json");
+    path.with_file_name(format!(".{name}.lock"))
+}
+
 pub fn decide_approval(path: &Path, id: &str, approve: bool, now_s: f64) -> Result<ApprovalEntry> {
+    let _lock = crate::config::acquire_private_lock_blocking(&approvals_lock_path(path))?;
     let mut q = load_approvals_file(path);
     expire_approvals(&mut q, now_s);
     let idx = q
@@ -534,6 +603,7 @@ pub fn decide_approval(path: &Path, id: &str, approve: bool, now_s: f64) -> Resu
         entry.use_by = None;
     }
     let decided = entry.clone();
+    prune_approval_history(&mut q, 200);
     save_approvals_file(path, &q)?;
     Ok(decided)
 }
@@ -645,5 +715,74 @@ impl AgentStoreWatcher {
             &self.audit_path,
             now_s,
         ))
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn approval_ids_are_unique_and_expiry_fails_closed() {
+        let a = generate_approval_id();
+        let b = generate_approval_id();
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, b);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+
+        let mut q = ApprovalQueueFile {
+            version: 1,
+            requests: vec![
+                ApprovalEntry {
+                    id: "1".into(),
+                    tool: "set_profile".into(),
+                    tier: "basic".into(),
+                    params: serde_json::json!({}),
+                    params_hash: "h".into(),
+                    summary: "s".into(),
+                    reason: "r".into(),
+                    client: "c".into(),
+                    session: "s".into(),
+                    created_at: 200.0,
+                    expires_at: 500.0,
+                    status: "pending".into(),
+                    decided_at: None,
+                    decided_by: None,
+                    use_by: None,
+                    used_at: None,
+                    execution_status: None,
+                    execution_detail: None,
+                },
+                ApprovalEntry {
+                    id: "2".into(),
+                    tool: "set_profile".into(),
+                    tier: "basic".into(),
+                    params: serde_json::json!({}),
+                    params_hash: "h".into(),
+                    summary: "s".into(),
+                    reason: "r".into(),
+                    client: "c".into(),
+                    session: "s".into(),
+                    created_at: 10.0,
+                    expires_at: 50.0,
+                    status: "approved".into(),
+                    decided_at: Some(20.0),
+                    decided_by: Some("user".into()),
+                    use_by: None,
+                    used_at: None,
+                    execution_status: None,
+                    execution_detail: None,
+                },
+            ],
+        };
+        expire_approvals(&mut q, 100.0);
+        assert_eq!(
+            q.requests[0].status, "expired",
+            "backward clock must expire pending"
+        );
+        assert_eq!(
+            q.requests[1].status, "expired",
+            "approved without use_by must expire"
+        );
     }
 }

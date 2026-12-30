@@ -207,37 +207,39 @@ impl StatusTracker {
     }
 }
 
-/// Metadata (`mtime`, `len`) watcher for hot-reloading `config.json` without restarts.
+/// Metadata (`mtime`, `len`, `ino`, `ctime_nsec`) watcher for hot-reloading `config.json`.
 pub struct ConfigWatcher {
     path: PathBuf,
-    last_mtime: Option<SystemTime>,
-    last_len: Option<u64>,
+    last_stat: (Option<SystemTime>, Option<u64>, Option<u64>, Option<i64>),
 }
 
 impl ConfigWatcher {
     pub fn new(path: PathBuf) -> Self {
-        let (last_mtime, last_len) = Self::stat(&path);
         Self {
+            last_stat: Self::stat(&path),
             path,
-            last_mtime,
-            last_len,
         }
     }
 
-    fn stat(path: &Path) -> (Option<SystemTime>, Option<u64>) {
+    fn stat(path: &Path) -> (Option<SystemTime>, Option<u64>, Option<u64>, Option<i64>) {
+        use std::os::unix::fs::MetadataExt;
         match std::fs::metadata(path) {
-            Ok(m) => (m.modified().ok(), Some(m.len())),
-            Err(_) => (None, None),
+            Ok(m) => (
+                m.modified().ok(),
+                Some(m.len()),
+                Some(m.ino()),
+                Some(m.ctime_nsec()),
+            ),
+            Err(_) => (None, None, None, None),
         }
     }
 
     pub fn poll_if_changed(&mut self, current: &AppConfig) -> Option<AppConfig> {
-        let (mtime, len) = Self::stat(&self.path);
-        if mtime == self.last_mtime && len == self.last_len {
+        let cur_stat = Self::stat(&self.path);
+        if cur_stat == self.last_stat {
             return None;
         }
-        self.last_mtime = mtime;
-        self.last_len = len;
+        self.last_stat = cur_stat;
         match AppConfig::load(Some(&self.path)) {
             Ok(loaded) => {
                 if &loaded != current {
@@ -2173,7 +2175,6 @@ async fn maybe_notify_updates(st_dir: &Path, report: &UpdatesReport) {
             }
         }
     }
-    let _ = write_json_atomic(&marker, &items, false);
     let count = report.update_count();
     let sec = report.security_count();
     let summary = if sec > 0 {
@@ -2199,7 +2200,7 @@ async fn maybe_notify_updates(st_dir: &Path, report: &UpdatesReport) {
         {
             let hints: BTreeMap<&str, zbus::Variant<'_>> = BTreeMap::new();
             let actions: Vec<&str> = Vec::new();
-            let _ = proxy
+            if proxy
                 .call::<_, _, u32>(
                     "Notify",
                     &(
@@ -2213,7 +2214,11 @@ async fn maybe_notify_updates(st_dir: &Path, report: &UpdatesReport) {
                         6000i32,
                     ),
                 )
-                .await;
+                .await
+                .is_ok()
+            {
+                let _ = write_json_atomic(&marker, &items, false);
+            }
         }
     }
 }

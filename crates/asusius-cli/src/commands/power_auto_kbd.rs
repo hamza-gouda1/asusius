@@ -651,7 +651,7 @@ pub fn run_daemon(args: DaemonArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32
                     .unwrap_or("—");
                 let eff = detail
                     .get("effects")
-                    .and_then(|e| e.get("active"))
+                    .and_then(|e| e.get("effect").or_else(|| e.get("active")))
                     .and_then(|x| x.as_str())
                     .unwrap_or("off");
                 format!(
@@ -1063,7 +1063,7 @@ pub fn run_automation(args: AutomationArgs, sysfs: &SysfsBackend, as_json: bool)
             (0, out)
         }
         AutomationSub::Log { tail } => {
-            let log_p = crate::scenario_state_dir(sysfs).join("automation.log");
+            let log_p = crate::scenario_state_dir(sysfs).join("daemon.log");
             let content = fs::read_to_string(&log_p).unwrap_or_default();
             let all: Vec<&str> = content.lines().collect();
             let start = all.len().saturating_sub(tail);

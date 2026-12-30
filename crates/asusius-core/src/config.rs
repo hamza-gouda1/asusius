@@ -1012,6 +1012,10 @@ pub fn acquire_private_lock(path: &Path) -> Result<Option<File>> {
     }
 }
 
+pub fn o_nofollow_flag() -> i32 {
+    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+}
+
 pub fn acquire_private_lock_blocking(path: &Path) -> Result<File> {
     if let Some(parent) = path.parent() {
         prepare_private_dir(parent)?;

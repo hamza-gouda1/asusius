@@ -404,8 +404,12 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
         }
         Command::Telemetry => {
             let (pct, st, w) = sysfs.read_battery_snapshot();
-            let prov = NvidiaSmiFallbackProvider::default();
-            let culprits = detect_dgpu_culprits_with(&sysfs, &prov);
+            let culprits = if sysfs.is_fake() || env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
+                detect_dgpu_culprits_with(&sysfs, &asusius_sys::nvml::NoopNvml)
+            } else {
+                let prov = NvidiaSmiFallbackProvider::default();
+                detect_dgpu_culprits_with(&sysfs, &prov)
+            };
             let cpu_temp_c = sysfs.read_cpu_temp_c();
             let fan_rpm = sysfs.read_fan_rpms();
             let profile = sysfs.get_profile().ok().map(|p| p.as_str().to_string());
@@ -643,8 +647,12 @@ pub fn run_with_sysfs(cli: Cli, sysfs: SysfsBackend) -> (i32, String) {
             }
         },
         Command::Culprits => {
-            let prov = NvidiaSmiFallbackProvider::default();
-            let rep = detect_dgpu_culprits_with(&sysfs, &prov);
+            let rep = if sysfs.is_fake() || env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
+                detect_dgpu_culprits_with(&sysfs, &asusius_sys::nvml::NoopNvml)
+            } else {
+                let prov = NvidiaSmiFallbackProvider::default();
+                detect_dgpu_culprits_with(&sysfs, &prov)
+            };
             let out = if as_json {
                 serde_json::to_string_pretty(&rep).unwrap_or_default()
             } else if !rep.present {
@@ -1512,7 +1520,7 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         });
     }
 
-    let raw = json!({
+    let mut raw = json!({
         "asusius_version": VERSION,
         "mode": if sysfs.is_fake() { "fake" } else { "hardware" },
         "os": read_os_pretty(sysfs.root()),
@@ -1538,9 +1546,27 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         "gpus": gpus,
         "capabilities": cap_map,
     });
-    let serialized = serde_json::to_string(&raw).unwrap_or_default();
-    let scrubbed = redact_hardware_report(&serialized, ctx);
-    serde_json::from_str(&scrubbed).unwrap_or(raw)
+    redact_json_strings(&mut raw, ctx);
+    raw
+}
+
+fn redact_json_strings(val: &mut Value, ctx: &RedactContext) {
+    match val {
+        Value::String(s) => {
+            *s = redact_hardware_report(s, ctx);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_json_strings(item, ctx);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                redact_json_strings(v, ctx);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn probe_cmd_first_line(bin: &str, args: &[&str], ctx: &RedactContext) -> Option<String> {
@@ -1807,7 +1833,8 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
     let ctx = RedactContext {
         home: env::var("HOME").ok(),
         user: env::var("USER").or_else(|_| env::var("LOGNAME")).ok(),
-        hostname: fs::read_to_string("/etc/hostname")
+        hostname: fs::read_to_string("/proc/sys/kernel/hostname")
+            .or_else(|_| fs::read_to_string("/etc/hostname"))
             .ok()
             .map(|s| s.trim().to_string()),
         serial_tokens: Vec::new(),
@@ -2280,5 +2307,31 @@ pub fn try_delegate_scenario_ipc(
         Ok(v) => Some(Ok(v)),
         Err(e) if e.starts_with("cannot connect to ") => None,
         Err(e) => Some(Err(e)),
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn redact_json_strings_preserves_structure_and_scrubs_values() {
+        let ctx = RedactContext {
+            home: Some("/home/alice".into()),
+            user: Some("alice".into()),
+            hostname: Some("testhost".into()),
+            serial_tokens: Vec::new(),
+        };
+        let mut val = json!({
+            "effects_error": "serial=12345 at /home/alice/cfg",
+            "nested": ["pci=0000:01:00.0", "host=testhost"]
+        });
+        redact_json_strings(&mut val, &ctx);
+        let eff = val["effects_error"].as_str().unwrap();
+        assert!(eff.contains("serial=<redacted>"), "{eff}");
+        assert!(!eff.contains("12345"), "{eff}");
+        assert!(!eff.contains("alice"), "{eff}");
+        assert_eq!(val["nested"][0].as_str().unwrap(), "pci=0000:01:00.0");
+        assert_eq!(val["nested"][1].as_str().unwrap(), "host=<hostname>");
     }
 }

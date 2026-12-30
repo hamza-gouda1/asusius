@@ -20,7 +20,8 @@ use asusius_core::config::{
     KNOWN_ARMOURY_ATTRS,
 };
 use asusius_core::mcp::{
-    params_hash, AgentAccess, ApprovalEntry, ApprovalQueueFile, RateLimiter, ToolTier,
+    approvals_lock_path, expire_approvals, generate_approval_id, params_hash,
+    prune_approval_history, AgentAccess, ApprovalEntry, ApprovalQueueFile, RateLimiter, ToolTier,
     APPROVED_TTL_S, GLOBAL_RATE_PER_MIN, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JSONRPC_RESOURCE_NOT_FOUND, MAX_ARGS_BYTES,
     MAX_PENDING_APPROVALS, MCP_LATEST_PROTOCOL, MCP_MAX_LINE_BYTES, MCP_SERVER_NAME,
@@ -963,8 +964,13 @@ impl McpServer {
                 (json!({"runs": runs}), false, "allowed")
             }
             "get_dgpu_culprits" => {
-                let prov = NvidiaSmiFallbackProvider::default();
-                let rep = detect_dgpu_culprits_with(&self.sysfs, &prov);
+                let rep =
+                    if self.sysfs.is_fake() || std::env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
+                        detect_dgpu_culprits_with(&self.sysfs, &asusius_sys::nvml::NoopNvml)
+                    } else {
+                        let prov = NvidiaSmiFallbackProvider::default();
+                        detect_dgpu_culprits_with(&self.sysfs, &prov)
+                    };
                 (
                     serde_json::to_value(rep).unwrap_or_else(|_| json!({})),
                     false,
@@ -1195,13 +1201,20 @@ impl McpServer {
         reason: &str,
         now: f64,
     ) -> Result<String, String> {
+        let _lock = asusius_core::config::acquire_private_lock_blocking(&approvals_lock_path(
+            &self.approvals_path,
+        ))
+        .map_err(|e| format!("approval lock failed: {e}"))?;
         let mut q = self.load_approvals();
+        expire_approvals(&mut q, now);
+        prune_approval_history(&mut q, 200);
         let pending_count = q.requests.iter().filter(|r| r.status == "pending").count();
         if pending_count >= MAX_PENDING_APPROVALS {
+            let _ = self.save_approvals(&q);
             return Err(format!("{MAX_PENDING_APPROVALS} requests already waiting"));
         }
         let ph = params_hash(spec.name, params);
-        let id = ph.chars().take(16).collect::<String>();
+        let id = generate_approval_id();
         let tier_str = match spec.tier {
             ToolTier::Read => "read",
             ToolTier::Basic => "basic",
@@ -1238,7 +1251,12 @@ impl McpServer {
         params: &Value,
         now: f64,
     ) -> Result<(), String> {
+        let _lock = asusius_core::config::acquire_private_lock_blocking(&approvals_lock_path(
+            &self.approvals_path,
+        ))
+        .map_err(|e| format!("approval lock failed: {e}"))?;
         let mut q = self.load_approvals();
+        expire_approvals(&mut q, now);
         let ph = params_hash(tool, params);
         let entry = q
             .requests
@@ -1251,7 +1269,7 @@ impl McpServer {
         if entry.session != self.session_id || entry.tool != tool || entry.params_hash != ph {
             return Err("approval parameters or session mismatch".into());
         }
-        if entry.use_by.map(|u| now >= u).unwrap_or(true) {
+        if entry.use_by.is_none_or(|u| !u.is_finite() || now >= u) {
             entry.status = "expired".into();
             let _ = self.save_approvals(&q);
             return Err("approval expired".into());
@@ -1262,6 +1280,11 @@ impl McpServer {
     }
 
     fn record_approval_outcome(&self, rid: &str, status: &str, detail: Option<&str>) {
+        let Ok(_lock) = asusius_core::config::acquire_private_lock_blocking(&approvals_lock_path(
+            &self.approvals_path,
+        )) else {
+            return;
+        };
         let mut q = self.load_approvals();
         if let Some(entry) = q.requests.iter_mut().find(|r| r.id == rid) {
             entry.execution_status = Some(status.into());
@@ -1515,7 +1538,7 @@ impl McpServer {
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
-            .custom_flags(0o400000)
+            .custom_flags(asusius_core::config::o_nofollow_flag())
             .mode(0o600)
             .open(&self.audit_path)
         {
@@ -1566,8 +1589,12 @@ impl McpServer {
 
     fn tool_telemetry(&self) -> Value {
         let (pct, st, w) = self.sysfs.read_battery_snapshot();
-        let prov = NvidiaSmiFallbackProvider::default();
-        let culprits = detect_dgpu_culprits_with(&self.sysfs, &prov);
+        let culprits = if self.sysfs.is_fake() || std::env::var_os("ASUSIUS_FAKE_WORLD").is_some() {
+            detect_dgpu_culprits_with(&self.sysfs, &asusius_sys::nvml::NoopNvml)
+        } else {
+            let prov = NvidiaSmiFallbackProvider::default();
+            detect_dgpu_culprits_with(&self.sysfs, &prov)
+        };
         json!({
             "cpu_temp_c": self.sysfs.read_cpu_temp_c(),
             "fan_rpm": self.sysfs.read_fan_rpms(),
@@ -1653,13 +1680,69 @@ impl McpServer {
 
     pub fn serve_stdio(&mut self) -> i32 {
         let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
         let mut stdout = std::io::stdout();
-        for line_res in stdin.lock().lines() {
-            let Ok(line) = line_res else { break };
+        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        loop {
+            buf.clear();
+            let mut too_long = false;
+            let mut eof = false;
+            loop {
+                let avail = match reader.fill_buf() {
+                    Ok([]) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(b) => b,
+                    Err(_) => return 0,
+                };
+                if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                    if !too_long {
+                        if buf.len() + nl > MCP_MAX_LINE_BYTES {
+                            too_long = true;
+                        } else {
+                            buf.extend_from_slice(&avail[..nl]);
+                        }
+                    }
+                    reader.consume(nl + 1);
+                    break;
+                }
+                let n = avail.len();
+                if !too_long {
+                    if buf.len() + n > MCP_MAX_LINE_BYTES {
+                        too_long = true;
+                        buf.clear();
+                    } else {
+                        buf.extend_from_slice(avail);
+                    }
+                }
+                reader.consume(n);
+            }
+            if eof && buf.is_empty() && !too_long {
+                break;
+            }
+            if too_long {
+                let resp = Self::err(Value::Null, -32700, "request line exceeds max bytes");
+                if let Ok(out) = serde_json::to_string(&resp) {
+                    if writeln!(stdout, "{out}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                let resp = Self::err(Value::Null, -32700, "invalid UTF-8 in request line");
+                if let Ok(out) = serde_json::to_string(&resp) {
+                    if writeln!(stdout, "{out}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+                continue;
+            };
             if line.trim().is_empty() {
                 continue;
             }
-            if let Some(resp) = self.handle_line(&line) {
+            if let Some(resp) = self.handle_line(line) {
                 if let Ok(out) = serde_json::to_string(&resp) {
                     if writeln!(stdout, "{out}").is_err() || stdout.flush().is_err() {
                         break;

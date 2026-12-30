@@ -220,17 +220,23 @@ pub async fn serve_client(
                     }
                     Err(e) => IpcResponse::err("0", "invalid_request", e.to_string()),
                 };
-                if let Ok(nd) = resp.to_ndjson() {
-                    if !matches!(
+                let nd = match resp.to_ndjson() {
+                    Ok(s) => s,
+                    Err(e) => IpcResponse::err("0", "frame_too_large", e.to_string())
+                        .to_ndjson()
+                        .unwrap_or_default(),
+                };
+                if !nd.is_empty()
+                    && !matches!(
                         tokio::time::timeout(
                             std::time::Duration::from_secs(5),
                             write_half.write_all(nd.as_bytes()),
                         )
                         .await,
                         Ok(Ok(()))
-                    ) {
-                        break;
-                    }
+                    )
+                {
+                    break;
                 }
             }
             ev_opt = async {
@@ -263,8 +269,11 @@ pub async fn serve_client(
                             serde_json::json!({"resync_required": true}),
                         );
                         if let Ok(nd) = lag_ev.to_ndjson() {
-                            let _ = write_half.write_all(nd.as_bytes()).await;
-                            let _ = write_half.flush().await;
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                                let _ = write_half.write_all(nd.as_bytes()).await;
+                                let _ = write_half.flush().await;
+                            })
+                            .await;
                         }
                         break;
                     }
