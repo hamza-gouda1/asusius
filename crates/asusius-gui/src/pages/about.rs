@@ -12,10 +12,12 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use asusius_core::config::runtime_dir;
-use asusius_core::models::{CapStatus, Capability};
+use asusius_core::models::{BatteryCapacityUnit, CapStatus, Capability};
 use asusius_core::quirks::{DmiInfo, QuirkRegistry};
 use asusius_core::sanitize::{redact_hardware_report, RedactContext};
-use asusius_sys::sampler::{StaticSystemInfo, TelemetrySnapshot};
+use asusius_sys::display::DisplayState;
+use asusius_sys::sampler::{DiskSample, StaticSystemInfo, TelemetrySnapshot};
+use asusius_sys::sysfs::BatteryHealthSummary;
 use gtk4::gio;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -24,6 +26,8 @@ use libadwaita::prelude::*;
 use crate::lean::{
     resolve_renderer_plan, DEFAULT_EGL_VENDOR_DIRS, DEFAULT_VULKAN_ICD_DIRS, RENDERER_ENV,
 };
+use crate::pages::cpu::clean_cpu_model;
+use crate::pages::igpu::clean_igpu_title;
 use crate::pages::{
     action_button, clear_pref_group_rows, esc, pill_label, prefs_scroll_page, wrap_group_title,
     PageContext,
@@ -31,6 +35,7 @@ use crate::pages::{
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::theme::app_icon_texture;
+use crate::viewmodels::fmt_bytes;
 
 pub const REPO_URL: &str = "https://github.com/hamza-gouda1/asusius";
 pub const ISSUES_URL: &str = "https://github.com/hamza-gouda1/asusius/issues";
@@ -165,6 +170,347 @@ fn read_os_pretty_name() -> String {
     std::env::consts::OS.to_string()
 }
 
+fn read_nvidia_module_version() -> Option<String> {
+    if is_fake_mode() {
+        return None;
+    }
+    let raw = std::fs::read_to_string("/sys/module/nvidia/version").ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn format_cache_mb(size_kb: u64) -> String {
+    if size_kb >= 1024 {
+        let mb = size_kb as f64 / 1024.0;
+        if (mb - mb.round()).abs() < 0.05 {
+            format!("{mb:.0} MiB")
+        } else {
+            format!("{mb:.1} MiB")
+        }
+    } else {
+        format!("{size_kb} KiB")
+    }
+}
+
+pub fn format_cpu_spec(info: Option<&StaticSystemInfo>) -> String {
+    let Some(s) = info else {
+        return "Detecting…".into();
+    };
+    let model = clean_cpu_model(&s.cpu_model);
+    let mut parts = vec![if model.is_empty() {
+        "Unknown processor".to_string()
+    } else {
+        model
+    }];
+    if s.cpu_cores_physical > 0 && s.cpu_cores_logical > 0 {
+        parts.push(format!(
+            "{} cores / {} threads",
+            s.cpu_cores_physical, s.cpu_cores_logical
+        ));
+    } else if s.cpu_cores_logical > 0 {
+        parts.push(format!("{} threads", s.cpu_cores_logical));
+    }
+    if let Some(l3) = s.cpu_caches.iter().find(|c| c.level == 3 && c.size_kb > 0) {
+        parts.push(format!("{} L3", format_cache_mb(l3.size_kb)));
+    }
+    parts.join(" · ")
+}
+
+pub fn format_mem_spec(
+    info: Option<&StaticSystemInfo>,
+    tele: Option<&TelemetrySnapshot>,
+) -> String {
+    let total = info
+        .map(|s| s.mem_total_bytes)
+        .filter(|&b| b > 0)
+        .or_else(|| tele.map(|t| t.mem.total_bytes).filter(|&b| b > 0));
+    let Some(total_b) = total else {
+        return "Detecting…".into();
+    };
+    let mut parts = vec![format!("{} RAM", fmt_bytes(total_b))];
+    let swap_total = info
+        .map(|s| s.swap_total_bytes)
+        .filter(|&b| b > 0)
+        .or_else(|| tele.map(|t| t.mem.swap_total_bytes).filter(|&b| b > 0))
+        .unwrap_or(0);
+    if swap_total > 0 {
+        let zram_note = tele
+            .map(|t| {
+                let z = &t.mem.zram_devices;
+                let (orig, compr, used) = if !z.is_empty() {
+                    let o = z
+                        .iter()
+                        .fold(0u64, |acc, d| acc.saturating_add(d.orig_bytes));
+                    let c = z
+                        .iter()
+                        .fold(0u64, |acc, d| acc.saturating_add(d.compr_bytes));
+                    let u = z
+                        .iter()
+                        .fold(0u64, |acc, d| acc.saturating_add(d.mem_used_total));
+                    (o, c, u)
+                } else {
+                    (
+                        t.mem.zram_orig_bytes.unwrap_or(0),
+                        t.mem.zram_compr_bytes.unwrap_or(0),
+                        t.mem.zram_compr_bytes.unwrap_or(0),
+                    )
+                };
+                if orig > 0 && compr > 0 {
+                    let ratio = orig as f64 / compr as f64;
+                    let mem_b = if used > 0 { used } else { compr };
+                    format!(" ({} zram · {ratio:.1}×)", fmt_bytes(mem_b))
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        parts.push(format!("{} swap{zram_note}", fmt_bytes(swap_total)));
+    }
+    parts.join(" · ")
+}
+
+pub fn format_graphics_spec(
+    info: Option<&StaticSystemInfo>,
+    tele: Option<&TelemetrySnapshot>,
+    nvidia_mod_ver: Option<&str>,
+) -> String {
+    let Some(s) = info else {
+        return "Detecting…".into();
+    };
+    let mut gpus = Vec::new();
+    if s.igpu_name.is_some() || s.igpu_driver.is_some() {
+        let mut line = clean_igpu_title(s.igpu_name.as_deref());
+        if let Some(drv) = s.igpu_driver.as_deref().filter(|d| !d.trim().is_empty()) {
+            line.push_str(&format!(" ({drv})"));
+        }
+        gpus.push(line);
+    }
+    if let Some(dname) = s.dgpu_name.as_deref().filter(|n| !n.trim().is_empty()) {
+        let mut meta = Vec::new();
+        if let Some(vram) = s
+            .dgpu_vram_total_bytes
+            .or_else(|| tele.and_then(|t| t.dgpu.vram_total_bytes))
+            .filter(|&b| b > 0)
+        {
+            meta.push(fmt_bytes(vram));
+        }
+        if let Some(ver) = nvidia_mod_ver.filter(|v| !v.trim().is_empty()) {
+            meta.push(format!("NVIDIA {ver}"));
+        } else if let Some(drv) = s.dgpu_driver.as_deref().filter(|d| !d.trim().is_empty()) {
+            meta.push(drv.to_string());
+        }
+        if let Some(t) = tele.filter(|t| t.dgpu.present) {
+            if let Some(state) = t.dgpu.power_state.as_deref().filter(|p| !p.is_empty()) {
+                meta.push(state.to_string());
+            } else if let Some(rt) = t.dgpu.runtime_status.as_deref().filter(|p| !p.is_empty()) {
+                meta.push(rt.to_string());
+            }
+        }
+        if meta.is_empty() {
+            gpus.push(dname.trim().to_string());
+        } else {
+            gpus.push(format!("{} ({})", dname.trim(), meta.join(" · ")));
+        }
+    }
+    if gpus.is_empty() {
+        "No GPUs detected".into()
+    } else {
+        gpus.join("\n")
+    }
+}
+
+/// Formats physical disks without exposing serial numbers or WWN identifiers.
+pub fn format_storage_spec(disks: &[DiskSample]) -> String {
+    if disks.is_empty() {
+        return "Detecting…".into();
+    }
+    let lines: Vec<String> = disks
+        .iter()
+        .map(|d| {
+            let label = d
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(d.name.as_str());
+            let kind = match d.rotational {
+                Some(true) => "HDD",
+                Some(false) if d.name.starts_with("nvme") => "NVMe SSD",
+                Some(false) => "SSD",
+                None => "Drive",
+            };
+            let mut parts = vec![format!("{label} ({})", d.name)];
+            if let Some(cap) = d.capacity_bytes.filter(|&b| b > 0) {
+                parts.push(fmt_bytes(cap));
+            }
+            parts.push(kind.to_string());
+            if let Some(tr) = d
+                .nvme_transport
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                parts.push(tr.to_ascii_uppercase());
+            }
+            parts.join(" · ")
+        })
+        .collect();
+    lines.join("\n")
+}
+
+pub fn format_display_spec_from_state(state: &DisplayState) -> String {
+    if state.monitors.is_empty() {
+        return "No displays detected".into();
+    }
+    let lines: Vec<String> = state
+        .monitors
+        .iter()
+        .map(|m| {
+            let title = if !m.display_name.trim().is_empty() {
+                m.display_name.trim()
+            } else if !m.vendor.trim().is_empty() {
+                m.vendor.trim()
+            } else {
+                m.connector.as_str()
+            };
+            let mut parts = vec![title.to_string()];
+            if let Some(cur) = m.current_mode() {
+                parts.push(format!("{}×{} @ {}", cur.width, cur.height, cur.label()));
+            }
+            if m.scale > 0.0 && (m.scale - 1.0).abs() > 0.01 {
+                parts.push(format!("{:.0}%", m.scale * 100.0));
+            }
+            if m.vrr_supported {
+                parts.push("VRR".into());
+            }
+            parts.join(" · ")
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn read_gdk_display_spec() -> String {
+    let Some(display) = gtk4::gdk::Display::default() else {
+        return "Unavailable".into();
+    };
+    let monitors = display.monitors();
+    let n = monitors.n_items();
+    if n == 0 {
+        return "No displays detected".into();
+    }
+    let mut lines = Vec::new();
+    for i in 0..n {
+        let Some(obj) = monitors.item(i) else {
+            continue;
+        };
+        let Ok(mon) = obj.downcast::<gtk4::gdk::Monitor>() else {
+            continue;
+        };
+        let name = mon
+            .model()
+            .or_else(|| mon.connector())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Display {}", i + 1));
+        let geo = mon.geometry();
+        let hz_mhz = mon.refresh_rate();
+        let mut parts = vec![name];
+        if geo.width() > 0 && geo.height() > 0 {
+            if hz_mhz > 0 {
+                let hz = hz_mhz as f64 / 1000.0;
+                if (hz - hz.round()).abs() < 0.05 {
+                    parts.push(format!("{}×{} @ {hz:.0} Hz", geo.width(), geo.height()));
+                } else {
+                    parts.push(format!("{}×{} @ {hz:.2} Hz", geo.width(), geo.height()));
+                }
+            } else {
+                parts.push(format!("{}×{}", geo.width(), geo.height()));
+            }
+        }
+        let scale = mon.scale_factor();
+        if scale > 1 {
+            parts.push(format!("{scale}× scale"));
+        }
+        lines.push(parts.join(" · "));
+    }
+    if lines.is_empty() {
+        "No displays detected".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+pub fn format_battery_spec(
+    health: Option<&BatteryHealthSummary>,
+    tele: Option<&TelemetrySnapshot>,
+) -> String {
+    if let Some(h) = health {
+        let unit = match h.capacity_unit {
+            BatteryCapacityUnit::Wh => "Wh",
+            BatteryCapacityUnit::Ah => "Ah",
+        };
+        let mut parts = Vec::new();
+        if let (Some(full), Some(design)) = (h.energy_full_wh, h.energy_full_design_wh) {
+            if design > 0.0 {
+                parts.push(format!("{full:.1} / {design:.1} {unit}"));
+            }
+        }
+        if let Some(pct) = h.health_pct {
+            parts.push(format!("{pct:.0}% health"));
+        }
+        if let Some(cyc) = h.cycle_count.filter(|&c| c > 0) {
+            parts.push(format!("{cyc} cycles"));
+        }
+        if !parts.is_empty() {
+            return parts.join(" · ");
+        }
+    }
+    if let Some(t) = tele {
+        if !t.battery.present {
+            return "No battery detected".into();
+        }
+        if let Some(pct) = t.battery.percent {
+            return format!("{pct}% charge");
+        }
+    }
+    "Detecting…".into()
+}
+
+pub fn format_os_spec(
+    info: Option<&StaticSystemInfo>,
+    desktop: Option<&str>,
+    session: Option<&str>,
+) -> String {
+    let os_name = info
+        .map(|s| s.os_name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(read_os_pretty_name);
+    let kernel = info
+        .map(|s| s.kernel.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(read_kernel_release);
+    let arch = std::env::consts::ARCH;
+    let mut parts = vec![os_name, format!("Linux {kernel} ({arch})")];
+    match (
+        desktop.map(str::trim).filter(|s| !s.is_empty()),
+        session.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(d), Some(s)) => parts.push(format!("{d} ({s})")),
+        (Some(d), None) => parts.push(d.to_string()),
+        (None, Some(s)) => parts.push(s.to_string()),
+        (None, None) => {}
+    }
+    parts.join(" · ")
+}
+
+fn set_row_subtitle_if_changed(row: &adw::ActionRow, text: &str) {
+    let escaped = esc(text);
+    if row.subtitle().as_deref() != Some(escaped.as_str()) {
+        row.set_subtitle(&escaped);
+    }
+}
+
 pub fn format_redacted_diagnostics(
     version: &str,
     dmi: &DmiInfo,
@@ -232,6 +578,12 @@ pub fn format_rich_diagnostics(
         if fake_mode { "fake" } else { "hardware" },
         profile_str.unwrap_or("unknown")
     ));
+    if let Some(s) = static_info {
+        lines.push(format!("CPU: {}", format_cpu_spec(Some(s))));
+        lines.push(format!("Memory: {}", format_mem_spec(Some(s), None)));
+        let gfx = format_graphics_spec(Some(s), None, None).replace('\n', "; ");
+        lines.push(format!("Graphics: {gfx}"));
+    }
 
     let effective_caps = normalize_caps_for_mode(caps, fake_mode);
     for c in Capability::ALL {
@@ -311,6 +663,12 @@ pub fn format_snapshot_json(
             "matched_quirk": quirk,
         },
         "daemon": status,
+        "specs": static_info.map(|s| serde_json::json!({
+            "cpu": format_cpu_spec(Some(s)),
+            "memory": format_mem_spec(Some(s), tele),
+            "graphics": format_graphics_spec(Some(s), tele, None),
+            "storage": tele.map(|t| format_storage_spec(&t.disks)),
+        })),
         "telemetry_summary": tele.map(|t| serde_json::json!({
             "cpu_pct": t.cpu.total_pct,
             "cpu_temp_c": t.cpu.temp_c,
@@ -393,6 +751,13 @@ pub struct AboutPage {
     tech_renderer_row: adw::ActionRow,
     tech_mode_row: adw::ActionRow,
     daemon_row: adw::ActionRow,
+    spec_cpu_row: adw::ActionRow,
+    spec_mem_row: adw::ActionRow,
+    spec_gpu_row: adw::ActionRow,
+    spec_storage_row: adw::ActionRow,
+    spec_display_row: adw::ActionRow,
+    spec_battery_row: adw::ActionRow,
+    spec_os_row: adw::ActionRow,
     support_grp: adw::PreferencesGroup,
     support_rows: Vec<gtk4::Widget>,
     last_dmi: Rc<std::cell::RefCell<DmiInfo>>,
@@ -401,6 +766,9 @@ pub struct AboutPage {
     last_static: Rc<std::cell::RefCell<Option<StaticSystemInfo>>>,
     last_status: Rc<std::cell::RefCell<Option<DaemonStatus>>>,
     last_tele: Rc<std::cell::RefCell<Option<TelemetrySnapshot>>>,
+    last_bat_health: Rc<std::cell::RefCell<Option<BatteryHealthSummary>>>,
+    bat_fetched: bool,
+    disp_fetched: bool,
 }
 
 impl AboutPage {
@@ -411,6 +779,7 @@ impl AboutPage {
         let last_static = Rc::new(std::cell::RefCell::new(None));
         let last_status = Rc::new(std::cell::RefCell::new(None));
         let last_tele = Rc::new(std::cell::RefCell::new(None));
+        let last_bat_health = Rc::new(std::cell::RefCell::new(None));
 
         let g_hero = adw::PreferencesGroup::new();
         let hero = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -476,6 +845,41 @@ impl AboutPage {
             },
         );
         g_ident.add(&tech_exp);
+
+        let g_specs = adw::PreferencesGroup::new();
+        g_specs.set_title("System specifications");
+        g_specs.set_description(Some(
+            "Read-only hardware overview. Serial numbers and device IDs are never shown.",
+        ));
+        wrap_group_title(&g_specs);
+        let make_spec_row = |title: &str, init: &str| {
+            let row = adw::ActionRow::new();
+            row.add_css_class("property");
+            row.set_title(&esc(title));
+            row.set_subtitle(&esc(init));
+            row.set_subtitle_lines(0);
+            g_specs.add(&row);
+            row
+        };
+        let desktop_env = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let session_env = std::env::var("XDG_SESSION_TYPE").ok();
+        let spec_cpu_row = make_spec_row("Processor", "Detecting…");
+        let spec_mem_row = make_spec_row("Memory", "Detecting…");
+        let spec_gpu_row = make_spec_row("Graphics", "Detecting…");
+        let spec_storage_row = make_spec_row("Storage", "Detecting…");
+        let spec_display_row = make_spec_row(
+            "Display",
+            if is_fake_mode() {
+                "Detecting…"
+            } else {
+                "Checking displays…"
+            },
+        );
+        let spec_battery_row = make_spec_row("Battery", "Detecting…");
+        let spec_os_row = make_spec_row(
+            "Operating system",
+            &format_os_spec(None, desktop_env.as_deref(), session_env.as_deref()),
+        );
 
         let support_grp = adw::PreferencesGroup::new();
         support_grp.set_title("Hardware support");
@@ -681,7 +1085,8 @@ impl AboutPage {
             g_proj.add(&r);
         }
 
-        let root = prefs_scroll_page(&[&g_hero, &g_ident, &g_snap, &support_grp, &g_proj]);
+        let root =
+            prefs_scroll_page(&[&g_hero, &g_ident, &g_specs, &g_snap, &support_grp, &g_proj]);
         let about_actions = gio::SimpleActionGroup::new();
         let exp_json_fn = Rc::clone(&export_snapshot);
         let a_json = gio::SimpleAction::new("export-json", None);
@@ -702,6 +1107,13 @@ impl AboutPage {
             tech_renderer_row,
             tech_mode_row,
             daemon_row,
+            spec_cpu_row,
+            spec_mem_row,
+            spec_gpu_row,
+            spec_storage_row,
+            spec_display_row,
+            spec_battery_row,
+            spec_os_row,
             support_grp,
             support_rows: Vec::new(),
             last_dmi,
@@ -710,9 +1122,46 @@ impl AboutPage {
             last_static,
             last_status,
             last_tele,
+            last_bat_health,
+            bat_fetched: false,
+            disp_fetched: false,
         };
         page.render_loading_row();
         page
+    }
+
+    fn refresh_specs_rows(&self) {
+        let st_ref = self.last_static.borrow();
+        let tele_ref = self.last_tele.borrow();
+        let bat_ref = self.last_bat_health.borrow();
+        let nv_ver = read_nvidia_module_version();
+        let desktop_env = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let session_env = std::env::var("XDG_SESSION_TYPE").ok();
+
+        set_row_subtitle_if_changed(&self.spec_cpu_row, &format_cpu_spec(st_ref.as_ref()));
+        set_row_subtitle_if_changed(
+            &self.spec_mem_row,
+            &format_mem_spec(st_ref.as_ref(), tele_ref.as_ref()),
+        );
+        set_row_subtitle_if_changed(
+            &self.spec_gpu_row,
+            &format_graphics_spec(st_ref.as_ref(), tele_ref.as_ref(), nv_ver.as_deref()),
+        );
+        if let Some(ref t) = *tele_ref {
+            set_row_subtitle_if_changed(&self.spec_storage_row, &format_storage_spec(&t.disks));
+        }
+        set_row_subtitle_if_changed(
+            &self.spec_battery_row,
+            &format_battery_spec(bat_ref.as_ref(), tele_ref.as_ref()),
+        );
+        set_row_subtitle_if_changed(
+            &self.spec_os_row,
+            &format_os_spec(
+                st_ref.as_ref(),
+                desktop_env.as_deref(),
+                session_env.as_deref(),
+            ),
+        );
     }
 
     fn render_loading_row(&mut self) {
@@ -788,7 +1237,7 @@ impl PageWidget for AboutPage {
     }
 
     fn on_shown(&mut self) {
-        if self.last_status.borrow().is_none() {
+        if !is_fake_mode() && self.last_status.borrow().is_none() {
             let status_path = runtime_dir().join("status.json");
             let loaded = std::fs::read_to_string(&status_path)
                 .ok()
@@ -801,19 +1250,34 @@ impl PageWidget for AboutPage {
                 ));
             }
         }
+        if !is_fake_mode() {
+            set_row_subtitle_if_changed(&self.spec_display_row, &read_gdk_display_spec());
+        } else if !self.disp_fetched {
+            self.disp_fetched = true;
+            self.ctx.hub.send(GuiCommand::FetchDisplayState);
+        }
+        if !self.bat_fetched {
+            self.bat_fetched = true;
+            self.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
+        }
+        self.refresh_specs_rows();
         self.ctx.hub.send(GuiCommand::FetchCapabilities);
     }
 
     fn on_refresh(&mut self) {
+        self.bat_fetched = false;
+        self.disp_fetched = false;
         self.on_shown();
     }
 
     fn on_static_info(&mut self, info: &StaticSystemInfo) {
         *self.last_static.borrow_mut() = Some(info.clone());
+        self.refresh_specs_rows();
     }
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, _temp_unit: &str) {
         *self.last_tele.borrow_mut() = Some(snap.clone());
+        self.refresh_specs_rows();
     }
 
     fn on_daemon_status(&mut self, status: &DaemonStatus) {
@@ -825,6 +1289,20 @@ impl PageWidget for AboutPage {
     }
 
     fn on_event(&mut self, ev: &GuiEvent) {
+        if let GuiEvent::BatteryAnalyticsLoaded { health, .. } = ev {
+            *self.last_bat_health.borrow_mut() = Some((**health).clone());
+            self.refresh_specs_rows();
+            return;
+        }
+        if let GuiEvent::DisplayStateLoaded(Ok(state)) = ev {
+            if is_fake_mode() {
+                set_row_subtitle_if_changed(
+                    &self.spec_display_row,
+                    &format_display_spec_from_state(state),
+                );
+            }
+            return;
+        }
         if let GuiEvent::CapabilitiesLoaded { dmi, caps } = ev {
             let fake_mode = is_fake_mode();
             let effective_caps = normalize_caps_for_mode(caps, fake_mode);
@@ -909,8 +1387,15 @@ impl PageWidget for AboutPage {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_laptop_model;
+    use super::{
+        clean_laptop_model, format_battery_spec, format_cpu_spec, format_display_spec_from_state,
+        format_graphics_spec, format_mem_spec, format_storage_spec,
+    };
+    use asusius_core::models::BatteryCapacityUnit;
     use asusius_core::quirks::DmiInfo;
+    use asusius_sys::display::{DisplayMode, DisplayState, MonitorInfo};
+    use asusius_sys::sampler::{CacheLevelInfo, DiskSample, StaticSystemInfo};
+    use asusius_sys::sysfs::BatteryHealthSummary;
 
     #[test]
     fn clean_laptop_model_normalizes_vendor_and_board() {
@@ -935,5 +1420,108 @@ mod tests {
 
         let empty = DmiInfo::default();
         assert_eq!(clean_laptop_model(&empty), "Unknown laptop");
+    }
+
+    #[test]
+    fn system_spec_formatters_omit_serials_and_handle_empty_inputs() {
+        assert_eq!(format_cpu_spec(None), "Detecting…");
+        assert_eq!(format_mem_spec(None, None), "Detecting…");
+        assert_eq!(format_graphics_spec(None, None, None), "Detecting…");
+        assert_eq!(format_storage_spec(&[]), "Detecting…");
+        assert_eq!(format_battery_spec(None, None), "Detecting…");
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let info = StaticSystemInfo {
+            cpu_model: "Intel(R) Core(TM) i7-14650HX".into(),
+            cpu_cores_physical: 16,
+            cpu_cores_logical: 24,
+            cpu_caches: vec![CacheLevelInfo {
+                level: 3,
+                kind: "Unified".into(),
+                size_kb: 30 * 1024,
+                count: 1,
+            }],
+            mem_total_bytes: 16 * gib,
+            swap_total_bytes: 8 * gib,
+            igpu_name: Some("Intel UHD Graphics (Raptor Lake-S)".into()),
+            igpu_driver: Some("i915".into()),
+            dgpu_name: Some("NVIDIA GeForce RTX 5050 Laptop GPU".into()),
+            dgpu_vram_total_bytes: Some(8 * gib),
+            ..StaticSystemInfo::default()
+        };
+        let cpu = format_cpu_spec(Some(&info));
+        assert!(cpu.contains("16 cores / 24 threads"), "{cpu}");
+        assert!(cpu.contains("30 MiB L3"), "{cpu}");
+        assert!(format_mem_spec(Some(&info), None).contains("16.0 GiB RAM"));
+        let gfx = format_graphics_spec(Some(&info), None, Some("570.124"));
+        assert!(gfx.contains("NVIDIA 570.124"), "{gfx}");
+
+        let disks = vec![DiskSample {
+            name: "nvme0n1".into(),
+            model: Some("WD PC SN5000S".into()),
+            capacity_bytes: Some(1000 * 1000 * 1000 * 512),
+            rotational: Some(false),
+            nvme_transport: Some("pcie".into()),
+            serial: Some("SECRET-SERIAL-123".into()),
+            wwn: Some("eui.SECRETWWN".into()),
+            ..DiskSample::default()
+        }];
+        let st = format_storage_spec(&disks);
+        assert!(st.contains("WD PC SN5000S"));
+        assert!(st.contains("NVMe SSD"));
+        assert!(!st.contains("SECRET-SERIAL-123"));
+        assert!(!st.contains("SECRETWWN"));
+
+        let disp = DisplayState {
+            serial: 1,
+            monitors: vec![MonitorInfo {
+                connector: "eDP-1".into(),
+                vendor: "BOE".into(),
+                product: "NE160QDM".into(),
+                serial: "MON-SECRET".into(),
+                display_name: "Built-in display".into(),
+                is_builtin: true,
+                is_primary: true,
+                scale: 1.6,
+                transform: 0,
+                x: 0,
+                y: 0,
+                vrr_supported: true,
+                modes: vec![DisplayMode {
+                    id: "m1".into(),
+                    width: 2560,
+                    height: 1600,
+                    refresh_hz: 165.0,
+                    preferred_scale: 1.6,
+                    supported_scales: vec![1.0, 1.6],
+                    is_current: true,
+                    is_preferred: true,
+                }],
+            }],
+            logical: vec![],
+        };
+        let dtxt = format_display_spec_from_state(&disp);
+        assert!(dtxt.contains("2560×1600 @ 165 Hz"));
+        assert!(dtxt.contains("VRR"));
+        assert!(!dtxt.contains("MON-SECRET"));
+
+        let bat = BatteryHealthSummary {
+            capacity_pct: Some(78),
+            health_pct: Some(84.9),
+            wear_pct: Some(15.1),
+            energy_full_wh: Some(76.4),
+            energy_full_design_wh: Some(90.0),
+            energy_now_wh: Some(59.6),
+            capacity_unit: BatteryCapacityUnit::Wh,
+            cycle_count: Some(42),
+            voltage_v: None,
+            power_w: None,
+            status: None,
+            charge_limit: Some(80),
+        };
+        assert_eq!(
+            format_battery_spec(Some(&bat), None),
+            "76.4 / 90.0 Wh · 85% health · 42 cycles"
+        );
     }
 }

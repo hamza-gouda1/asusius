@@ -1311,6 +1311,12 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                     let tu = st.prefs.temp_unit.clone();
                     page.on_telemetry(snap, &tu);
                 }
+                if let (Some(dmi), Some(caps)) = (st.last_dmi.as_ref(), st.last_caps.as_ref()) {
+                    page.on_event(&GuiEvent::CapabilitiesLoaded {
+                        dmi: dmi.clone(),
+                        caps: caps.clone(),
+                    });
+                }
                 if key == "updates" {
                     if let Some(rep) = st.last_updates.as_ref() {
                         page.on_event(&GuiEvent::UpdatesChecked(Ok(rep.clone())));
