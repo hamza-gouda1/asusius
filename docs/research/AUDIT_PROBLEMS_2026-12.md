@@ -3,8 +3,9 @@
 
 # Asusius Telemetry, Charts, Focus & Performance Problem Ledger
 
-**Audited commit:** `e74531e8648f8211f83e99083118fa92a568d5a1` (`main`, `v1.7.0` workspace version)
+**Audited commit:** `e74531e8648f8211f83e99083118fa92a568d5a1` (`main`, `v1.7.0` workspace version at audit time)
 **Audit date:** 2026-12-30
+**Resolution status:** All in-repo `P0-1`–`P2-1` defects resolved on `feat/telemetry-chart-perfection` for `v1.9.0`. External desktop theme `~/.config/gtk-4.0/gtk.css` (`bordeaux-gnome` `row:focus-visible`) remains an external follow-up outside this repository.
 **Scope:** Focus-ring CSS/widget architecture, hover/scrubbing performance, Memory page, Storage page, and every `DrawingArea` chart across all 21 pages of `asusius-gui`.
 
 This ledger ranks every verified defect from `P0` (severe UX, legibility, or performance fault) through `P2` (consistency, unit, and polish fault), with exact source locations, root causes, observable symptoms, and acceptance criteria.
@@ -156,9 +157,9 @@ This ledger ranks every verified defect from `P0` (severe UX, legibility, or per
 ---
 
 ## Verification Checklist
-- [ ] Zero window/splitview/sidebar/scrolledwindow outline rings on `Alt+Tab` return or double-clicking controls.
-- [ ] Zero heap allocations during chart pointer motion; `< 1 ms` crosshair redraws; `0.00 MiB` resting cache cost.
-- [ ] `Memory`: no flat 100% brick, exact non-overlapping composition bar, truthful `Swap used` scrub, PSI floor `>= 10%`, zero-CLS badge.
-- [ ] `Storage`: binary-nice throughput + `await` latency synced charts, visible SMART endurance/spare/errors/power-on-hours, two-way analyzer.
-- [ ] All monitor pages: clean unit-first ticks, truthful cold-start X-axis, `°F` consistency, valid palette roles, `temp_mem` wired, full 60 s `CoreGrid`.
-- [ ] `105/105` headless Mutter QA, `RSS <= 75 MiB`, `PSS <= 48 MiB`, `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, `0` NVIDIA maps.
+- [x] In-repo `:focus:focus-visible` allowlist and `set_focusable(false)` container hygiene implemented (`aa41934`, `03cfa8b`). External `bordeaux-gnome` `templates/gtk-4.0.css.tmpl` `row:focus-visible` tracked separately outside this repo.
+- [x] Zero heap allocations during chart pointer motion, snapped-sample dirty dedupe, and transient hover-only `cairo::ImageSurface` static cache (`dca84dd`, `03cfa8b`).
+- [x] `Memory`: non-overlapping 6-segment `MemoryCompositionBar`, unstacked `In use` + dashed `Reclaimable cache`, truthful scrubbed `Swap used`, PSI floor `>= 10%`, zero-CLS badge (`e28a7dc`, `b94aa9a`, `03cfa8b`).
+- [x] `Storage`: binary-nice throughput + `await` latency synced charts, visible SMART endurance/spare/errors/power-on-hours with honest `"Online"` vs SMART-verified `"Healthy"`, two-way analyzer (`76136b1`, `03cfa8b`).
+- [x] All monitor pages: unit-first Extended Wilkinson ticks, truthful cold-start X-axis, `°F` consistency, valid `"sage"`/`"teal"` palette roles, `temp_mem` wired, full 60 s `CoreGrid`, `WeakChart` hover-cycle cleanup (`dca84dd`, `08bbe68`, `f279dc0`, `fa54e97`, `38ad438`, `03cfa8b`).
+- [ ] Final `v1.9.0` headless Mutter QA (`105/105`, `RSS <= 75 MiB`, `PSS <= 48 MiB`, `Pss_Anon <= 22 MiB`, `SwapPss <= 0.5 MiB`, `0` NVIDIA maps) and live FX608JHR read-only verification recorded on the release commit.

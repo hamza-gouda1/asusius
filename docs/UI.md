@@ -20,16 +20,16 @@ GTK 4 + Libadwaita 1.5 in pure Rust (`gtk4-rs`, `libadwaita-rs`, `#![forbid(unsa
 | File | Role |
 | --- | --- |
 | `src/main.rs`, `src/lib.rs` | `asusius-gui` entrypoint, `configure_low_mem_allocator()`, opt-in `--features qa` flags |
-| `src/shell.rs` | `adw::Application` & `adw::NavigationSplitView` sidebar + `gtk4::Stack` (`MAX_LIVE_PAGES = 2` bounded lifecycle, weak-ref broken widget cycles), cascading breakpoints (`<= 720`, `<= 640`, `<= 460` sp), header profile chip and battery readout, toasts |
-| `src/runtime.rs` | `RuntimeHub`: async worker channels + `ipc.sock` push subscription + `NoopNvml` isolated telemetry sampler |
-| `src/charts.rs`, `src/chartmath.rs` | Cairo `Chart` (axes, grid, time axis, hover readout, stacked areas), `CoreGrid`, `Meter`, `HistoryChart`, `DiskUsageChart` (weak-ref treemap/rings) |
+| `src/shell.rs` | `adw::Application` & `adw::NavigationSplitView` sidebar + `gtk4::Stack` (`MAX_LIVE_PAGES = 2` bounded lifecycle, weak-ref broken widget cycles, `connect_destroy` cleanup), cascading breakpoints (`<= 900`, `<= 720`, `<= 640`, `<= 460` sp), header profile chip and battery readout, toasts |
+| `src/runtime.rs` | `RuntimeHub`: async worker channels + `ipc.sock` push subscription + `NoopNvml` isolated telemetry sampler (`TELEMETRY_RING_CAP = 260`, `SeriesRing` zero-alloc views, `temp_mem`, `disk_await_ms`, `mem_swap_used_gib`) |
+| `src/charts.rs`, `src/chartmath.rs` | Cairo `Chart` (unit-first Extended Wilkinson ticks, right-anchored fixed X-axis with warm-up pill, asymmetric Y hysteresis, zero-alloc hover + transient hover-only `ImageSurface` static cache, `WeakChart` cycle-free linked hover, stacked areas), `CoreGrid`, `Meter`, `HistoryChart` (`0 W` baseline + hover guide), `DiskUsageChart` (weak-ref treemap/rings) |
 | `src/lean.rs` | Pure-Cairo GSK renderer by default (`ASUSIUS_RENDERER=intel-ngl\|intel-vulkan` to opt in), `trim_heap` |
 | `src/prefs.rs` | Persistent UI preferences (`°C`/`°F`, sidebar/disk-analyzer state) |
 | `src/viewmodels.rs` | Display-free `NAV_ENTRIES`, `History`, `CurveGeometry`, formatting and threshold viewmodels |
-| `src/widgets.rs` | `FanCurveCanvas`, `KeyboardPreview`, `EffectSwatch`, `PaletteSwatch` (Cairo) |
-| `src/theme.rs`, `resources/` | Bordeaux GNOME palette, bundled CSS (`style.css`, `style-dark.css`, `style-popover*.css`), pre-rendered 128×128 PNG icon |
+| `src/widgets.rs` | `FanCurveCanvas`, `MemoryCompositionBar`, `KeyboardPreview`, `EffectSwatch`, `PaletteSwatch` (Cairo) |
+| `src/theme.rs`, `resources/` | Bordeaux GNOME palette (including CVD-safe `"teal"` chart accent), bundled CSS (`style.css`, `style-dark.css`, `style-popover*.css`, `:focus:focus-visible` allowlist), pre-rendered 128×128 PNG icon |
 | `src/pages/` | Native modules for all 21 Monitor and Control pages (`dashboard.rs`, `processes.rs`, `services.rs`, `cpu.rs`, `memory.rs`, `dgpu.rs`, `igpu.rs`, `fanmon.rs`, `storage.rs`, `network.rs`, `performance.rs`, `fans.rs`, `gpu.rs`, `display.rs`, `gestures.rs`, `battery.rs`, `keyboard.rs`, `automation.rs`, `agent.rs`, `updates.rs`, `about.rs`) |
-| `src/qa.rs` | Opt-in `--features qa` headless audit (`63` checks), `--qa-screenshots`, `smaps_rollup` + `/proc/self/maps` measurement, and multi-sweep leak soak harness (excluded from release binaries) |
+| `src/qa.rs` | Opt-in `--features qa` headless audit (`105` checks), `--qa-screenshots`, `smaps_rollup` + `/proc/self/maps` measurement, and multi-sweep leak soak harness (excluded from release binaries) |
 
 ## Keyboard & Navigation Shortcuts
 
@@ -56,26 +56,31 @@ GTK 4 + Libadwaita 1.5 in pure Rust (`gtk4-rs`, `libadwaita-rs`, `#![forbid(unsa
 - Every write ends in a toast with the result or the real error (`humanize_error`).
 - With `ASUSIUS_FAKE_ROOT` set, only the fake backend and a fake display config exist.
   Dialogs and toasts say so.
-- Popovers, dropdowns and menus are one rounded surface: `ui/style-popover.css` is loaded
+- Popovers, dropdowns and menus are one rounded surface: `resources/style-popover.css` (and `style-popover-dark.css`) is loaded
   above user stylesheets (`STYLE_PROVIDER_PRIORITY_USER + 1`) and only clears the popover
   node itself, because a user `gtk.css` rule like `window, .background { background-color:
   … }` also matches `popover.background` and filled the whole popup surface (shadow margin
   and arrow area) as a dark rectangle behind the list. Check with `--user-theme --popovers`.
+- Focus rings use `:focus:focus-visible` on an explicit interactive-control allowlist
+  (never bare `*:focus-visible`), and structural scroll/list containers call
+  `set_focusable(false)` so GTK4's ancestor `GTK_STATE_FLAG_FOCUS_VISIBLE` propagation
+  never outlines the whole window, split view, or scroll pane on `Alt+Tab` return or
+  button activation.
 - The dGPU is never woken to read sensors: NVML (or `nvidia-smi`) is only used while the
   dGPU's runtime PM state is `active`, and released when it idles so it can sleep again.
 - Nothing is cut off. Text wraps (or ellipsizes with the full text in a tooltip); numbers and
-  their units use no-break spaces (`viewmodels.nb`) so a reading never splits across lines.
+  their units use no-break spaces (`viewmodels::nb`) so a reading never splits across lines.
   Secondary text is 72 % opacity on light (about 5:1, WCAG AA) and the softer 55 % on dark.
-- One width class drives the responsive layout: `MainWindow.responsive(fn)` calls `fn(level)`
-  now and on every breakpoint change (0 wide, 1 up to 900 sp, 2 up to 640 sp, 3 up to
-  460 sp). Process table columns drop out, button rows stack and the header sheds the battery
-  readout as the window narrows; the minimum window width is 360 px. Do not add breakpoint
-  setters after the fact: one added once a breakpoint is active is not applied.
+- One width class drives the responsive layout: `WindowState::responsive(fn)` calls `fn(level)`
+  now and on every breakpoint change (0 wide, 1 up to 900 sp, 2 up to 720 sp, 3 up to 640 sp,
+  4 up to 460 sp). Process table columns drop out, button rows stack and the header sheds the
+  battery readout as the window narrows; the minimum window width is 360 px. Do not add
+  breakpoint setters after the fact: one added once a breakpoint is active is not applied.
 - Controls that have no text of their own (switches, scales, radio buttons, icon-only
-  buttons) get an accessible name (`pages.base.a11y_name`) and icon-only buttons a tooltip.
-- Monitor values come from `asusius.telemetry` (/proc, /sys, NVML; no dependencies).
+  buttons) get an accessible name and icon-only buttons a tooltip.
+- Monitor values come from `asusius-sys` (`/proc`, `/sys`, NVML; no Python runtime).
   A reading that is missing is a gap in the graph, never a zero; what needs root (RAPL
-  package power, per-process network) says so.
+  package power, NVMe SMART log, per-process network) says so.
 
 ## Pages
 
@@ -87,18 +92,15 @@ SIGKILL, both confirmed, refused for PID 1 and Asusius itself; app names and ico
 from the cgroup scope, the .desktop id, StartupWMClass or the executable), Services (system
 and user systemd units, search/filter/sort, collapsed lazy **Recent logs** journalctl viewer, and safe polkit-mediated start/stop/restart/enable/disable
 actions), Processor (stacked user/system/iowait, 24-CPU
-grid with labeled **8P (16T) + 8E (8T)** cores, clock, temperatures, load, governor/EPP), Memory (in use / cache stack,
-5-minute full-resolution 2 Hz history, sample pinning, interactive legend rows, `App memory` per-app RSS and growth tracking, swap, zswap, pressure),
-NVIDIA graphics and Intel graphics (utilisation,
-clocks, temperature, power, VRAM, engines, processes; calm moon sleeping presentation; a dGPU whose runtime PM
+grid with labeled **8P (16T) + 8E (8T)** cores, full 60 s per-core sparklines, clock, temperatures, load, governor/EPP), Memory (6-segment non-overlapping `MemoryCompositionBar`, unstacked `In use` + dashed `Reclaimable cache` below `MemTotal` ceiling, Breakdown view, 5-minute full-resolution 2 Hz history, linked zero-lag hover & sample pinning across RAM/PSI/Swap, truthful scrubbed `Swap used`, PSI status badge, `App memory` per-app RSS and growth tracking, zram/zswap summary),
+NVIDIA graphics and Intel graphics (split synchronized small-multiple charts for temp/power and graphics/memory clocks with linked hover and °F support, VRAM, engines, processes; calm moon sleeping presentation; a dGPU whose runtime PM
 state is `error` shows "GPU unavailable: the NVIDIA driver lost the GPU" and is never polled),
-Fans & temps (both fans,
-all temperature sensors, link to Fan curves), Storage (per-disk rates, busy, temperature,
-file systems, interactive disk-usage analyzer), Network (per-interface `Bytes/s | Bits/s` toggle; virtual interfaces hidden by default; connected-first layout).
+Fans & temps (both fans with exact RPM hover readouts,
+all temperature sensors including dedicated `temp_mem` binding, link to Fan curves), Storage (unified KPI strip, synced throughput + `await` latency charts, demoted `Active time` indicator, visible SMART endurance/spare/errors/power-on-hours strip with honest unprivileged status, multi-drive selector, parent-device mount annotation, two-way interactive disk-usage analyzer), Network (per-interface `Bytes/s | Bits/s` toggle with color swatches; virtual interfaces hidden by default; connected-first layout).
 
-Graph axes never move with the data: percentages are 0 to 100, memory and VRAM 0 to the
-total, temperatures 20 to 100 degrees, fans 0 to 7k rpm; the rest (rates, clocks, power) start
-from a generous minimum span and only ever widen. The time axis is fixed (-120 s to now).
+Graph axes use unit-first Extended Wilkinson stepping (`BinaryBytes`, `DecimalBits`, `BinaryCapacity`, `FahrenheitFromCelsius`) so ticks always land on clean display-unit values: percentages are 0 to 100, memory and VRAM 0 to the
+total, temperatures 20 to 100 °C (rounded in °F), fans 0 to 7k rpm; rates, clocks, and power start
+from a generous minimum span with asymmetric hysteresis (immediate scale-up with 12 % headroom, scale-down when window peak stays below 45 %). The time axis is right-anchored and fixed (consistent sexagesimal ticks plus a warm-up `"Collecting · Xs / Ym"` pill during cold start).
 
 Laptop: Performance (3-card firmware profile triad, `"What controls this?"` policy explainer, `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Smart / Manual instant rebootless switching via `cardwire`, or legacy `supergfxd` fallback with Integrated / Hybrid / Ultimate;
 pending-restart banner; collapsed sleeping dGPU summary),
@@ -112,7 +114,7 @@ history chart with unit-safe Wh/Ah handling), Keyboard (brightness, hardware & s
 [AUTOMATION.md](AUTOMATION.md)), Agent access (access levels, standing approval guardrail, pending one-time approvals, high-risk confirmation,
 Revoke all and audit log; see [AGENT_API.md](AGENT_API.md)). System: Updates (package list first, `[All] [Security]` filter, `Skip packages from unreachable sources`, pre-dispatch cancellation, DeviceId/power checks before `fwupd`, live progress,
 installed-version verification, transaction history and a restart banner; see
-[UPDATES.md](UPDATES.md)), About (`Laptop model`, support table per capability).
+[UPDATES.md](UPDATES.md)), About (`Laptop model`, read-only `System specifications` covering CPU, RAM/swap/zram, GPUs without waking D3cold, storage without serials/WWN, display, battery health, and OS/kernel/session, support table per capability).
 
 ## Controller additions used by the UI
 
