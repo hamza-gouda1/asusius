@@ -883,7 +883,7 @@ impl DashboardPage {
         let hero_cpu_chart = Chart::sparkline(
             compact_cfg(None, Some(20.0), 30.0),
             vec![ChartSeriesSpec::new("CPU", "primary", true, false)],
-            40,
+            44,
         );
         cpu_col.append(&cpu_head);
         cpu_col.append(&cpu_val_row);
@@ -932,7 +932,7 @@ impl DashboardPage {
         let hero_dgpu_chart = Chart::sparkline(
             compact_cfg(None, Some(20.0), 30.0),
             vec![ChartSeriesSpec::new("GPU", "gold", true, false)],
-            40,
+            44,
         );
         dgpu_col.append(&dgpu_head);
         dgpu_col.append(&dgpu_val_row);

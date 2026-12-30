@@ -432,6 +432,15 @@ pub fn sparkline_effective_t0(first_t: f64, t1: f64, window_s: f64) -> f64 {
     }
 }
 
+pub(crate) fn sleeping_rail_layout_y(h: f64, label_h: f64) -> (f64, f64, f64) {
+    let lh = label_h.clamp(8.0, (h * 0.45).max(8.0));
+    let bottom_pad = if h - lh >= 30.0 { 3.0 } else { 2.0 };
+    let tick_label_y = (h - lh - bottom_pad).max(12.0);
+    let rail_y = (tick_label_y - 3.5).max(lh + 3.0).floor() + 0.5;
+    let cap_y = (rail_y - lh - 3.0).max(1.0);
+    (cap_y, rail_y, tick_label_y)
+}
+
 fn draw_sleeping_sparkline_rail(
     cr: &cairo::Context,
     w: f64,
@@ -443,14 +452,15 @@ fn draw_sleeping_sparkline_rail(
     let gl = 2.0_f64;
     let gr = 4.0_f64;
     let pw = (w - gl - gr).max(8.0);
-    let rail_y = (h - 12.0).clamp(14.0, (h - 9.0).max(14.0)).floor() + 0.5;
 
     let layout = new_layout(cr);
     layout.set_font_description(Some(&mono_font_desc(7.5, false)));
+    layout.set_text("100°");
+    let lh = f64::from(layout.pixel_size().1);
+    let (cap_y, rail_y, tick_label_y) = sleeping_rail_layout_y(h, lh);
 
     // Right-aligned calm status caption above the resting rail (WCAG AA >= 4.5:1).
     let caption = if msg.is_empty() { "Sleeping" } else { msg };
-    let cap_y = (rail_y - 16.0).max(1.0);
     let cap_col = pal.dim.with_alpha(if dark { 0.80 } else { 0.92 });
     layout.set_text(caption);
     let (cw, _) = layout.pixel_size();
@@ -497,7 +507,7 @@ fn draw_sleeping_sparkline_rail(
         cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a.max(0.18));
         cr.set_line_width(1.0);
         cr.move_to(tx, rail_y - 2.0);
-        cr.line_to(tx, rail_y + 2.5);
+        cr.line_to(tx, rail_y + 2.0);
         let _ = cr.stroke();
         let align = if frac <= 0.01 {
             "left"
@@ -506,7 +516,7 @@ fn draw_sleeping_sparkline_rail(
         } else {
             "center"
         };
-        draw_text_aligned(cr, &layout, lbl, tx, rail_y + 2.5, tick_col, align, "top");
+        draw_text_aligned(cr, &layout, lbl, tx, tick_label_y, tick_col, align, "top");
     }
 
     // Quiet hollow brass resting ring near the cold left edge.
@@ -2087,5 +2097,28 @@ mod tests {
         let sum2 = no_swap_dev.active_frac + no_swap_dev.cache_frac + no_swap_dev.free_frac;
         assert!((sum2 - 1.0).abs() < 1e-9);
         assert!((no_swap_dev.cache_pct - 37.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sleeping_rail_layout_keeps_labels_inside_bounds() {
+        for (h, lh) in [(44.0_f64, 12.0_f64), (44.0, 15.0), (40.0, 12.0)] {
+            let (cap_y, rail_y, tick_label_y) = sleeping_rail_layout_y(h, lh);
+            assert!(
+                tick_label_y + lh <= h - 1.5,
+                "tick clipped: h={h} lh={lh} tick_label_y={tick_label_y}"
+            );
+            assert!(
+                rail_y + 2.0 <= tick_label_y,
+                "rail touches tick: h={h} lh={lh} rail_y={rail_y} tick_label_y={tick_label_y}"
+            );
+            assert!(
+                cap_y >= 1.0,
+                "caption clipped top: h={h} lh={lh} cap_y={cap_y}"
+            );
+            assert!(
+                cap_y + lh <= rail_y - 1.5,
+                "caption touches rail: h={h} lh={lh} cap_y={cap_y} rail_y={rail_y}"
+            );
+        }
     }
 }
