@@ -286,7 +286,8 @@ class AsusiusProfileToggle extends QuickMenuToggle {
         const gpuSuffix = gpuName && this._gpu.legacy ? ' (legacy)' : '';
         this._gpuItem.visible = !!gpuName;
         this._gpuItem.label.text = gpuName ? `GPU mode: ${gpuName}${gpuSuffix}` : '';
-        const chargeVal = this._asusd.chargeLimit ?? this._daemonFallback?.chargeLimit ?? null;
+        const fallbackCharge = this._daemonFallback?.available ? this._daemonFallback.chargeLimit : null;
+        const chargeVal = this._asusd.chargeLimit ?? fallbackCharge ?? null;
         const charge = chargeLabel(chargeVal);
         this._chargeItem.visible = !!charge;
         this._chargeItem.label.text = charge ?? '';

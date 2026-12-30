@@ -349,8 +349,9 @@ check_deps() {
     if ! command -v asusd >/dev/null 2>&1 && ! command -v asusctl >/dev/null 2>&1; then
         say "note: optional asusd/asusctl not found; modern kernels (6.12+) expose profiles, fan curves, TUF RGB, battery limits, and asus-armoury directly via /sys and asusius-helper."
     fi
-    if ! command -v supergfxd >/dev/null 2>&1 && ! command -v supergfxctl >/dev/null 2>&1; then
-        say "note: supergfxd/supergfxctl not found; GPU mode switching requires supergfxd."
+    if ! command -v cardwired >/dev/null 2>&1 && ! command -v cardwire >/dev/null 2>&1 \
+        && ! command -v supergfxd >/dev/null 2>&1 && ! command -v supergfxctl >/dev/null 2>&1; then
+        say "note: cardwire/supergfxd not found; GPU mode switching requires cardwire (or legacy supergfxd)."
     fi
     if ! command -v pkexec >/dev/null 2>&1; then
         say "note: pkexec (polkit) not found; privileged direct sysfs writes will not elevate."
@@ -1137,7 +1138,7 @@ do_install() {
                     say "updated privileged helper: $helper"
                 else
                     say "WARNING: stale privileged helper detected at $helper (differs from $local_helper)"
-                    say "  update it with: sudo install -Dm755 $local_helper $helper"
+                    say "  update it with: sudo install -Dm755 \"$local_helper\" \"$helper\""
                 fi
             fi
         fi
@@ -1204,7 +1205,7 @@ do_uninstall() {
     restore_daemon_state
     refresh_caches
     uninstall_hotkey
-    for helper in /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper; do
+    for helper in /usr/libexec/asusius-helper /usr/lib/asusius/asusius-helper /usr/local/libexec/asusius-helper; do
         if [ -e "$helper" ]; then found_helpers+=("$helper"); fi
     done
     if [ "${#found_helpers[@]}" -gt 0 ]; then

@@ -210,6 +210,25 @@ const extSource = loadedExt ? new TextDecoder('utf-8').decode(extBytes) : '';
 ok(!extSource.includes('new DaemonIpcSource'),
     'E3 extension.js must not eagerly construct an unused DaemonIpcSource reconnect loop');
 
+// 6. Stale fallback state clears when daemon stops, and backoff does not reset before a valid frame.
+{
+    const staleSrc = new DaemonIpcSource({
+        sockPath: missingSock,
+        statusPath: statusFile,
+        autoConnect: false,
+    });
+    staleSrc._applyFallbackStatus({running: true, profile: 'quiet', active_scenario: 's1', battery_threshold: 80});
+    eq(staleSrc.chargeLimit, 80, 'fallback captures charge limit when running');
+    staleSrc._applyFallbackStatus({running: false});
+    ok(staleSrc.available === false && staleSrc.chargeLimit === null && staleSrc.profile === null && staleSrc.activeScenario === null,
+        'fallback clears stale chargeLimit, profile, and scenario when stopped');
+
+    staleSrc._attempt = 3;
+    staleSrc._handleMessage({v: IPC_VERSION, ok: true, data: {profile: 'balanced'}});
+    eq(staleSrc._attempt, 0, 'backoff resets only after valid v1 frame');
+    staleSrc.destroy();
+}
+
 print(`${passed} passed, ${failed} failed`);
 if (failed)
     System.exit(1);

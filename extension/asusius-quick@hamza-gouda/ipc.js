@@ -148,7 +148,6 @@ export class DaemonIpcSource extends Emitter {
         this._output = conn.get_output_stream();
         this.connected = true;
         this.available = true;
-        this._attempt = 0;
 
         const initFrames =
             `${JSON.stringify({v: IPC_VERSION, id: 'gjs-sub', op: 'subscribe', params: {}})}\n` +
@@ -187,6 +186,7 @@ export class DaemonIpcSource extends Emitter {
     }
 
     _handleMessage(msg) {
+        this._attempt = 0;
         if (typeof msg.event === 'string') {
             this.lastEvent = msg;
             if (msg.event === 'profile_changed' && typeof msg.data?.profile === 'string')
@@ -201,11 +201,13 @@ export class DaemonIpcSource extends Emitter {
                 if (typeof msg.data?.battery_threshold === 'number')
                     this.chargeLimit = msg.data.battery_threshold;
             } else if (msg.event === 'daemon_stopping') {
+                this.lastEvent = null;
                 this._handleDisconnect();
                 return;
             }
             this.available = true;
             this.emit();
+            this.lastEvent = null;
         } else if (msg.ok && msg.data && typeof msg.data === 'object') {
             if (typeof msg.data.profile === 'string')
                 this.profile = msg.data.profile;
@@ -219,11 +221,10 @@ export class DaemonIpcSource extends Emitter {
     }
 
     refreshFallback() {
-        this._refreshFallback();
+        this._refreshFallbackAsync();
     }
 
-    _refreshFallback() {
-        const st = readStatusFile(this._statusPath);
+    _applyFallbackStatus(st) {
         if (st && st.running !== false) {
             if (typeof st.profile === 'string')
                 this.profile = st.profile;
@@ -234,8 +235,40 @@ export class DaemonIpcSource extends Emitter {
             this.available = true;
         } else {
             this.available = false;
+            this.profile = null;
+            this.activeScenario = null;
+            this.chargeLimit = null;
         }
         this.emit();
+    }
+
+    _refreshFallback() {
+        this._applyFallbackStatus(readStatusFile(this._statusPath));
+    }
+
+    _refreshFallbackAsync() {
+        if (this._destroyed || !this._statusPath)
+            return;
+        const cancellable = new Gio.Cancellable();
+        this._requestCancellables.add(cancellable);
+        const file = Gio.File.new_for_path(this._statusPath);
+        file.load_contents_async(cancellable, (f, res) => {
+            this._requestCancellables.delete(cancellable);
+            if (this._destroyed || cancellable.is_cancelled())
+                return;
+            let st = null;
+            try {
+                const [ok, bytes] = f.load_contents_finish(res);
+                if (ok && bytes) {
+                    const data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+                    if (data && typeof data === 'object')
+                        st = data;
+                }
+            } catch {
+                st = null;
+            }
+            this._applyFallbackStatus(st);
+        });
     }
 
     set(profile, done = null) {
@@ -306,14 +339,22 @@ export class DaemonIpcSource extends Emitter {
         const cancellable = new Gio.Cancellable();
         this._requestCancellables.add(cancellable);
         const client = new Gio.SocketClient();
+        client.set_timeout(5);
         const addr = Gio.UnixSocketAddress.new(this._sockPath);
         let conn = null;
+        let inp = null;
         let finished = false;
         const finish = (err, data) => {
             if (finished)
                 return;
             finished = true;
             this._requestCancellables.delete(cancellable);
+            try {
+                inp?.close(null);
+            } catch {
+                // ignore
+            }
+            inp = null;
             try {
                 conn?.close(null);
             } catch {
@@ -332,7 +373,7 @@ export class DaemonIpcSource extends Emitter {
                 }
                 const req = `${JSON.stringify({v: IPC_VERSION, id: `gjs-${Date.now()}`, op, params})}\n`;
                 const bytes = new TextEncoder().encode(req);
-                const inp = new Gio.DataInputStream({
+                inp = new Gio.DataInputStream({
                     base_stream: conn.get_input_stream(),
                     close_base_stream: true,
                 });

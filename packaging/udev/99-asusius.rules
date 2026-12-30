@@ -6,15 +6,15 @@
 
 ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight", \
   TEST=="brightness", \
-  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp $$g /sys%p/brightness && chmod g+w /sys%p/brightness'"
+  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp \"$$g\" \"/sys%p/brightness\" && chmod g+w \"/sys%p/brightness\"'"
 
 ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight", \
   TEST=="kbd_rgb_mode", \
-  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp $$g /sys%p/kbd_rgb_mode && chmod g+w /sys%p/kbd_rgb_mode'"
+  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp \"$$g\" \"/sys%p/kbd_rgb_mode\" && chmod g+w \"/sys%p/kbd_rgb_mode\"'"
 
 ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight", \
   TEST=="kbd_rgb_state", \
-  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp $$g /sys%p/kbd_rgb_state && chmod g+w /sys%p/kbd_rgb_state'"
+  RUN+="/bin/sh -c 'g=input; getent group asusius >/dev/null 2>&1 && g=asusius; chgrp \"$$g\" \"/sys%p/kbd_rgb_state\" && chmod g+w \"/sys%p/kbd_rgb_state\"'"
 
 ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", \
   ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceProtocol}=="00", \
@@ -26,8 +26,8 @@ ACTION=="add|change", SUBSYSTEM=="hidraw", ENV{ASUSIUS_HIDRAW_VENDOR_IFACE}=="1"
   GROUP="asusius", MODE="0660"
 
 ACTION=="add|change", SUBSYSTEM=="platform-profile", \
-  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; for f in /sys%p/profile /sys/firmware/acpi/platform_profile; do if [ -e $$f ]; then chgrp asusius $$f && chmod g+w $$f; fi; done'"
+  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; for f in \"/sys%p/profile\" /sys/firmware/acpi/platform_profile; do if [ -e \"$$f\" ]; then chgrp asusius \"$$f\" && chmod g+w \"$$f\"; fi; done'"
 
 ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", \
   TEST=="charge_control_end_threshold", \
-  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; chgrp asusius /sys%p/charge_control_end_threshold && chmod g+w /sys%p/charge_control_end_threshold'"
+  RUN+="/bin/sh -c 'getent group asusius >/dev/null 2>&1 || exit 0; chgrp asusius \"/sys%p/charge_control_end_threshold\" && chmod g+w \"/sys%p/charge_control_end_threshold\"'"
