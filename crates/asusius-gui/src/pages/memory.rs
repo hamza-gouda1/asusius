@@ -527,7 +527,7 @@ impl MemoryPage {
         let sample_badge = gtk4::Label::new(Some("Live"));
         sample_badge.add_css_class("pill");
         sample_badge.add_css_class("dim");
-        sample_badge.set_width_chars(14);
+        sample_badge.set_width_chars(11);
         sample_badge.set_xalign(0.5);
         sample_badge.set_valign(gtk4::Align::Center);
         pres_suffix.append(&sample_badge);
@@ -571,7 +571,7 @@ impl MemoryPage {
                 ChartSeriesSpec::new("Some", "primary", true, false),
                 ChartSeriesSpec::new("Full", "gold", false, false).with_pattern(vec![3.0, 3.0]),
             ],
-            180,
+            240,
             96,
         );
         psi_chart.set_reference_lines(vec![ChartRefLine {
@@ -619,7 +619,7 @@ impl MemoryPage {
                 ChartSeriesSpec::new("In", "teal", true, false),
                 ChartSeriesSpec::new("Out", "gold", false, false).with_pattern(vec![4.0, 3.0]),
             ],
-            180,
+            240,
             96,
         );
         swap_chart.set_formatter(fmt_rate_bps);

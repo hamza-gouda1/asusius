@@ -1316,7 +1316,7 @@ fn render_static_layer(
                 let bh = f64::from(th) + 4.0;
                 if bw < pw - 16.0 {
                     let bx = gl + 6.0;
-                    let by = gt + 5.0;
+                    let by = gt + ph - bh - 5.0;
                     rounded_rect(cr, bx, by, bw, bh, 4.0);
                     cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 0.85);
                     let _ = cr.fill_preserve();
@@ -1356,15 +1356,20 @@ fn render_static_layer(
         if let Some(ref lbl) = rline.label {
             if !is_sparkline && ph >= 48.0 {
                 layout.set_font_description(Some(&mono_font_desc(7.5, false)));
+                let (ly, valign) = if ry < gt + 14.0 {
+                    (ry + 3.0, "top")
+                } else {
+                    ((ry - 2.0).max(gt + 2.0), "bottom")
+                };
                 draw_text_aligned(
                     cr,
                     &layout,
                     lbl,
                     gl + 4.0,
-                    (ry - 2.0).max(gt + 2.0),
+                    ly,
                     col.with_alpha(if dark { 0.78 } else { 0.90 }),
                     "left",
-                    "bottom",
+                    valign,
                 );
                 layout.set_font_description(Some(&sans_font_desc(9.0, false)));
             }
