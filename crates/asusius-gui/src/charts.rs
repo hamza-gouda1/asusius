@@ -438,6 +438,7 @@ fn draw_sleeping_sparkline_rail(
     h: f64,
     msg: &str,
     pal: &ChartPalette,
+    dark: bool,
 ) {
     let gl = 2.0_f64;
     let gr = 4.0_f64;
@@ -447,10 +448,10 @@ fn draw_sleeping_sparkline_rail(
     let layout = new_layout(cr);
     layout.set_font_description(Some(&mono_font_desc(7.5, false)));
 
-    // Right-aligned calm status caption above the resting rail.
+    // Right-aligned calm status caption above the resting rail (WCAG AA >= 4.5:1).
     let caption = if msg.is_empty() { "Sleeping" } else { msg };
     let cap_y = (rail_y - 16.0).max(1.0);
-    let cap_col = pal.dim.with_alpha(0.72);
+    let cap_col = pal.dim.with_alpha(if dark { 0.80 } else { 0.92 });
     layout.set_text(caption);
     let (cw, _) = layout.pixel_size();
     let display_cap = if (cw as f64) > pw - 16.0 && caption.contains('·') {
@@ -478,7 +479,7 @@ fn draw_sleeping_sparkline_rail(
     let _ = cr.stroke();
     cr.set_dash(&[], 0.0);
 
-    // Graduated thermal scale ticks below the rail.
+    // Graduated thermal scale ticks below the rail (WCAG AA >= 4.5:1).
     let ticks: &[(f64, &str)] = if w >= 210.0 {
         &[
             (0.0, "20°"),
@@ -490,7 +491,7 @@ fn draw_sleeping_sparkline_rail(
     } else {
         &[(0.0, "20°"), (0.50, "60°"), (1.0, "100°")]
     };
-    let tick_col = pal.dim.with_alpha(0.55);
+    let tick_col = pal.dim.with_alpha(if dark { 0.72 } else { 0.88 });
     for &(frac, lbl) in ticks {
         let tx = (gl + frac * pw).round() + 0.5;
         cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a.max(0.18));
@@ -543,7 +544,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     match &st.empty_state {
         ChartEmptyState::Sleeping(msg) => {
             if st.tier == ChartTier::Sparkline {
-                draw_sleeping_sparkline_rail(cr, w, h, msg, pal);
+                draw_sleeping_sparkline_rail(cr, w, h, msg, pal, dark);
                 return;
             }
             let layout = new_layout(cr);

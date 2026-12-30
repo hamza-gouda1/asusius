@@ -212,6 +212,23 @@ series_ring_cases! {
     sr_cap360_over => (360, 400, 360, 40.0),
 }
 
+#[test]
+fn series_ring_first_finite_since_handles_empty_nan_and_boundaries() {
+    let mut empty = SeriesRing::new(8);
+    assert_eq!(empty.first_finite_since(0.0), None);
+
+    empty.push(1.0, f64::NAN);
+    empty.push(2.0, f64::NAN);
+    assert_eq!(empty.first_finite_since(0.0), None);
+
+    empty.push(5.0, 10.0);
+    empty.push(10.0, 20.0);
+    assert_eq!(empty.first_finite_since(0.0), Some(5.0));
+    assert_eq!(empty.first_finite_since(5.0), Some(5.0));
+    assert_eq!(empty.first_finite_since(5.1), Some(10.0));
+    assert_eq!(empty.first_finite_since(11.0), None);
+}
+
 proptest! {
     #[test]
     fn prop_fritsch_carlson_monotone_stays_within_endpoint_bounds(
