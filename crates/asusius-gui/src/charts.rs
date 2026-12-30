@@ -1450,11 +1450,9 @@ fn render_static_layer(
                     cr.curve_to(s.x1, s.y1, s.x2, s.y2, s.x3, s.y3);
                 }
                 if st.cfg.stacked && idx > 0 {
-                    let below = &st.buf_y[idx - 1][a..b.min(st.buf_y[idx - 1].len())];
-                    for i in (0..below.len()).rev() {
-                        let bv = below[i];
-                        let yv = if bv.is_finite() { bv } else { 0.0 };
-                        cr.line_to(pxs[i], px_y(yv));
+                    let prev_y = &st.buf_y[idx - 1];
+                    for i in (0..pxs.len()).rev() {
+                        cr.line_to(pxs[i], px_y(stacked_baseline_value(prev_y, a + i)));
                     }
                 } else {
                     cr.line_to(pxs[pxs.len() - 1], base_y);
@@ -2899,6 +2897,14 @@ fn draw_memory_composition_bar(
     }
 }
 
+fn stacked_baseline_value(prev_y: &[f64], idx: usize) -> f64 {
+    prev_y
+        .get(idx)
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2957,6 +2963,20 @@ mod tests {
             classify_psi_pressure(Some(10.0), Some(12.0)),
             ("Thrashing", "err")
         );
+    }
+
+    #[test]
+    fn stacked_baseline_falls_back_safely_when_previous_series_is_shorter() {
+        let short_prev = [12.0, f64::NAN, 8.5];
+        // Within bounds and finite
+        assert_eq!(stacked_baseline_value(&short_prev, 0), 12.0);
+        assert_eq!(stacked_baseline_value(&short_prev, 2), 8.5);
+        // Non-finite value falls back to 0.0
+        assert_eq!(stacked_baseline_value(&short_prev, 1), 0.0);
+        // Out of bounds (both partial overlap a < len < b and completely past len <= a)
+        assert_eq!(stacked_baseline_value(&short_prev, 3), 0.0);
+        assert_eq!(stacked_baseline_value(&short_prev, 10), 0.0);
+        assert_eq!(stacked_baseline_value(&[], 4), 0.0);
     }
 
     #[test]
