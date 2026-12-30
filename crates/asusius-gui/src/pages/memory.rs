@@ -1239,6 +1239,7 @@ fn rebuild_legend(rc: &Rc<RefCell<MemPageInner>>) {
         }
         rc.borrow_mut().readout_vals = new_readout;
     } else {
+        let usage_cols = if legend_cols >= 2 { 3 } else { legend_cols };
         let mut uvals = Vec::new();
         for (i, (name, col, pat, filled)) in [
             ("In use", "primary", None, true),
@@ -1252,8 +1253,8 @@ fn rebuild_legend(rc: &Rc<RefCell<MemPageInner>>) {
             uvals.push(val);
             legend_box.attach(
                 &row,
-                (i as i32) % legend_cols,
-                (i as i32) / legend_cols,
+                (i as i32) % usage_cols,
+                (i as i32) / usage_cols,
                 1,
                 1,
             );

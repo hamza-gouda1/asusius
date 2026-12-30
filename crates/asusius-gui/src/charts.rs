@@ -98,6 +98,7 @@ struct CachedStaticSurface {
     key: CacheKey,
     surface: cairo::ImageSurface,
     plot_bounds: Option<(f64, f64, f64, f64, f64, f64)>,
+    last_y_span: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +156,7 @@ struct ChartState {
     kbd_inspecting: bool,
     temp_unit: String,
     plot_bounds: Option<(f64, f64, f64, f64, f64, f64)>,
+    last_y_span: Option<(f64, f64)>,
     formatter: Option<Rc<dyn Fn(f64) -> String>>,
     hover_formatter: Option<Rc<dyn Fn(f64) -> String>>,
     on_hover_ts: Option<Rc<dyn Fn(Option<f64>)>>,
@@ -220,6 +222,7 @@ impl Chart {
             kbd_inspecting: false,
             temp_unit: "C".into(),
             plot_bounds: None,
+            last_y_span: None,
             formatter: None,
             hover_formatter: None,
             on_hover_ts: None,
@@ -869,12 +872,14 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, scale_factor: i32, st: &mut C
                         key,
                         surface,
                         plot_bounds: bounds,
+                        last_y_span: st.last_y_span,
                     });
                 }
             }
         }
         if let Some(ref cache) = st.static_cache {
             st.plot_bounds = cache.plot_bounds;
+            st.last_y_span = cache.last_y_span;
             let _ = cr.save();
             let _ = cr.set_source_surface(&cache.surface, 0.0, 0.0);
             let _ = cr.paint();
@@ -1032,11 +1037,6 @@ fn render_static_layer(
         }
     }
 
-    for rline in &st.ref_lines {
-        if rline.value.is_finite() {
-            hi = hi.max(rline.value);
-        }
-    }
     if let Some((_, fixed_hi)) = st.cfg.y_fixed {
         if hi.is_finite() && ((hi - fixed_hi).abs() / fixed_hi.abs().max(1.0)) < 1e-6 {
             hi = fixed_hi;
@@ -1062,6 +1062,7 @@ fn render_static_layer(
         hi,
         st.seen_span,
     );
+    st.last_y_span = Some((ymin, ymax));
     if st.cfg.y_fixed.is_none() {
         st.seen_span = Some((ymin, ymax));
     }
@@ -1500,8 +1501,8 @@ fn render_overlay_layer(
         return;
     };
     let (ymin, ymax) = st
-        .cfg
-        .y_fixed
+        .last_y_span
+        .or(st.cfg.y_fixed)
         .or(st.seen_span)
         .unwrap_or((0.0, st.cfg.min_span.max(1.0)));
     let span_y = (ymax - ymin).max(1e-9);
