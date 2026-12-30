@@ -918,6 +918,7 @@ impl ProcessesPage {
 
         let sw = gtk4::ScrolledWindow::new();
         sw.set_vexpand(true);
+        sw.set_overflow(gtk4::Overflow::Hidden);
         sw.set_min_content_width(240);
         sw.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
         sw.add_css_class("proc-frame");

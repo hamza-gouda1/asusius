@@ -1236,8 +1236,10 @@ async fn run_screenshots(ctrl: &crate::shell::QaWindowController, out_dir: &Path
     ];
     let light_pages = [
         "dashboard",
+        "performance",
         "processes",
         "memory",
+        "fans",
         "keyboard",
         "services",
         "updates",

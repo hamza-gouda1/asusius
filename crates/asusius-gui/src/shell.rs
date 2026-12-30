@@ -707,13 +707,14 @@ fn build_main_window_internal(
 
     if fake_mode {
         let foot = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        foot.set_margin_start(18);
-        foot.set_margin_end(12);
-        foot.set_margin_bottom(12);
-        foot.set_margin_top(6);
+        foot.add_css_class("sidebar-footer");
         let mode_lbl = gtk4::Label::new(Some("Demo mode · Simulated hardware"));
         mode_lbl.add_css_class("sidebar-mode");
         mode_lbl.set_xalign(0.0);
+        mode_lbl.set_margin_top(8);
+        mode_lbl.set_margin_bottom(10);
+        mode_lbl.set_margin_start(16);
+        mode_lbl.set_margin_end(12);
         foot.append(&mode_lbl);
         sidebar_toolbar.add_bottom_bar(&foot);
     }
@@ -1383,13 +1384,10 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
             if let Some(bounds) = row.compute_bounds(&sb_list) {
                 let y = f64::from(bounds.y());
                 let h = f64::from(bounds.height());
-                let page_h = adj.page_size();
-                let val = adj.value();
-                const SCROLL_MARGIN: f64 = 28.0;
-                if y - SCROLL_MARGIN < val {
-                    adj.set_value((y - SCROLL_MARGIN).max(0.0));
-                } else if y + h + SCROLL_MARGIN > val + page_h {
-                    adj.set_value((y + h + SCROLL_MARGIN - page_h).max(0.0));
+                if let Some(target) =
+                    compute_sidebar_scroll_target(y, h, adj.value(), adj.page_size(), adj.upper())
+                {
+                    adj.set_value(target);
                 }
             }
         });
@@ -1403,6 +1401,33 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
 
     if old_key != key {
         schedule_park(state, &old_key);
+    }
+}
+
+pub(crate) fn compute_sidebar_scroll_target(
+    y: f64,
+    h: f64,
+    val: f64,
+    page_h: f64,
+    upper: f64,
+) -> Option<f64> {
+    let max_scroll = (upper - page_h).max(0.0);
+    if page_h <= 1.0 || max_scroll <= 0.5 {
+        return None;
+    }
+    if upper - (y + h) <= 104.0 {
+        return ((val - max_scroll).abs() > 0.5).then_some(max_scroll);
+    }
+    if y <= 56.0 {
+        return (val > 0.5).then_some(0.0);
+    }
+    const SCROLL_MARGIN: f64 = 48.0;
+    if y - SCROLL_MARGIN < val {
+        Some((y - SCROLL_MARGIN).clamp(0.0, max_scroll))
+    } else if y + h + SCROLL_MARGIN > val + page_h {
+        Some((y + h + SCROLL_MARGIN - page_h).clamp(0.0, max_scroll))
+    } else {
+        None
     }
 }
 
@@ -2006,7 +2031,9 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_page_demand, park_decision, PageWidget, ParkDecision};
+    use super::{
+        compute_page_demand, compute_sidebar_scroll_target, park_decision, PageWidget, ParkDecision,
+    };
     use crate::runtime::GuiBackendHub;
     use std::cell::Cell;
     use std::sync::atomic::Ordering;
@@ -2118,5 +2145,39 @@ mod tests {
         assert_eq!(park_decision(true, false), ParkDecision::SkipActive);
         assert_eq!(park_decision(false, true), ParkDecision::ParkNow);
         assert_eq!(park_decision(false, false), ParkDecision::RetryLater);
+    }
+
+    #[test]
+    fn sidebar_scroll_target_snaps_cleanly_at_bottom_and_top() {
+        // Already fits inside viewport
+        assert_eq!(
+            compute_sidebar_scroll_target(700.0, 40.0, 0.0, 800.0, 760.0),
+            None
+        );
+        // Services near bottom snaps all the way to max_scroll so Updates badge is unclipped
+        assert_eq!(
+            compute_sidebar_scroll_target(860.0, 40.0, 200.0, 700.0, 1000.0),
+            Some(300.0)
+        );
+        // Already at bottom -> no-op
+        assert_eq!(
+            compute_sidebar_scroll_target(860.0, 40.0, 300.0, 700.0, 1000.0),
+            None
+        );
+        // Top row snaps cleanly to 0
+        assert_eq!(
+            compute_sidebar_scroll_target(12.0, 40.0, 120.0, 700.0, 1000.0),
+            Some(0.0)
+        );
+        // Mid row already comfortably visible -> no-op
+        assert_eq!(
+            compute_sidebar_scroll_target(400.0, 40.0, 200.0, 700.0, 1000.0),
+            None
+        );
+        // Mid row near bottom edge reveals with margin
+        assert_eq!(
+            compute_sidebar_scroll_target(820.0, 40.0, 100.0, 700.0, 1000.0),
+            Some(208.0)
+        );
     }
 }

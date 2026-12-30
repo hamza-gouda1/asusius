@@ -400,7 +400,6 @@ impl ServicesPage {
                     SvcCol::Enabled => {
                         lab.set_xalign(0.0);
                         lab.set_width_chars(chars);
-                        lab.add_css_class("numeric");
                     }
                 }
                 li.set_child(Some(&lab));
@@ -447,6 +446,7 @@ impl ServicesPage {
 
         let sw = gtk4::ScrolledWindow::new();
         sw.set_vexpand(true);
+        sw.set_overflow(gtk4::Overflow::Hidden);
         sw.add_css_class("proc-frame");
         sw.set_child(Some(&cv));
 
