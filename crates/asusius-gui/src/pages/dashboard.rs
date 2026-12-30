@@ -583,6 +583,7 @@ fn compact_cfg(y_fixed: Option<(f64, f64)>, y_floor: Option<f64>, min_span: f64)
         monitor: false,
         tooltip: false,
         use_max: true,
+        ..ChartConfig::default()
     }
 }
 

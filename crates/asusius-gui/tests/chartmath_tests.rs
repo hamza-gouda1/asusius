@@ -2,7 +2,8 @@
 // Copyright (C) Hamza Gouda
 
 use asusius_gui::chartmath::{
-    axis_span, bezier_controls, monotone_tangents, nice_range, nice_step, segments, window_points,
+    axis_span, axis_span_scaled, bezier_controls, fmt_rel_time, monotone_tangents, nice_range,
+    nice_step, nice_step_wilkinson, segments, sexagesimal_time_marks, window_points, AxisScaleKind,
     SeriesRing, GAP_FACTOR,
 };
 use proptest::prelude::*;
@@ -256,4 +257,169 @@ proptest! {
         prop_assert!(step > 0.0 && lo.is_finite() && hi.is_finite());
         prop_assert!(lo <= rmin + 1e-6 && hi >= rmax - 1e-6);
     }
+}
+
+#[test]
+fn binary_bytes_ticks_align_to_exact_mib_not_decimal_fractions() {
+    let mib = 1024.0 * 1024.0;
+    // Previously nice_step on raw bytes picked 50_000_000 B/s -> 47.7 / 95.4 / 143.1 MiB/s.
+    let (ymin, ymax, step) = axis_span_scaled(
+        AxisScaleKind::BinaryBytes,
+        None,
+        Some(0.0),
+        mib,
+        3,
+        0.0,
+        150_000_000.0,
+        None,
+    );
+    assert_eq!(ymin, 0.0);
+    let step_mib = step / mib;
+    let ymax_mib = ymax / mib;
+    assert!(
+        (step_mib - step_mib.round()).abs() < 1e-9,
+        "step_mib={step_mib} must be integer MiB/s"
+    );
+    assert!(
+        (ymax_mib - ymax_mib.round()).abs() < 1e-9,
+        "ymax_mib={ymax_mib} must be integer MiB/s"
+    );
+    assert!(ymax >= 150_000_000.0);
+}
+
+#[test]
+fn decimal_bits_ticks_align_to_round_mbps() {
+    // 10 MB/s = 80 Mbps
+    let (ymin, ymax, step) = axis_span_scaled(
+        AxisScaleKind::DecimalBits,
+        None,
+        Some(0.0),
+        125_000.0,
+        4,
+        0.0,
+        10_000_000.0,
+        None,
+    );
+    assert_eq!(ymin, 0.0);
+    let step_mbps = (step * 8.0) / 1_000_000.0;
+    let ymax_mbps = (ymax * 8.0) / 1_000_000.0;
+    assert!(
+        (step_mbps - step_mbps.round()).abs() < 1e-9,
+        "step_mbps={step_mbps}"
+    );
+    assert!(
+        (ymax_mbps - ymax_mbps.round()).abs() < 1e-9,
+        "ymax_mbps={ymax_mbps}"
+    );
+}
+
+#[test]
+fn asymmetric_hysteresis_holds_normal_jitter_and_shrinks_after_spike() {
+    let (y0, y1, _) = axis_span_scaled(
+        AxisScaleKind::Decimal,
+        None,
+        Some(0.0),
+        10.0,
+        4,
+        0.0,
+        100.0,
+        None,
+    );
+    assert_eq!(y0, 0.0);
+    assert!(y1 >= 100.0);
+
+    // Peak at 60% of ceiling -> hold steady
+    let (_, held, _) = axis_span_scaled(
+        AxisScaleKind::Decimal,
+        None,
+        Some(0.0),
+        10.0,
+        4,
+        0.0,
+        y1 * 0.60,
+        Some((y0, y1)),
+    );
+    assert!((held - y1).abs() < 1e-9);
+
+    // Peak drops to 10% of ceiling -> shrink back down (no permanent ratchet!)
+    let (_, shrunk, _) = axis_span_scaled(
+        AxisScaleKind::Decimal,
+        None,
+        Some(0.0),
+        10.0,
+        4,
+        0.0,
+        10.0,
+        Some((y0, y1)),
+    );
+    assert!(shrunk < y1 * 0.5, "expected shrink from {y1}, got {shrunk}");
+}
+
+#[test]
+fn fahrenheit_axis_produces_round_degree_ticks() {
+    let (ymin, ymax, step) = axis_span_scaled(
+        AxisScaleKind::FahrenheitFromCelsius,
+        Some((20.0, 100.0)),
+        None,
+        20.0,
+        4,
+        20.0,
+        85.0,
+        None,
+    );
+    let step_f = step * 1.8;
+    let ymin_f = ymin * 1.8 + 32.0;
+    let ymax_f = ymax * 1.8 + 32.0;
+    assert!((step_f - step_f.round()).abs() < 1e-9, "step_f={step_f}");
+    assert!((ymin_f - ymin_f.round()).abs() < 1e-9, "ymin_f={ymin_f}");
+    assert!((ymax_f - ymax_f.round()).abs() < 1e-9, "ymax_f={ymax_f}");
+}
+
+#[test]
+fn binary_capacity_and_sexagesimal_time_marks_are_clean() {
+    let (_, ymax, step) = axis_span_scaled(
+        AxisScaleKind::BinaryCapacity,
+        Some((0.0, 15.2)),
+        Some(0.0),
+        2.0,
+        4,
+        0.0,
+        10.4,
+        None,
+    );
+    assert!((ymax - 15.2).abs() < 1e-9);
+    assert!([4.0, 5.0, 2.0].contains(&step), "unexpected step={step}");
+
+    let w_step = nice_step_wilkinson(12.0, 3);
+    assert_eq!(w_step, 4.0);
+
+    assert_eq!(fmt_rel_time(0.0), "now");
+    assert_eq!(fmt_rel_time(30.0), "-30s");
+    assert_eq!(fmt_rel_time(90.0), "-1m30s");
+    assert_eq!(fmt_rel_time(120.0), "-2m");
+    let marks = sexagesimal_time_marks(120.0, 420.0);
+    assert_eq!(marks.first().unwrap().1, "-2m");
+    assert_eq!(marks.last().unwrap().1, "now");
+}
+
+#[test]
+fn series_ring_zero_alloc_helpers_match_expected_samples() {
+    let mut ring = SeriesRing::new(16);
+    for i in 0..10 {
+        ring.push(i as f64, (i * 10) as f64);
+    }
+    assert_eq!(ring.nearest_sample(4.2, 1.0), Some((4.0, 40.0)));
+    assert_eq!(ring.nearest_sample(20.0, 1.0), None);
+    assert_eq!(ring.nearest_finite_value(5.6, 1.5), Some(60.0));
+    assert_eq!(ring.step_sample_ts(4.0, 2.0, -1), Some(3.0));
+    assert_eq!(ring.step_sample_ts(4.0, 2.0, 1), Some(5.0));
+    assert_eq!(ring.step_sample_ts(2.0, 2.0, -1), Some(2.0));
+    assert_eq!(ring.min_max_since(Some(3.0)), Some((30.0, 90.0)));
+
+    let mut ox = Vec::new();
+    let mut oy = Vec::new();
+    let n = ring.window_points_into(2.0, 9.0, 1.0, 1.0 / 50.0, true, 1.0, 2.0, &mut ox, &mut oy);
+    assert_eq!(n, 8);
+    assert_eq!(oy[0], 40.0);
+    assert_eq!(*oy.last().unwrap(), 180.0);
 }

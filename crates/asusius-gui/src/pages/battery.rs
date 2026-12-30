@@ -1106,6 +1106,7 @@ impl BatteryPage {
             monitor: false,
             tooltip: false,
             use_max: false,
+            ..ChartConfig::default()
         };
         let wear_chart = Chart::sparkline(
             wear_cfg,

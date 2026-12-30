@@ -7,7 +7,7 @@
 //! Custom Cairo `DrawingArea` telemetry widgets: `Chart`, `CoreGrid`, `Meter`,
 //! `legend_swatch`, and `legend_widget` matching `f532e93:charts.py`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -16,7 +16,10 @@ use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 
-use crate::chartmath::{axis_span, bezier_controls, segments, window_points, SeriesRing};
+use crate::chartmath::{
+    axis_span_scaled, bezier_controls, fmt_rel_time, segments, sexagesimal_time_marks,
+    AxisScaleKind, SeriesRing,
+};
 use crate::palette::{ChartPalette, Rgba};
 use crate::theme::{
     connect_style_redraw, is_dark, mono_font_desc, new_layout, palette, sans_font_desc,
@@ -73,6 +76,31 @@ impl ChartSeriesSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct ChartRefLine {
+    pub value: f64,
+    pub label: Option<String>,
+    pub color: &'static str,
+    pub dashed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheKey {
+    data_serial: u64,
+    w_px: i32,
+    h_px: i32,
+    scale_factor: i32,
+    dark: bool,
+    window_bits: u64,
+    unit_f: bool,
+}
+
+struct CachedStaticSurface {
+    key: CacheKey,
+    surface: cairo::ImageSurface,
+    plot_bounds: Option<(f64, f64, f64, f64, f64, f64)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ChartConfig {
     pub window_s: f64,
     pub sample_interval_s: f64,
@@ -86,6 +114,8 @@ pub struct ChartConfig {
     pub monitor: bool,
     pub tooltip: bool,
     pub use_max: bool,
+    pub scale_kind: AxisScaleKind,
+    pub show_stacked_total: bool,
 }
 
 impl Default for ChartConfig {
@@ -103,6 +133,8 @@ impl Default for ChartConfig {
             monitor: false,
             tooltip: true,
             use_max: true,
+            scale_kind: AxisScaleKind::Decimal,
+            show_stacked_total: false,
         }
     }
 }
@@ -113,12 +145,21 @@ struct ChartState {
     tier: ChartTier,
     empty_state: ChartEmptyState,
     series: Vec<ChartSeriesSpec>,
+    ref_lines: Vec<ChartRefLine>,
     seen_span: Option<(f64, f64)>,
     hover_x: Option<f64>,
+    snapped_hover_ts: Option<f64>,
+    hover_active: bool,
+    external_hover_cache: bool,
     cursor_ts: Option<f64>,
     kbd_inspecting: bool,
+    temp_unit: String,
     plot_bounds: Option<(f64, f64, f64, f64, f64, f64)>,
     formatter: Option<Rc<dyn Fn(f64) -> String>>,
+    hover_formatter: Option<Rc<dyn Fn(f64) -> String>>,
+    on_hover_ts: Option<Rc<dyn Fn(Option<f64>)>>,
+    data_serial: u64,
+    static_cache: Option<CachedStaticSurface>,
     buf_x: Vec<Vec<f64>>,
     buf_y: Vec<Vec<f64>>,
 }
@@ -163,48 +204,125 @@ impl Chart {
         area.set_accessible_role(gtk4::AccessibleRole::Img);
 
         let n = series.len();
-        let tooltip_enabled = !cfg.compact && cfg.tooltip && tier != ChartTier::Sparkline;
+        let hover_enabled = !cfg.compact && tier != ChartTier::Sparkline;
         let state = Rc::new(RefCell::new(ChartState {
             cfg,
             tier,
             empty_state: ChartEmptyState::ReadingSensors,
             series,
+            ref_lines: Vec::new(),
             seen_span: None,
             hover_x: None,
+            snapped_hover_ts: None,
+            hover_active: false,
+            external_hover_cache: false,
             cursor_ts: None,
             kbd_inspecting: false,
+            temp_unit: "C".into(),
             plot_bounds: None,
             formatter: None,
+            hover_formatter: None,
+            on_hover_ts: None,
+            data_serial: 1,
+            static_cache: None,
             buf_x: vec![Vec::new(); n],
             buf_y: vec![Vec::new(); n],
         }));
 
-        if tooltip_enabled {
+        if hover_enabled {
+            let pending_x: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(None));
+            let tick_armed: Rc<Cell<bool>> = Rc::new(Cell::new(false));
             let motion = gtk4::EventControllerMotion::new();
+
+            let st_e = Rc::clone(&state);
+            motion.connect_enter(move |_, x, _| {
+                let mut st = st_e.borrow_mut();
+                st.hover_active = true;
+                st.hover_x = Some(x);
+            });
+
             let st_m = Rc::clone(&state);
+            let px_m = Rc::clone(&pending_x);
+            let arm_m = Rc::clone(&tick_armed);
             motion.connect_motion(glib::clone!(
                 #[weak]
                 area,
                 move |_, x, _| {
-                    let mut st = st_m.borrow_mut();
-                    st.hover_x = Some(x);
-                    st.kbd_inspecting = false;
-                    drop(st);
-                    area.queue_draw();
+                    px_m.set(Some(x));
+                    if !arm_m.replace(true) {
+                        let st_t = Rc::clone(&st_m);
+                        let px_t = Rc::clone(&px_m);
+                        let arm_t = Rc::clone(&arm_m);
+                        area.add_tick_callback(move |w, _| {
+                            arm_t.set(false);
+                            let Some(mx) = px_t.take() else {
+                                return glib::ControlFlow::Break;
+                            };
+                            let (changed, notify) = {
+                                let mut st = st_t.borrow_mut();
+                                st.hover_active = true;
+                                st.hover_x = Some(mx);
+                                st.kbd_inspecting = false;
+                                let snapped = snap_ts_at_x(&st, mx);
+                                let changed = snapped != st.snapped_hover_ts;
+                                if changed {
+                                    st.snapped_hover_ts = snapped;
+                                }
+                                let cb = (changed && st.on_hover_ts.is_some())
+                                    .then(|| (st.on_hover_ts.clone(), snapped));
+                                (changed, cb)
+                            };
+                            if changed {
+                                if let Some((Some(cb), ts)) = notify {
+                                    cb(ts);
+                                }
+                                w.queue_draw();
+                            }
+                            glib::ControlFlow::Break
+                        });
+                    }
                 }
             ));
+
             let st_l = Rc::clone(&state);
+            let px_l = Rc::clone(&pending_x);
             motion.connect_leave(glib::clone!(
                 #[weak]
                 area,
                 move |_| {
-                    st_l.borrow_mut().hover_x = None;
-                    area.queue_draw();
+                    px_l.set(None);
+                    let (had_hover, cb) = {
+                        let mut st = st_l.borrow_mut();
+                        let had = st.hover_x.take().is_some() || st.snapped_hover_ts.is_some();
+                        st.snapped_hover_ts = None;
+                        st.hover_active = false;
+                        if !st.external_hover_cache {
+                            st.static_cache = None;
+                        }
+                        let cb = st.on_hover_ts.clone();
+                        (had, cb)
+                    };
+                    if let Some(f) = cb {
+                        f(None);
+                    }
+                    if had_hover {
+                        area.queue_draw();
+                    }
                 }
             ));
             area.add_controller(motion);
 
-            if tier == ChartTier::Detailed {
+            let st_unmap = Rc::clone(&state);
+            area.connect_unmap(move |_| {
+                let mut st = st_unmap.borrow_mut();
+                st.hover_active = false;
+                st.external_hover_cache = false;
+                st.hover_x = None;
+                st.snapped_hover_ts = None;
+                st.static_cache = None;
+            });
+
+            if tier == ChartTier::Detailed && state.borrow().cfg.tooltip {
                 area.set_focusable(true);
                 area.set_focus_on_click(false);
                 let keys = gtk4::EventControllerKey::new();
@@ -265,8 +383,9 @@ impl Chart {
         connect_style_redraw(&area);
 
         let st_d = Rc::clone(&state);
-        area.set_draw_func(move |_, cr, w, h| {
-            draw_chart(cr, w as f64, h as f64, &mut st_d.borrow_mut());
+        area.set_draw_func(move |a, cr, w, h| {
+            let sf = a.scale_factor().max(1);
+            draw_chart(cr, w as f64, h as f64, sf, &mut st_d.borrow_mut());
         });
 
         Self { area, state }
@@ -285,6 +404,8 @@ impl Chart {
         let mut st = self.state.borrow_mut();
         if st.empty_state != empty_state {
             st.empty_state = empty_state;
+            st.data_serial = st.data_serial.wrapping_add(1);
+            st.static_cache = None;
             drop(st);
             if self.area.is_mapped() {
                 self.area.queue_draw();
@@ -297,20 +418,96 @@ impl Chart {
     }
 
     pub fn set_formatter(&self, f: impl Fn(f64) -> String + 'static) {
-        self.state.borrow_mut().formatter = Some(Rc::new(f));
+        let mut st = self.state.borrow_mut();
+        st.formatter = Some(Rc::new(f));
+        st.data_serial = st.data_serial.wrapping_add(1);
+        st.static_cache = None;
+        drop(st);
         self.area.queue_draw();
+    }
+
+    pub fn set_hover_formatter(&self, f: impl Fn(f64) -> String + 'static) {
+        self.state.borrow_mut().hover_formatter = Some(Rc::new(f));
+    }
+
+    pub fn set_on_hover_ts(&self, cb: impl Fn(Option<f64>) + 'static) {
+        self.state.borrow_mut().on_hover_ts = Some(Rc::new(cb));
+    }
+
+    pub fn set_hover_cache_hint(&self, active: bool) {
+        let mut st = self.state.borrow_mut();
+        st.external_hover_cache = active;
+        if !active && !st.hover_active {
+            st.static_cache = None;
+        }
+    }
+
+    pub fn set_reference_lines(&self, lines: Vec<ChartRefLine>) {
+        let mut st = self.state.borrow_mut();
+        st.ref_lines = lines;
+        st.data_serial = st.data_serial.wrapping_add(1);
+        st.static_cache = None;
+        drop(st);
+        if self.area.is_mapped() {
+            self.area.queue_draw();
+        }
+    }
+
+    pub fn set_scale_kind(&self, kind: AxisScaleKind) {
+        let mut st = self.state.borrow_mut();
+        if st.cfg.scale_kind != kind {
+            st.cfg.scale_kind = kind;
+            st.seen_span = None;
+            st.data_serial = st.data_serial.wrapping_add(1);
+            st.static_cache = None;
+            drop(st);
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
+    }
+
+    pub fn set_temp_unit(&self, unit: &str) {
+        let mut st = self.state.borrow_mut();
+        if st.temp_unit != unit {
+            st.temp_unit = unit.to_string();
+            st.data_serial = st.data_serial.wrapping_add(1);
+            st.static_cache = None;
+            drop(st);
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
     }
 
     pub fn set_y_fixed(&self, y_fixed: Option<(f64, f64)>) {
         let mut st = self.state.borrow_mut();
+        let same = match (st.cfg.y_fixed, y_fixed) {
+            (Some((a, b)), Some((c, d))) => (a - c).abs() < 1e-6 && (b - d).abs() < 1e-6,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
         st.cfg.y_fixed = y_fixed;
         st.seen_span = None;
+        st.data_serial = st.data_serial.wrapping_add(1);
+        st.static_cache = None;
+        drop(st);
         self.area.queue_draw();
     }
 
     pub fn set_unit_suffix(&self, suffix: impl Into<String>) {
-        self.state.borrow_mut().cfg.unit_suffix = suffix.into();
-        self.area.queue_draw();
+        let next = suffix.into();
+        let mut st = self.state.borrow_mut();
+        if st.cfg.unit_suffix != next {
+            st.cfg.unit_suffix = next;
+            st.data_serial = st.data_serial.wrapping_add(1);
+            st.static_cache = None;
+            drop(st);
+            self.area.queue_draw();
+        }
     }
 
     pub fn set_series(&self, series: Vec<ChartSeriesSpec>, stacked: bool) {
@@ -321,6 +518,8 @@ impl Chart {
         st.buf_x = vec![Vec::new(); n];
         st.buf_y = vec![Vec::new(); n];
         st.seen_span = None;
+        st.data_serial = st.data_serial.wrapping_add(1);
+        st.static_cache = None;
         drop(st);
         self.area.queue_draw();
     }
@@ -331,6 +530,7 @@ impl Chart {
             for (ser, &v) in st.series.iter_mut().zip(vals.iter()) {
                 ser.ring.push(t, v);
             }
+            st.data_serial = st.data_serial.wrapping_add(1);
         }
         if self.area.is_mapped() {
             self.area.queue_draw();
@@ -345,6 +545,7 @@ impl Chart {
             for (ser, ring) in st.series.iter_mut().zip(rings.iter()) {
                 ser.ring.copy_from(ring);
             }
+            st.data_serial = st.data_serial.wrapping_add(1);
         }
         if self.area.is_mapped() {
             self.area.queue_draw();
@@ -352,9 +553,15 @@ impl Chart {
     }
 
     pub fn set_window_s(&self, window_s: f64) {
+        let clamped = window_s.max(5.0);
         let mut st = self.state.borrow_mut();
-        st.cfg.window_s = window_s.max(5.0);
+        if (st.cfg.window_s - clamped).abs() < 1e-6 {
+            return;
+        }
+        st.cfg.window_s = clamped;
         st.seen_span = None;
+        st.data_serial = st.data_serial.wrapping_add(1);
+        st.static_cache = None;
         drop(st);
         self.area.queue_draw();
     }
@@ -390,16 +597,10 @@ impl Chart {
     pub fn value_at(&self, series_idx: usize, ts: f64) -> Option<f64> {
         let st = self.state.borrow();
         let ser = st.series.get(series_idx)?;
-        let (times, vals) = ser.ring.to_slices();
         let interval = st.cfg.sample_interval_s.max(0.5);
-        let mut best: Option<(f64, f64)> = None;
-        for (&t, &v) in times.iter().zip(vals.iter()) {
-            let d = (t - ts).abs();
-            if d <= interval * 1.6 && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, v * ser.scale));
-            }
-        }
-        best.map(|(_, v)| v).filter(|v| v.is_finite())
+        ser.ring
+            .nearest_finite_value(ts, interval * 1.6)
+            .map(|v| v * ser.scale)
     }
 
     pub fn clear(&self) {
@@ -408,8 +609,33 @@ impl Chart {
             ser.ring.clear();
         }
         st.seen_span = None;
+        st.data_serial = st.data_serial.wrapping_add(1);
+        st.static_cache = None;
+        drop(st);
         self.area.queue_draw();
     }
+}
+
+fn snap_ts_at_x(st: &ChartState, x: f64) -> Option<f64> {
+    let (gl, _gt, pw, _ph, t0, t1) = st.plot_bounds?;
+    if pw <= 0.0 || x < gl - 4.0 || x > gl + pw + 4.0 {
+        return None;
+    }
+    let clamped = x.clamp(gl, gl + pw);
+    let ht = t0 + (clamped - gl) / pw * (t1 - t0);
+    let max_d = st.cfg.sample_interval_s.max(0.5) * 2.2;
+    let mut best_t: Option<f64> = None;
+    let mut best_d = f64::INFINITY;
+    for ser in &st.series {
+        if let Some((st_t, _)) = ser.ring.nearest_sample(ht, max_d) {
+            let d = (st_t - ht).abs();
+            if d < best_d {
+                best_d = d;
+                best_t = Some(st_t);
+            }
+        }
+    }
+    best_t
 }
 
 fn format_chart_val(st: &ChartState, val: f64) -> String {
@@ -421,6 +647,13 @@ fn format_chart_val(st: &ChartState, val: f64) -> String {
     } else {
         format!("{val:.1}{}", st.cfg.unit_suffix)
     }
+}
+
+fn format_hover_val(st: &ChartState, val: f64) -> String {
+    if let Some(ref f) = st.hover_formatter {
+        return f(val);
+    }
+    format_chart_val(st, val)
 }
 
 /// Adapt the sparkline x-axis start to the earliest sample within the rolling
@@ -447,6 +680,7 @@ fn draw_sleeping_sparkline_rail(
     w: f64,
     h: f64,
     msg: &str,
+    temp_unit: &str,
     pal: &ChartPalette,
     dark: bool,
 ) {
@@ -456,7 +690,8 @@ fn draw_sleeping_sparkline_rail(
 
     let layout = new_layout(cr);
     layout.set_font_description(Some(&mono_font_desc(7.5, false)));
-    layout.set_text("100°");
+    let is_f = temp_unit == "F";
+    layout.set_text(if is_f { "210°" } else { "100°" });
     let lh = f64::from(layout.pixel_size().1);
     let (cap_y, rail_y, tick_label_y) = sleeping_rail_layout_y(h, lh);
 
@@ -490,17 +725,24 @@ fn draw_sleeping_sparkline_rail(
     let _ = cr.stroke();
     cr.set_dash(&[], 0.0);
 
-    // Graduated thermal scale ticks below the rail (WCAG AA >= 4.5:1).
-    let ticks: &[(f64, &str)] = if w >= 210.0 {
-        &[
+    // Graduated thermal scale ticks below the rail (WCAG AA >= 4.5:1), unit-aware.
+    let ticks: &[(f64, &str)] = match (is_f, w >= 210.0) {
+        (false, true) => &[
             (0.0, "20°"),
             (0.25, "40°"),
             (0.50, "60°"),
             (0.75, "80°"),
             (1.0, "100°"),
-        ]
-    } else {
-        &[(0.0, "20°"), (0.50, "60°"), (1.0, "100°")]
+        ],
+        (false, false) => &[(0.0, "20°"), (0.50, "60°"), (1.0, "100°")],
+        (true, true) => &[
+            (0.0, "70°"),
+            (0.25, "105°"),
+            (0.50, "140°"),
+            (0.75, "175°"),
+            (1.0, "210°"),
+        ],
+        (true, false) => &[(0.0, "70°"), (0.50, "140°"), (1.0, "210°")],
     };
     let tick_col = pal.dim.with_alpha(if dark { 0.72 } else { 0.88 });
     for &(frac, lbl) in ticks {
@@ -545,7 +787,7 @@ fn draw_brass_endpoint(cr: &cairo::Context, px: f64, py: f64, pal: &ChartPalette
     let _ = cr.fill();
 }
 
-fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
+fn draw_chart(cr: &cairo::Context, w: f64, h: f64, scale_factor: i32, st: &mut ChartState) {
     let pal = palette();
     let dark = is_dark();
     if w < 16.0 || h < 16.0 {
@@ -554,8 +796,9 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
 
     match &st.empty_state {
         ChartEmptyState::Sleeping(msg) => {
+            st.static_cache = None;
             if st.tier == ChartTier::Sparkline {
-                draw_sleeping_sparkline_rail(cr, w, h, msg, pal, dark);
+                draw_sleeping_sparkline_rail(cr, w, h, msg, &st.temp_unit, pal, dark);
                 return;
             }
             let layout = new_layout(cr);
@@ -578,6 +821,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             return;
         }
         ChartEmptyState::Unavailable(msg) => {
+            st.static_cache = None;
             let layout = new_layout(cr);
             layout.set_font_description(Some(&sans_font_desc(10.0, false)));
             let label = if msg.is_empty() {
@@ -600,6 +844,60 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         ChartEmptyState::ReadingSensors => {}
     }
 
+    let use_cache = (st.hover_active || st.external_hover_cache) && st.tier != ChartTier::Sparkline;
+    if use_cache {
+        let sf = scale_factor.max(1);
+        let w_px = (w.ceil() as i32).max(1) * sf;
+        let h_px = (h.ceil() as i32).max(1) * sf;
+        let key = CacheKey {
+            data_serial: st.data_serial,
+            w_px,
+            h_px,
+            scale_factor: sf,
+            dark,
+            window_bits: st.cfg.window_s.to_bits(),
+            unit_f: st.temp_unit == "F",
+        };
+        let cache_hit = st.static_cache.as_ref().is_some_and(|c| c.key == key);
+        if !cache_hit {
+            if let Ok(surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, w_px, h_px) {
+                surface.set_device_scale(f64::from(sf), f64::from(sf));
+                if let Ok(scr) = cairo::Context::new(&surface) {
+                    let bounds = render_static_layer(&scr, w, h, st, pal, dark);
+                    st.plot_bounds = bounds;
+                    st.static_cache = Some(CachedStaticSurface {
+                        key,
+                        surface,
+                        plot_bounds: bounds,
+                    });
+                }
+            }
+        }
+        if let Some(ref cache) = st.static_cache {
+            st.plot_bounds = cache.plot_bounds;
+            let _ = cr.save();
+            let _ = cr.set_source_surface(&cache.surface, 0.0, 0.0);
+            let _ = cr.paint();
+            let _ = cr.restore();
+            render_overlay_layer(cr, w, h, st, pal, dark);
+            return;
+        }
+    } else {
+        st.static_cache = None;
+    }
+
+    st.plot_bounds = render_static_layer(cr, w, h, st, pal, dark);
+    render_overlay_layer(cr, w, h, st, pal, dark);
+}
+
+fn render_static_layer(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    st: &mut ChartState,
+    pal: &ChartPalette,
+    dark: bool,
+) -> Option<(f64, f64, f64, f64, f64, f64)> {
     let mut t1 = f64::NEG_INFINITY;
     for ser in &st.series {
         if let Some((t, _)) = ser.ring.latest() {
@@ -630,7 +928,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             "center",
             "middle",
         );
-        return;
+        return None;
     }
     let is_sparkline = st.tier == ChartTier::Sparkline;
     let window_start = t1 - st.cfg.window_s;
@@ -659,24 +957,16 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     let mut first_val: Option<f64> = None;
 
     for idx in 0..n_ser {
-        let (ts, mut vs) = st.series[idx].ring.to_slices();
-        let scale = st.series[idx].scale;
-        if (scale - 1.0).abs() > f64::EPSILON {
-            for v in &mut vs {
-                *v *= scale;
-            }
-        }
         let mut ox = std::mem::take(&mut st.buf_x[idx]);
         let mut oy = std::mem::take(&mut st.buf_y[idx]);
-        window_points(
-            &ts,
-            &vs,
+        st.series[idx].ring.window_points_into(
             t0,
             t1,
             1.0,
             1.0 / (w / 1.5).max(2.0),
             st.cfg.use_max,
             st.cfg.sample_interval_s,
+            st.series[idx].scale,
             &mut ox,
             &mut oy,
         );
@@ -738,10 +1028,15 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                 "center",
                 "middle",
             );
-            return;
+            return None;
         }
     }
 
+    for rline in &st.ref_lines {
+        if rline.value.is_finite() {
+            hi = hi.max(rline.value);
+        }
+    }
     if let Some((_, fixed_hi)) = st.cfg.y_fixed {
         if hi.is_finite() && ((hi - fixed_hi).abs() / fixed_hi.abs().max(1.0)) < 1e-6 {
             hi = fixed_hi;
@@ -751,13 +1046,14 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     let mut target_ticks = if st.cfg.compact {
         3usize
     } else {
-        (((h - 28.0) / 30.0) as usize).clamp(3, 6)
+        (((h - 28.0) / 30.0) as usize).clamp(2, 6)
     };
     if st.cfg.compact && st.cfg.dense_grid {
-        target_ticks = 6;
+        target_ticks = 5;
     }
 
-    let (ymin, ymax, step) = axis_span(
+    let (ymin, ymax, step) = axis_span_scaled(
+        st.cfg.scale_kind,
         st.cfg.y_fixed,
         st.cfg.y_floor,
         st.cfg.min_span,
@@ -791,6 +1087,10 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         layout.set_text(txt);
         lab_w = lab_w.max(layout.pixel_size().0 as f64);
     }
+    if st.cfg.y_fixed.is_some() && !is_sparkline {
+        layout.set_text(&format_chart_val(st, ymax));
+        lab_w = lab_w.max(layout.pixel_size().0 as f64);
+    }
 
     let (gl, gr, gt, gb) = if is_sparkline {
         (1.0, 6.0, 5.0, 3.0)
@@ -818,8 +1118,14 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     let lbl_rgba = Rgba::new(pal.dim.r, pal.dim.g, pal.dim.b, lbl_alpha);
 
     if !is_sparkline {
+        let top_y = px_y(ymax).round() + 0.5;
+        let show_ceiling_lbl = st.cfg.y_fixed.is_some()
+            && ticks
+                .last()
+                .is_some_and(|&last_t| (ymax - last_t).abs() > step * 0.08);
+
         if st.cfg.dense_grid && !st.cfg.compact && ph >= 140.0 {
-            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a * 0.6);
+            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a * 0.55);
             for ki in 0..ticks.len() {
                 let my = px_y(ymin + (ki as f64 + 0.5) * step).round() + 0.5;
                 if my > gt && my < gt + ph {
@@ -830,62 +1136,72 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             }
         }
 
+        let mut prev_lbl_y = f64::INFINITY;
         for (&tick_v, text) in ticks.iter().zip(texts.iter()) {
             let y = px_y(tick_v).round() + 0.5;
             cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
             cr.move_to(gl, y);
             cr.line_to(gl + pw, y);
             let _ = cr.stroke();
-            if st.cfg.compact {
-                draw_text_aligned(cr, &layout, text, w, y, lbl_rgba, "right", "middle");
-            } else if st.cfg.monitor {
-                draw_text_aligned(cr, &layout, text, w - 4.0, y, lbl_rgba, "right", "middle");
-            } else {
-                draw_text_aligned(cr, &layout, text, gl - 6.0, y, lbl_rgba, "right", "middle");
+            let too_close_prev = (prev_lbl_y - y).abs() < 13.0;
+            let too_close_ceil = show_ceiling_lbl && (y - top_y).abs() < 14.0;
+            if !too_close_prev && !too_close_ceil {
+                if st.cfg.compact {
+                    draw_text_aligned(cr, &layout, text, w, y, lbl_rgba, "right", "middle");
+                } else if st.cfg.monitor {
+                    draw_text_aligned(cr, &layout, text, w - 4.0, y, lbl_rgba, "right", "middle");
+                } else {
+                    draw_text_aligned(cr, &layout, text, gl - 6.0, y, lbl_rgba, "right", "middle");
+                }
+                prev_lbl_y = y;
             }
         }
 
-        if ticks
-            .last()
-            .is_some_and(|&last_t| last_t < ymax - step * 0.05)
+        if show_ceiling_lbl
+            || ticks
+                .last()
+                .is_some_and(|&last_t| last_t < ymax - step * 0.05)
         {
-            let y = px_y(ymax).round() + 0.5;
-            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
-            cr.set_dash(&[2.0, 3.0], 0.0);
-            cr.move_to(gl, y);
-            cr.line_to(gl + pw, y);
+            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a.max(0.14));
+            cr.set_dash(&[3.0, 3.0], 0.0);
+            cr.move_to(gl, top_y);
+            cr.line_to(gl + pw, top_y);
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
+            if show_ceiling_lbl {
+                let ceil_txt = format_chart_val(st, ymax);
+                if st.cfg.compact {
+                    draw_text_aligned(cr, &layout, &ceil_txt, w, top_y, lbl_rgba, "right", "middle");
+                } else if st.cfg.monitor {
+                    draw_text_aligned(
+                        cr,
+                        &layout,
+                        &ceil_txt,
+                        w - 4.0,
+                        top_y,
+                        lbl_rgba,
+                        "right",
+                        "middle",
+                    );
+                } else {
+                    draw_text_aligned(
+                        cr,
+                        &layout,
+                        &ceil_txt,
+                        gl - 6.0,
+                        top_y,
+                        lbl_rgba,
+                        "right",
+                        "middle",
+                    );
+                }
+            }
         }
 
-        // X-axis time marks & vertical gridlines
+        // Right-anchored sexagesimal X-axis ticks (always consistent with true plotted coordinates)
         let ty = gt + ph + if st.cfg.compact { 2.0 } else { 5.0 };
-        let marks: &[f64] = if st.cfg.compact {
-            &[0.0, 0.5, 1.0]
-        } else {
-            &[0.0, 0.25, 0.5, 0.75, 1.0]
-        };
-        let elapsed = if first_t.is_finite() {
-            (t1 - first_t).max(0.0)
-        } else {
-            st.cfg.window_s
-        };
-        let end_sample_lbl = if elapsed > 1.0 && elapsed < st.cfg.window_s * 0.85 {
-            format!("{:.0} s window", elapsed.round())
-        } else {
-            format!("-{:.0} s", st.cfg.window_s)
-        };
-        layout.set_text(&end_sample_lbl);
-        let label_w = layout.pixel_size().0 as f64;
-        let gap = 1.5 * label_w + 8.0;
-        let label_marks: &[f64] = if pw * 0.5 < gap {
-            &[0.0, 1.0]
-        } else if pw * 0.25 < gap {
-            &[0.0, 0.5, 1.0]
-        } else {
-            marks
-        };
-        for &frac in marks {
+        let x_marks = sexagesimal_time_marks(st.cfg.window_s, pw);
+        for &(frac, ref lbl) in &x_marks {
             let x = gl + frac * pw;
             if (st.cfg.dense_grid || !st.cfg.compact) && frac > 0.0 && frac < 1.0 {
                 let gx = x.round() + 0.5;
@@ -894,22 +1210,97 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                 cr.line_to(gx, gt + ph);
                 let _ = cr.stroke();
             }
-            if label_marks.iter().any(|m| (m - frac).abs() < 1e-4) {
-                let lbl = if (frac - 1.0).abs() < 1e-4 {
-                    "now".to_string()
-                } else if frac < 1e-4 && elapsed > 1.0 && elapsed < st.cfg.window_s * 0.85 {
-                    end_sample_lbl.clone()
-                } else {
-                    format!("-{:.0} s", (st.cfg.window_s * (1.0 - frac)).round())
-                };
-                let align = if frac < 1e-4 {
-                    "left"
-                } else if frac > 0.999 {
-                    "right"
-                } else {
-                    "center"
-                };
-                draw_text_aligned(cr, &layout, &lbl, x, ty, lbl_rgba, align, "top");
+            let align = if frac <= 0.02 {
+                "left"
+            } else if frac >= 0.98 {
+                "right"
+            } else {
+                "center"
+            };
+            draw_text_aligned(cr, &layout, lbl, x, ty, lbl_rgba, align, "top");
+        }
+
+        // Truthful cold-start shading + vertical session-start hairline (never alters X-axis ticks)
+        let elapsed = if first_t.is_finite() {
+            (t1 - first_t).max(0.0)
+        } else {
+            st.cfg.window_s
+        };
+        if elapsed > 1.0 && elapsed < st.cfg.window_s * 0.92 {
+            let start_frac = (1.0 - elapsed / st.cfg.window_s).clamp(0.0, 1.0);
+            let sx = (gl + start_frac * pw).round() + 0.5;
+            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, if dark { 0.04 } else { 0.035 });
+            cr.rectangle(gl, gt, (sx - gl).max(0.0), ph);
+            let _ = cr.fill();
+
+            cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.28);
+            cr.set_line_width(1.0);
+            cr.set_dash(&[2.0, 3.0], 0.0);
+            cr.move_to(sx, gt);
+            cr.line_to(sx, gt + ph);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+
+            if ph >= 56.0 && pw >= 160.0 {
+                let win_lbl = fmt_rel_time(st.cfg.window_s);
+                let pill_txt = format!(
+                    "Collecting · {:.0}s / {}",
+                    elapsed.round(),
+                    win_lbl.trim_start_matches('-')
+                );
+                layout.set_font_description(Some(&mono_font_desc(7.5, false)));
+                layout.set_text(&pill_txt);
+                let (tw, th) = layout.pixel_size();
+                let bw = f64::from(tw) + 10.0;
+                let bh = f64::from(th) + 4.0;
+                if bw < pw - 16.0 {
+                    let bx = gl + 6.0;
+                    let by = gt + 5.0;
+                    rounded_rect(cr, bx, by, bw, bh, 4.0);
+                    cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 0.85);
+                    let _ = cr.fill_preserve();
+                    cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.26);
+                    cr.set_line_width(0.8);
+                    let _ = cr.stroke();
+                    cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, if dark { 0.82 } else { 0.92 });
+                    cr.move_to((bx + 5.0).round(), (by + 2.0).round());
+                    pangocairo::functions::show_layout(cr, &layout);
+                }
+                layout.set_font_description(Some(&sans_font_desc(9.0, false)));
+            }
+        }
+    }
+
+    // Reference lines (e.g. PSI 5% warning, NVMe 1 ms / 10 ms, MemTotal ceiling)
+    for rline in &st.ref_lines {
+        if !rline.value.is_finite() || rline.value < ymin || rline.value > ymax {
+            continue;
+        }
+        let ry = px_y(rline.value).round() + 0.5;
+        let col = pal.series(rline.color);
+        cr.set_source_rgba(col.r, col.g, col.b, if dark { 0.42 } else { 0.50 });
+        cr.set_line_width(1.0);
+        if rline.dashed {
+            cr.set_dash(&[4.0, 3.0], 0.0);
+        }
+        cr.move_to(gl, ry);
+        cr.line_to(gl + pw, ry);
+        let _ = cr.stroke();
+        cr.set_dash(&[], 0.0);
+        if let Some(ref lbl) = rline.label {
+            if !is_sparkline && ph >= 48.0 {
+                layout.set_font_description(Some(&mono_font_desc(7.5, false)));
+                draw_text_aligned(
+                    cr,
+                    &layout,
+                    lbl,
+                    gl + 4.0,
+                    (ry - 2.0).max(gt + 2.0),
+                    col.with_alpha(if dark { 0.78 } else { 0.90 }),
+                    "left",
+                    "bottom",
+                );
+                layout.set_font_description(Some(&sans_font_desc(9.0, false)));
             }
         }
     }
@@ -952,7 +1343,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                 if is_sparkline {
                     let _ = cr.save();
                     cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.55);
-                    cr.set_line_width(if idx == 0 { 1.4 } else { 1.1 });
+                    cr.set_line_width(if idx == 0 { 1.6 } else { 1.25 });
                     cr.move_to(gl, py);
                     cr.line_to(gl + pw - 2.5, py);
                     let _ = cr.stroke();
@@ -973,7 +1364,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                     let _ = cr.fill();
 
                     cr.set_source_rgba(col.r, col.g, col.b, col.a);
-                    cr.arc(px, py, 2.6, 0.0, std::f64::consts::TAU);
+                    cr.arc(px, py, 2.8, 0.0, std::f64::consts::TAU);
                     let _ = cr.fill();
                 }
                 continue;
@@ -988,14 +1379,11 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                     cr.curve_to(s.x1, s.y1, s.x2, s.y2, s.x3, s.y3);
                 }
                 if st.cfg.stacked && idx > 0 {
-                    let below = &st.buf_y[idx - 1][a..b];
-                    for i in (0..pxs.len()).rev() {
-                        let bv = below
-                            .get(i)
-                            .copied()
-                            .filter(|v| v.is_finite())
-                            .unwrap_or(0.0);
-                        cr.line_to(pxs[i], px_y(bv));
+                    let below = &st.buf_y[idx - 1][a..b.min(st.buf_y[idx - 1].len())];
+                    for i in (0..below.len()).rev() {
+                        let bv = below[i];
+                        let yv = if bv.is_finite() { bv } else { 0.0 };
+                        cr.line_to(pxs[i], px_y(yv));
                     }
                 } else {
                     cr.line_to(pxs[pxs.len() - 1], base_y);
@@ -1004,15 +1392,15 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                 cr.close_path();
                 let grad = cairo::LinearGradient::new(0.0, gt, 0.0, gt + ph);
                 if is_sparkline {
-                    let top_a = if dark { 0.26 } else { 0.18 };
+                    let top_a = if dark { 0.24 } else { 0.16 };
                     grad.add_color_stop_rgba(0.0, col.r, col.g, col.b, top_a);
                     grad.add_color_stop_rgba(1.0, col.r, col.g, col.b, 0.02);
                 } else {
                     let top_a = match (st.cfg.stacked, dark) {
-                        (false, true) => 0.40,
-                        (false, false) => 0.26,
-                        (true, true) => 0.55,
-                        (true, false) => 0.38,
+                        (false, true) => 0.16,
+                        (false, false) => 0.12,
+                        (true, true) => 0.38,
+                        (true, false) => 0.26,
                     };
                     grad.add_color_stop_rgba(0.0, col.r, col.g, col.b, top_a);
                     grad.add_color_stop_rgba(
@@ -1020,7 +1408,11 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                         col.r,
                         col.g,
                         col.b,
-                        top_a * if st.cfg.stacked { 0.70 } else { 0.22 },
+                        if st.cfg.stacked {
+                            top_a * 0.62
+                        } else {
+                            0.02
+                        },
                     );
                 }
                 let _ = cr.set_source(&grad);
@@ -1034,16 +1426,17 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             } else {
                 cr.set_dash(&[], 0.0);
             }
+            // Szafir (2018): 2.0px primary / 1.75px secondary halves required ΔE vs 1.5px.
             let stroke_w = if is_sparkline {
                 if idx == 0 {
                     1.6
                 } else {
                     1.25
                 }
-            } else if st.cfg.compact {
-                1.6
+            } else if idx == 0 {
+                2.0
             } else {
-                1.8
+                1.75
             };
             cr.set_line_width(stroke_w);
             cr.set_line_join(cairo::LineJoin::Round);
@@ -1077,6 +1470,9 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                     draw_brass_endpoint(cr, px, py, pal);
                 } else {
                     let col = pal.series(st.series[0].color);
+                    cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 1.0);
+                    cr.arc(px, py, 3.8, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
                     cr.set_source_rgba(col.r, col.g, col.b, col.a);
                     cr.arc(px, py, 2.8, 0.0, std::f64::consts::TAU);
                     let _ = cr.fill();
@@ -1085,130 +1481,161 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         }
     }
 
-    st.plot_bounds = Some((gl, gt, pw, ph, t0, t1));
+    Some((gl, gt, pw, ph, t0, t1))
+}
 
-    // Synchronized page inspect cursor
+fn render_overlay_layer(
+    cr: &cairo::Context,
+    w: f64,
+    _h: f64,
+    st: &ChartState,
+    pal: &ChartPalette,
+    dark: bool,
+) {
+    let is_sparkline = st.tier == ChartTier::Sparkline;
+    if is_sparkline {
+        return;
+    }
+    let Some((gl, gt, pw, ph, t0, t1)) = st.plot_bounds else {
+        return;
+    };
+    let (ymin, ymax) = st
+        .cfg
+        .y_fixed
+        .or(st.seen_span)
+        .unwrap_or((0.0, st.cfg.min_span.max(1.0)));
+    let span_y = (ymax - ymin).max(1e-9);
+    let px_y = |v: f64| gt + (1.0 - (v - ymin) / span_y) * ph;
+    let max_d = st.cfg.sample_interval_s.max(0.5) * 2.2;
+
+    // Synchronized page inspect cursor (Memory / Storage / dGPU linked crosshairs)
     if let Some(cts) = st.cursor_ts {
         if cts >= t0 - 1e-6 && cts <= t1 + 1e-6 {
-            let cx = (gl + (cts - t0) / st.cfg.window_s * pw).round() + 0.5;
-            cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.58);
+            let cx = (gl + (cts - t0) / st.cfg.window_s * pw).floor() + 0.5;
+            let _ = cr.save();
+            cr.set_antialias(cairo::Antialias::None);
+            cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.62);
             cr.set_line_width(1.0);
             cr.move_to(cx, gt);
             cr.line_to(cx, gt + ph);
             let _ = cr.stroke();
+            let _ = cr.restore();
+
             let mut cum = 0.0_f64;
             for ser in &st.series {
-                let (times, vals) = ser.ring.to_slices();
-                let mut best: Option<(f64, f64)> = None;
-                for (&t, &v) in times.iter().zip(vals.iter()) {
-                    let d = (t - cts).abs();
-                    if d <= st.cfg.sample_interval_s * 2.0 && best.is_none_or(|(bd, _)| d < bd) {
-                        best = Some((d, v * ser.scale));
+                if let Some(raw_v) = ser.ring.nearest_finite_value(cts, max_d) {
+                    let mut v = raw_v * ser.scale;
+                    if st.cfg.stacked {
+                        cum += v;
+                        v = cum;
                     }
-                }
-                if let Some((_, mut v)) = best {
-                    if v.is_finite() {
-                        if st.cfg.stacked {
-                            cum += v;
-                            v = cum;
-                        }
-                        let col = pal.series(ser.color);
-                        cr.set_source_rgba(col.r, col.g, col.b, 1.0);
-                        cr.arc(cx, px_y(v), 2.8, 0.0, std::f64::consts::TAU);
-                        let _ = cr.fill();
-                    }
+                    let col = pal.series(ser.color);
+                    let py = px_y(v).clamp(gt, gt + ph);
+                    cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 1.0);
+                    cr.arc(cx, py, 4.2, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                    cr.set_source_rgba(col.r, col.g, col.b, 1.0);
+                    cr.arc(cx, py, 3.0, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
                 }
             }
         }
     }
 
     // Hover or keyboard vertical guide & readout tooltip card
-    let inspect_target_t = if !is_sparkline && !st.cfg.compact && st.cfg.tooltip {
-        if let Some(hx) = st.hover_x {
-            let clamped_x = hx.clamp(gl, gl + pw);
-            Some(t0 + (clamped_x - gl) / pw * st.cfg.window_s)
-        } else if st.kbd_inspecting {
+    let snap_t = if !st.cfg.compact && st.cfg.tooltip {
+        st.snapped_hover_ts.or(if st.kbd_inspecting {
             st.cursor_ts
         } else {
             None
-        }
+        })
     } else {
         None
     };
-    if let Some(ht) = inspect_target_t {
-        let max_d = st.cfg.sample_interval_s.max(0.5) * 2.2;
-        let mut best_t: Option<f64> = None;
-        let mut best_dist = f64::INFINITY;
-        for ser in &st.series {
-            let (times, _) = ser.ring.to_slices();
-            for &t in &times {
-                let d = (t - ht).abs();
-                if d < best_dist && d <= max_d {
-                    best_dist = d;
-                    best_t = Some(t);
-                }
-            }
-        }
-        if let Some(snap_t) = best_t {
-            let sx = gl + (snap_t - t0) / st.cfg.window_s * pw;
-            let sline = sx.round() + 0.5;
-            cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.55);
-            cr.set_line_width(1.0);
-            cr.move_to(sline, gt);
-            cr.line_to(sline, gt + ph);
-            let _ = cr.stroke();
+    let Some(snap_t) = snap_t else {
+        return;
+    };
+    if snap_t < t0 - 1e-6 || snap_t > t1 + 1e-6 {
+        return;
+    }
 
-            let ago = (t1 - snap_t).max(0.0);
-            let mut rows = vec![format!("{ago:.0} s ago")];
-            for ser in &st.series {
-                let (times, vals) = ser.ring.to_slices();
-                let nearest_v = times
-                    .iter()
-                    .zip(vals.iter())
-                    .filter(|(&t, &v)| (t - snap_t).abs() <= max_d && v.is_finite())
-                    .min_by(|(ta, _), (tb, _)| {
-                        (*ta - snap_t)
-                            .abs()
-                            .partial_cmp(&(*tb - snap_t).abs())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(_, &v)| v * ser.scale);
-                let val_str = match nearest_v {
-                    Some(v) => format_chart_val(st, v),
-                    None => "–".into(),
-                };
-                if ser.label.is_empty() {
-                    rows.push(val_str);
-                } else {
-                    rows.push(format!("{} {val_str}", ser.label));
-                }
-            }
-            let tip_body = rows.join("\n");
-            layout.set_text(&tip_body);
-            let (tw, th) = layout.pixel_size();
-            let card_w = (tw as f64) + 12.0;
-            let card_h = (th as f64) + 8.0;
-            let mut bx = if sx + 10.0 + card_w < gl + pw {
-                sx + 10.0
-            } else {
-                sx - card_w - 10.0
-            };
-            bx = bx.clamp(2.0, (w - card_w - 2.0).max(2.0));
-            let by = gt + 4.0;
-            rounded_rect(cr, bx, by, card_w, card_h, 6.0);
-            if dark {
-                cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 0.94);
-            } else {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
-            }
-            let _ = cr.fill_preserve();
-            cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.45);
-            let _ = cr.stroke();
-            cr.set_source_rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.95);
-            cr.move_to((bx + 6.0).round(), (by + 4.0).round());
-            pangocairo::functions::show_layout(cr, &layout);
+    let sx = gl + (snap_t - t0) / st.cfg.window_s * pw;
+    let sline = sx.floor() + 0.5;
+    let _ = cr.save();
+    cr.set_antialias(cairo::Antialias::None);
+    cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.62);
+    cr.set_line_width(1.0);
+    cr.move_to(sline, gt);
+    cr.line_to(sline, gt + ph);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+
+    let ago = (t1 - snap_t).max(0.0);
+    let mut rows = vec![if ago < 0.6 {
+        "Now".to_string()
+    } else {
+        format!("{ago:.0}s ago")
+    }];
+    let mut cum = 0.0_f64;
+    let mut any_finite = false;
+    for ser in &st.series {
+        let val_opt = ser
+            .ring
+            .nearest_finite_value(snap_t, max_d)
+            .map(|v| v * ser.scale);
+        if let Some(v) = val_opt {
+            any_finite = true;
+            cum += v;
+            let py = px_y(if st.cfg.stacked { cum } else { v }).clamp(gt, gt + ph);
+            let col = pal.series(ser.color);
+            cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 1.0);
+            cr.arc(sline, py, 4.2, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_source_rgba(col.r, col.g, col.b, 1.0);
+            cr.arc(sline, py, 3.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
+        let val_str = match val_opt {
+            Some(v) => format_hover_val(st, v),
+            None => "–".into(),
+        };
+        if ser.label.is_empty() {
+            rows.push(val_str);
+        } else {
+            rows.push(format!("{}  {val_str}", ser.label));
         }
     }
+    if st.cfg.stacked && st.cfg.show_stacked_total && any_finite {
+        rows.push(format!("Total  {}", format_hover_val(st, cum)));
+    }
+
+    let layout = new_layout(cr);
+    layout.set_font_description(Some(&sans_font_desc(9.0, false)));
+    let tip_body = rows.join("\n");
+    layout.set_text(&tip_body);
+    let (tw, th) = layout.pixel_size();
+    let card_w = (tw as f64) + 14.0;
+    let card_h = (th as f64) + 8.0;
+    let mut bx = if sx + 12.0 + card_w < gl + pw {
+        sx + 12.0
+    } else {
+        sx - card_w - 12.0
+    };
+    bx = bx.clamp(2.0, (w - card_w - 2.0).max(2.0));
+    let by = gt + 4.0;
+    rounded_rect(cr, bx, by, card_w, card_h, 6.0);
+    if dark {
+        cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 0.96);
+    } else {
+        cr.set_source_rgba(0.99, 0.98, 0.96, 0.97);
+    }
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.50);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+    cr.set_source_rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.96);
+    cr.move_to((bx + 7.0).round(), (by + 4.0).round());
+    pangocairo::functions::show_layout(cr, &layout);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1435,11 +1862,11 @@ fn draw_core_grid(
         let is_ecore = info.kind.as_deref() == Some("E");
         let rgb = if is_ecore { pal.gold } else { pal.line };
 
-        // Lower sparkline (height 28px)
+        // Lower sparkline (height 28px) — zero-alloc ring scan
         let (gx, gy, gw, gh) = (x0 + 1.0, y0 + ch - 30.0, (cw - 2.0).max(4.0), 28.0);
-        let (ts, vs) = info.ring.to_slices();
-        if !ts.is_empty() {
-            window_points(&ts, &vs, t0, t1, gw, 2.0, true, 1.0, &mut ox, &mut oy);
+        if !info.ring.is_empty() {
+            info.ring
+                .window_points_into(t0, t1, gw, 2.0, true, 1.0, 1.0, &mut ox, &mut oy);
             for (a, b) in segments(&oy) {
                 if b - a < 2 {
                     continue;
@@ -1585,8 +2012,19 @@ pub fn legend_swatch_pattern(
     color_role: &'static str,
     pattern: Option<&'static [f64]>,
 ) -> gtk4::DrawingArea {
+    legend_swatch_style(color_role, pattern, pattern.is_none())
+}
+
+/// Crisp Cairo legend swatch matching the plotted mark: solid filled square,
+/// hollow dashed square (for "Available" / headroom), or exact line+dash sample.
+pub fn legend_swatch_style(
+    color_role: &'static str,
+    pattern: Option<&'static [f64]>,
+    filled: bool,
+) -> gtk4::DrawingArea {
     let sw = gtk4::DrawingArea::new();
-    sw.set_content_width(if pattern.is_some() { 16 } else { 10 });
+    let is_line = !filled && pattern.is_some();
+    sw.set_content_width(if is_line { 18 } else { 10 });
     sw.set_content_height(10);
     sw.set_valign(gtk4::Align::Center);
     connect_style_redraw(&sw);
@@ -1595,16 +2033,32 @@ pub fn legend_swatch_pattern(
         let col = pal.series(color_role);
         cr.set_source_rgba(col.r, col.g, col.b, col.a);
         if let Some(pat) = pattern {
-            cr.set_line_width(2.0);
-            if !pat.is_empty() {
+            if filled {
+                rounded_rect(cr, 0.0, 0.0, w as f64, h as f64, 3.0);
+                let _ = cr.fill();
+            } else if pat.is_empty() {
+                cr.set_line_width(2.0);
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.move_to(1.0, (h as f64) * 0.5);
+                cr.line_to((w as f64) - 1.0, (h as f64) * 0.5);
+                let _ = cr.stroke();
+            } else {
+                cr.set_line_width(2.0);
                 cr.set_dash(pat, 0.0);
+                cr.move_to(0.0, (h as f64) * 0.5);
+                cr.line_to(w as f64, (h as f64) * 0.5);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
             }
-            cr.move_to(0.0, (h as f64) * 0.5);
-            cr.line_to(w as f64, (h as f64) * 0.5);
-            let _ = cr.stroke();
-        } else {
+        } else if filled {
             rounded_rect(cr, 0.0, 0.0, w as f64, h as f64, 3.0);
             let _ = cr.fill();
+        } else {
+            rounded_rect(cr, 0.5, 0.5, (w as f64) - 1.0, (h as f64) - 1.0, 2.5);
+            cr.set_line_width(1.2);
+            cr.set_dash(&[2.5, 2.0], 0.0);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
         }
     });
     sw

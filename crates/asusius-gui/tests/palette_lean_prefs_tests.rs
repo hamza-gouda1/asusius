@@ -9,7 +9,7 @@ use asusius_gui::lean::{
 };
 use asusius_gui::palette::{
     hex_to_rgb, wcag_contrast_ratio, ACCENT_BORDEAUX, ACCENT_MERLOT_DAY, ACCENT_OXBLOOD_NOIR,
-    DARK_HEX, LIGHT_HEX, LIGHT_PALETTE, MORNING_TASTE_HEX,
+    DARK_HEX, DARK_PALETTE, LIGHT_HEX, LIGHT_PALETTE, MORNING_TASTE_HEX,
 };
 use asusius_gui::prefs::UiPrefs;
 use tempfile::tempdir;
@@ -87,6 +87,24 @@ fn light_palette_dim_meets_wcag_aa_on_morning_parchment_card() {
         ratio >= 4.5,
         "LIGHT_PALETTE.dim on MORNING_TASTE_HEX.bg_2 contrast {ratio:.2} < 4.5"
     );
+}
+
+#[test]
+fn cvd_teal_series_meets_wcag_aa_on_dark_and_light_cards() {
+    let dark_bg = hex_to_rgb(DARK_HEX.bg_2).unwrap();
+    let light_bg = hex_to_rgb(MORNING_TASTE_HEX.bg_2).unwrap();
+    let d_ratio = wcag_contrast_ratio(
+        (DARK_PALETTE.teal.r, DARK_PALETTE.teal.g, DARK_PALETTE.teal.b),
+        dark_bg,
+    );
+    let l_ratio = wcag_contrast_ratio(
+        (LIGHT_PALETTE.teal.r, LIGHT_PALETTE.teal.g, LIGHT_PALETTE.teal.b),
+        light_bg,
+    );
+    assert!(d_ratio >= 4.5, "dark teal contrast {d_ratio:.2} < 4.5");
+    assert!(l_ratio >= 4.5, "light teal contrast {l_ratio:.2} < 4.5");
+    assert_eq!(DARK_PALETTE.series("teal"), DARK_PALETTE.teal);
+    assert_eq!(LIGHT_PALETTE.series("teal"), LIGHT_PALETTE.teal);
 }
 
 #[test]

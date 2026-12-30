@@ -430,6 +430,7 @@ impl MemoryPage {
                 monitor: true,
                 tooltip: false,
                 use_max: true,
+                ..ChartConfig::default()
             },
             BreakdownKey::ALL.iter().map(|k| k.spec()).collect(),
             360,
@@ -529,6 +530,7 @@ impl MemoryPage {
                 monitor: true,
                 tooltip: false,
                 use_max: true,
+                ..ChartConfig::default()
             },
             vec![
                 ChartSeriesSpec::new("Some", "primary", false, false),
@@ -568,6 +570,7 @@ impl MemoryPage {
                 monitor: true,
                 tooltip: false,
                 use_max: true,
+                ..ChartConfig::default()
             },
             vec![
                 ChartSeriesSpec::new("In", "slate", false, false),

@@ -227,6 +227,7 @@ impl CpuPage {
                 monitor: true,
                 tooltip: true,
                 use_max: true,
+                ..ChartConfig::default()
             },
             vec![
                 ChartSeriesSpec::new("User", "primary", true, false),
@@ -303,6 +304,7 @@ impl CpuPage {
                 monitor: true,
                 tooltip: true,
                 use_max: true,
+                ..ChartConfig::default()
             },
             vec![ChartSeriesSpec::new("Avg", "primary", true, false)],
             420,
@@ -334,6 +336,7 @@ impl CpuPage {
                 monitor: true,
                 tooltip: true,
                 use_max: true,
+                ..ChartConfig::default()
             },
             vec![ChartSeriesSpec::new("Pkg", "rose", true, false)],
             420,
