@@ -920,6 +920,7 @@ impl ProcessesPage {
         sw.set_vexpand(true);
         sw.set_overflow(gtk4::Overflow::Hidden);
         sw.set_min_content_width(240);
+        sw.set_focusable(false);
         sw.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
         sw.add_css_class("proc-frame");
         sw.set_child(Some(&cv));

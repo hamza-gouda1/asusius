@@ -686,6 +686,7 @@ impl UpdatesPage {
         let prog_log_sw = gtk4::ScrolledWindow::new();
         prog_log_sw.set_height_request(150);
         prog_log_sw.set_vexpand(false);
+        prog_log_sw.set_focusable(false);
         prog_log_sw.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         prog_log_sw.set_child(Some(&prog_log));
         card_pad.append(&prog_log_sw);
@@ -730,6 +731,7 @@ impl UpdatesPage {
         let settings_list = gtk4::ListBox::new();
         settings_list.set_selection_mode(gtk4::SelectionMode::None);
         settings_list.add_css_class("boxed-list");
+        settings_list.set_focusable(false);
         settings_list.append(&auto_row);
         settings_list.append(&skip_row);
         let settings_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
@@ -1833,6 +1835,9 @@ fn show_changelog_dialog(
             link.add_css_class("pill");
             link.add_css_class("err");
             flow.insert(&link, -1);
+            if let Some(child) = link.parent() {
+                child.set_focusable(false);
+            }
         }
         vbox.append(&flow);
     }
@@ -1848,6 +1853,7 @@ fn show_changelog_dialog(
     });
     let sc = gtk4::ScrolledWindow::new();
     sc.set_vexpand(true);
+    sc.set_focusable(false);
     sc.set_child(Some(&txt));
     vbox.append(&sc);
 

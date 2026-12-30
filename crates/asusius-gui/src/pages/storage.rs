@@ -311,6 +311,9 @@ impl DrivePanel {
         set_text_if_changed(&self.top_vals[3], &act_s);
         set_text_if_changed(&self.top_vals[4], &tmp_s);
 
+        let has_smart_health = d.smart_media_errors.is_some()
+            || d.smart_percentage_used.is_some()
+            || d.smart_available_spare.is_some();
         let (health_label, health_tone) = match (
             d.smart_media_errors,
             d.temp_c,
@@ -323,9 +326,11 @@ impl DrivePanel {
             (_, _, _, _, Some(u)) if u >= 80 => ("High wear", "warn"),
             (_, Some(t), Some(m), _, _) if t >= m => ("Warm", "warn"),
             _ => match d.nvme_state.as_deref() {
-                Some("live") => ("Healthy", "ok"),
+                Some("live") if has_smart_health => ("Healthy", "ok"),
+                Some("live") => ("Online", "ok"),
                 Some(other) => (other, "dim"),
-                None => ("OK", "ok"),
+                None if has_smart_health => ("Healthy", "ok"),
+                None => ("Online", "dim"),
             },
         };
         if self.health_pill.text() != health_label {
@@ -1793,6 +1798,7 @@ impl StoragePage {
         let folder_list = gtk4::ListBox::new();
         folder_list.set_selection_mode(gtk4::SelectionMode::None);
         folder_list.add_css_class("boxed-list");
+        folder_list.set_focusable(false);
 
         let folder_row = adw::ActionRow::new();
         folder_row.set_title(&esc(&initial_folder));
@@ -2013,7 +2019,7 @@ impl StoragePage {
             mode: DiskChartMode::Treemap,
             list_offset: 0,
             level: 0,
-            temp_unit: "C".into(),
+            temp_unit: crate::prefs::load_prefs().temp_unit,
             last_snap: None,
             destroyed: false,
         }));

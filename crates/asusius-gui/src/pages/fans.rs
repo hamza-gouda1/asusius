@@ -163,7 +163,7 @@ impl FansEditorState {
             follow: true,
             fan: "CPU".into(),
             drafts: BTreeMap::new(),
-            temp_unit: "C".into(),
+            temp_unit: crate::prefs::load_prefs().temp_unit,
             loaded_once: false,
             next_request_id: 0,
             pending_request_id: None,
@@ -1103,6 +1103,7 @@ impl PageWidget for FansPage {
 
     fn on_telemetry(&mut self, snap: &TelemetrySnapshot, temp_unit: &str) {
         self.ui.state.borrow_mut().temp_unit = temp_unit.to_string();
+        self.ui.canvas.set_temp_unit(temp_unit);
         update_live_temp(&self.ui, snap);
         update_live_pills(&self.ui, snap, temp_unit);
     }

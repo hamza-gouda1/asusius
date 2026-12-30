@@ -584,6 +584,7 @@ pub fn open_app_picker_dialog(ctx: &PageContext, title: &str, on_pick: impl Fn(S
     let list = gtk4::ListBox::new();
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk4::SelectionMode::None);
+    list.set_focusable(false);
     list.set_margin_top(10);
     list.set_margin_bottom(14);
     list.set_margin_start(14);
@@ -592,6 +593,7 @@ pub fn open_app_picker_dialog(ctx: &PageContext, title: &str, on_pick: impl Fn(S
     let sc = gtk4::ScrolledWindow::new();
     sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     sc.set_vexpand(true);
+    sc.set_focusable(false);
     sc.set_child(Some(&list));
 
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 6);

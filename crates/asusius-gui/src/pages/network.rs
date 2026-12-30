@@ -388,7 +388,7 @@ impl NetworkPage {
                 sample_interval_s: 0.5,
                 y_fixed: None,
                 y_floor: Some(0.0),
-                min_span: 1_048_576.0,
+                min_span: 65_536.0,
                 unit_suffix: " B/s".into(),
                 monitor: true,
                 scale_kind: AxisScaleKind::BinaryBytes,
@@ -417,6 +417,7 @@ impl NetworkPage {
         let disconn_list = gtk4::ListBox::new();
         disconn_list.set_selection_mode(gtk4::SelectionMode::None);
         disconn_list.add_css_class("boxed-list");
+        disconn_list.set_focusable(false);
         disconn_list.set_visible(false);
         let disconn_exp = adw::ExpanderRow::new();
         disconn_exp.set_title(&esc("Disconnected interfaces"));

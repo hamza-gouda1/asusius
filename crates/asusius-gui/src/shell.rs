@@ -348,12 +348,14 @@ pub fn build_application(initial_page: Option<String>) -> adw::Application {
                         for w_rc in live {
                             let mut st = w_rc.borrow_mut();
                             st.prefs.temp_unit = u.to_string();
-                            let active = st.active_key.clone();
                             let snap_opt = st.last_telemetry.clone();
-                            if let Some(page) = st.pages.get_mut(&active) {
+                            let active = st.active_key.clone();
+                            for (k, page) in st.pages.iter_mut() {
                                 page.on_temp_unit_changed(u);
-                                if let Some(ref snap) = snap_opt {
-                                    page.on_telemetry(snap, u);
+                                if *k == active {
+                                    if let Some(ref snap) = snap_opt {
+                                        page.on_telemetry(snap, u);
+                                    }
                                 }
                             }
                         }
@@ -964,10 +966,13 @@ fn build_main_window_internal(
     });
 
     // Window close guard for unsaved changes
-    let st_close = Rc::clone(&state);
+    let st_close = Rc::downgrade(&state);
     win.connect_close_request(move |w| {
+        let Some(st_rc) = st_close.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
         let (bypass, has_dirty, active_key) = {
-            let st = st_close.borrow();
+            let st = st_rc.borrow();
             let dirty = st
                 .pages
                 .get(&st.active_key)
@@ -991,12 +996,12 @@ fn build_main_window_internal(
         dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
         dlg.set_default_response(Some("stay"));
         dlg.set_close_response("stay");
-        let st_c = Rc::clone(&st_close);
+        let st_c = Rc::downgrade(&st_rc);
         let w_c = w.clone();
         dlg.connect_response(None, move |_, resp| {
             if resp == "discard" {
-                {
-                    let mut st = st_c.borrow_mut();
+                if let Some(st_rc) = st_c.upgrade() {
+                    let mut st = st_rc.borrow_mut();
                     if let Some(p) = st.pages.get_mut(&active_key) {
                         p.discard_unsaved_changes();
                     }
@@ -1007,6 +1012,21 @@ fn build_main_window_internal(
         });
         dlg.present(Some(w));
         glib::Propagation::Stop
+    });
+
+    // Cleanly tear down pages, park timers, and background thread on window destroy
+    let st_destroy = Rc::downgrade(&state);
+    win.connect_destroy(move |_| {
+        if let Some(st_rc) = st_destroy.upgrade() {
+            let mut st = st_rc.borrow_mut();
+            for (_, id) in st.park_timers.drain() {
+                id.remove();
+            }
+            for (_, mut page) in st.pages.drain() {
+                page.on_disposed();
+            }
+            st.hub.send(GuiCommand::Shutdown);
+        }
     });
 
     // Window actions: profile switch, jump, refresh, shortcuts, about
@@ -1021,57 +1041,75 @@ fn build_main_window_internal(
     });
     win.add_action(&set_prof_act);
 
-    let st_jmp = Rc::clone(&state);
-    let win_j = win.clone();
-    jump_btn.connect_clicked(move |_| show_quick_jump(&win_j, &st_jmp));
+    let st_jmp = Rc::downgrade(&state);
+    let win_j = win.downgrade();
+    jump_btn.connect_clicked(move |_| {
+        if let (Some(w), Some(s)) = (win_j.upgrade(), st_jmp.upgrade()) {
+            show_quick_jump(&w, &s);
+        }
+    });
 
     let quick_jump_act = gio::SimpleAction::new("quick-jump", None);
-    let st_qj = Rc::clone(&state);
-    let win_qj = win.clone();
-    quick_jump_act.connect_activate(move |_, _| show_quick_jump(&win_qj, &st_qj));
+    let st_qj = Rc::downgrade(&state);
+    let win_qj = win.downgrade();
+    quick_jump_act.connect_activate(move |_, _| {
+        if let (Some(w), Some(s)) = (win_qj.upgrade(), st_qj.upgrade()) {
+            show_quick_jump(&w, &s);
+        }
+    });
     win.add_action(&quick_jump_act);
     app.set_accels_for_action("win.quick-jump", &["<Ctrl>k"]);
 
     let refresh_act = gio::SimpleAction::new("refresh", None);
-    let st_ref = Rc::clone(&state);
+    let st_ref = Rc::downgrade(&state);
     refresh_act.connect_activate(move |_, _| {
-        let mut st = st_ref.borrow_mut();
-        let active = st.active_key.clone();
-        if let Some(page) = st.pages.get_mut(&active) {
-            page.on_refresh();
+        if let Some(st_rc) = st_ref.upgrade() {
+            let mut st = st_rc.borrow_mut();
+            let active = st.active_key.clone();
+            if let Some(page) = st.pages.get_mut(&active) {
+                page.on_refresh();
+            }
         }
     });
     win.add_action(&refresh_act);
     app.set_accels_for_action("win.refresh", &["<Ctrl>r", "F5"]);
 
     let shortcuts_act = gio::SimpleAction::new("shortcuts", None);
-    let win_sc = win.clone();
-    shortcuts_act.connect_activate(move |_, _| show_shortcuts(&win_sc));
+    let win_sc = win.downgrade();
+    shortcuts_act.connect_activate(move |_, _| {
+        if let Some(w) = win_sc.upgrade() {
+            show_shortcuts(&w);
+        }
+    });
     win.add_action(&shortcuts_act);
     app.set_accels_for_action("win.shortcuts", &["<Ctrl>question", "F1"]);
 
     let about_act = gio::SimpleAction::new("about-page", None);
-    let st_ab = Rc::clone(&state);
+    let st_ab = Rc::downgrade(&state);
     about_act.connect_activate(move |_, _| {
-        let sb = st_ab.borrow().sidebar_list.clone();
-        if let Some(row) = find_sidebar_row(&sb, "about") {
-            sb.select_row(Some(&row));
-        } else {
-            navigate_to(&st_ab, "about");
+        if let Some(st_rc) = st_ab.upgrade() {
+            let sb = st_rc.borrow().sidebar_list.clone();
+            if let Some(row) = find_sidebar_row(&sb, "about") {
+                sb.select_row(Some(&row));
+            } else {
+                navigate_to(&st_rc, "about");
+            }
         }
     });
     win.add_action(&about_act);
 
     let nav_slot_act = gio::SimpleAction::new("nav-slot", Some(glib::VariantTy::INT32));
-    let st_ns = Rc::clone(&state);
+    let st_ns = Rc::downgrade(&state);
     nav_slot_act.connect_activate(move |_, param| {
-        if let Some(idx) = param.and_then(|v| v.get::<i32>()) {
-            if let Some(entry) = NAV_ENTRIES.get(idx as usize) {
-                let sb = st_ns.borrow().sidebar_list.clone();
-                if let Some(row) = find_sidebar_row(&sb, entry.key) {
-                    sb.select_row(Some(&row));
-                } else {
-                    navigate_to(&st_ns, entry.key);
+        if let Some(st_rc) = st_ns.upgrade() {
+            if let Some(idx) = param.and_then(|v| v.get::<i32>()) {
+                if let Some(entry) = NAV_ENTRIES.get(idx as usize) {
+                    let sb = st_rc.borrow().sidebar_list.clone();
+                    if let Some(row) = find_sidebar_row(&sb, entry.key) {
+                        sb.select_row(Some(&row));
+                    } else {
+                        navigate_to(&st_rc, entry.key);
+                    }
                 }
             }
         }
@@ -1091,18 +1129,19 @@ fn build_main_window_internal(
     }
 
     // Consume background events on GTK main thread via async_channel
-    glib::MainContext::default().spawn_local(glib::clone!(
-        #[weak]
-        win,
-        #[strong]
-        state,
-        async move {
-            let _keep_win = &win;
-            while let Ok(ev) = ev_rx.recv().await {
-                dispatch_gui_event(&state, ev);
+    let st_ev = Rc::downgrade(&state);
+    let win_ev = win.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        while let Ok(ev) = ev_rx.recv().await {
+            if win_ev.upgrade().is_none() {
+                break;
             }
+            let Some(st_rc) = st_ev.upgrade() else {
+                break;
+            };
+            dispatch_gui_event(&st_rc, ev);
         }
-    ));
+    });
 
     (win, state)
 }
@@ -1309,7 +1348,10 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                 }
                 if let Some(snap) = st.last_telemetry.as_ref() {
                     let tu = st.prefs.temp_unit.clone();
+                    page.on_temp_unit_changed(&tu);
                     page.on_telemetry(snap, &tu);
+                } else {
+                    page.on_temp_unit_changed(&st.prefs.temp_unit);
                 }
                 if let (Some(dmi), Some(caps)) = (st.last_dmi.as_ref(), st.last_caps.as_ref()) {
                     page.on_event(&GuiEvent::CapabilitiesLoaded {
@@ -1855,7 +1897,11 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
             app.activate_action("temp_unit", Some(&glib::Variant::from(next)));
         }
         "prefs:theme" => {
-            let next = match prefs_clone.scheme.as_str() {
+            let cur_scheme = app
+                .action_state("scheme")
+                .and_then(|v| v.str().map(str::to_string))
+                .unwrap_or_else(|| prefs_clone.scheme.clone());
+            let next = match cur_scheme.as_str() {
                 "system" => "dark",
                 "dark" => "light",
                 _ => "system",
@@ -1891,10 +1937,10 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
     let list = gtk4::ListBox::new();
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk4::SelectionMode::Single);
+    list.set_focusable(false);
     for entry in entries.iter() {
-        let row = gtk4::ListBoxRow::new();
-        row.set_widget_name(&entry.id);
         let ar = adw::ActionRow::new();
+        ar.set_widget_name(&entry.id);
         let dyn_title = match entry.kind {
             PaletteKind::Page(key) => state
                 .borrow()
@@ -1917,9 +1963,8 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
         }
         pill.set_valign(gtk4::Align::Center);
         ar.add_suffix(&pill);
-        ar.set_activatable(false);
-        row.set_child(Some(&ar));
-        list.append(&row);
+        ar.set_activatable(true);
+        list.append(&ar);
     }
     if let Some(first) = list.row_at_index(0) {
         list.select_row(Some(&first));
@@ -1927,6 +1972,7 @@ fn show_quick_jump(parent: &adw::ApplicationWindow, state: &Rc<RefCell<WindowSta
 
     let sc = gtk4::ScrolledWindow::new();
     sc.set_vexpand(true);
+    sc.set_focusable(false);
     sc.set_child(Some(&list));
     vbox.append(&sc);
 

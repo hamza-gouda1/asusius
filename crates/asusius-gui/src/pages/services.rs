@@ -447,6 +447,7 @@ impl ServicesPage {
         let sw = gtk4::ScrolledWindow::new();
         sw.set_vexpand(true);
         sw.set_overflow(gtk4::Overflow::Hidden);
+        sw.set_focusable(false);
         sw.add_css_class("proc-frame");
         sw.set_child(Some(&cv));
 
@@ -566,6 +567,7 @@ impl ServicesPage {
         logs_sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         logs_sc.set_min_content_height(150);
         logs_sc.set_max_content_height(180);
+        logs_sc.set_focusable(false);
         logs_sc.set_child(Some(&logs_view));
         logs_box.append(&logs_sc);
         logs_exp.set_child(Some(&logs_box));

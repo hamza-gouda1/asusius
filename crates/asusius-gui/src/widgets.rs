@@ -132,6 +132,10 @@ impl FanCurveCanvas {
             move |g, x, y| {
                 let (w, h) = (area.width() as f64, area.height() as f64);
                 let mut st = st_b.borrow_mut();
+                if !st.enabled {
+                    g.set_state(gtk4::EventSequenceState::Denied);
+                    return;
+                }
                 let hit = hit_fan_point(&st.points, x, y, w, h, 24.0);
                 if let Some(best) = hit {
                     st.selected = best;
@@ -159,6 +163,9 @@ impl FanCurveCanvas {
                 };
                 let (w, h) = (area.width() as f64, area.height() as f64);
                 let mut st = st_u.borrow_mut();
+                if !st.enabled {
+                    return;
+                }
                 if let Some(idx) = st.drag_idx {
                     let (temp, pwm) = px_to_fan_point(sx + dx, sy + dy, w, h);
                     clamp_fan_point(&mut st.points, idx, temp, pwm);
@@ -195,6 +202,9 @@ impl FanCurveCanvas {
             glib::Propagation::Proceed,
             move |_, key, _, _| {
                 let mut st = st_k.borrow_mut();
+                if !st.enabled {
+                    return glib::Propagation::Proceed;
+                }
                 let idx = st.selected.min(7);
                 let mut select_changed = false;
                 let mut points_changed = false;
@@ -246,6 +256,13 @@ impl FanCurveCanvas {
             }
         ));
         area.add_controller(keys);
+
+        let st_destroy = Rc::clone(&state);
+        area.connect_destroy(move |_| {
+            let mut st = st_destroy.borrow_mut();
+            st.on_change = None;
+            st.on_select = None;
+        });
 
         let st_d = Rc::clone(&state);
         area.set_draw_func(move |_, cr, w, h| {
@@ -1702,6 +1719,11 @@ impl DiskUsageChart {
         ));
         area.add_controller(keys);
 
+        let st_destroy = Rc::clone(&state);
+        area.connect_destroy(move |_| {
+            st_destroy.borrow_mut().on_select = None;
+        });
+
         let st_u = Rc::downgrade(&state);
         area.connect_unrealize(move |_| {
             if let Some(st_rc) = st_u.upgrade() {
@@ -2750,6 +2772,7 @@ impl HistoryChart {
         area.set_hexpand(true);
         area.set_focusable(false);
         area.set_can_focus(false);
+        area.set_focus_on_click(false);
         area.set_has_tooltip(true);
         area.add_css_class("chart");
         area.update_property(&[gtk4::accessible::Property::Label("Battery history chart")]);

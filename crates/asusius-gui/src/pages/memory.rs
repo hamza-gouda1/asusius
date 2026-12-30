@@ -38,7 +38,7 @@ use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_bytes, fmt_duration, fmt_rate_bps, fmt_temp};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-const RING_CADENCE_S: f64 = 1.0;
+const RING_CADENCE_S: f64 = 0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum BreakdownKey {
@@ -1015,42 +1015,32 @@ fn step_sample_ts(st: &MemPageInner, cur: f64, delta: isize) -> Option<f64> {
     store.mem_used_gib.step_sample_ts(cur, earliest, delta)
 }
 
-pub(crate) fn resolve_selected_ts(
-    times: &[f64],
-    range_s: u32,
-    pin_ts: &mut Option<f64>,
-    hover_ts: &mut Option<f64>,
-) -> Option<f64> {
-    let Some(&last) = times.last() else {
-        *pin_ts = None;
-        *hover_ts = None;
-        return None;
-    };
-    let first = *times.first().unwrap_or(&last);
-    let earliest = first.max(last - f64::from(range_s));
-    if let Some(pt) = *pin_ts {
-        if earliest <= pt && pt <= last {
-            return Some(pt);
-        }
-        *pin_ts = None;
-    }
-    if let Some(ht) = *hover_ts {
-        if earliest <= ht && ht <= last {
-            return Some(ht);
-        }
-        *hover_ts = None;
-    }
-    Some(last)
-}
-
 fn selected_ts(st: &mut MemPageInner) -> Option<f64> {
     let arc = st.ctx.hub.telemetry_store();
     let Ok(store) = arc.lock() else {
         return None;
     };
-    let (times, _) = store.mem_used_gib.to_slices();
-    let range_s = st.range_s;
-    resolve_selected_ts(&times, range_s, &mut st.pin_ts, &mut st.hover_ts)
+    let (last, _) = store.mem_used_gib.latest()?;
+    let range_s = f64::from(st.range_s);
+    let earliest = (last - range_s).max(
+        store
+            .mem_used_gib
+            .first_finite_since(last - range_s)
+            .unwrap_or(last),
+    );
+    if let Some(pt) = st.pin_ts {
+        if earliest <= pt && pt <= last {
+            return Some(pt);
+        }
+        st.pin_ts = None;
+    }
+    if let Some(ht) = st.hover_ts {
+        if earliest <= ht && ht <= last {
+            return Some(ht);
+        }
+        st.hover_ts = None;
+    }
+    Some(last)
 }
 
 fn on_view_toggled(rc: &Rc<RefCell<MemPageInner>>, btn: &gtk4::ToggleButton, view: RamView) {
@@ -1665,12 +1655,15 @@ fn render_snapshot(rc: &Rc<RefCell<MemPageInner>>, snap: &TelemetrySnapshot) {
         );
 
         set_text_if_changed(&st.card_avail.0, &fmt_bytes(m.available_bytes));
+        let reclaim_cache = m
+            .cached_bytes
+            .saturating_add(m.buffers_bytes)
+            .saturating_add(m.sreclaimable_bytes)
+            .saturating_sub(m.shmem_bytes)
+            .min(m.available_bytes);
         set_text_if_changed(
             &st.card_avail.1,
-            &format!(
-                "{} cached",
-                fmt_bytes(m.cached_bytes.saturating_add(m.buffers_bytes))
-            ),
+            &format!("{} cached", fmt_bytes(reclaim_cache)),
         );
 
         let (psi_lbl, psi_tone) = classify_psi_pressure(m.psi_some_avg10, m.psi_full_avg10);
@@ -2012,7 +2005,33 @@ impl PageWidget for MemoryPage {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_selected_ts;
+    pub(crate) fn resolve_selected_ts(
+        times: &[f64],
+        range_s: u32,
+        pin_ts: &mut Option<f64>,
+        hover_ts: &mut Option<f64>,
+    ) -> Option<f64> {
+        let Some(&last) = times.last() else {
+            *pin_ts = None;
+            *hover_ts = None;
+            return None;
+        };
+        let first = *times.first().unwrap_or(&last);
+        let earliest = first.max(last - f64::from(range_s));
+        if let Some(pt) = *pin_ts {
+            if earliest <= pt && pt <= last {
+                return Some(pt);
+            }
+            *pin_ts = None;
+        }
+        if let Some(ht) = *hover_ts {
+            if earliest <= ht && ht <= last {
+                return Some(ht);
+            }
+            *hover_ts = None;
+        }
+        Some(last)
+    }
     use crate::runtime::{SharedTelemetryStore, MEM_HISTORY_RING_CAP};
     use asusius_sys::sampler::TelemetrySnapshot;
 

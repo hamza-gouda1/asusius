@@ -325,7 +325,7 @@ pub enum GuiEvent {
     ActionErr(String),
 }
 
-const TELEMETRY_RING_CAP: usize = 240;
+const TELEMETRY_RING_CAP: usize = 260;
 pub const MEM_HISTORY_RING_CAP: usize = 610;
 const TRANSIENT_SERIES_TTL_S: f64 = 300.0;
 const MAX_INACTIVE_SERIES_ENTRIES: usize = 16;
@@ -4277,7 +4277,7 @@ mod tests {
             Some(0.0),
             "oldest sample across full 300 s at 2 Hz must be retained"
         );
-        // Non-memory rings keep their slimmer TELEMETRY_RING_CAP (240).
+        // Non-memory rings keep their slimmer TELEMETRY_RING_CAP (260 = 2m + jitter headroom at 2 Hz).
         assert_eq!(store.cpu_total.len(), TELEMETRY_RING_CAP);
     }
 

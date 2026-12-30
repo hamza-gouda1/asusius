@@ -39,21 +39,7 @@ fn fmt_rpm_axis(v: f64) -> String {
 }
 
 fn ring_min_max(ring: &SeriesRing, min_t: Option<f64>) -> Option<(f64, f64)> {
-    let (ts, vs) = ring.to_slices();
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for (t, v) in ts.into_iter().zip(vs) {
-        if let Some(mt) = min_t {
-            if t < mt {
-                continue;
-            }
-        }
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    ring.min_max_since(min_t)
 }
 
 struct StatCells {
@@ -351,7 +337,7 @@ impl FanMonPage {
             self.gpu_fan.chart.sync_from_rings(&[&store.fan_gpu]);
             self.temp_chart.sync_from_rings(&[
                 &store.temp_cpu,
-                &store.dgpu_temp,
+                &store.temp_gpu,
                 &store.temp_ssd,
                 &store.temp_mem,
             ]);
@@ -406,6 +392,12 @@ impl FanMonPage {
             .val_lbl
             .set_text(&gpu_rpm.map(|r| r.to_string()).unwrap_or_else(|| "–".into()));
         let dgpu_t = snap.fans.dgpu_temp_c.or(snap.dgpu.temp_c);
+        let gpu_fallback_lbl =
+            if !snap.dgpu.present || snap.dgpu.state_label.as_deref() == Some("lost") {
+                "Unavailable"
+            } else {
+                "Sleeping"
+            };
         if let Some(t) = dgpu_t {
             self.gpu_fan.temp_lbl.remove_css_class("hero-temp-status");
             self.gpu_fan.temp_lbl.add_css_class("stat-value");
@@ -415,11 +407,11 @@ impl FanMonPage {
         } else {
             self.gpu_fan.temp_lbl.remove_css_class("stat-value");
             self.gpu_fan.temp_lbl.add_css_class("hero-temp-status");
-            self.gpu_fan.temp_lbl.set_text("Sleeping");
+            self.gpu_fan.temp_lbl.set_text(gpu_fallback_lbl);
         }
         let dgpu_t_txt = match dgpu_t {
             Some(t) => fmt_temp(Some(t), &self.temp_unit),
-            None => "Sleeping".into(),
+            None => gpu_fallback_lbl.into(),
         };
         let gpu_peak_2m = gpu_win_peak.map(|v| v.round().max(0.0) as u32);
         self.gpu_fan

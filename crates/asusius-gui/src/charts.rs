@@ -8,7 +8,6 @@
 //! `legend_swatch`, and `legend_widget` matching `f532e93:charts.py`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 
 use gtk4::cairo;
@@ -357,21 +356,15 @@ impl Chart {
             area.add_controller(motion);
 
             let st_unmap = Rc::clone(&state);
+            let px_u = Rc::clone(&pending_x);
             area.connect_unmap(move |_| {
+                px_u.set(None);
                 let mut st = st_unmap.borrow_mut();
                 st.hover_active = false;
                 st.external_hover_cache = false;
                 st.hover_x = None;
                 st.snapped_hover_ts = None;
-                st.static_cache = None;
-            });
-
-            let st_destroy = Rc::clone(&state);
-            area.connect_destroy(move |_| {
-                let mut st = st_destroy.borrow_mut();
-                st.on_hover_ts = None;
-                st.formatter = None;
-                st.hover_formatter = None;
+                st.kbd_inspecting = false;
                 st.static_cache = None;
             });
 
@@ -424,14 +417,34 @@ impl Chart {
                         if !handled {
                             return glib::Propagation::Proceed;
                         }
+                        let cb = st.on_hover_ts.clone();
+                        let next_ts = st.cursor_ts;
                         drop(st);
+                        if let Some(f) = cb {
+                            f(next_ts);
+                        }
                         area.queue_draw();
                         glib::Propagation::Stop
                     }
                 ));
                 area.add_controller(keys);
             }
+        } else {
+            let st_unmap = Rc::clone(&state);
+            area.connect_unmap(move |_| {
+                let mut st = st_unmap.borrow_mut();
+                st.static_cache = None;
+            });
         }
+
+        let st_destroy = Rc::clone(&state);
+        area.connect_destroy(move |_| {
+            let mut st = st_destroy.borrow_mut();
+            st.on_hover_ts = None;
+            st.formatter = None;
+            st.hover_formatter = None;
+            st.static_cache = None;
+        });
 
         connect_style_redraw(&area);
 
@@ -1617,6 +1630,7 @@ fn render_overlay_layer(
     } else {
         None
     };
+    let draw_hover_guide = snap_t.is_some() && snap_t != st.cursor_ts;
     let Some(snap_t) = snap_t else {
         return;
     };
@@ -1626,14 +1640,16 @@ fn render_overlay_layer(
 
     let sx = gl + (snap_t - t0) / st.cfg.window_s * pw;
     let sline = sx.floor() + 0.5;
-    let _ = cr.save();
-    cr.set_antialias(cairo::Antialias::None);
-    cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.62);
-    cr.set_line_width(1.0);
-    cr.move_to(sline, gt);
-    cr.line_to(sline, gt + ph);
-    let _ = cr.stroke();
-    let _ = cr.restore();
+    if draw_hover_guide {
+        let _ = cr.save();
+        cr.set_antialias(cairo::Antialias::None);
+        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.62);
+        cr.set_line_width(1.0);
+        cr.move_to(sline, gt);
+        cr.line_to(sline, gt + ph);
+        let _ = cr.stroke();
+        let _ = cr.restore();
+    }
 
     let ago = (t1 - snap_t).max(0.0);
     let mut rows = vec![if ago < 0.6 {
@@ -1902,13 +1918,6 @@ fn draw_core_grid(
 
     let mut ox = Vec::with_capacity(64);
     let mut oy = Vec::with_capacity(64);
-    let mut seen_cores = BTreeSet::new();
-    for info in infos {
-        if let Some(cid) = info.core_id {
-            seen_cores.insert(cid);
-        }
-    }
-    let _ = seen_cores;
 
     for (idx, info) in infos.iter().enumerate() {
         let r = idx / cols;

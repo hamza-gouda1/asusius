@@ -388,10 +388,12 @@ impl AgentPage {
         let activity_list = gtk4::ListBox::new();
         activity_list.set_selection_mode(gtk4::SelectionMode::None);
         activity_list.add_css_class("boxed-list");
+        activity_list.set_focusable(false);
         let activity_sw = gtk4::ScrolledWindow::new();
         activity_sw.set_child(Some(&activity_list));
         activity_sw.set_propagate_natural_height(true);
         activity_sw.set_max_content_height(5 * ROW_PX);
+        activity_sw.set_focusable(false);
         activity_sw.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
 
         let activity_sw_row = adw::PreferencesRow::new();

@@ -414,6 +414,7 @@ impl IgpuPage {
         let det_list = gtk4::ListBox::new();
         det_list.set_selection_mode(gtk4::SelectionMode::None);
         det_list.add_css_class("boxed-list");
+        det_list.set_focusable(false);
         let det_exp = adw::ExpanderRow::new();
         det_exp.set_title(&esc("Technical details"));
         det_exp.set_subtitle(&esc("Driver, bus address, clock range & throttling"));
@@ -449,7 +450,7 @@ impl IgpuPage {
             det_link,
             det_range,
             det_throttle,
-            temp_unit: "C".into(),
+            temp_unit: crate::prefs::load_prefs().temp_unit,
             last_snap: None,
             static_name: None,
             static_driver: None,
@@ -478,6 +479,14 @@ impl IgpuPage {
         if !ig.present {
             self.sub_lbl
                 .set_text("No integrated graphics device is reported by the kernel.");
+            self.util_chart
+                .set_empty_state(crate::charts::ChartEmptyState::Unavailable(
+                    "No integrated GPU detected".to_string(),
+                ));
+            self.clock_chart
+                .set_empty_state(crate::charts::ChartEmptyState::Unavailable(
+                    "No integrated GPU detected".to_string(),
+                ));
             for k in ["util", "act_mhz", "awake_rc6", "clients"] {
                 self.stats.set(k, "–");
             }

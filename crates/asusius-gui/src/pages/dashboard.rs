@@ -554,19 +554,7 @@ fn make_bat_menu_pill(flow: &gtk4::FlowBox, pop: &gtk4::Popover) -> QuickMenuPil
 }
 
 fn ring_window_stats(ring: &SeriesRing, latest_t: f64, window_s: f64) -> Option<(f64, f64)> {
-    let (times, vals) = ring.to_slices();
-    let cutoff = latest_t - window_s;
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    let mut any = false;
-    for (&t, &v) in times.iter().zip(vals.iter()) {
-        if t >= cutoff && v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-            any = true;
-        }
-    }
-    any.then_some((lo, hi))
+    ring.min_max_since(Some(latest_t - window_s))
 }
 
 fn compact_cfg(y_fixed: Option<(f64, f64)>, y_floor: Option<f64>, min_span: f64) -> ChartConfig {
@@ -669,6 +657,7 @@ pub struct DashboardPage {
     battery_health_pct: Option<f64>,
     temp_unit: String,
     fake_mode: bool,
+    dismissed_setup: Rc<std::cell::Cell<bool>>,
 }
 
 impl DashboardPage {
@@ -1195,6 +1184,9 @@ impl DashboardPage {
                 }
             ));
         }
+        let prefs_init = load_prefs();
+        let dismissed_setup = Rc::new(std::cell::Cell::new(prefs_init.dismissed_setup));
+        let dismissed_c = Rc::clone(&dismissed_setup);
         {
             dismiss_btn.connect_clicked(glib::clone!(
                 #[weak]
@@ -1203,12 +1195,13 @@ impl DashboardPage {
                     let mut p = load_prefs();
                     p.dismissed_setup = true;
                     let _ = save_prefs(&p);
+                    dismissed_c.set(true);
                     setup_card.set_visible(false);
                 }
             ));
         }
 
-        let temp_unit = load_prefs().temp_unit;
+        let temp_unit = prefs_init.temp_unit;
         hero_dgpu_chart.set_temp_unit(&temp_unit);
 
         let mut page = Self {
@@ -1270,6 +1263,7 @@ impl DashboardPage {
             battery_health_pct: None,
             temp_unit,
             fake_mode,
+            dismissed_setup,
         };
         page.sync_temp_labels();
         page.sync_charts_from_store();
@@ -1401,7 +1395,7 @@ impl DashboardPage {
     }
 
     fn sync_setup_card(&self) {
-        if self.fake_mode || load_prefs().dismissed_setup {
+        if self.fake_mode || self.dismissed_setup.get() {
             self.setup_card.set_visible(false);
             *self.setup_action.borrow_mut() = None;
             return;
@@ -1692,7 +1686,9 @@ impl DashboardPage {
                 .mem
                 .cached_bytes
                 .saturating_add(snap.mem.buffers_bytes)
-                .saturating_add(snap.mem.sreclaimable_bytes);
+                .saturating_add(snap.mem.sreclaimable_bytes)
+                .saturating_sub(snap.mem.shmem_bytes)
+                .min(snap.mem.available_bytes);
             self.mem_card.set_memory_rack(MemoryRackSample {
                 total_bytes: total,
                 used_bytes: used,
@@ -2095,6 +2091,7 @@ impl PageWidget for DashboardPage {
 
     fn on_temp_unit_changed(&mut self, unit: &str) {
         self.temp_unit = unit.to_string();
+        self.hero_dgpu_chart.set_temp_unit(&self.temp_unit);
         self.sync_temp_labels();
         if let Some(ref snap) = self.last_snap.clone() {
             self.render_telemetry(snap);

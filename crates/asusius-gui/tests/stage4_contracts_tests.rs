@@ -586,3 +586,37 @@ fn linked_charts_use_weak_link_hover_helper() {
         "dgpu must not wire raw strong set_on_hover_ts closures"
     );
 }
+
+#[test]
+fn gui_lifecycle_temp_unit_and_focus_contracts() {
+    let shell_src = include_str!("../src/shell.rs");
+    assert!(
+        shell_src.contains("win.connect_destroy(") && shell_src.contains("GuiCommand::Shutdown"),
+        "shell must tear down pages/timers and shut down bg thread on window destroy"
+    );
+    let dash_src = include_str!("../src/pages/dashboard.rs");
+    assert!(
+        dash_src.contains("fn on_temp_unit_changed")
+            && dash_src.matches("hero_dgpu_chart.set_temp_unit(").count() >= 3,
+        "DashboardPage must sync hero_dgpu_chart temp_unit on init, telemetry, and unit change"
+    );
+    assert!(
+        dash_src.contains(".saturating_sub(snap.mem.shmem_bytes)"),
+        "DashboardPage cache total must subtract Shmem to avoid double-counting"
+    );
+    let mem_src = include_str!("../src/pages/memory.rs");
+    assert!(
+        mem_src.contains("const RING_CADENCE_S: f64 = 0.5;"),
+        "MemoryPage RING_CADENCE_S must match actual 2 Hz sampling cadence"
+    );
+    let fanmon_src = include_str!("../src/pages/fanmon.rs");
+    assert!(
+        fanmon_src.contains("&store.temp_gpu"),
+        "FanMonPage GPU temperature curve must bind to merged &store.temp_gpu"
+    );
+    let widgets_src = include_str!("../src/widgets.rs");
+    assert!(
+        widgets_src.contains("if !st.enabled"),
+        "FanCurveCanvas handlers must ignore edits while disabled"
+    );
+}
