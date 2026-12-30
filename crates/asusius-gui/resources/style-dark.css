@@ -33,13 +33,29 @@
 @define-color tile_border alpha(#F2ECE4, 0.11);
 @define-color rim_highlight alpha(#F2ECE4, 0.09);
 
-*:focus-visible {
+/* Accessible 2px gold focus ring scoped strictly to focused interactive controls (never ancestors/containers). */
+button:focus:focus-visible,
+row:focus:focus-visible,
+flowboxchild:focus:focus-visible,
+switch:focus:focus-visible,
+checkbutton:focus:focus-visible,
+link:focus:focus-visible,
+menubutton > button:focus:focus-visible,
+dropdown > button:focus:focus-visible,
+expander-widget:focus:focus-visible > box > title,
+tabbar tabbox > tabboxchild:focus-within:focus-visible,
+columnview:focus:focus-visible,
+entry:focus-within,
+spinbutton:focus-within,
+drawingarea.chart:focus:focus-visible,
+drawingarea.disk-map:focus:focus-visible,
+drawingarea.curve-canvas:focus:focus-visible {
   outline-color: alpha(@gold_color, 0.90);
   outline-width: 2px;
   outline-style: solid;
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
-scale:focus-visible > trough {
+scale:focus:focus-visible > trough {
   outline: 2px solid alpha(@gold_color, 0.90);
   outline-offset: 2px;
 }
@@ -58,7 +74,7 @@ button.scenario-active {
   color: @accent_fg_color;
 }
 flowboxchild.card-child:hover > .metric-card,
-flowboxchild.card-child:focus-visible > .metric-card {
+flowboxchild.card-child:focus:focus-visible > .metric-card {
   border-color: alpha(@gold_color, 0.38);
   box-shadow: inset 0 1px 0 @rim_highlight, inset 0 -2px 0 alpha(@gold_color, 0.65);
 }

@@ -96,6 +96,7 @@ pub fn monitor_scroll_page(inner: &impl IsA<gtk4::Widget>) -> gtk4::ScrolledWind
     sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     sc.set_vexpand(true);
     sc.set_hexpand(true);
+    sc.set_focusable(false);
     sc.set_child(Some(&clamp));
     sc
 }

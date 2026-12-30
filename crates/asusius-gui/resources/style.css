@@ -56,15 +56,30 @@
 @define-color tile_border alpha(#1A1513, 0.13);
 @define-color rim_highlight alpha(#FFFFFF, 0.72);
 
-/* Accessible 2px focus ring with 2px offset; Merlot-Day uses high-contrast wine outline. */
-*:focus-visible {
+/* Accessible 2px focus ring scoped strictly to focused interactive controls (never ancestors/containers). */
+button:focus:focus-visible,
+row:focus:focus-visible,
+flowboxchild:focus:focus-visible,
+switch:focus:focus-visible,
+checkbutton:focus:focus-visible,
+link:focus:focus-visible,
+menubutton > button:focus:focus-visible,
+dropdown > button:focus:focus-visible,
+expander-widget:focus:focus-visible > box > title,
+tabbar tabbox > tabboxchild:focus-within:focus-visible,
+columnview:focus:focus-visible,
+entry:focus-within,
+spinbutton:focus-within,
+drawingarea.chart:focus:focus-visible,
+drawingarea.disk-map:focus:focus-visible,
+drawingarea.curve-canvas:focus:focus-visible {
   outline-color: @accent_bg_color;
   outline-width: 2px;
   outline-style: solid;
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 /* GTK 4.14 draws no visible ring on a focused scale; draw one on the trough */
-scale:focus-visible > trough {
+scale:focus:focus-visible > trough {
   outline: 2px solid @accent_bg_color;
   outline-offset: 2px;
 }

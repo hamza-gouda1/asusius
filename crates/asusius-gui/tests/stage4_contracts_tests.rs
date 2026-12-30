@@ -82,6 +82,26 @@ css_token_matrix! {
     css_mon_proc => (CSS_MONITOR, "columnview.proc-table"),
 }
 
+#[test]
+fn focus_visible_is_scoped_to_focused_controls_never_ancestors() {
+    assert!(
+        !CSS_LIGHT.contains("*:focus-visible"),
+        "style.css must not use bare *:focus-visible (propagates to all GTK4 ancestors)"
+    );
+    assert!(
+        !CSS_DARK.contains("*:focus-visible"),
+        "style-dark.css must not use bare *:focus-visible (propagates to all GTK4 ancestors)"
+    );
+    assert!(CSS_LIGHT.contains(":focus:focus-visible"));
+    assert!(CSS_DARK.contains(":focus:focus-visible"));
+    assert!(!CSS_LIGHT.contains("scale:focus-visible"));
+    assert!(!CSS_DARK.contains("scale:focus-visible"));
+    assert!(CSS_DARK.contains("flowboxchild.card-child:focus:focus-visible"));
+    assert!(!CSS_DARK.contains("flowboxchild.card-child:focus-visible"));
+    assert!(CSS_MONITOR.contains("flowboxchild.card-child:focus:focus-visible"));
+    assert!(!CSS_MONITOR.contains("flowboxchild.card-child:focus-visible"));
+}
+
 macro_rules! asset_braces_matrix {
     ($($fn_name:ident => $asset:expr),+ $(,)?) => {
         $(

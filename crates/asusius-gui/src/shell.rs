@@ -609,6 +609,7 @@ fn build_main_window_internal(
 
     let sidebar_list = gtk4::ListBox::new();
     sidebar_list.set_selection_mode(gtk4::SelectionMode::Single);
+    sidebar_list.set_focusable(false);
     sidebar_list.add_css_class("navigation-sidebar");
 
     let updates_badge = gtk4::Label::new(None);
@@ -633,6 +634,7 @@ fn build_main_window_internal(
                 hdr_row.add_css_class("sidebar-group-header");
                 hdr_row.set_selectable(false);
                 hdr_row.set_activatable(false);
+                hdr_row.set_focusable(false);
                 let lbl = gtk4::Label::new(Some(heading));
                 lbl.add_css_class("sidebar-section");
                 lbl.set_xalign(0.0);
@@ -702,6 +704,7 @@ fn build_main_window_internal(
 
     let sb_scroll = gtk4::ScrolledWindow::new();
     sb_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    sb_scroll.set_focusable(false);
     sb_scroll.set_child(Some(&sidebar_list));
     sidebar_toolbar.set_content(Some(&sb_scroll));
 
@@ -743,6 +746,7 @@ fn build_main_window_internal(
     profile_chip.add_css_class("profile-chip");
     profile_chip.set_valign(gtk4::Align::Center);
     profile_chip.set_tooltip_text(Some("Power profile"));
+    profile_chip.set_focus_on_click(false);
     profile_chip.set_menu_model(Some(&build_profile_menu()));
     let chip_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let profile_icon = gtk4::Image::from_icon_name("power-profile-balanced-symbolic");
@@ -753,11 +757,13 @@ fn build_main_window_internal(
 
     let jump_btn = gtk4::Button::from_icon_name("system-search-symbolic");
     jump_btn.set_tooltip_text(Some("Jump to page (Ctrl+K)"));
+    jump_btn.set_focus_on_click(false);
     jump_btn.update_property(&[gtk4::accessible::Property::Label("Jump to page")]);
 
     let menu_btn = gtk4::MenuButton::new();
     menu_btn.set_icon_name("open-menu-symbolic");
     menu_btn.set_tooltip_text(Some("Main menu"));
+    menu_btn.set_focus_on_click(false);
     menu_btn.set_menu_model(Some(&build_primary_menu()));
 
     hdr.pack_end(&menu_btn);

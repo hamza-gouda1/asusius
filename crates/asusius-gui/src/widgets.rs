@@ -67,6 +67,8 @@ impl FanCurveCanvas {
         area.set_content_height(260);
         area.set_hexpand(true);
         area.set_focusable(true);
+        area.set_focus_on_click(false);
+        area.add_css_class("curve-canvas");
         area.set_accessible_role(gtk4::AccessibleRole::Slider);
         area.set_tooltip_text(Some(FAN_CURVE_KEYBOARD_HELP));
 
@@ -134,7 +136,6 @@ impl FanCurveCanvas {
                 if let Some(best) = hit {
                     st.selected = best;
                     st.drag_idx = Some(best);
-                    area.grab_focus();
                     area.set_cursor_from_name(Some("grabbing"));
                     announce_fan_canvas(&area, &st);
                     if let Some(cb) = st.on_select.as_ref() {
@@ -1452,6 +1453,7 @@ impl DiskUsageChart {
         area.set_content_height(248);
         area.set_hexpand(true);
         area.set_focusable(true);
+        area.set_focus_on_click(false);
         area.add_css_class("disk-map");
         area.update_property(&[gtk4::accessible::Property::Label("Disk usage map")]);
         connect_style_redraw(&area);
@@ -1550,7 +1552,6 @@ impl DiskUsageChart {
             #[weak]
             area,
             move |gc, _, x, y| {
-                area.grab_focus();
                 let btn = gc.current_button();
                 let (w, h) = (area.width() as f64, area.height() as f64);
                 let hit = {

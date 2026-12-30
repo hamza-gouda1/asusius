@@ -443,6 +443,7 @@ impl MemoryPage {
             }
         });
         ram_chart.widget().set_focusable(true);
+        ram_chart.widget().set_focus_on_click(false);
         ram_chart.widget().update_property(&[
             gtk4::accessible::Property::Label("RAM history"),
             gtk4::accessible::Property::Description(
@@ -855,7 +856,6 @@ impl MemoryPage {
                 };
                 let target = {
                     let st = rc.borrow();
-                    st.ram_chart.widget().grab_focus();
                     st.ram_chart
                         .ts_at_x(x)
                         .and_then(|t| nearest_sample_ts(&st, t))

@@ -206,6 +206,7 @@ impl Chart {
 
             if tier == ChartTier::Detailed {
                 area.set_focusable(true);
+                area.set_focus_on_click(false);
                 let keys = gtk4::EventControllerKey::new();
                 let st_k = Rc::clone(&state);
                 keys.connect_key_pressed(glib::clone!(
