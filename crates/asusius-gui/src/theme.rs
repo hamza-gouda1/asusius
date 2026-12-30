@@ -77,7 +77,6 @@ thread_local! {
 
 /// Cached Pango monospace `FontDescription` snapped to 3 canonical tiers (7.5 / 9 / 10 pt)
 /// so Pango/Cairo/Pixman share one small set of scaled font faces across all pages.
-#[allow(dead_code)]
 pub fn mono_font_desc(size_pt: f64, bold: bool) -> pango::FontDescription {
     let snapped: f64 = if size_pt <= 7.8 {
         7.5

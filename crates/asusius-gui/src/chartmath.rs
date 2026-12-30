@@ -346,6 +346,15 @@ impl SeriesRing {
         Some((*self.times.back()?, *self.values.back()?))
     }
 
+    pub fn first_finite_since(&self, min_t: f64) -> Option<f64> {
+        for (&t, &v) in self.times.iter().zip(self.values.iter()) {
+            if t >= min_t && v.is_finite() {
+                return Some(t);
+            }
+        }
+        None
+    }
+
     pub fn to_slices(&self) -> (Vec<f64>, Vec<f64>) {
         (
             self.times.iter().copied().collect(),

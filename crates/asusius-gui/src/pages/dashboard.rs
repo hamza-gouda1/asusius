@@ -18,7 +18,9 @@ use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::chartmath::SeriesRing;
-use crate::charts::{Chart, ChartConfig, ChartEmptyState, ChartSeriesSpec};
+use crate::charts::{
+    Chart, ChartConfig, ChartEmptyState, ChartSeriesSpec, MemoryAllocationRack, MemoryRackSample,
+};
 use crate::pages::{action_button, hero_header, monitor_scroll_page, set_pill_tone, PageContext};
 use crate::prefs::{load_prefs, save_prefs};
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent, SharedTelemetryStore};
@@ -221,6 +223,11 @@ struct MiniMetric {
     cap: gtk4::Label,
 }
 
+enum MetricVisual {
+    Sparkline(Chart),
+    MemoryRack(MemoryAllocationRack),
+}
+
 struct MetricCard {
     box_: gtk4::Box,
     row: gtk4::Box,
@@ -229,7 +236,7 @@ struct MetricCard {
     value: gtk4::Label,
     unit: gtk4::Label,
     extra: gtk4::Box,
-    chart: Chart,
+    visual: MetricVisual,
     foot: gtk4::Label,
     minis: Vec<MiniMetric>,
 }
@@ -241,6 +248,22 @@ impl MetricCard {
         cfg: ChartConfig,
         series: Vec<ChartSeriesSpec>,
     ) -> Self {
+        Self::with_visual(
+            title_txt,
+            icon_name,
+            MetricVisual::Sparkline(Chart::sparkline(cfg, series, 38)),
+        )
+    }
+
+    fn new_memory_rack(title_txt: &str, icon_name: &str) -> Self {
+        Self::with_visual(
+            title_txt,
+            icon_name,
+            MetricVisual::MemoryRack(MemoryAllocationRack::new(38)),
+        )
+    }
+
+    fn with_visual(title_txt: &str, icon_name: &str, visual: MetricVisual) -> Self {
         let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         box_.add_css_class("tile");
         box_.add_css_class("metric-card");
@@ -288,9 +311,12 @@ impl MetricCard {
         row.append(&extra);
         box_.append(&row);
 
-        let chart = Chart::sparkline(cfg, series, 42);
-        chart.widget().set_margin_top(6);
-        box_.append(chart.widget());
+        let vis_w: &gtk4::DrawingArea = match &visual {
+            MetricVisual::Sparkline(c) => c.widget(),
+            MetricVisual::MemoryRack(r) => r.widget(),
+        };
+        vis_w.set_margin_top(8);
+        box_.append(vis_w);
 
         let foot = gtk4::Label::new(None);
         foot.add_css_class("stat-sub");
@@ -299,7 +325,7 @@ impl MetricCard {
         foot.set_wrap(true);
         foot.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         foot.set_max_width_chars(30);
-        foot.set_margin_top(4);
+        foot.set_margin_top(6);
         box_.append(&foot);
 
         Self {
@@ -310,9 +336,28 @@ impl MetricCard {
             value,
             unit,
             extra,
-            chart,
+            visual,
             foot,
             minis: Vec::new(),
+        }
+    }
+
+    fn chart(&self) -> Option<&Chart> {
+        match &self.visual {
+            MetricVisual::Sparkline(c) => Some(c),
+            MetricVisual::MemoryRack(_) => None,
+        }
+    }
+
+    fn set_chart_formatter(&self, f: impl Fn(f64) -> String + 'static) {
+        if let MetricVisual::Sparkline(c) = &self.visual {
+            c.set_formatter(f);
+        }
+    }
+
+    fn set_memory_rack(&self, sample: MemoryRackSample) {
+        if let MetricVisual::MemoryRack(r) = &self.visual {
+            r.set_sample(sample);
         }
     }
 
@@ -590,13 +635,17 @@ pub struct DashboardPage {
     readiness_target2: Rc<Cell<Option<ReadinessTarget>>>,
     hero_therm_win: gtk4::Label,
     hero_therm_cols: gtk4::Box,
+    hero_therm_sep: gtk4::Separator,
     hero_cpu_temp: gtk4::Label,
+    hero_cpu_range: gtk4::Label,
     hero_cpu_chart: Chart,
-    hero_cpu_sub: gtk4::Label,
+    hero_cpu_meta: gtk4::Label,
     hero_dgpu_name: gtk4::Label,
+    hero_dgpu_badge: gtk4::Label,
+    hero_dgpu_meta: gtk4::Label,
     hero_dgpu_temp: gtk4::Label,
+    hero_dgpu_range: gtk4::Label,
     hero_dgpu_chart: Chart,
-    hero_dgpu_sub: gtk4::Label,
     preset_bar: gtk4::Box,
     presets_flow: gtk4::FlowBox,
     dgpu_culprit_count: Option<usize>,
@@ -798,57 +847,99 @@ impl DashboardPage {
         hero_therm_hdr.append(&hero_fans_btn);
         hero_therm.append(&hero_therm_hdr);
 
-        let hero_therm_cols = gtk4::Box::new(gtk4::Orientation::Horizontal, 18);
-        hero_therm_cols.set_homogeneous(true);
+        let hero_therm_cols = gtk4::Box::new(gtk4::Orientation::Horizontal, 20);
+        hero_therm_cols.set_homogeneous(false);
 
-        let cpu_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let cpu_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        cpu_col.set_hexpand(true);
+        let cpu_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let cpu_col_lbl = gtk4::Label::new(Some("CPU"));
         cpu_col_lbl.add_css_class("tile-title");
         cpu_col_lbl.set_xalign(0.0);
+        cpu_col_lbl.set_hexpand(true);
+        let hero_cpu_meta = gtk4::Label::new(Some("–"));
+        hero_cpu_meta.add_css_class("stat-sub");
+        hero_cpu_meta.add_css_class("mono-num");
+        hero_cpu_meta.set_xalign(1.0);
+        hero_cpu_meta.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        cpu_head.append(&cpu_col_lbl);
+        cpu_head.append(&hero_cpu_meta);
+
+        let cpu_val_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let hero_cpu_temp = gtk4::Label::new(Some("–"));
         hero_cpu_temp.add_css_class("hero-temp-val");
         hero_cpu_temp.set_xalign(0.0);
+        let hero_cpu_range = gtk4::Label::new(None);
+        hero_cpu_range.add_css_class("stat-sub");
+        hero_cpu_range.add_css_class("mono-num");
+        hero_cpu_range.set_xalign(1.0);
+        hero_cpu_range.set_halign(gtk4::Align::End);
+        hero_cpu_range.set_valign(gtk4::Align::End);
+        hero_cpu_range.set_hexpand(true);
+        hero_cpu_range.set_margin_bottom(4);
+        cpu_val_row.append(&hero_cpu_temp);
+        cpu_val_row.append(&hero_cpu_range);
+
         let hero_cpu_chart = Chart::sparkline(
             compact_cfg(None, Some(20.0), 30.0),
             vec![ChartSeriesSpec::new("CPU", "primary", true, false)],
-            44,
+            40,
         );
-        let hero_cpu_sub = gtk4::Label::new(Some("–"));
-        hero_cpu_sub.add_css_class("stat-sub");
-        hero_cpu_sub.add_css_class("numeric");
-        hero_cpu_sub.set_xalign(0.0);
-        hero_cpu_sub.set_wrap(true);
-        hero_cpu_sub.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        cpu_col.append(&cpu_col_lbl);
-        cpu_col.append(&hero_cpu_temp);
+        cpu_col.append(&cpu_head);
+        cpu_col.append(&cpu_val_row);
         cpu_col.append(hero_cpu_chart.widget());
-        cpu_col.append(&hero_cpu_sub);
 
-        let dgpu_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let hero_therm_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
+        hero_therm_sep.add_css_class("hero-therm-sep");
+
+        let dgpu_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        dgpu_col.set_hexpand(true);
+        let dgpu_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let hero_dgpu_name = gtk4::Label::new(Some("NVIDIA graphics"));
         hero_dgpu_name.add_css_class("tile-title");
         hero_dgpu_name.set_xalign(0.0);
+        hero_dgpu_name.set_hexpand(true);
         hero_dgpu_name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let hero_dgpu_meta = gtk4::Label::new(None);
+        hero_dgpu_meta.add_css_class("stat-sub");
+        hero_dgpu_meta.add_css_class("mono-num");
+        hero_dgpu_meta.set_xalign(1.0);
+        hero_dgpu_meta.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        hero_dgpu_meta.set_visible(false);
+        let hero_dgpu_badge = gtk4::Label::new(None);
+        hero_dgpu_badge.add_css_class("pill");
+        hero_dgpu_badge.set_valign(gtk4::Align::Center);
+        hero_dgpu_badge.set_visible(false);
+        dgpu_head.append(&hero_dgpu_name);
+        dgpu_head.append(&hero_dgpu_meta);
+        dgpu_head.append(&hero_dgpu_badge);
+
+        let dgpu_val_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let hero_dgpu_temp = gtk4::Label::new(Some("–"));
         hero_dgpu_temp.add_css_class("hero-temp-val");
         hero_dgpu_temp.set_xalign(0.0);
+        let hero_dgpu_range = gtk4::Label::new(Some("–"));
+        hero_dgpu_range.add_css_class("stat-sub");
+        hero_dgpu_range.add_css_class("mono-num");
+        hero_dgpu_range.set_xalign(1.0);
+        hero_dgpu_range.set_halign(gtk4::Align::End);
+        hero_dgpu_range.set_valign(gtk4::Align::End);
+        hero_dgpu_range.set_hexpand(true);
+        hero_dgpu_range.set_margin_bottom(4);
+        dgpu_val_row.append(&hero_dgpu_temp);
+        dgpu_val_row.append(&hero_dgpu_range);
+
         let hero_dgpu_chart = Chart::sparkline(
             compact_cfg(None, Some(20.0), 30.0),
             vec![ChartSeriesSpec::new("GPU", "gold", true, false)],
-            44,
+            40,
         );
-        let hero_dgpu_sub = gtk4::Label::new(Some("–"));
-        hero_dgpu_sub.add_css_class("stat-sub");
-        hero_dgpu_sub.add_css_class("numeric");
-        hero_dgpu_sub.set_xalign(0.0);
-        hero_dgpu_sub.set_wrap(true);
-        hero_dgpu_sub.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        dgpu_col.append(&hero_dgpu_name);
-        dgpu_col.append(&hero_dgpu_temp);
+        dgpu_col.append(&dgpu_head);
+        dgpu_col.append(&dgpu_val_row);
         dgpu_col.append(hero_dgpu_chart.widget());
-        dgpu_col.append(&hero_dgpu_sub);
 
         hero_therm_cols.append(&cpu_col);
+        hero_therm_cols.append(&hero_therm_sep);
         hero_therm_cols.append(&dgpu_col);
         hero_therm.append(&hero_therm_cols);
         root_box.append(&hero_therm);
@@ -860,23 +951,11 @@ impl DashboardPage {
             compact_cfg(Some((0.0, 100.0)), Some(0.0), 10.0),
             vec![ChartSeriesSpec::new("CPU", "primary", true, false)],
         );
-        cpu_card.chart.set_formatter(|v| format!("{v:.0}%"));
+        cpu_card.set_chart_formatter(|v| format!("{v:.0}%"));
         cpu_card.add_mini("°C pkg", "CPU package temperature");
         cpu_card.add_mini("GHz avg", "CPU average frequency");
 
-        let mut mem_card = MetricCard::new(
-            "Memory",
-            "asusius-memory-symbolic",
-            compact_cfg(None, Some(0.0), 16.0),
-            vec![ChartSeriesSpec::new("In use", "primary", true, false)],
-        );
-        mem_card.chart.set_formatter(|v| {
-            if (v - v.round()).abs() < 0.05 {
-                format!("{v:.0} G")
-            } else {
-                format!("{v:.1} G")
-            }
-        });
+        let mut mem_card = MetricCard::new_memory_rack("Memory", "asusius-memory-symbolic");
         mem_card.add_mini("GiB swap", "Swap used");
         mem_card.add_mini("GiB avail", "Available memory");
 
@@ -886,7 +965,7 @@ impl DashboardPage {
             compact_cfg(Some((0.0, 100.0)), Some(0.0), 10.0),
             vec![ChartSeriesSpec::new("iGPU", "primary", true, false)],
         );
-        igpu_card.chart.set_formatter(|v| format!("{v:.0}%"));
+        igpu_card.set_chart_formatter(|v| format!("{v:.0}%"));
         igpu_card.add_mini("MHz", "GPU frequency");
         igpu_card.add_mini("% awake", "GPU awake share");
 
@@ -899,7 +978,7 @@ impl DashboardPage {
                 ChartSeriesSpec::new("write", "gold", false, false),
             ],
         );
-        disk_card.chart.set_formatter(fmt_rate_bps);
+        disk_card.set_chart_formatter(fmt_rate_bps);
         disk_card.add_mini("write", "Disk write rate");
         disk_card.add_mini("°C", "Disk temperature");
 
@@ -912,7 +991,7 @@ impl DashboardPage {
                 ChartSeriesSpec::new("up", "gold", false, false),
             ],
         );
-        net_card.chart.set_formatter(fmt_rate_bps);
+        net_card.set_chart_formatter(fmt_rate_bps);
         net_card.add_mini("up", "Network upload rate");
 
         let mut bat_card = MetricCard::new(
@@ -921,7 +1000,7 @@ impl DashboardPage {
             compact_cfg(None, Some(0.0), 60.0),
             vec![ChartSeriesSpec::new("Power", "primary", true, false)],
         );
-        bat_card.chart.set_formatter(|v| {
+        bat_card.set_chart_formatter(|v| {
             if (v - v.round()).abs() < 0.05 {
                 format!("{v:.0} W")
             } else {
@@ -1156,13 +1235,17 @@ impl DashboardPage {
             readiness_target2,
             hero_therm_win,
             hero_therm_cols,
+            hero_therm_sep,
             hero_cpu_temp,
+            hero_cpu_range,
             hero_cpu_chart,
-            hero_cpu_sub,
+            hero_cpu_meta,
             hero_dgpu_name,
+            hero_dgpu_badge,
+            hero_dgpu_meta,
             hero_dgpu_temp,
+            hero_dgpu_range,
             hero_dgpu_chart,
-            hero_dgpu_sub,
             preset_bar,
             presets_flow,
             dgpu_culprit_count: None,
@@ -1223,16 +1306,21 @@ impl DashboardPage {
     fn sync_charts_with_store(&self, store: &SharedTelemetryStore) {
         self.hero_cpu_chart.sync_from_rings(&[&store.cpu_temp]);
         self.hero_dgpu_chart.sync_from_rings(&[&store.dgpu_temp]);
-        self.cpu_card.chart.sync_from_rings(&[&store.cpu_total]);
-        self.mem_card.chart.sync_from_rings(&[&store.mem_used_gib]);
-        self.igpu_card.chart.sync_from_rings(&[&store.igpu_util]);
-        self.disk_card
-            .chart
-            .sync_from_rings(&[&store.disk_read_total, &store.disk_write_total]);
-        self.net_card
-            .chart
-            .sync_from_rings(&[&store.net_rx_total, &store.net_tx_total]);
-        self.bat_card.chart.sync_from_rings(&[&store.battery_watts]);
+        if let Some(c) = self.cpu_card.chart() {
+            c.sync_from_rings(&[&store.cpu_total]);
+        }
+        if let Some(c) = self.igpu_card.chart() {
+            c.sync_from_rings(&[&store.igpu_util]);
+        }
+        if let Some(c) = self.disk_card.chart() {
+            c.sync_from_rings(&[&store.disk_read_total, &store.disk_write_total]);
+        }
+        if let Some(c) = self.net_card.chart() {
+            c.sync_from_rings(&[&store.net_rx_total, &store.net_tx_total]);
+        }
+        if let Some(c) = self.bat_card.chart() {
+            c.sync_from_rings(&[&store.battery_watts]);
+        }
     }
 
     fn update_header_caption(&self) {
@@ -1414,11 +1502,28 @@ impl DashboardPage {
             .or_else(|| snap.fans.rpms.values().nth(1).copied());
         self.hero_cpu_temp
             .set_text(&self.fmt_temp_full(snap.fans.cpu_temp_c.or(snap.cpu.temp_c)));
-        self.hero_cpu_sub.set_text(&format!(
+        self.hero_cpu_meta.set_text(&format!(
             "{} · {:.0}% load",
             fmt_rpm(cpu_rpm),
             snap.cpu.total_pct
         ));
+        let unit_sym = if self.temp_unit == "F" { "°F" } else { "°C" };
+        if let Some((lo_c, hi_c)) = store_guard
+            .as_ref()
+            .and_then(|s| ring_window_stats(&s.cpu_temp, latest_t, WINDOW_S))
+        {
+            let lo_d = temp_value(lo_c, &self.temp_unit).round();
+            let hi_d = temp_value(hi_c, &self.temp_unit).round();
+            if (hi_d - lo_d).abs() < 0.5 {
+                self.hero_cpu_range
+                    .set_text(&format!("Steady {lo_d:.0} {unit_sym}"));
+            } else {
+                self.hero_cpu_range
+                    .set_text(&format!("{lo_d:.0}–{hi_d:.0} {unit_sym}"));
+            }
+        } else {
+            self.hero_cpu_range.set_text("");
+        }
 
         let raw_dgpu = snap
             .dgpu
@@ -1450,39 +1555,87 @@ impl DashboardPage {
             } else {
                 "–"
             });
-            self.hero_dgpu_chart.widget().set_visible(false);
-            self.hero_dgpu_sub.set_text(if snap.dgpu.present {
+            self.hero_dgpu_meta.set_visible(false);
+            if snap.dgpu.present {
+                set_pill_tone(&self.hero_dgpu_badge, "Lost", "err");
+                self.hero_dgpu_badge.set_visible(true);
+            } else {
+                self.hero_dgpu_badge.set_visible(false);
+            }
+            self.hero_dgpu_range.set_text(if snap.dgpu.present {
                 "Driver lost GPU"
             } else {
-                "No discrete GPU detected"
+                "No discrete GPU"
             });
+            self.hero_dgpu_chart
+                .set_empty_state(ChartEmptyState::Unavailable(
+                    if snap.dgpu.present {
+                        "Driver lost GPU"
+                    } else {
+                        "No discrete GPU detected"
+                    }
+                    .into(),
+                ));
+            self.hero_dgpu_chart.widget().set_visible(true);
         } else if dgpu_sleeping {
             self.hero_dgpu_temp.remove_css_class("hero-temp-val");
             self.hero_dgpu_temp.add_css_class("hero-temp-status");
-            self.hero_dgpu_temp.set_text(if sl == "idle-released" {
-                "Idle"
+            let is_idle_rel = sl == "idle-released";
+            self.hero_dgpu_temp
+                .set_text(if is_idle_rel { "Idle" } else { "Sleeping" });
+            self.hero_dgpu_meta.set_visible(false);
+            set_pill_tone(
+                &self.hero_dgpu_badge,
+                if is_idle_rel { "Idle" } else { "D3cold" },
+                "sleeping",
+            );
+            self.hero_dgpu_badge.set_visible(true);
+            self.hero_dgpu_range.set_text(if is_idle_rel {
+                "Polling paused"
             } else {
-                "Sleeping"
+                "Powered down"
             });
-            self.hero_dgpu_chart.widget().set_visible(false);
-            self.hero_dgpu_sub.set_text(if sl == "idle-released" {
-                "Polling paused so GPU can sleep"
-            } else {
-                "Powered down (D3cold)"
-            });
+            self.hero_dgpu_chart
+                .set_empty_state(ChartEmptyState::Sleeping(
+                    if is_idle_rel {
+                        "Idle · polling paused"
+                    } else {
+                        "D3cold · 0 W"
+                    }
+                    .into(),
+                ));
+            self.hero_dgpu_chart.widget().set_visible(true);
         } else {
             self.hero_dgpu_temp.remove_css_class("hero-temp-status");
             self.hero_dgpu_temp.add_css_class("hero-temp-val");
             self.hero_dgpu_temp
                 .set_text(&self.fmt_temp_full(snap.dgpu.temp_c.or(snap.fans.dgpu_temp_c)));
-            self.hero_dgpu_chart
-                .set_empty_state(ChartEmptyState::ReadingSensors);
-            self.hero_dgpu_chart.widget().set_visible(true);
-            self.hero_dgpu_sub.set_text(&format!(
+            self.hero_dgpu_badge.set_visible(false);
+            self.hero_dgpu_meta.set_text(&format!(
                 "{} · {}",
                 fmt_rpm(gpu_rpm),
                 fmt_watts(snap.dgpu.power_w)
             ));
+            self.hero_dgpu_meta.set_visible(true);
+            if let Some((lo_c, hi_c)) = store_guard
+                .as_ref()
+                .and_then(|s| ring_window_stats(&s.dgpu_temp, latest_t, WINDOW_S))
+            {
+                let lo_d = temp_value(lo_c, &self.temp_unit).round();
+                let hi_d = temp_value(hi_c, &self.temp_unit).round();
+                if (hi_d - lo_d).abs() < 0.5 {
+                    self.hero_dgpu_range
+                        .set_text(&format!("Steady {lo_d:.0} {unit_sym}"));
+                } else {
+                    self.hero_dgpu_range
+                        .set_text(&format!("{lo_d:.0}–{hi_d:.0} {unit_sym}"));
+                }
+            } else {
+                self.hero_dgpu_range.set_text("");
+            }
+            self.hero_dgpu_chart
+                .set_empty_state(ChartEmptyState::ReadingSensors);
+            self.hero_dgpu_chart.widget().set_visible(true);
         }
 
         // 1. CPU
@@ -1529,9 +1682,6 @@ impl DashboardPage {
         let used = snap.mem.used_bytes;
         if total > 0 {
             let total_gib = (total as f64) / GIB;
-            self.mem_card
-                .chart
-                .set_y_fixed(Some((0.0, total_gib.max(1.0))));
             self.mem_card.set_value(
                 &format!("{:.1}", (used as f64) / GIB),
                 &format!("GiB of {:.1}", total_gib),
@@ -1541,13 +1691,22 @@ impl DashboardPage {
                 .cached_bytes
                 .saturating_add(snap.mem.buffers_bytes)
                 .saturating_add(snap.mem.sreclaimable_bytes);
+            self.mem_card.set_memory_rack(MemoryRackSample {
+                total_bytes: total,
+                used_bytes: used,
+                cache_bytes: cache_tot,
+                available_bytes: snap.mem.available_bytes,
+                swap_used_bytes: snap.mem.swap_used_bytes,
+                swap_total_bytes: snap.mem.swap_total_bytes,
+            });
             self.mem_card.set_foot(&format!(
-                "{:.0} % in use · cache {}",
+                "{:.0}% in use · cache {}",
                 snap.mem.used_pct(),
                 fmt_bytes(cache_tot)
             ));
         } else {
             self.mem_card.set_value("–", "GiB");
+            self.mem_card.set_memory_rack(MemoryRackSample::default());
             self.mem_card.set_foot("");
         }
         self.mem_card.set_mini(
@@ -1843,6 +2002,15 @@ impl PageWidget for DashboardPage {
         } else {
             gtk4::Orientation::Horizontal
         });
+        self.hero_therm_sep.set_orientation(if narrow {
+            gtk4::Orientation::Horizontal
+        } else {
+            gtk4::Orientation::Vertical
+        });
+        self.hero_therm_cols
+            .set_spacing(if narrow { 14 } else { 20 });
+        self.hero_cpu_range.set_visible(level < 3);
+        self.hero_dgpu_range.set_visible(level < 3);
         self.preset_bar.set_orientation(if narrow {
             gtk4::Orientation::Vertical
         } else {

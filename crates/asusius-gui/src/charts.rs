@@ -18,7 +18,9 @@ use gtk4::prelude::*;
 
 use crate::chartmath::{axis_span, bezier_controls, segments, window_points, SeriesRing};
 use crate::palette::{ChartPalette, Rgba};
-use crate::theme::{connect_style_redraw, is_dark, new_layout, palette, sans_font_desc};
+use crate::theme::{
+    connect_style_redraw, is_dark, mono_font_desc, new_layout, palette, sans_font_desc,
+};
 use crate::viewmodels::temp_value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +143,7 @@ impl Chart {
         cfg.compact = true;
         cfg.tooltip = false;
         cfg.dense_grid = false;
-        let h = height.clamp(36, 48);
+        let h = height.clamp(34, 46);
         Self::with_tier(cfg, ChartTier::Sparkline, series, 140, h)
     }
 
@@ -420,6 +422,117 @@ fn format_chart_val(st: &ChartState, val: f64) -> String {
     }
 }
 
+/// Adapt the sparkline x-axis start to the earliest sample within the rolling
+/// window so trends span edge-to-edge immediately during startup warm-up.
+pub fn sparkline_effective_t0(first_t: f64, t1: f64, window_s: f64) -> f64 {
+    if first_t.is_finite() && t1.is_finite() && t1 - first_t > 1e-6 && t1 - first_t < window_s {
+        first_t
+    } else {
+        t1 - window_s
+    }
+}
+
+fn draw_sleeping_sparkline_rail(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    msg: &str,
+    pal: &ChartPalette,
+) {
+    let gl = 2.0_f64;
+    let gr = 4.0_f64;
+    let pw = (w - gl - gr).max(8.0);
+    let rail_y = (h - 12.0).clamp(14.0, (h - 9.0).max(14.0)).floor() + 0.5;
+
+    let layout = new_layout(cr);
+    layout.set_font_description(Some(&mono_font_desc(7.5, false)));
+
+    // Right-aligned calm status caption above the resting rail.
+    let caption = if msg.is_empty() { "Sleeping" } else { msg };
+    let cap_y = (rail_y - 16.0).max(1.0);
+    let cap_col = pal.dim.with_alpha(0.72);
+    layout.set_text(caption);
+    let (cw, _) = layout.pixel_size();
+    let display_cap = if (cw as f64) > pw - 16.0 && caption.contains('·') {
+        caption.split('·').next().unwrap_or(caption).trim()
+    } else {
+        caption
+    };
+    draw_text_aligned(
+        cr,
+        &layout,
+        display_cap,
+        gl + pw,
+        cap_y,
+        cap_col,
+        "right",
+        "top",
+    );
+
+    // Subtle 1px dashed horizontal resting thermal rail.
+    cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a.max(0.14));
+    cr.set_line_width(1.0);
+    cr.set_dash(&[4.0, 3.0], 0.0);
+    cr.move_to(gl, rail_y);
+    cr.line_to(gl + pw, rail_y);
+    let _ = cr.stroke();
+    cr.set_dash(&[], 0.0);
+
+    // Graduated thermal scale ticks below the rail.
+    let ticks: &[(f64, &str)] = if w >= 210.0 {
+        &[
+            (0.0, "20°"),
+            (0.25, "40°"),
+            (0.50, "60°"),
+            (0.75, "80°"),
+            (1.0, "100°"),
+        ]
+    } else {
+        &[(0.0, "20°"), (0.50, "60°"), (1.0, "100°")]
+    };
+    let tick_col = pal.dim.with_alpha(0.55);
+    for &(frac, lbl) in ticks {
+        let tx = (gl + frac * pw).round() + 0.5;
+        cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a.max(0.18));
+        cr.set_line_width(1.0);
+        cr.move_to(tx, rail_y - 2.0);
+        cr.line_to(tx, rail_y + 2.5);
+        let _ = cr.stroke();
+        let align = if frac <= 0.01 {
+            "left"
+        } else if frac >= 0.99 {
+            "right"
+        } else {
+            "center"
+        };
+        draw_text_aligned(cr, &layout, lbl, tx, rail_y + 2.5, tick_col, align, "top");
+    }
+
+    // Quiet hollow brass resting ring near the cold left edge.
+    let rx = gl + 8.0;
+    cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 1.0);
+    cr.arc(rx, rail_y, 4.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+    cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.70);
+    cr.set_line_width(1.2);
+    cr.arc(rx, rail_y, 3.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.stroke();
+}
+
+fn draw_brass_endpoint(cr: &cairo::Context, px: f64, py: f64, pal: &ChartPalette) {
+    cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.22);
+    cr.arc(px, py, 5.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(pal.bg_card.r, pal.bg_card.g, pal.bg_card.b, 1.0);
+    cr.arc(px, py, 3.4, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 1.0);
+    cr.arc(px, py, 2.5, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+}
+
 fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     let pal = palette();
     let dark = is_dark();
@@ -429,6 +542,10 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
 
     match &st.empty_state {
         ChartEmptyState::Sleeping(msg) => {
+            if st.tier == ChartTier::Sparkline {
+                draw_sleeping_sparkline_rail(cr, w, h, msg, pal);
+                return;
+            }
             let layout = new_layout(cr);
             layout.set_font_description(Some(&sans_font_desc(10.0, false)));
             let label = if msg.is_empty() {
@@ -503,7 +620,19 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         );
         return;
     }
-    let t0 = t1 - st.cfg.window_s;
+    let is_sparkline = st.tier == ChartTier::Sparkline;
+    let window_start = t1 - st.cfg.window_s;
+    let mut first_t = f64::INFINITY;
+    for ser in &st.series {
+        if let Some(ft) = ser.ring.first_finite_since(window_start) {
+            first_t = first_t.min(ft);
+        }
+    }
+    let t0 = if is_sparkline {
+        sparkline_effective_t0(first_t, t1, st.cfg.window_s)
+    } else {
+        window_start
+    };
 
     let n_ser = st.series.len();
     if st.buf_x.len() != n_ser {
@@ -516,7 +645,6 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     let mut acc: Option<Vec<f64>> = None;
     let mut finite_count = 0usize;
     let mut first_val: Option<f64> = None;
-    let mut first_t = f64::INFINITY;
 
     for idx in 0..n_ser {
         let (ts, mut vs) = st.series[idx].ring.to_slices();
@@ -524,11 +652,6 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         if (scale - 1.0).abs() > f64::EPSILON {
             for v in &mut vs {
                 *v *= scale;
-            }
-        }
-        for (&t, &v) in ts.iter().zip(vs.iter()) {
-            if t >= t0 && v.is_finite() {
-                first_t = first_t.min(t);
             }
         }
         let mut ox = std::mem::take(&mut st.buf_x[idx]);
@@ -635,9 +758,8 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         st.seen_span = Some((ymin, ymax));
     }
 
-    let is_sparkline = st.tier == ChartTier::Sparkline;
     let layout = new_layout(cr);
-    layout.set_font_description(Some(&sans_font_desc(9.5, false)));
+    layout.set_font_description(Some(&sans_font_desc(9.0, false)));
 
     let mut ticks = Vec::new();
     let mut k = 0usize;
@@ -659,7 +781,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     }
 
     let (gl, gr, gt, gb) = if is_sparkline {
-        (2.0, 4.0, 4.0, 4.0)
+        (1.0, 6.0, 5.0, 3.0)
     } else if st.cfg.compact {
         (0.0, lab_w + 8.0, 6.0, 16.0)
     } else if st.cfg.monitor {
@@ -791,6 +913,16 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
         gt + ph
     };
 
+    if is_sparkline {
+        let base_line_y = (gt + ph).floor() + 0.5;
+        let base_a = if dark { 0.12 } else { 0.14 };
+        cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, base_a);
+        cr.set_line_width(1.0);
+        cr.move_to(gl, base_line_y);
+        cr.line_to(gl + pw, base_line_y);
+        let _ = cr.stroke();
+    }
+
     for idx in (0..n_ser).rev() {
         let xs = &st.buf_x[idx];
         let ys = &st.buf_y[idx];
@@ -804,24 +936,34 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
 
         for (a, b) in segments(ys) {
             if b - a == 1 {
-                let px = gl + xs[a] * pw;
                 let py = px_y(ys[a]);
-                let _ = cr.save();
-                cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.42);
-                cr.set_line_width(1.25);
-                cr.set_dash(&[4.0, 4.0], 0.0);
-                cr.move_to(gl, py);
-                cr.line_to(gl + pw, py);
-                let _ = cr.stroke();
-                let _ = cr.restore();
+                if is_sparkline {
+                    let _ = cr.save();
+                    cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.55);
+                    cr.set_line_width(if idx == 0 { 1.4 } else { 1.1 });
+                    cr.move_to(gl, py);
+                    cr.line_to(gl + pw - 2.5, py);
+                    let _ = cr.stroke();
+                    let _ = cr.restore();
+                } else {
+                    let px = gl + xs[a] * pw;
+                    let _ = cr.save();
+                    cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.42);
+                    cr.set_line_width(1.25);
+                    cr.set_dash(&[4.0, 4.0], 0.0);
+                    cr.move_to(gl, py);
+                    cr.line_to(gl + pw, py);
+                    let _ = cr.stroke();
+                    let _ = cr.restore();
 
-                cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.22);
-                cr.arc(px, py, 5.0, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
+                    cr.set_source_rgba(col.r, col.g, col.b, col.a * 0.22);
+                    cr.arc(px, py, 5.0, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
 
-                cr.set_source_rgba(col.r, col.g, col.b, col.a);
-                cr.arc(px, py, 2.6, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
+                    cr.set_source_rgba(col.r, col.g, col.b, col.a);
+                    cr.arc(px, py, 2.6, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
                 continue;
             }
             let pxs: Vec<f64> = xs[a..b].iter().map(|&x| gl + x * pw).collect();
@@ -849,20 +991,26 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
                 }
                 cr.close_path();
                 let grad = cairo::LinearGradient::new(0.0, gt, 0.0, gt + ph);
-                let top_a = match (st.cfg.stacked, dark) {
-                    (false, true) => 0.40,
-                    (false, false) => 0.26,
-                    (true, true) => 0.55,
-                    (true, false) => 0.38,
-                };
-                grad.add_color_stop_rgba(0.0, col.r, col.g, col.b, top_a);
-                grad.add_color_stop_rgba(
-                    1.0,
-                    col.r,
-                    col.g,
-                    col.b,
-                    top_a * if st.cfg.stacked { 0.70 } else { 0.22 },
-                );
+                if is_sparkline {
+                    let top_a = if dark { 0.26 } else { 0.18 };
+                    grad.add_color_stop_rgba(0.0, col.r, col.g, col.b, top_a);
+                    grad.add_color_stop_rgba(1.0, col.r, col.g, col.b, 0.02);
+                } else {
+                    let top_a = match (st.cfg.stacked, dark) {
+                        (false, true) => 0.40,
+                        (false, false) => 0.26,
+                        (true, true) => 0.55,
+                        (true, false) => 0.38,
+                    };
+                    grad.add_color_stop_rgba(0.0, col.r, col.g, col.b, top_a);
+                    grad.add_color_stop_rgba(
+                        1.0,
+                        col.r,
+                        col.g,
+                        col.b,
+                        top_a * if st.cfg.stacked { 0.70 } else { 0.22 },
+                    );
+                }
                 let _ = cr.set_source(&grad);
                 let _ = cr.fill();
             }
@@ -874,7 +1022,18 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
             } else {
                 cr.set_dash(&[], 0.0);
             }
-            cr.set_line_width(if st.cfg.compact { 1.6 } else { 1.8 });
+            let stroke_w = if is_sparkline {
+                if idx == 0 {
+                    1.6
+                } else {
+                    1.25
+                }
+            } else if st.cfg.compact {
+                1.6
+            } else {
+                1.8
+            };
+            cr.set_line_width(stroke_w);
             cr.set_line_join(cairo::LineJoin::Round);
             cr.set_line_cap(cairo::LineCap::Round);
             cr.set_source_rgba(col.r, col.g, col.b, col.a);
@@ -888,16 +1047,28 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, st: &mut ChartState) {
     }
     let _ = cr.restore();
 
-    // Live endpoint dot on newest sample of primary series
+    // Live endpoint dot on newest sample of primary series (unclipped so brass halo stays crisp)
     if let (Some(xs), Some(ys)) = (st.buf_x.first(), st.buf_y.first()) {
         if let (Some(&lx), Some(&ly)) = (xs.last(), ys.last()) {
             if lx.is_finite() && ly.is_finite() {
-                let px = (gl + lx * pw).min(gl + pw - 2.5);
+                let px = if is_sparkline {
+                    if ys.iter().filter(|v| v.is_finite()).count() == 1 {
+                        gl + pw - 2.5
+                    } else {
+                        (gl + lx * pw).clamp(gl + 3.0, gl + pw - 2.5)
+                    }
+                } else {
+                    (gl + lx * pw).min(gl + pw - 2.5)
+                };
                 let py = px_y(ly);
-                let col = pal.series(st.series[0].color);
-                cr.set_source_rgba(col.r, col.g, col.b, col.a);
-                cr.arc(px, py, 2.8, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
+                if is_sparkline {
+                    draw_brass_endpoint(cr, px, py, pal);
+                } else {
+                    let col = pal.series(st.series[0].color);
+                    cr.set_source_rgba(col.r, col.g, col.b, col.a);
+                    cr.arc(px, py, 2.8, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
             }
         }
     }
@@ -1506,4 +1677,414 @@ pub(crate) fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, 
     cr.arc(x + rad, y + h - rad, rad, pi * 0.5, pi);
     cr.arc(x + rad, y + rad, rad, pi, pi * 1.5);
     cr.close_path();
+}
+
+// -- MemoryAllocationRack (full-width Bordeaux -> Brass segmented allocation bar + micro-scale) --
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryRackSample {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub cache_bytes: u64,
+    pub available_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryRackSegments {
+    pub active_frac: f64,
+    pub cache_frac: f64,
+    pub swap_frac: f64,
+    pub free_frac: f64,
+    pub active_pct: f64,
+    pub cache_pct: f64,
+    pub avail_pct: f64,
+}
+
+pub fn compute_memory_rack_segments(s: MemoryRackSample) -> Option<MemoryRackSegments> {
+    if s.total_bytes == 0 {
+        return None;
+    }
+    let active_b = s.used_bytes.min(s.total_bytes);
+    let headroom_b = s.total_bytes.saturating_sub(active_b);
+    let cache_b = s.cache_bytes.min(headroom_b);
+    let free_b = headroom_b.saturating_sub(cache_b);
+    let swap_b = if s.swap_total_bytes > 0 {
+        s.swap_used_bytes
+    } else {
+        0
+    };
+    let denom = (s.total_bytes as f64) + (swap_b as f64);
+    let total_f = s.total_bytes as f64;
+    let avail_b = s.available_bytes.min(s.total_bytes);
+    Some(MemoryRackSegments {
+        active_frac: (active_b as f64) / denom,
+        cache_frac: (cache_b as f64) / denom,
+        swap_frac: (swap_b as f64) / denom,
+        free_frac: (free_b as f64) / denom,
+        active_pct: (active_b as f64) / total_f * 100.0,
+        cache_pct: (cache_b as f64) / total_f * 100.0,
+        avail_pct: (avail_b as f64) / total_f * 100.0,
+    })
+}
+
+#[derive(Clone)]
+pub struct MemoryAllocationRack {
+    area: gtk4::DrawingArea,
+    sample: Rc<RefCell<MemoryRackSample>>,
+}
+
+impl MemoryAllocationRack {
+    pub fn new(height: i32) -> Self {
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(140);
+        area.set_content_height(height.clamp(34, 46));
+        area.set_hexpand(true);
+        area.set_vexpand(false);
+        area.add_css_class("mem-rack");
+        area.set_accessible_role(gtk4::AccessibleRole::Img);
+
+        let sample = Rc::new(RefCell::new(MemoryRackSample::default()));
+        connect_style_redraw(&area);
+        let st = Rc::clone(&sample);
+        area.set_draw_func(move |_, cr, w, h| {
+            draw_memory_rack(cr, w as f64, h as f64, *st.borrow());
+        });
+        Self { area, sample }
+    }
+
+    pub fn widget(&self) -> &gtk4::DrawingArea {
+        &self.area
+    }
+
+    pub fn set_sample(&self, next: MemoryRackSample) {
+        let changed = {
+            let mut cur = self.sample.borrow_mut();
+            if *cur == next {
+                false
+            } else {
+                *cur = next;
+                true
+            }
+        };
+        if changed {
+            if let Some(segs) = compute_memory_rack_segments(next) {
+                const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+                let cache_gib = (next.cache_bytes as f64) / GIB;
+                let swap_gib = if next.swap_total_bytes > 0 {
+                    (next.swap_used_bytes as f64) / GIB
+                } else {
+                    0.0
+                };
+                let label = if next.swap_total_bytes > 0 && next.swap_used_bytes > 0 {
+                    format!(
+                        "Memory allocation: {:.0}% active, {:.1} GiB cache, {:.1} GiB swap, {:.0}% available",
+                        segs.active_pct, cache_gib, swap_gib, segs.avail_pct
+                    )
+                } else {
+                    format!(
+                        "Memory allocation: {:.0}% active, {:.1} GiB cache, {:.0}% available",
+                        segs.active_pct, cache_gib, segs.avail_pct
+                    )
+                };
+                self.area
+                    .update_property(&[gtk4::accessible::Property::Label(&label)]);
+            }
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
+    }
+}
+
+fn draw_memory_rack(cr: &cairo::Context, w: f64, h: f64, sample: MemoryRackSample) {
+    let pal = palette();
+    let dark = is_dark();
+    if w < 24.0 || h < 20.0 {
+        return;
+    }
+
+    let x0 = 1.0_f64;
+    let bar_w = (w - 2.0).max(8.0);
+    let bar_y = 4.0_f64;
+    let bar_h = 12.0_f64;
+    let rad = 3.5_f64;
+
+    // Recessed full track trough
+    rounded_rect(cr, x0, bar_y, bar_w, bar_h, rad);
+    cr.set_source_rgba(
+        pal.grid.r,
+        pal.grid.g,
+        pal.grid.b,
+        if dark { 0.06 } else { 0.05 },
+    );
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(
+        pal.grid.r,
+        pal.grid.g,
+        pal.grid.b,
+        if dark { 0.14 } else { 0.16 },
+    );
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    let Some(segs) = compute_memory_rack_segments(sample) else {
+        let lay = new_layout(cr);
+        lay.set_font_description(Some(&mono_font_desc(7.5, false)));
+        draw_text_aligned(
+            cr,
+            &lay,
+            "Reading memory…",
+            x0,
+            bar_y + bar_h + 6.0,
+            pal.dim,
+            "left",
+            "top",
+        );
+        return;
+    };
+
+    // Partition bar width across non-zero segments with crisp 2px gaps
+    let raw = [
+        segs.active_frac,
+        segs.cache_frac,
+        segs.swap_frac,
+        segs.free_frac,
+    ];
+    let present: Vec<usize> = (0..4).filter(|&i| raw[i] > 1e-6).collect();
+    let gap = 2.0_f64;
+    let total_gaps = gap * (present.len().saturating_sub(1) as f64);
+    let avail_w = (bar_w - total_gaps).max(0.0);
+    let mut widths = [0.0_f64; 4];
+    for &i in &present {
+        widths[i] = raw[i] * avail_w;
+    }
+    // Guarantee non-zero segments remain visible (e.g. 0.1 GiB swap) by borrowing from the largest.
+    let min_seg = 4.0_f64;
+    if avail_w > min_seg * (present.len() as f64) {
+        let mut deficit = 0.0_f64;
+        for &i in &present {
+            if widths[i] < min_seg {
+                deficit += min_seg - widths[i];
+                widths[i] = min_seg;
+            }
+        }
+        if deficit > 0.0 {
+            if let Some(&largest) = present.iter().max_by(|&&a, &&b| {
+                widths[a]
+                    .partial_cmp(&widths[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                widths[largest] = (widths[largest] - deficit).max(min_seg);
+            }
+        }
+    }
+
+    let swap_col = if dark {
+        pal.line.with_alpha(0.88)
+    } else {
+        pal.rose.with_alpha(0.88)
+    };
+    let mut cur_x = x0;
+    for &i in &present {
+        let sw = widths[i];
+        if sw <= 0.5 {
+            continue;
+        }
+        match i {
+            0 => {
+                // Active: solid Bordeaux + subtle top sheen
+                rounded_rect(cr, cur_x, bar_y, sw, bar_h, rad);
+                cr.set_source_rgba(pal.fill.r, pal.fill.g, pal.fill.b, 0.96);
+                let _ = cr.fill();
+                let sheen_a = if dark { 0.16 } else { 0.28 };
+                cr.set_source_rgba(1.0, 1.0, 1.0, sheen_a);
+                cr.set_line_width(0.8);
+                cr.move_to(cur_x + 2.0, bar_y + 0.9);
+                cr.line_to((cur_x + sw - 2.0).max(cur_x + 2.0), bar_y + 0.9);
+                let _ = cr.stroke();
+            }
+            1 => {
+                // Cache: Antique Brass
+                rounded_rect(cr, cur_x, bar_y, sw, bar_h, rad);
+                cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.86);
+                let _ = cr.fill();
+            }
+            2 => {
+                // Swap: Warm Rose-Copper
+                rounded_rect(cr, cur_x, bar_y, sw, bar_h, rad);
+                cr.set_source_rgba(swap_col.r, swap_col.g, swap_col.b, swap_col.a);
+                let _ = cr.fill();
+            }
+            _ => {
+                // Available headroom: hollow recessed dashed bay
+                rounded_rect(
+                    cr,
+                    cur_x + 0.5,
+                    bar_y + 0.5,
+                    (sw - 1.0).max(1.0),
+                    bar_h - 1.0,
+                    rad,
+                );
+                cr.set_source_rgba(pal.dim.r, pal.dim.g, pal.dim.b, 0.32);
+                cr.set_line_width(1.0);
+                cr.set_dash(&[3.0, 2.5], 0.0);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+        }
+        cur_x += sw + gap;
+    }
+
+    // Subtle 3px ruler tick marks at 25 / 50 / 75% under the bar
+    cr.set_source_rgba(
+        pal.grid.r,
+        pal.grid.g,
+        pal.grid.b,
+        if dark { 0.22 } else { 0.24 },
+    );
+    cr.set_line_width(1.0);
+    for frac in [0.25_f64, 0.50, 0.75] {
+        let tx = (x0 + frac * bar_w).round() + 0.5;
+        cr.move_to(tx, bar_y + bar_h + 1.0);
+        cr.line_to(tx, bar_y + bar_h + 4.0);
+        let _ = cr.stroke();
+    }
+
+    // Geist Mono micro-scale legend band
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let cache_gib = (sample.cache_bytes as f64) / GIB;
+    let swap_gib = if sample.swap_total_bytes > 0 {
+        (sample.swap_used_bytes as f64) / GIB
+    } else {
+        0.0
+    };
+    let show_swap = sample.swap_total_bytes > 0 && sample.swap_used_bytes > 0;
+
+    let lay = new_layout(cr);
+    lay.set_font_description(Some(&mono_font_desc(7.5, false)));
+
+    let text_y = (bar_y + bar_h + 7.0).min((h - 12.0).max(bar_y + bar_h + 4.0));
+    let text_col = pal.dim.with_alpha(if dark { 0.80 } else { 0.92 });
+    let sw_sz = 5.0_f64;
+    let item_gap = 8.0_f64;
+    let swatch_gap = 4.0_f64;
+
+    let measure_item = |lay: &pango::Layout, txt: &str| -> f64 {
+        lay.set_text(txt);
+        sw_sz + swatch_gap + (lay.pixel_size().0 as f64)
+    };
+
+    let act_txt = format!("Act {:.0}%", segs.active_pct);
+    let cache_full = format!("Cache {cache_gib:.1}G");
+    let cache_short = format!("Cch {cache_gib:.1}G");
+    let swap_txt = format!("Swap {swap_gib:.1}G");
+    let avail_txt = format!("Avail {:.0}%", segs.avail_pct);
+
+    let act_w = measure_item(&lay, &act_txt);
+    let avail_w_px = measure_item(&lay, &avail_txt);
+    let swap_w = measure_item(&lay, &swap_txt);
+    let cache_full_w = measure_item(&lay, &cache_full);
+    let cache_short_w = measure_item(&lay, &cache_short);
+
+    let can_fit_swap = show_swap
+        && w >= 265.0
+        && act_w + item_gap + cache_full_w + item_gap + swap_w + 10.0 + avail_w_px <= bar_w;
+    let use_full_cache =
+        can_fit_swap || act_w + item_gap + cache_full_w + 10.0 + avail_w_px <= bar_w;
+    let cache_txt = if use_full_cache {
+        cache_full.as_str()
+    } else {
+        cache_short.as_str()
+    };
+    let cache_w = if use_full_cache {
+        cache_full_w
+    } else {
+        cache_short_w
+    };
+    let show_cache = act_w + item_gap + cache_w + 10.0 + avail_w_px <= bar_w;
+
+    let draw_item = |x: f64, txt: &str, col: Rgba, hollow: bool| {
+        lay.set_text(txt);
+        let (_, lh) = lay.pixel_size();
+        let sy = text_y + ((lh as f64) - sw_sz) * 0.5;
+        if hollow {
+            rounded_rect(cr, x + 0.5, sy + 0.5, sw_sz - 1.0, sw_sz - 1.0, 1.2);
+            cr.set_source_rgba(col.r, col.g, col.b, 0.72);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+        } else {
+            rounded_rect(cr, x, sy, sw_sz, sw_sz, 1.2);
+            cr.set_source_rgba(col.r, col.g, col.b, col.a);
+            let _ = cr.fill();
+        }
+        cr.set_source_rgba(text_col.r, text_col.g, text_col.b, text_col.a);
+        cr.move_to((x + sw_sz + swatch_gap).round(), text_y.round());
+        pangocairo::functions::show_layout(cr, &lay);
+    };
+
+    let mut lx = x0;
+    draw_item(lx, &act_txt, pal.fill, false);
+    lx += act_w + item_gap;
+    if show_cache {
+        draw_item(lx, cache_txt, pal.gold, false);
+        lx += cache_w + item_gap;
+    }
+    if can_fit_swap {
+        draw_item(lx, &swap_txt, swap_col, false);
+    }
+
+    let rx = (x0 + bar_w - avail_w_px).max(x0);
+    draw_item(rx, &avail_txt, pal.dim, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparkline_effective_t0_stretches_warmup_and_rolls_after_window() {
+        assert!((sparkline_effective_t0(10.0, 15.0, 60.0) - 10.0).abs() < 1e-9);
+        assert!((sparkline_effective_t0(10.0, 70.0, 60.0) - 10.0).abs() < 1e-9);
+        assert!((sparkline_effective_t0(10.0, 90.0, 60.0) - 30.0).abs() < 1e-9);
+        assert!((sparkline_effective_t0(10.0, 10.0, 60.0) - (-50.0)).abs() < 1e-9);
+        assert!((sparkline_effective_t0(f64::NAN, 100.0, 60.0) - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn memory_rack_segments_sum_to_one_and_clamp_properly() {
+        assert!(compute_memory_rack_segments(MemoryRackSample::default()).is_none());
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let typical = compute_memory_rack_segments(MemoryRackSample {
+            total_bytes: 16 * gib,
+            used_bytes: 8 * gib,
+            cache_bytes: 4 * gib,
+            available_bytes: 8 * gib,
+            swap_used_bytes: 2 * gib,
+            swap_total_bytes: 8 * gib,
+        })
+        .unwrap();
+        let sum = typical.active_frac + typical.cache_frac + typical.swap_frac + typical.free_frac;
+        assert!((sum - 1.0).abs() < 1e-9, "sum={sum}");
+        assert!((typical.active_pct - 50.0).abs() < 1e-9);
+        assert!((typical.avail_pct - 50.0).abs() < 1e-9);
+        assert!(typical.swap_frac > 0.0);
+
+        let no_swap_dev = compute_memory_rack_segments(MemoryRackSample {
+            total_bytes: 16 * gib,
+            used_bytes: 10 * gib,
+            cache_bytes: 12 * gib,
+            available_bytes: 6 * gib,
+            swap_used_bytes: gib,
+            swap_total_bytes: 0,
+        })
+        .unwrap();
+        assert_eq!(no_swap_dev.swap_frac, 0.0);
+        assert_eq!(no_swap_dev.free_frac, 0.0);
+        let sum2 = no_swap_dev.active_frac + no_swap_dev.cache_frac + no_swap_dev.free_frac;
+        assert!((sum2 - 1.0).abs() < 1e-9);
+        assert!((no_swap_dev.cache_pct - 37.5).abs() < 1e-9);
+    }
 }
