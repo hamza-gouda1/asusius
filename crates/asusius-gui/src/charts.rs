@@ -2505,9 +2505,375 @@ fn draw_memory_rack(cr: &cairo::Context, w: f64, h: f64, sample: MemoryRackSampl
     draw_item(rx, &avail_txt, pal.dim, true);
 }
 
+// -- MemoryCompositionBar (non-overlapping 6-segment Linux /proc/meminfo bar) --
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryComposition {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub apps_bytes: u64,
+    pub shmem_bytes: u64,
+    pub kernel_wired_bytes: u64,
+    pub compressed_bytes: u64,
+    pub cache_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// Partition Linux memory into 6 non-overlapping buckets summing strictly to `total_bytes`,
+/// avoiding `Shmem` / `Dirty` double-counting inside `Cached`.
+pub fn compute_memory_composition(m: &asusius_sys::sampler::MemSample) -> Option<MemoryComposition> {
+    if m.total_bytes == 0 {
+        return None;
+    }
+    let total = m.total_bytes;
+    let avail = m.available_bytes.min(total);
+    let used = total.saturating_sub(avail);
+
+    let raw_apps = if m.anon_bytes > 0 {
+        m.anon_bytes
+    } else {
+        m.active_anon_bytes
+    };
+    let apps = raw_apps.min(used);
+    let rem_u1 = used.saturating_sub(apps);
+
+    let shmem = m.shmem_bytes.min(rem_u1);
+    let rem_u2 = rem_u1.saturating_sub(shmem);
+
+    let zram_mem: u64 = m.zram_devices.iter().map(|d| d.mem_used_total).sum();
+    let zswap_mem = m.zswap_pool_bytes.unwrap_or(0);
+    let compressed = zram_mem.saturating_add(zswap_mem).min(rem_u2);
+    let kernel_wired = rem_u2.saturating_sub(compressed);
+
+    // Reclaimable cache = clean file cache + buffers + SReclaimable + dirty + writeback (excluding Shmem).
+    let clean_file = m
+        .cached_bytes
+        .saturating_sub(m.shmem_bytes)
+        .saturating_sub(m.dirty_bytes)
+        .saturating_sub(m.writeback_bytes);
+    let raw_cache = clean_file
+        .saturating_add(m.dirty_bytes)
+        .saturating_add(m.writeback_bytes)
+        .saturating_add(m.buffers_bytes)
+        .saturating_add(m.sreclaimable_bytes);
+    let cache = raw_cache.min(avail);
+    let free = avail.saturating_sub(cache);
+
+    Some(MemoryComposition {
+        total_bytes: total,
+        used_bytes: used,
+        apps_bytes: apps,
+        shmem_bytes: shmem,
+        kernel_wired_bytes: kernel_wired,
+        compressed_bytes: compressed,
+        cache_bytes: cache,
+        free_bytes: free,
+    })
+}
+
+/// Classify Linux PSI `/proc/pressure/memory` `avg10` percentages into semantic UI pills.
+pub fn classify_psi_pressure(
+    some_avg10: Option<f64>,
+    full_avg10: Option<f64>,
+) -> (&'static str, &'static str) {
+    match (some_avg10, full_avg10) {
+        (None, None) => ("Unavailable", "dim"),
+        (s, f) => {
+            let sv = s.unwrap_or(0.0);
+            let fv = f.unwrap_or(0.0);
+            if sv >= 25.0 || fv >= 10.0 {
+                ("Thrashing", "err")
+            } else if sv >= 5.0 || fv >= 1.0 {
+                ("Elevated", "warn")
+            } else {
+                ("Healthy", "ok")
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MemoryCompositionBar {
+    area: gtk4::DrawingArea,
+    comp: Rc<RefCell<Option<MemoryComposition>>>,
+}
+
+impl MemoryCompositionBar {
+    pub fn new(height: i32) -> Self {
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(220);
+        area.set_content_height(height.clamp(46, 68));
+        area.set_hexpand(true);
+        area.set_vexpand(false);
+        area.add_css_class("mem-comp-bar");
+        area.set_accessible_role(gtk4::AccessibleRole::Img);
+
+        let comp = Rc::new(RefCell::new(None::<MemoryComposition>));
+        connect_style_redraw(&area);
+        let st = Rc::clone(&comp);
+        area.set_draw_func(move |_, cr, w, h| {
+            draw_memory_composition_bar(cr, w as f64, h as f64, *st.borrow());
+        });
+        Self { area, comp }
+    }
+
+    pub fn widget(&self) -> &gtk4::DrawingArea {
+        &self.area
+    }
+
+    pub fn set_sample(&self, next: Option<MemoryComposition>) {
+        let changed = {
+            let mut cur = self.comp.borrow_mut();
+            if *cur == next {
+                false
+            } else {
+                *cur = next;
+                true
+            }
+        };
+        if changed {
+            if let Some(c) = next {
+                const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+                let lbl = format!(
+                    "Memory composition: Apps {:.1} GiB, Shared {:.1} GiB, Kernel {:.1} GiB, Cache {:.1} GiB, Free {:.1} GiB",
+                    c.apps_bytes as f64 / GIB,
+                    c.shmem_bytes as f64 / GIB,
+                    c.kernel_wired_bytes as f64 / GIB,
+                    c.cache_bytes as f64 / GIB,
+                    c.free_bytes as f64 / GIB,
+                );
+                self.area
+                    .update_property(&[gtk4::accessible::Property::Label(&lbl)]);
+            }
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
+    }
+}
+
+fn draw_memory_composition_bar(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    comp: Option<MemoryComposition>,
+) {
+    let pal = palette();
+    let dark = is_dark();
+    if w < 40.0 || h < 30.0 {
+        return;
+    }
+
+    let x0 = 1.0_f64;
+    let bar_w = (w - 2.0).max(16.0);
+    let bar_y = 6.0_f64;
+    let bar_h = 16.0_f64;
+    let rad = 4.0_f64;
+
+    rounded_rect(cr, x0, bar_y, bar_w, bar_h, rad);
+    cr.set_source_rgba(
+        pal.grid.r,
+        pal.grid.g,
+        pal.grid.b,
+        if dark { 0.06 } else { 0.05 },
+    );
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(
+        pal.grid.r,
+        pal.grid.g,
+        pal.grid.b,
+        if dark { 0.14 } else { 0.16 },
+    );
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    let Some(c) = comp else {
+        let lay = new_layout(cr);
+        lay.set_font_description(Some(&mono_font_desc(7.5, false)));
+        draw_text_aligned(
+            cr,
+            &lay,
+            "Reading memory composition…",
+            x0,
+            bar_y + bar_h + 10.0,
+            pal.dim,
+            "left",
+            "top",
+        );
+        return;
+    };
+
+    let tot = (c.total_bytes.max(1)) as f64;
+    let seg_specs: [(&str, u64, Rgba, bool); 6] = [
+        ("Apps", c.apps_bytes, pal.fill, false),
+        ("Shared", c.shmem_bytes, pal.teal, false),
+        ("Kernel", c.kernel_wired_bytes, pal.mauve, false),
+        ("Zram", c.compressed_bytes, pal.rose, false),
+        ("Cache", c.cache_bytes, pal.gold, false),
+        ("Free", c.free_bytes, pal.dim, true),
+    ];
+
+    let present: Vec<usize> = seg_specs
+        .iter()
+        .enumerate()
+        .filter(|&(_, s)| s.1 > 0)
+        .map(|(i, _)| i)
+        .collect();
+    let gap = 2.0_f64;
+    let total_gaps = gap * (present.len().saturating_sub(1) as f64);
+    let avail_w = (bar_w - total_gaps).max(0.0);
+    let mut widths = [0.0_f64; 6];
+    for &i in &present {
+        widths[i] = (seg_specs[i].1 as f64 / tot) * avail_w;
+    }
+    let min_seg = 4.0_f64;
+    if avail_w > min_seg * (present.len() as f64) {
+        let mut deficit = 0.0_f64;
+        for &i in &present {
+            if widths[i] < min_seg {
+                deficit += min_seg - widths[i];
+                widths[i] = min_seg;
+            }
+        }
+        if deficit > 0.0 {
+            if let Some(&largest) = present
+                .iter()
+                .max_by(|&&a, &&b| widths[a].total_cmp(&widths[b]))
+            {
+                widths[largest] = (widths[largest] - deficit).max(min_seg);
+            }
+        }
+    }
+
+    let mut cur_x = x0;
+    let mut split_x: Option<f64> = None;
+    for &i in &present {
+        let sw = widths[i];
+        if sw <= 0.5 {
+            continue;
+        }
+        let (_, _, col, hollow) = seg_specs[i];
+        if hollow {
+            rounded_rect(
+                cr,
+                cur_x + 0.5,
+                bar_y + 0.5,
+                (sw - 1.0).max(1.0),
+                bar_h - 1.0,
+                rad,
+            );
+            cr.set_source_rgba(col.r, col.g, col.b, 0.36);
+            cr.set_line_width(1.0);
+            cr.set_dash(&[3.0, 2.5], 0.0);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        } else {
+            rounded_rect(cr, cur_x, bar_y, sw, bar_h, rad);
+            cr.set_source_rgba(col.r, col.g, col.b, 0.92);
+            let _ = cr.fill();
+        }
+        if i <= 3 {
+            split_x = Some(cur_x + sw + gap * 0.5);
+        }
+        cur_x += sw + gap;
+    }
+
+    // Crisp vertical brass divider separating In use | Available
+    if let Some(sx) = split_x {
+        let lx = sx.round() + 0.5;
+        cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.95);
+        cr.set_line_width(1.5);
+        cr.move_to(lx, bar_y - 3.0);
+        cr.line_to(lx, bar_y + bar_h + 3.0);
+        let _ = cr.stroke();
+    }
+
+    // Responsive Geist Mono micro-legend row underneath
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let lay = new_layout(cr);
+    lay.set_font_description(Some(&mono_font_desc(7.5, false)));
+    let text_col = pal.dim.with_alpha(if dark { 0.84 } else { 0.94 });
+    let text_y = (bar_y + bar_h + 9.0).min((h - 14.0).max(bar_y + bar_h + 5.0));
+    let sw_sz = 6.0_f64;
+    let mut lx = x0;
+    for &(name, bytes, col, hollow) in &seg_specs {
+        if bytes == 0 && name == "Zram" {
+            continue;
+        }
+        let gib = bytes as f64 / GIB;
+        let txt = if gib >= 0.1 || bytes == 0 {
+            format!("{name} {gib:.1}G")
+        } else {
+            format!("{name} {:.0}M", bytes as f64 / (1024.0 * 1024.0))
+        };
+        lay.set_text(&txt);
+        let (tw, th) = lay.pixel_size();
+        let item_w = sw_sz + 4.0 + f64::from(tw);
+        if lx + item_w > w - 2.0 {
+            break;
+        }
+        let sy = text_y + (f64::from(th) - sw_sz) * 0.5;
+        if hollow {
+            rounded_rect(cr, lx + 0.5, sy + 0.5, sw_sz - 1.0, sw_sz - 1.0, 1.5);
+            cr.set_source_rgba(col.r, col.g, col.b, 0.72);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+        } else {
+            rounded_rect(cr, lx, sy, sw_sz, sw_sz, 1.5);
+            cr.set_source_rgba(col.r, col.g, col.b, col.a);
+            let _ = cr.fill();
+        }
+        cr.set_source_rgba(text_col.r, text_col.g, text_col.b, text_col.a);
+        cr.move_to((lx + sw_sz + 4.0).round(), text_y.round());
+        pangocairo::functions::show_layout(cr, &lay);
+        lx += item_w + 12.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_composition_sums_strictly_to_total_without_double_counting_shmem() {
+        assert!(compute_memory_composition(&asusius_sys::sampler::MemSample::default()).is_none());
+        let gib = 1024_u64 * 1024 * 1024;
+        let m = asusius_sys::sampler::MemSample {
+            total_bytes: 16 * gib,
+            available_bytes: 5 * gib,
+            used_bytes: 11 * gib,
+            anon_bytes: 8 * gib,
+            shmem_bytes: gib,
+            cached_bytes: 5 * gib, // includes 1 GiB shmem + 0.5 GiB dirty
+            dirty_bytes: gib / 2,
+            buffers_bytes: gib / 2,
+            sreclaimable_bytes: gib / 2,
+            ..Default::default()
+        };
+        let c = compute_memory_composition(&m).unwrap();
+        let sum = c.apps_bytes
+            + c.shmem_bytes
+            + c.kernel_wired_bytes
+            + c.compressed_bytes
+            + c.cache_bytes
+            + c.free_bytes;
+        assert_eq!(sum, m.total_bytes);
+        assert_eq!(
+            c.apps_bytes + c.shmem_bytes + c.kernel_wired_bytes + c.compressed_bytes,
+            c.used_bytes
+        );
+        assert_eq!(c.cache_bytes + c.free_bytes, 5 * gib);
+    }
+
+    #[test]
+    fn psi_pressure_classification_matches_kernel_and_lmkd_bands() {
+        assert_eq!(classify_psi_pressure(None, None), ("Unavailable", "dim"));
+        assert_eq!(classify_psi_pressure(Some(0.2), Some(0.0)), ("Healthy", "ok"));
+        assert_eq!(classify_psi_pressure(Some(7.0), Some(0.2)), ("Elevated", "warn"));
+        assert_eq!(classify_psi_pressure(Some(2.0), Some(1.5)), ("Elevated", "warn"));
+        assert_eq!(classify_psi_pressure(Some(30.0), Some(2.0)), ("Thrashing", "err"));
+        assert_eq!(classify_psi_pressure(Some(10.0), Some(12.0)), ("Thrashing", "err"));
+    }
 
     #[test]
     fn sparkline_effective_t0_stretches_warmup_and_rolls_after_window() {

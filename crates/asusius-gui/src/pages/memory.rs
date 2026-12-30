@@ -23,10 +23,14 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use serde_json::json;
 
-use crate::chartmath::SeriesRing;
-use crate::charts::{legend_swatch_pattern, Chart, ChartConfig, ChartSeriesSpec};
+use crate::chartmath::{AxisScaleKind, SeriesRing};
+use crate::charts::{
+    classify_psi_pressure, compute_memory_composition, legend_swatch_style, Chart, ChartConfig,
+    ChartRefLine, ChartSeriesSpec, MemoryCompositionBar,
+};
 use crate::pages::{
-    hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_grid, PageContext,
+    hero_header, monitor_note, monitor_panel, monitor_scroll_page, pill_label, set_pill_tone,
+    stat_grid, PageContext,
 };
 use crate::prefs::load_prefs;
 use crate::runtime::SharedTelemetryStore;
@@ -79,14 +83,14 @@ impl BreakdownKey {
         match self {
             Self::Anon => "primary",
             Self::File => "gold",
-            Self::Shmem => "sage",
+            Self::Shmem => "teal",
             Self::Slab => "slate",
         }
     }
 
     fn pattern(self) -> Option<&'static [f64]> {
         match self {
-            Self::Anon => None,
+            Self::Anon => Some(&[]),
             Self::File => Some(&[6.0, 3.0]),
             Self::Shmem => Some(&[2.0, 3.0]),
             Self::Slab => Some(&[8.0, 3.0, 2.0, 3.0]),
@@ -171,13 +175,20 @@ fn summary_card(caption: &str, tip: Option<&str>) -> (gtk4::Box, gtk4::Label, gt
     (bx, val, sub)
 }
 
+fn set_text_if_changed(lbl: &gtk4::Label, next: &str) {
+    if lbl.text() != next {
+        lbl.set_text(next);
+    }
+}
+
 fn readout_row(
     color: &'static str,
     pattern: Option<&'static [f64]>,
+    filled: bool,
     name: &str,
 ) -> (gtk4::Box, gtk4::Label) {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    row.append(&legend_swatch_pattern(color, pattern));
+    row.append(&legend_swatch_style(color, pattern, filled));
     let lbl = gtk4::Label::new(Some(name));
     lbl.set_xalign(0.0);
     lbl.set_hexpand(true);
@@ -187,6 +198,7 @@ fn readout_row(
     let val = gtk4::Label::new(Some("–"));
     val.add_css_class("numeric");
     val.add_css_class("stat-cell-value");
+    val.set_width_chars(9);
     val.set_xalign(1.0);
     row.append(&val);
     (row, val)
@@ -299,7 +311,11 @@ struct MemPageInner {
     card_in_use: (gtk4::Label, gtk4::Label),
     card_avail: (gtk4::Label, gtk4::Label),
     card_psi: (gtk4::Label, gtk4::Label),
+    psi_pill: gtk4::Label,
     card_swap: (gtk4::Label, gtk4::Label),
+    comp_bar: MemoryCompositionBar,
+    comp_summary: gtk4::Label,
+    last_total_bytes: u64,
 
     duo_box: gtk4::Box,
     ram_controls: gtk4::Box,
@@ -364,8 +380,12 @@ impl MemoryPage {
         );
         let (c_psi, p_val, p_sub) = summary_card(
             "Memory pressure",
-            Some("Share of time some tasks stalled for memory (PSI)"),
+            Some("Share of time tasks stalled for memory (Linux PSI avg10)"),
         );
+        let psi_pill = pill_label("–", "dim");
+        psi_pill.set_halign(gtk4::Align::Start);
+        psi_pill.set_margin_top(2);
+        c_psi.append(&psi_pill);
         let (c_swp, s_val, s_sub) = summary_card("Swap used", None);
 
         let summary_cells = vec![c_use, c_av, c_psi, c_swp];
@@ -373,6 +393,17 @@ impl MemoryPage {
             summary_grid.attach(cell, i as i32, 0, 1, 1);
         }
         root_box.append(&summary_grid);
+
+        // 1b. Non-overlapping 6-segment Memory composition bar
+        let comp_summary = gtk4::Label::new(Some("–"));
+        comp_summary.add_css_class("numeric");
+        comp_summary.add_css_class("section-caption");
+        comp_summary.set_valign(gtk4::Align::Center);
+        let (comp_panel, _) =
+            monitor_panel("Memory composition", None, Some(comp_summary.upcast_ref()));
+        let comp_bar = MemoryCompositionBar::new(56);
+        comp_panel.append(comp_bar.widget());
+        root_box.append(&comp_panel);
 
         // 2. Duo: RAM history + Pressure & swap
         let duo_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
@@ -430,6 +461,7 @@ impl MemoryPage {
                 monitor: true,
                 tooltip: false,
                 use_max: true,
+                scale_kind: AxisScaleKind::BinaryCapacity,
                 ..ChartConfig::default()
             },
             BreakdownKey::ALL.iter().map(|k| k.spec()).collect(),
@@ -478,24 +510,26 @@ impl MemoryPage {
         let latest_btn = gtk4::Button::with_label("Latest");
         latest_btn.add_css_class("flat");
         latest_btn.set_valign(gtk4::Align::Center);
-        latest_btn.set_visible(false);
+        latest_btn.set_sensitive(false);
+        latest_btn.set_opacity(0.0);
         sample_head.append(&latest_btn);
         ram_panel.append(&sample_head);
 
         let legend_box = gtk4::Grid::new();
         legend_box.set_column_homogeneous(true);
-        legend_box.set_column_spacing(8);
+        legend_box.set_column_spacing(18);
         legend_box.set_row_spacing(6);
         ram_panel.append(&legend_box);
         duo_box.append(&ram_panel);
 
         // Right: Pressure & swap panel
         let (pres_panel, pres_suffix) = monitor_panel("Pressure & swap", None, None);
-        let sample_badge = gtk4::Label::new(Some("Selected sample"));
+        let sample_badge = gtk4::Label::new(Some("Live"));
         sample_badge.add_css_class("pill");
         sample_badge.add_css_class("dim");
+        sample_badge.set_width_chars(14);
+        sample_badge.set_xalign(0.5);
         sample_badge.set_valign(gtk4::Align::Center);
-        sample_badge.set_visible(false);
         pres_suffix.append(&sample_badge);
 
         let make_block_hdr = |cap: &str, tail: &str| {
@@ -522,7 +556,7 @@ impl MemoryPage {
                 sample_interval_s: RING_CADENCE_S,
                 y_fixed: None,
                 y_floor: Some(0.0),
-                min_span: 0.5,
+                min_span: 10.0,
                 unit_suffix: "%".into(),
                 compact: false,
                 stacked: false,
@@ -530,15 +564,22 @@ impl MemoryPage {
                 monitor: true,
                 tooltip: false,
                 use_max: true,
+                scale_kind: AxisScaleKind::Decimal,
                 ..ChartConfig::default()
             },
             vec![
-                ChartSeriesSpec::new("Some", "primary", false, false),
+                ChartSeriesSpec::new("Some", "primary", true, false),
                 ChartSeriesSpec::new("Full", "gold", false, false).with_pattern(vec![3.0, 3.0]),
             ],
             180,
-            70,
+            96,
         );
+        psi_chart.set_reference_lines(vec![ChartRefLine {
+            value: 5.0,
+            label: Some("5% warn".into()),
+            color: "gold",
+            dashed: true,
+        }]);
         psi_chart.set_formatter(|v| {
             if (v - v.round()).abs() < 0.05 {
                 format!("{v:.0}%")
@@ -547,8 +588,9 @@ impl MemoryPage {
             }
         });
         pres_panel.append(psi_chart.widget());
-        let (r_some, psi_some_val) = readout_row("primary", None, "Some tasks");
-        let (r_full, psi_full_val) = readout_row("gold", Some(&[3.0, 3.0]), "All non-idle tasks");
+        let (r_some, psi_some_val) = readout_row("primary", None, true, "Some tasks");
+        let (r_full, psi_full_val) =
+            readout_row("gold", Some(&[3.0, 3.0]), false, "All non-idle tasks");
         pres_panel.append(&r_some);
         pres_panel.append(&r_full);
         let psi_note = monitor_note("");
@@ -562,7 +604,7 @@ impl MemoryPage {
                 sample_interval_s: RING_CADENCE_S,
                 y_fixed: None,
                 y_floor: Some(0.0),
-                min_span: 1024.0,
+                min_span: 65_536.0,
                 unit_suffix: String::new(),
                 compact: false,
                 stacked: false,
@@ -570,19 +612,20 @@ impl MemoryPage {
                 monitor: true,
                 tooltip: false,
                 use_max: true,
+                scale_kind: AxisScaleKind::BinaryBytes,
                 ..ChartConfig::default()
             },
             vec![
-                ChartSeriesSpec::new("In", "slate", false, false),
+                ChartSeriesSpec::new("In", "teal", true, false),
                 ChartSeriesSpec::new("Out", "gold", false, false).with_pattern(vec![4.0, 3.0]),
             ],
             180,
-            70,
+            96,
         );
         swap_chart.set_formatter(fmt_rate_bps);
         pres_panel.append(swap_chart.widget());
-        let (r_in, swap_in_val) = readout_row("slate", None, "Swap in");
-        let (r_out, swap_out_val) = readout_row("gold", Some(&[4.0, 3.0]), "Swap out");
+        let (r_in, swap_in_val) = readout_row("teal", None, true, "Swap in");
+        let (r_out, swap_out_val) = readout_row("gold", Some(&[4.0, 3.0]), false, "Swap out");
         pres_panel.append(&r_in);
         pres_panel.append(&r_out);
         let swap_used_val = detail_row(
@@ -700,7 +743,11 @@ impl MemoryPage {
             card_in_use: (u_val, u_sub),
             card_avail: (a_val, a_sub),
             card_psi: (p_val, p_sub),
+            psi_pill,
             card_swap: (s_val, s_sub),
+            comp_bar,
+            comp_summary,
+            last_total_bytes: 0,
             duo_box,
             ram_controls,
             view_btns: view_btns.clone(),
@@ -713,11 +760,11 @@ impl MemoryPage {
             usage_vals: Vec::new(),
             chart_note,
             sample_badge,
-            psi_chart,
+            psi_chart: psi_chart.clone(),
             psi_some_val,
             psi_full_val,
             psi_note,
-            swap_chart,
+            swap_chart: swap_chart.clone(),
             swap_in_val,
             swap_out_val,
             swap_used_val,
@@ -803,29 +850,23 @@ impl MemoryPage {
                 }
             });
         }
-        {
-            let motion = gtk4::EventControllerMotion::new();
-            let w_m = Rc::downgrade(&inner);
-            motion.connect_motion(move |ctrl, x, _| {
-                let Some(rc) = w_m.upgrade() else {
+        // Bidirectional zero-lag linked hover across all 3 charts (uses Chart's VSync tick cache)
+        for chart in [&ram_chart, &psi_chart, &swap_chart] {
+            let w_h = Rc::downgrade(&inner);
+            chart.set_on_hover_ts(move |ts| {
+                let Some(rc) = w_h.upgrade() else {
                     return;
                 };
-                if let Some(ev) = ctrl.current_event() {
-                    if let Some(dev) = ev.device() {
-                        if dev.source() == gdk::InputSource::Touchscreen {
-                            return;
-                        }
-                    }
-                }
                 let changed = {
                     let mut st = rc.borrow_mut();
+                    let active = ts.is_some();
+                    st.ram_chart.set_hover_cache_hint(active);
+                    st.psi_chart.set_hover_cache_hint(active);
+                    st.swap_chart.set_hover_cache_hint(active);
                     if st.pin_ts.is_some() {
-                        return;
-                    }
-                    let ts = st.ram_chart.ts_at_x(x);
-                    let snapped = ts.and_then(|t| nearest_sample_ts(&st, t));
-                    if snapped != st.hover_ts {
-                        st.hover_ts = snapped;
+                        false
+                    } else if ts != st.hover_ts {
+                        st.hover_ts = ts;
                         true
                     } else {
                         false
@@ -835,20 +876,6 @@ impl MemoryPage {
                     refresh_readout(&rc);
                 }
             });
-            let w_l = Rc::downgrade(&inner);
-            motion.connect_leave(move |_| {
-                let Some(rc) = w_l.upgrade() else {
-                    return;
-                };
-                let changed = {
-                    let mut st = rc.borrow_mut();
-                    st.hover_ts.take().is_some()
-                };
-                if changed {
-                    refresh_readout(&rc);
-                }
-            });
-            ram_chart.widget().add_controller(motion);
         }
         {
             let click = gtk4::GestureClick::new();
@@ -956,7 +983,7 @@ fn sync_charts(rc: &Rc<RefCell<MemPageInner>>) {
     };
     if st.view == RamView::Usage {
         st.ram_chart
-            .sync_from_rings(&[&store.mem_used_gib, &store.mem_avail_gib]);
+            .sync_from_rings(&[&store.mem_used_gib, &store.mem_reclaim_cache_gib]);
     } else {
         let rings: Vec<&SeriesRing> = st
             .active_breakdown_keys
@@ -974,39 +1001,18 @@ fn sync_charts(rc: &Rc<RefCell<MemPageInner>>) {
 fn nearest_sample_ts(st: &MemPageInner, ts: f64) -> Option<f64> {
     let arc = st.ctx.hub.telemetry_store();
     let store = arc.lock().ok()?;
-    let (times, _) = store.mem_used_gib.to_slices();
-    let mut best: Option<(f64, f64)> = None;
-    for &t in &times {
-        let d = (t - ts).abs();
-        if d <= RING_CADENCE_S * 1.6 && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, t));
-        }
-    }
-    best.map(|(_, t)| t)
+    store
+        .mem_used_gib
+        .nearest_sample(ts, RING_CADENCE_S * 1.6)
+        .map(|(t, _)| t)
 }
 
 fn step_sample_ts(st: &MemPageInner, cur: f64, delta: isize) -> Option<f64> {
     let arc = st.ctx.hub.telemetry_store();
     let store = arc.lock().ok()?;
-    let (times, _) = store.mem_used_gib.to_slices();
-    let latest = *times.last()?;
+    let (latest, _) = store.mem_used_gib.latest()?;
     let earliest = latest - f64::from(st.range_s);
-    let win: Vec<f64> = times.into_iter().filter(|&t| t >= earliest).collect();
-    if win.is_empty() {
-        return None;
-    }
-    let idx = win
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            (*a - cur)
-                .abs()
-                .partial_cmp(&(*b - cur).abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|(i, _)| i)?;
-    let next_idx = (idx as isize + delta).clamp(0, (win.len() - 1) as isize) as usize;
-    win.get(next_idx).copied()
+    store.mem_used_gib.step_sample_ts(cur, earliest, delta)
 }
 
 pub(crate) fn resolve_selected_ts(
@@ -1079,19 +1085,30 @@ fn apply_ram_view(rc: &Rc<RefCell<MemPageInner>>) {
         let mut st = rc.borrow_mut();
         let usage = st.view == RamView::Usage;
         if usage {
-            let mut s1 = ChartSeriesSpec::new("In use", "primary", true, false);
-            s1.ring = SeriesRing::new(360);
-            let s2 =
-                ChartSeriesSpec::new("Available", "sage", true, false).with_pattern(vec![5.0, 3.0]);
-            st.ram_chart.set_series(vec![s1, s2], true);
+            let s1 = ChartSeriesSpec::new("In use", "primary", true, false);
+            let s2 = ChartSeriesSpec::new("Reclaimable cache", "gold", false, false)
+                .with_pattern(vec![5.0, 3.0]);
+            st.ram_chart.set_series(vec![s1, s2], false);
             let total_gib = st
                 .last_snap
                 .as_ref()
                 .map(|s| (s.mem.total_bytes as f64) / GIB)
                 .filter(|&g| g > 0.0);
             st.ram_chart.set_y_fixed(total_gib.map(|g| (0.0, g)));
+            st.ram_chart.set_reference_lines(
+                total_gib
+                    .map(|g| {
+                        vec![ChartRefLine {
+                            value: g,
+                            label: Some(format!("{g:.1} GiB total")),
+                            color: "muted",
+                            dashed: true,
+                        }]
+                    })
+                    .unwrap_or_default(),
+            );
             st.chart_note
-                .set_text("Available is the kernel's estimate of RAM usable without swapping.");
+                .set_text("In use is MemTotal minus MemAvailable. Open space above the line is RAM usable immediately without swapping.");
         } else {
             let active_keys: Vec<BreakdownKey> = BreakdownKey::ALL
                 .iter()
@@ -1101,9 +1118,15 @@ fn apply_ram_view(rc: &Rc<RefCell<MemPageInner>>) {
             let specs: Vec<ChartSeriesSpec> = active_keys.iter().map(|k| k.spec()).collect();
             st.active_breakdown_keys = active_keys;
             st.ram_chart.set_series(specs, false);
-            st.ram_chart.set_y_fixed(None);
+            let total_gib = st
+                .last_snap
+                .as_ref()
+                .map(|s| (s.mem.total_bytes as f64) / GIB)
+                .filter(|&g| g > 0.0);
+            st.ram_chart.set_y_fixed(total_gib.map(|g| (0.0, g)));
+            st.ram_chart.set_reference_lines(Vec::new());
             st.chart_note
-                .set_text("File cache covers the file-backed LRU. These counters can overlap.");
+                .set_text("File cache covers the file-backed LRU. These kernel counters can overlap.");
         }
     }
     sync_charts(rc);
@@ -1192,7 +1215,7 @@ fn rebuild_legend(rc: &Rc<RefCell<MemPageInner>>) {
     if view == RamView::Breakdown {
         let mut new_readout = HashMap::new();
         for (i, &key) in BreakdownKey::ALL.iter().enumerate() {
-            let (row, val) = readout_row(key.color(), key.pattern(), key.label());
+            let (row, val) = readout_row(key.color(), key.pattern(), false, key.label());
             new_readout.insert(key, val);
             let btn = gtk4::ToggleButton::new();
             btn.add_css_class("legend-row");
@@ -1217,14 +1240,15 @@ fn rebuild_legend(rc: &Rc<RefCell<MemPageInner>>) {
         rc.borrow_mut().readout_vals = new_readout;
     } else {
         let mut uvals = Vec::new();
-        for (i, (name, col, pat)) in [
-            ("In use", "primary", None),
-            ("Available", "sage", Some(&[5.0, 3.0][..])),
+        for (i, (name, col, pat, filled)) in [
+            ("In use", "primary", None, true),
+            ("Reclaimable cache", "gold", Some(&[5.0, 3.0][..]), false),
+            ("Available", "muted", None, false),
         ]
         .into_iter()
         .enumerate()
         {
-            let (row, val) = readout_row(col, pat, name);
+            let (row, val) = readout_row(col, pat, filled, name);
             uvals.push(val);
             legend_box.attach(
                 &row,
@@ -1248,10 +1272,16 @@ fn fmt_gib_as_bytes(gib: Option<f64>) -> String {
 
 fn refresh_readout(rc: &Rc<RefCell<MemPageInner>>) {
     let mut st = rc.borrow_mut();
-    let sel_ts = selected_ts(&mut st);
-    let last_ts = st.ram_chart.latest_ts();
     let pinned = st.pin_ts.is_some();
-    let at_latest = sel_ts.is_none()
+    let active_inspect = st.pin_ts.is_some() || st.hover_ts.is_some();
+    let sel_ts = if active_inspect {
+        selected_ts(&mut st)
+    } else {
+        st.ram_chart.latest_ts()
+    };
+    let last_ts = st.ram_chart.latest_ts();
+    let at_latest = !active_inspect
+        || sel_ts.is_none()
         || last_ts.is_none()
         || (last_ts.unwrap_or(0.0) - sel_ts.unwrap_or(0.0)) <= 0.25;
 
@@ -1266,23 +1296,50 @@ fn refresh_readout(rc: &Rc<RefCell<MemPageInner>>) {
         }
         _ => "Latest sample".to_string(),
     };
-    st.sample_label.set_text(&sample_txt);
-    st.latest_btn.set_visible(pinned);
-    st.sample_badge.set_visible(sel_ts.is_some() && !at_latest);
+    set_text_if_changed(&st.sample_label, &sample_txt);
+    st.latest_btn.set_sensitive(pinned);
+    st.latest_btn.set_opacity(if pinned { 1.0 } else { 0.0 });
+
+    let (badge_txt, badge_tone) = match (pinned, at_latest, sel_ts, last_ts) {
+        (true, false, Some(s), Some(l)) => {
+            (format!("Pin · -{}", fmt_duration((l - s).max(0.0))), "accent")
+        }
+        (true, true, _, _) => ("Pinned".to_string(), "accent"),
+        (false, false, Some(s), Some(l)) => {
+            (format!("-{}", fmt_duration((l - s).max(0.0))), "accent")
+        }
+        _ => ("Live".to_string(), "dim"),
+    };
+    if st.sample_badge.text() != badge_txt {
+        set_pill_tone(&st.sample_badge, &badge_txt, badge_tone);
+    }
+
+    let total_gib = st
+        .last_snap
+        .as_ref()
+        .map(|s| (s.mem.total_bytes as f64) / GIB)
+        .filter(|&g| g > 0.0);
 
     if st.view == RamView::Usage {
         if let Some(ts) = sel_ts {
             let used_g = st.ram_chart.value_at(0, ts);
-            let avail_g = st.ram_chart.value_at(1, ts);
+            let cache_g = st.ram_chart.value_at(1, ts);
+            let avail_g = match (total_gib, used_g) {
+                (Some(tot), Some(u)) => Some((tot - u).max(0.0)),
+                _ => None,
+            };
             if let Some(l) = st.usage_vals.first() {
-                l.set_text(&fmt_gib_as_bytes(used_g));
+                set_text_if_changed(l, &fmt_gib_as_bytes(used_g));
             }
             if let Some(l) = st.usage_vals.get(1) {
-                l.set_text(&fmt_gib_as_bytes(avail_g));
+                set_text_if_changed(l, &fmt_gib_as_bytes(cache_g));
+            }
+            if let Some(l) = st.usage_vals.get(2) {
+                set_text_if_changed(l, &fmt_gib_as_bytes(avail_g));
             }
         } else {
             for l in &st.usage_vals {
-                l.set_text("–");
+                set_text_if_changed(l, "–");
             }
         }
     } else {
@@ -1291,29 +1348,16 @@ fn refresh_readout(rc: &Rc<RefCell<MemPageInner>>) {
             let val_s = match (idx, sel_ts) {
                 (Some(i), Some(ts)) => fmt_gib_as_bytes(st.ram_chart.value_at(i, ts)),
                 (None, Some(ts)) => {
-                    // Unchecked breakdown series: still read from store at ts if available
                     let arc = st.ctx.hub.telemetry_store();
                     let found = arc.lock().ok().and_then(|store| {
-                        let (times, vals) = key.ring(&store).to_slices();
-                        times
-                            .iter()
-                            .zip(vals.iter())
-                            .filter(|(&t, &v)| {
-                                (t - ts).abs() <= RING_CADENCE_S * 1.6 && v.is_finite()
-                            })
-                            .min_by(|(ta, _), (tb, _)| {
-                                (*ta - ts)
-                                    .abs()
-                                    .partial_cmp(&(*tb - ts).abs())
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(_, &v)| v)
+                        key.ring(&store)
+                            .nearest_finite_value(ts, RING_CADENCE_S * 1.6)
                     });
                     fmt_gib_as_bytes(found)
                 }
                 _ => "–".into(),
             };
-            lbl.set_text(&val_s);
+            set_text_if_changed(lbl, &val_s);
         }
     }
 
@@ -1326,31 +1370,53 @@ fn refresh_readout(rc: &Rc<RefCell<MemPageInner>>) {
         ),
         None => (None, None, None, None),
     };
-    st.psi_some_val.set_text(
+    set_text_if_changed(
+        &st.psi_some_val,
         &some_v
             .map(|v| format!("{v:.2}%"))
             .unwrap_or_else(|| "–".into()),
     );
-    st.psi_full_val.set_text(
+    set_text_if_changed(
+        &st.psi_full_val,
         &full_v
             .map(|v| format!("{v:.2}%"))
             .unwrap_or_else(|| "–".into()),
     );
-    st.swap_in_val
-        .set_text(&in_v.map(fmt_rate_bps).unwrap_or_else(|| "–".into()));
-    st.swap_out_val
-        .set_text(&out_v.map(fmt_rate_bps).unwrap_or_else(|| "–".into()));
+    set_text_if_changed(
+        &st.swap_in_val,
+        &in_v.map(fmt_rate_bps).unwrap_or_else(|| "–".into()),
+    );
+    set_text_if_changed(
+        &st.swap_out_val,
+        &out_v.map(fmt_rate_bps).unwrap_or_else(|| "–".into()),
+    );
 
     let swap_txt = match st.last_snap.as_ref() {
         Some(snap) if snap.mem.swap_total_bytes == 0 => "No swap configured".into(),
-        Some(snap) => fmt_bytes(snap.mem.swap_used_bytes),
+        Some(snap) => {
+            if let Some(ts) = active_inspect.then_some(sel_ts).flatten() {
+                let arc = st.ctx.hub.telemetry_store();
+                let hist = arc.lock().ok().and_then(|store| {
+                    store
+                        .mem_swap_used_gib
+                        .nearest_finite_value(ts, RING_CADENCE_S * 1.6)
+                });
+                match hist {
+                    Some(g) => fmt_gib_as_bytes(Some(g)),
+                    None => fmt_bytes(snap.mem.swap_used_bytes),
+                }
+            } else {
+                fmt_bytes(snap.mem.swap_used_bytes)
+            }
+        }
         None => "–".into(),
     };
-    st.swap_used_val.set_text(&swap_txt);
+    set_text_if_changed(&st.swap_used_val, &swap_txt);
 
-    st.ram_chart.set_cursor_ts(sel_ts);
-    st.psi_chart.set_cursor_ts(sel_ts);
-    st.swap_chart.set_cursor_ts(sel_ts);
+    let cursor_ts = active_inspect.then_some(sel_ts).flatten();
+    st.ram_chart.set_cursor_ts(cursor_ts);
+    st.psi_chart.set_cursor_ts(cursor_ts);
+    st.swap_chart.set_cursor_ts(cursor_ts);
 }
 
 fn ensure_app_panel_built(rc: &Rc<RefCell<MemPageInner>>) {
@@ -1577,60 +1643,101 @@ fn refresh_app_panel(rc: &Rc<RefCell<MemPageInner>>) {
 
 fn render_snapshot(rc: &Rc<RefCell<MemPageInner>>, snap: &TelemetrySnapshot) {
     {
-        let st = rc.borrow();
+        let mut st = rc.borrow_mut();
         let m = &snap.mem;
         let total = m.total_bytes;
         let in_use = m.used_bytes;
         let pct_used = m.used_pct();
 
-        if total > 0 {
-            st.hero_sub
-                .set_text(&format!("{} total usable memory", fmt_bytes(total)));
+        let hero_txt = if total > 0 {
+            format!("{} total usable memory", fmt_bytes(total))
         } else {
-            st.hero_sub.set_text("No data yet");
-        }
+            "No data yet".to_string()
+        };
+        set_text_if_changed(&st.hero_sub, &hero_txt);
 
         // 4 Summary cards
-        st.card_in_use.0.set_text(&fmt_bytes(in_use));
-        st.card_in_use.1.set_text(&if total > 0 {
-            format!("{pct_used:.0}% of usable RAM")
-        } else {
-            "–".into()
-        });
+        set_text_if_changed(&st.card_in_use.0, &fmt_bytes(in_use));
+        set_text_if_changed(
+            &st.card_in_use.1,
+            &if total > 0 {
+                format!("{pct_used:.0}% of usable RAM")
+            } else {
+                "–".into()
+            },
+        );
 
-        st.card_avail.0.set_text(&fmt_bytes(m.available_bytes));
-        st.card_avail.1.set_text(&format!(
-            "{} cached",
-            fmt_bytes(m.cached_bytes.saturating_add(m.buffers_bytes))
-        ));
+        set_text_if_changed(&st.card_avail.0, &fmt_bytes(m.available_bytes));
+        set_text_if_changed(
+            &st.card_avail.1,
+            &format!(
+                "{} cached",
+                fmt_bytes(m.cached_bytes.saturating_add(m.buffers_bytes))
+            ),
+        );
 
+        let (psi_lbl, psi_tone) = classify_psi_pressure(m.psi_some_avg10, m.psi_full_avg10);
+        if st.psi_pill.text() != psi_lbl {
+            set_pill_tone(&st.psi_pill, psi_lbl, psi_tone);
+        }
         match m.psi_some_avg10 {
             Some(p) => {
-                st.card_psi.0.set_text(&format!("{p:.2}%"));
-                st.card_psi.1.set_text("Some tasks · 10 s avg");
+                set_text_if_changed(&st.card_psi.0, &format!("{p:.2}%"));
+                set_text_if_changed(&st.card_psi.1, "Some tasks · 10 s avg");
                 st.psi_note.set_visible(false);
             }
             None => {
-                st.card_psi.0.set_text("–");
-                st.card_psi.1.set_text("PSI unavailable");
-                st.psi_note
-                    .set_text("Memory stalls are not measured: PSI not reported.");
+                set_text_if_changed(&st.card_psi.0, "–");
+                set_text_if_changed(&st.card_psi.1, "PSI unavailable");
+                set_text_if_changed(
+                    &st.psi_note,
+                    "Memory stalls are not measured: PSI not reported.",
+                );
                 st.psi_note.set_visible(true);
             }
         }
 
         if m.swap_total_bytes == 0 {
-            st.card_swap.0.set_text("No swap configured");
-            st.card_swap.1.set_text("");
+            set_text_if_changed(&st.card_swap.0, "No swap configured");
+            set_text_if_changed(&st.card_swap.1, "");
         } else {
-            st.card_swap.0.set_text(&fmt_bytes(m.swap_used_bytes));
-            st.card_swap
-                .1
-                .set_text(&format!("of {} configured", fmt_bytes(m.swap_total_bytes)));
+            set_text_if_changed(&st.card_swap.0, &fmt_bytes(m.swap_used_bytes));
+            let zram_orig: u64 = m.zram_devices.iter().map(|d| d.orig_bytes).sum();
+            let zram_mem: u64 = m.zram_devices.iter().map(|d| d.mem_used_total).sum();
+            let swap_sub = if zram_orig > 0 && zram_mem > 0 {
+                format!(
+                    "of {} · {:.1}× zram",
+                    fmt_bytes(m.swap_total_bytes),
+                    (zram_orig as f64) / (zram_mem as f64)
+                )
+            } else {
+                format!("of {} configured", fmt_bytes(m.swap_total_bytes))
+            };
+            set_text_if_changed(&st.card_swap.1, &swap_sub);
         }
 
-        if st.view == RamView::Usage && total > 0 {
-            st.ram_chart.set_y_fixed(Some((0.0, (total as f64) / GIB)));
+        // Composition bar
+        st.comp_bar.set_sample(compute_memory_composition(m));
+        let comp_sum_txt = if total > 0 {
+            format!("{} used of {}", fmt_bytes(in_use), fmt_bytes(total))
+        } else {
+            "–".into()
+        };
+        set_text_if_changed(&st.comp_summary, &comp_sum_txt);
+
+        // Update y_fixed and ceiling line only when total RAM changes
+        if total > 0 && total != st.last_total_bytes {
+            st.last_total_bytes = total;
+            let total_gib = (total as f64) / GIB;
+            st.ram_chart.set_y_fixed(Some((0.0, total_gib)));
+            if st.view == RamView::Usage {
+                st.ram_chart.set_reference_lines(vec![ChartRefLine {
+                    value: total_gib,
+                    label: Some(format!("{total_gib:.1} GiB total")),
+                    color: "muted",
+                    dashed: true,
+                }]);
+            }
         }
 
         // Compressed memory (zram + zswap)

@@ -363,6 +363,8 @@ pub struct SharedTelemetryStore {
     pub mem_psi_full: SeriesRing,
     pub mem_swap_in_bps: SeriesRing,
     pub mem_swap_out_bps: SeriesRing,
+    pub mem_swap_used_gib: SeriesRing,
+    pub mem_reclaim_cache_gib: SeriesRing,
 
     pub dgpu_util: SeriesRing,
     pub dgpu_vram_pct: SeriesRing,
@@ -430,6 +432,8 @@ impl Default for SharedTelemetryStore {
             mem_psi_full: SeriesRing::new(MEM_HISTORY_RING_CAP),
             mem_swap_in_bps: SeriesRing::new(MEM_HISTORY_RING_CAP),
             mem_swap_out_bps: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_swap_used_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
+            mem_reclaim_cache_gib: SeriesRing::new(MEM_HISTORY_RING_CAP),
             dgpu_util: SeriesRing::new(TELEMETRY_RING_CAP),
             dgpu_vram_pct: SeriesRing::new(TELEMETRY_RING_CAP),
             dgpu_gr_mhz: SeriesRing::new(TELEMETRY_RING_CAP),
@@ -523,6 +527,18 @@ impl SharedTelemetryStore {
         push_opt_ring(&mut self.mem_psi_full, t, snap.mem.psi_full_avg10);
         push_opt_ring(&mut self.mem_swap_in_bps, t, snap.mem.swap_in_bps);
         push_opt_ring(&mut self.mem_swap_out_bps, t, snap.mem.swap_out_bps);
+        self.mem_swap_used_gib
+            .push(t, (snap.mem.swap_used_bytes as f64) / GIB_F);
+        let reclaim_cache_b = snap
+            .mem
+            .cached_bytes
+            .saturating_sub(snap.mem.shmem_bytes)
+            .saturating_sub(snap.mem.dirty_bytes)
+            .saturating_sub(snap.mem.writeback_bytes)
+            .saturating_add(snap.mem.buffers_bytes)
+            .saturating_add(snap.mem.sreclaimable_bytes);
+        self.mem_reclaim_cache_gib
+            .push(t, (reclaim_cache_b as f64) / GIB_F);
 
         if snap.dgpu.present {
             push_opt_ring(&mut self.dgpu_util, t, snap.dgpu.util_pct);
