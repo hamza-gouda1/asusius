@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::cairo;
 use gtk4::glib;
@@ -172,7 +172,48 @@ pub struct Chart {
     state: Rc<RefCell<ChartState>>,
 }
 
+#[derive(Clone)]
+pub struct WeakChart {
+    area: glib::WeakRef<gtk4::DrawingArea>,
+    state: Weak<RefCell<ChartState>>,
+}
+
+impl WeakChart {
+    pub fn upgrade(&self) -> Option<Chart> {
+        Some(Chart {
+            area: self.area.upgrade()?,
+            state: self.state.upgrade()?,
+        })
+    }
+}
+
 impl Chart {
+    pub fn downgrade(&self) -> WeakChart {
+        let area = glib::WeakRef::new();
+        area.set(Some(&self.area));
+        WeakChart {
+            area,
+            state: Rc::downgrade(&self.state),
+        }
+    }
+
+    pub fn link_hover(a: &Chart, b: &Chart) {
+        let wb = b.downgrade();
+        a.set_on_hover_ts(move |ts| {
+            if let Some(other) = wb.upgrade() {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            }
+        });
+        let wa = a.downgrade();
+        b.set_on_hover_ts(move |ts| {
+            if let Some(other) = wa.upgrade() {
+                other.set_hover_cache_hint(ts.is_some());
+                other.set_cursor_ts(ts);
+            }
+        });
+    }
+
     pub fn new(cfg: ChartConfig, series: Vec<ChartSeriesSpec>, width: i32, height: i32) -> Self {
         let tier = if cfg.compact {
             ChartTier::Overview
@@ -322,6 +363,15 @@ impl Chart {
                 st.external_hover_cache = false;
                 st.hover_x = None;
                 st.snapped_hover_ts = None;
+                st.static_cache = None;
+            });
+
+            let st_destroy = Rc::clone(&state);
+            area.connect_destroy(move |_| {
+                let mut st = st_destroy.borrow_mut();
+                st.on_hover_ts = None;
+                st.formatter = None;
+                st.hover_formatter = None;
                 st.static_cache = None;
             });
 

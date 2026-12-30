@@ -563,3 +563,26 @@ fn monitor_chart_palette_and_series_contracts() {
         "fanmon Memory series should bind to &store.temp_mem"
     );
 }
+
+#[test]
+fn linked_charts_use_weak_link_hover_helper() {
+    let storage_src = include_str!("../src/pages/storage.rs");
+    assert!(
+        storage_src.contains("Chart::link_hover(&rate_chart, &await_chart)"),
+        "storage must link throughput and latency charts via weak Chart::link_hover"
+    );
+    assert!(
+        !storage_src.contains(".set_on_hover_ts("),
+        "storage must not wire raw strong set_on_hover_ts closures"
+    );
+    let dgpu_src = include_str!("../src/pages/dgpu.rs");
+    assert!(
+        dgpu_src.contains("Chart::link_hover(&gr_clock_chart, &mem_clock_chart)")
+            && dgpu_src.contains("Chart::link_hover(&temp_chart, &power_chart)"),
+        "dgpu must link paired charts via weak Chart::link_hover"
+    );
+    assert!(
+        !dgpu_src.contains(".set_on_hover_ts("),
+        "dgpu must not wire raw strong set_on_hover_ts closures"
+    );
+}

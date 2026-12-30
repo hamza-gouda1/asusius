@@ -234,20 +234,7 @@ impl DrivePanel {
         panel.append(await_chart.widget());
 
         // Bidirectional linked hover crosshair between Throughput & Latency charts
-        {
-            let other = await_chart.clone();
-            rate_chart.set_on_hover_ts(move |ts| {
-                other.set_hover_cache_hint(ts.is_some());
-                other.set_cursor_ts(ts);
-            });
-        }
-        {
-            let other = rate_chart.clone();
-            await_chart.set_on_hover_ts(move |ts| {
-                other.set_hover_cache_hint(ts.is_some());
-                other.set_cursor_ts(ts);
-            });
-        }
+        Chart::link_hover(&rate_chart, &await_chart);
 
         // NVMe SMART Health & Endurance strip (shown when SMART / temp thresholds are reported)
         let (smart_strip, smart_vals) = stat_strip(

@@ -500,20 +500,7 @@ impl DgpuPage {
             96,
         );
         clocks_panel.append(mem_clock_chart.widget());
-        {
-            let other = mem_clock_chart.clone();
-            gr_clock_chart.set_on_hover_ts(move |ts| {
-                other.set_hover_cache_hint(ts.is_some());
-                other.set_cursor_ts(ts);
-            });
-        }
-        {
-            let other = gr_clock_chart.clone();
-            mem_clock_chart.set_on_hover_ts(move |ts| {
-                other.set_hover_cache_hint(ts.is_some());
-                other.set_cursor_ts(ts);
-            });
-        }
+        Chart::link_hover(&gr_clock_chart, &mem_clock_chart);
         awake_box.append(&clocks_panel);
 
         // Split Temperature & Power panel (independent units & scales, °F-aware)
@@ -548,20 +535,7 @@ impl DgpuPage {
             }
         });
         therm_panel.append(power_chart.widget());
-        {
-            let other = power_chart.clone();
-            temp_chart.set_on_hover_ts(move |ts| {
-                other.set_hover_cache_hint(ts.is_some());
-                other.set_cursor_ts(ts);
-            });
-        }
-        {
-            let other = temp_chart.clone();
-            power_chart.set_on_hover_ts(move |ts| {
-                other.set_hover_cache_hint(ts.is_some());
-                other.set_cursor_ts(ts);
-            });
-        }
+        Chart::link_hover(&temp_chart, &power_chart);
         awake_box.append(&therm_panel);
 
         // Processes panel
