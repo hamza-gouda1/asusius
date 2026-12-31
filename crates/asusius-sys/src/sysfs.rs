@@ -2053,6 +2053,10 @@ pub fn resolve_helper_bin(explicit: Option<&Path>) -> PathBuf {
     )
 }
 
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
+}
+
 /// Asynchronous pkexec + `asusius-helper` sysfs batch writer (never blocks the UI thread).
 pub async fn write_via_helper_async(
     pairs: &[(String, String)],
@@ -2082,26 +2086,49 @@ pub async fn write_via_helper_async(
         }
     }
     let bin = resolve_helper_bin(helper_bin);
-    let mut cmd = if use_pkexec {
-        let mut c = tokio::process::Command::new("pkexec");
-        c.arg(&bin);
-        c
-    } else {
-        tokio::process::Command::new(&bin)
-    };
-    if pairs.len() == 1 {
-        cmd.arg("write").arg(&pairs[0].0).arg(&pairs[0].1);
-    } else {
-        cmd.arg("write-batch");
-        for (p, v) in pairs {
-            cmd.arg(p).arg(v);
+    let mut last_err = None;
+    let mut out_opt = None;
+    for attempt in 0..5 {
+        let mut cmd = if use_pkexec {
+            let mut c = tokio::process::Command::new("pkexec");
+            c.arg(&bin);
+            c
+        } else {
+            tokio::process::Command::new(&bin)
+        };
+        if pairs.len() == 1 {
+            cmd.arg("write").arg(&pairs[0].0).arg(&pairs[0].1);
+        } else {
+            cmd.arg("write-batch");
+            for (p, v) in pairs {
+                cmd.arg(p).arg(v);
+            }
+        }
+        cmd.stdin(std::process::Stdio::null());
+        match cmd.output().await {
+            Ok(out) => {
+                out_opt = Some(out);
+                break;
+            }
+            Err(e) if is_executable_file_busy(&e) && attempt < 4 => {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
         }
     }
-    cmd.stdin(std::process::Stdio::null());
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| AsusiusError::Backend(format!("failed to invoke helper: {e}")))?;
+    let out = match out_opt {
+        Some(out) => out,
+        None => {
+            let e = last_err.expect("retry loop records error before exiting without output");
+            return Err(AsusiusError::Backend(format!(
+                "failed to invoke helper: {e}"
+            )));
+        }
+    };
     if out.status.success() {
         Ok(())
     } else {
@@ -2274,4 +2301,25 @@ pub fn populate_fake_world_root(root: &Path) -> Result<()> {
         "suspended\n",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_file_busy_classifier_matches_etxtbsy_only() {
+        let by_kind = std::io::Error::new(std::io::ErrorKind::ExecutableFileBusy, "busy");
+        assert!(is_executable_file_busy(&by_kind));
+        let by_errno = std::io::Error::from_raw_os_error(26);
+        assert!(is_executable_file_busy(&by_errno));
+        assert!(!is_executable_file_busy(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )));
+        assert!(!is_executable_file_busy(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+    }
 }

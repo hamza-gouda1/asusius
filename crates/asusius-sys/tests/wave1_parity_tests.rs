@@ -396,10 +396,13 @@ fn proc_statm_name_recovery_uid_starttime_and_disk_scan_safety() {
     let _ = Duration::from_millis(1);
 }
 
+static FAKE_SMI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn c5_nvidia_smi_fallback_times_out_and_reaps_stalled_child() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _lock = FAKE_SMI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let td = tempdir().unwrap();
     let r = td.path();
     let pci = r.join("sys/bus/pci/devices/0000:01:00.0/power");
@@ -430,6 +433,7 @@ fn c5_nvidia_smi_fallback_times_out_and_reaps_stalled_child() {
 fn c5_nvidia_smi_fallback_refuses_to_wake_suspended_pci_device() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _lock = FAKE_SMI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let td = tempdir().unwrap();
     let r = td.path();
     let pci = r.join("sys/bus/pci/devices/0000:01:00.0/power");
@@ -462,6 +466,7 @@ fn c5_nvidia_smi_fallback_refuses_to_wake_suspended_pci_device() {
 fn nvidia_smi_fallback_invalidates_cache_when_pci_suspends() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _lock = FAKE_SMI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let td = tempdir().unwrap();
     let r = td.path();
     let pci = r.join("sys/bus/pci/devices/0000:01:00.0/power");

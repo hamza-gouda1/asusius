@@ -318,6 +318,7 @@ async fn dbus_fan_curves_platform_attrs_sysfs_battery_and_async_helper() {
             .is_err()
     );
 
+    let _lock = RUNNER_ENV_LOCK.lock().await;
     let log = dir.path().join("helper.args");
     let script = dir.path().join("fake-helper.sh");
     fs::write(
@@ -950,6 +951,7 @@ async fn b4_drains_large_stderr_without_stalling_and_times_out_silent_child() {
 async fn b5_excluded_unreachable_hosts_and_metadata_refresh_tracking() {
     use asusius_sys::updates_runner::excluded_unreachable_hosts;
 
+    let _lock = RUNNER_ENV_LOCK.lock().await;
     let td = tempdir().unwrap();
     let sys_dir = td.path().join("sys");
     fs::create_dir_all(&sys_dir).unwrap();
