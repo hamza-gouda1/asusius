@@ -21,8 +21,16 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard-dark.png" alt="Dashboard — Bordeaux Precision Instrument Panel" width="48%">
-  <img src="docs/screenshots/performance-dark.png" alt="Performance profiles, Power presets and policy explainer" width="48%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-light.png">
+    <img src="docs/screenshots/dashboard-dark.png" alt="Dashboard — Bordeaux Precision Instrument Panel with CPU & GPU utilization hero" width="48%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/performance-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/performance-light.png">
+    <img src="docs/screenshots/performance-dark.png" alt="Performance profiles, Power presets and policy explainer" width="48%">
+  </picture>
 </p>
 
 <p align="center">
@@ -133,6 +141,11 @@ Hardware-tested by the author on **ASUS TUF Gaming F16 (`FX608JHR`)**, Ubuntu 24
 - **GNOME Quick Settings & Touchpad Gestures**: Top-bar profile toggle with `Fn+F5` OSD
   sync, GPU mode (`cardwire` / legacy `supergfxd`) & charge limit readouts, and 3/4/5-finger swipe,
   pinch, rotation, and instant 4/5-finger tap bindings ([GESTURES.md](docs/GESTURES.md)).
+
+<p align="center">
+  <img src="docs/screenshots/memory-dark.png" alt="Memory monitor — 6-segment composition bar, unstacked history, PSI and swap" width="48%">
+  <img src="docs/screenshots/storage-dark.png" alt="Storage monitor — synced NVMe throughput, await latency, SMART health and analyzer" width="48%">
+</p>
 
 ## Comparison
 
