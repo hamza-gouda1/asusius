@@ -293,6 +293,26 @@ pub fn redact_ipv6(input: &str) -> String {
     out
 }
 
+/// Recursively redact every string leaf in a JSON value while keeping JSON syntax valid.
+pub fn redact_json_strings(val: &mut serde_json::Value, ctx: &RedactContext) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = redact_hardware_report(s, ctx);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_strings(item, ctx);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_strings(v, ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +342,25 @@ mod tests {
         assert!(!out.contains("alice"), "{out}");
         assert!(!out.contains("myhost"), "{out}");
         assert!(!out.contains("SN998877"), "{out}");
+    }
+
+    #[test]
+    fn redact_json_strings_preserves_valid_json_when_leaf_ends_with_serial_kv() {
+        let ctx = RedactContext {
+            home: Some("/home/alice".into()),
+            user: Some("alice".into()),
+            hostname: Some("testhost".into()),
+            serial_tokens: Vec::new(),
+        };
+        let mut val = serde_json::json!({
+            "note": "serial=ABC123",
+            "nested": ["pci=0000:01:00.0", "host=testhost"]
+        });
+        redact_json_strings(&mut val, &ctx);
+        let serialized = serde_json::to_string(&val).unwrap();
+        let reparsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reparsed["note"].as_str().unwrap(), "serial=<redacted>");
+        assert_eq!(reparsed["nested"][0].as_str().unwrap(), "pci=0000:01:00.0");
+        assert_eq!(reparsed["nested"][1].as_str().unwrap(), "host=<hostname>");
     }
 }

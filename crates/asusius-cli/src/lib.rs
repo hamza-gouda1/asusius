@@ -22,7 +22,7 @@ use asusius_core::config::{
 use asusius_core::ipc::{IpcOp, IpcRequest};
 use asusius_core::models::{CapStatus, Capability, Profile};
 use asusius_core::quirks::QuirkRegistry;
-use asusius_core::sanitize::{redact_hardware_report, RedactContext};
+use asusius_core::sanitize::{redact_hardware_report, redact_json_strings, RedactContext};
 use asusius_sys::culprits::detect_dgpu_culprits_fd_free;
 use asusius_sys::dbus::{asusd_is_running, DbusTransport, ZbusTransport};
 use asusius_sys::nvml::DgpuStateMachine;
@@ -1538,25 +1538,6 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
     });
     redact_json_strings(&mut raw, ctx);
     raw
-}
-
-fn redact_json_strings(val: &mut Value, ctx: &RedactContext) {
-    match val {
-        Value::String(s) => {
-            *s = redact_hardware_report(s, ctx);
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                redact_json_strings(item, ctx);
-            }
-        }
-        Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                redact_json_strings(v, ctx);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn probe_cmd_first_line(bin: &str, args: &[&str], ctx: &RedactContext) -> Option<String> {

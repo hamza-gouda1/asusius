@@ -865,9 +865,12 @@ fn build_main_window_internal(
     }
 
     // Responsive breakpoint change dispatcher
-    let st_bp = Rc::clone(&state);
+    let st_bp = Rc::downgrade(&state);
     win.connect_current_breakpoint_notify(move |_| {
-        let mut st = st_bp.borrow_mut();
+        let Some(st_rc) = st_bp.upgrade() else {
+            return;
+        };
+        let mut st = st_rc.borrow_mut();
         let lvl = current_breakpoint_level(&st.window, &st.bps);
         let active = st.active_key.clone();
         if let Some(page) = st.pages.get_mut(&active) {
@@ -889,25 +892,31 @@ fn build_main_window_internal(
     win.connect_map(move |w| sv3(w));
 
     // Collapsible Graphics section toggle on row activation
-    let st_gfx = Rc::clone(&state);
+    let st_gfx = Rc::downgrade(&state);
     sidebar_list.connect_row_activated(move |_, row| {
         if row.widget_name() == "group:graphics" {
-            let st = st_gfx.borrow();
+            let Some(st_rc) = st_gfx.upgrade() else {
+                return;
+            };
+            let st = st_rc.borrow();
             st.graphics_expanded.set(!st.graphics_expanded.get());
             sync_graphics_rows(&st);
         }
     });
 
     // Row selection navigation with unsaved-draft guard
-    let st_sel = Rc::clone(&state);
+    let st_sel = Rc::downgrade(&state);
     sidebar_list.connect_row_selected(move |sb, row| {
+        let Some(st_rc) = st_sel.upgrade() else {
+            return;
+        };
         if let Some(r) = row {
             let key = r.widget_name().to_string();
             if find_nav_entry(&key).is_none() {
                 return;
             }
             let (suppress, bypass, prev, has_dirty, win) = {
-                let st = st_sel.borrow();
+                let st = st_rc.borrow();
                 let dirty = !st.bypass_unsaved_prompt
                     && st.active_key != key
                     && st
@@ -926,10 +935,10 @@ fn build_main_window_internal(
                 return;
             }
             if bypass || !has_dirty {
-                navigate_to(&st_sel, &key);
+                navigate_to(&st_rc, &key);
                 return;
             }
-            let st_dlg = Rc::clone(&st_sel);
+            let st_dlg = Rc::clone(&st_rc);
             let sb_c = sb.clone();
             let prev_title = find_nav_entry(&prev).map(|e| e.title).unwrap_or("this page");
             let dlg = adw::AlertDialog::new(
@@ -1014,10 +1023,12 @@ fn build_main_window_internal(
         glib::Propagation::Stop
     });
 
-    // Cleanly tear down pages, park timers, and background thread on window destroy
-    let st_destroy = Rc::downgrade(&state);
+    // Cleanly tear down pages, park timers, and background thread on window destroy.
+    // Sole strong WindowState owner tied to the window lifecycle; released on destroy so
+    // all other closures and the event loop stay Weak without dropping prematurely or leaking.
+    let st_owner = RefCell::new(Some(Rc::clone(&state)));
     win.connect_destroy(move |_| {
-        if let Some(st_rc) = st_destroy.upgrade() {
+        if let Some(st_rc) = st_owner.borrow_mut().take() {
             let mut st = st_rc.borrow_mut();
             for (_, id) in st.park_timers.drain() {
                 id.remove();

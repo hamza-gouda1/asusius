@@ -591,8 +591,11 @@ fn linked_charts_use_weak_link_hover_helper() {
 fn gui_lifecycle_temp_unit_and_focus_contracts() {
     let shell_src = include_str!("../src/shell.rs");
     assert!(
-        shell_src.contains("win.connect_destroy(") && shell_src.contains("GuiCommand::Shutdown"),
-        "shell must tear down pages/timers and shut down bg thread on window destroy"
+        shell_src.contains("win.connect_destroy(")
+            && shell_src.contains("let st_owner = RefCell::new(Some(Rc::clone(&state)))")
+            && shell_src.contains("st_owner.borrow_mut().take()")
+            && shell_src.contains("GuiCommand::Shutdown"),
+        "shell must hold a sole destroy-released WindowState owner and shut down bg thread on window destroy"
     );
     let dash_src = include_str!("../src/pages/dashboard.rs");
     assert!(

@@ -4298,25 +4298,11 @@ impl SystemUpdatesRunner {
                 }
                 continue;
             }
-            let refs: Vec<String> = fp_items
-                .iter()
-                .filter_map(|i| {
-                    i.extra
-                        .get("ref")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|r| {
-                            !r.is_empty()
-                                && !r.starts_with('-')
-                                && !r.chars().any(char::is_whitespace)
-                        })
-                        .map(ToString::to_string)
-                })
-                .collect();
+            let (valid_ids, refs, invalid_ids) = partition_flatpak_refs(&fp_items);
+            for id in invalid_ids {
+                errors_by_id.insert(id, "missing or invalid Flatpak ref".into());
+            }
             if refs.is_empty() {
-                for it in &fp_items {
-                    errors_by_id.insert(it.id.clone(), "missing or invalid Flatpak ref".into());
-                }
                 continue;
             }
             on_progress(UpdateProgress {
@@ -4344,8 +4330,8 @@ impl SystemUpdatesRunner {
             .await
             {
                 let msg = e.to_string();
-                for it in &fp_items {
-                    errors_by_id.insert(it.id.clone(), msg.clone());
+                for id in &valid_ids {
+                    errors_by_id.insert(id.clone(), msg.clone());
                 }
             }
         }
@@ -5073,6 +5059,30 @@ fn format_pk_error_with_recovery(
     msg
 }
 
+fn partition_flatpak_refs(items: &[&UpdateItem]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut valid_ids = Vec::new();
+    let mut refs = Vec::new();
+    let mut invalid_ids = Vec::new();
+    for item in items {
+        let valid = item
+            .extra
+            .get("ref")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|r| {
+                !r.is_empty() && !r.starts_with('-') && !r.chars().any(char::is_whitespace)
+            });
+        match valid {
+            Some(r) => {
+                valid_ids.push(item.id.clone());
+                refs.push(r.to_string());
+            }
+            None => invalid_ids.push(item.id.clone()),
+        }
+    }
+    (valid_ids, refs, invalid_ids)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_packagekit_items<F>(
     pk: &dyn PackageKitBackend,
@@ -5541,6 +5551,59 @@ Remv old-pkg [1.0]
                 .and_then(|b| b.get("blocker"))
                 .and_then(|v| v.as_str()),
             Some("conflict")
+        );
+    }
+
+    #[test]
+    fn partition_flatpak_refs_flags_invalid_items_in_mixed_batch() {
+        let mk = |id: &str, r: Option<&str>| {
+            let mut extra = BTreeMap::new();
+            if let Some(rv) = r {
+                extra.insert("ref".into(), serde_json::Value::String(rv.into()));
+            }
+            UpdateItem {
+                id: id.into(),
+                source: "flatpak".into(),
+                name: id.into(),
+                current: Some("1.0".into()),
+                available: Some("1.1".into()),
+                size: None,
+                security: false,
+                description: String::new(),
+                needs_reboot: false,
+                apply_method: "flatpak".into(),
+                kind: String::new(),
+                extra,
+            }
+        };
+        let a = mk("fp:good", Some("org.example.App"));
+        let b = mk("fp:flag", Some("--system"));
+        let c = mk("fp:missing", None);
+        let (valid_ids, refs, invalid) = partition_flatpak_refs(&[&a, &b, &c]);
+        assert_eq!(valid_ids, vec!["fp:good".to_string()]);
+        assert_eq!(refs, vec!["org.example.App".to_string()]);
+        assert_eq!(
+            invalid,
+            vec!["fp:flag".to_string(), "fp:missing".to_string()]
+        );
+        let mut errors_by_id = BTreeMap::new();
+        for id in invalid {
+            errors_by_id.insert(id, "missing or invalid Flatpak ref".to_string());
+        }
+        for id in &valid_ids {
+            errors_by_id.insert(id.clone(), "flatpak failed".to_string());
+        }
+        assert_eq!(
+            errors_by_id.get("fp:good").map(String::as_str),
+            Some("flatpak failed")
+        );
+        assert_eq!(
+            errors_by_id.get("fp:flag").map(String::as_str),
+            Some("missing or invalid Flatpak ref")
+        );
+        assert_eq!(
+            errors_by_id.get("fp:missing").map(String::as_str),
+            Some("missing or invalid Flatpak ref")
         );
     }
 }

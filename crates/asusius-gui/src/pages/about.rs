@@ -648,7 +648,7 @@ pub fn format_snapshot_json(
             }),
         );
     }
-    let raw = serde_json::to_string_pretty(&serde_json::json!({
+    let mut val = serde_json::json!({
         "asusius_version": version,
         "mode": if fake_mode { "fake" } else { "hardware" },
         "os": static_info.map(|s| s.os_name.clone()).unwrap_or_else(read_os_pretty_name),
@@ -679,15 +679,15 @@ pub fn format_snapshot_json(
             "battery_pct": t.battery.percent,
         })),
         "capabilities": cap_obj,
-    }))
-    .unwrap_or_default();
+    });
     let ctx = RedactContext {
         home: std::env::var("HOME").ok(),
         user: std::env::var("USER").ok(),
         hostname: resolve_hostname(static_info.map(|s| s.hostname.as_str())),
         serial_tokens: Vec::new(),
     };
-    redact_hardware_report(&raw, &ctx)
+    asusius_core::sanitize::redact_json_strings(&mut val, &ctx);
+    serde_json::to_string_pretty(&val).unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,6 +767,7 @@ pub struct AboutPage {
     last_status: Rc<std::cell::RefCell<Option<DaemonStatus>>>,
     last_tele: Rc<std::cell::RefCell<Option<TelemetrySnapshot>>>,
     last_bat_health: Rc<std::cell::RefCell<Option<BatteryHealthSummary>>>,
+    nvidia_mod_ver: Option<String>,
     bat_fetched: bool,
     disp_fetched: bool,
 }
@@ -1123,6 +1124,7 @@ impl AboutPage {
             last_status,
             last_tele,
             last_bat_health,
+            nvidia_mod_ver: read_nvidia_module_version(),
             bat_fetched: false,
             disp_fetched: false,
         };
@@ -1134,7 +1136,6 @@ impl AboutPage {
         let st_ref = self.last_static.borrow();
         let tele_ref = self.last_tele.borrow();
         let bat_ref = self.last_bat_health.borrow();
-        let nv_ver = read_nvidia_module_version();
         let desktop_env = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let session_env = std::env::var("XDG_SESSION_TYPE").ok();
 
@@ -1145,7 +1146,11 @@ impl AboutPage {
         );
         set_row_subtitle_if_changed(
             &self.spec_gpu_row,
-            &format_graphics_spec(st_ref.as_ref(), tele_ref.as_ref(), nv_ver.as_deref()),
+            &format_graphics_spec(
+                st_ref.as_ref(),
+                tele_ref.as_ref(),
+                self.nvidia_mod_ver.as_deref(),
+            ),
         );
         if let Some(ref t) = *tele_ref {
             set_row_subtitle_if_changed(&self.spec_storage_row, &format_storage_spec(&t.disks));
@@ -1522,6 +1527,23 @@ mod tests {
         assert_eq!(
             format_battery_spec(Some(&bat), None),
             "76.4 / 90.0 Wh · 85% health · 42 cycles"
+        );
+    }
+
+    #[test]
+    fn snapshot_json_stays_valid_when_field_ends_with_serial_kv() {
+        let dmi = DmiInfo {
+            product_name: "TestModel serial=ABC123".into(),
+            ..Default::default()
+        };
+        let caps = std::collections::BTreeMap::new();
+        let raw =
+            super::format_snapshot_json("1.9.0", &dmi, None, None, None, "cairo", true, &caps);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("redacted snapshot must remain valid JSON");
+        assert_eq!(
+            parsed["dmi"]["product_name"].as_str(),
+            Some("TestModel serial=<redacted>")
         );
     }
 }
