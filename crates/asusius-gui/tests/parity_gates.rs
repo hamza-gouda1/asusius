@@ -208,7 +208,7 @@ css_class_wired_matrix! {
 }
 
 #[test]
-fn command_palette_includes_all_21_pages_and_16_actions() {
+fn command_palette_includes_all_21_pages_and_17_actions() {
     let entries = all_palette_entries();
     let page_n = entries
         .iter()
@@ -219,7 +219,7 @@ fn command_palette_includes_all_21_pages_and_16_actions() {
         .filter(|e| matches!(e.kind, PaletteKind::Action(_)))
         .count();
     assert_eq!(page_n, NAV_ENTRIES.len());
-    assert_eq!(act_n, 16);
+    assert_eq!(act_n, 17);
     let unique: BTreeSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(unique.len(), entries.len());
 }
