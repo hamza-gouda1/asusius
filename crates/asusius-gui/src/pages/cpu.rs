@@ -26,7 +26,8 @@ use crate::prefs::load_prefs;
 use crate::runtime::SharedTelemetryStore;
 use crate::shell::PageWidget;
 use crate::viewmodels::{
-    fmt_duration, fmt_mhz, fmt_temp, fmt_watts, human_epp, human_gov, temp_value,
+    fmt_duration, fmt_mhz, fmt_temp, fmt_temp_range_summary, fmt_watts, human_epp, human_gov,
+    temp_value,
 };
 
 const WINDOW_S: f64 = 120.0;
@@ -352,8 +353,15 @@ impl CpuPage {
         temp_chart.set_formatter(move |v| format!("{:.0}°", temp_value(v, &u_init)));
         freq_panel.append(temp_chart.widget());
 
-        let (throttle_strip, throttle_vals) =
-            stat_strip(&[("Thermal throttling", "–"), ("Throttle time", "–")], 2, 2);
+        let (throttle_strip, throttle_vals) = stat_strip(
+            &[
+                ("2-min temp range", "–"),
+                ("Thermal throttling", "–"),
+                ("Throttle time", "–"),
+            ],
+            2,
+            3,
+        );
         freq_panel.append(&throttle_strip);
         root_box.append(&freq_panel);
 
@@ -619,10 +627,18 @@ impl CpuPage {
             })
             .collect();
         core_infos.sort_by_key(|info| info.kind.as_deref() == Some("E"));
+        let temp_stats = store_guard.as_ref().and_then(|s| {
+            let min_t = (s.latest_mono_t > 0.0).then_some((s.latest_mono_t - WINDOW_S).max(0.0));
+            s.cpu_temp.stats_since(min_t)
+        });
         drop(store_guard);
         self.core_grid.update_cores(&core_infos, &self.temp_unit);
 
-        // Thermal throttling readout under Clock & temperature
+        // 2-min temperature range & thermal throttling readout under Clock & temperature
+        let range_txt = fmt_temp_range_summary(temp_stats, &self.temp_unit);
+        if self.throttle_vals[0].text() != range_txt {
+            self.throttle_vals[0].set_text(&range_txt);
+        }
         let th_txt = if snap.cpu.throttle_events == 0 {
             "None".to_string()
         } else {
@@ -636,8 +652,8 @@ impl CpuPage {
                 snap.cpu.core_throttle_events, snap.cpu.package_throttle_events
             )
         };
-        self.throttle_vals[0].set_text(&th_txt);
-        self.throttle_vals[1].set_text(&format!("{} ms", snap.cpu.throttle_time_ms));
+        self.throttle_vals[1].set_text(&th_txt);
+        self.throttle_vals[2].set_text(&format!("{} ms", snap.cpu.throttle_time_ms));
 
         // Collapsed Counters, governor & scaling expander
         self.detail_vals[0].set_text(

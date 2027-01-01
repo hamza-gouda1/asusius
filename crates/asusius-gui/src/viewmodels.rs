@@ -1304,6 +1304,25 @@ pub fn classify_dgpu_culprits(rep: &DgpuCulpritReport) -> DgpuWakeAnalysis {
     }
 }
 
+/// Format a `(min, max, avg)` Celsius window into a unit-aware range summary.
+pub fn fmt_temp_range_summary(stats: Option<(f64, f64, f64)>, temp_unit: &str) -> String {
+    let Some((lo_c, hi_c, avg_c)) = stats else {
+        return "–".into();
+    };
+    if !lo_c.is_finite() || !hi_c.is_finite() || !avg_c.is_finite() {
+        return "–".into();
+    }
+    let sym = if temp_unit == "F" { "°F" } else { "°C" };
+    let lo = temp_value(lo_c, temp_unit).round();
+    let hi = temp_value(hi_c, temp_unit).round();
+    let avg = temp_value(avg_c, temp_unit).round();
+    if (hi - lo).abs() < 0.5 {
+        format!("Steady {lo:.0} {sym}")
+    } else {
+        format!("{lo:.0}–{hi:.0} {sym} · avg {avg:.0} {sym}")
+    }
+}
+
 #[cfg(test)]
 mod dgpu_assistant_tests {
     use super::*;
@@ -1389,5 +1408,22 @@ mod dgpu_assistant_tests {
         assert_eq!(fmt_rate_bits(125.0), "1 Kbps");
         assert_eq!(fmt_rate_bits(12_500_000.0), "100.0 Mbps");
         assert_eq!(fmt_rate_bits(125_000_000.0), "1.00 Gbps");
+    }
+
+    #[test]
+    fn fmt_temp_range_summary_handles_empty_steady_and_units() {
+        assert_eq!(fmt_temp_range_summary(None, "C"), "–");
+        assert_eq!(
+            fmt_temp_range_summary(Some((70.0, 70.2, 70.1)), "C"),
+            "Steady 70 °C"
+        );
+        assert_eq!(
+            fmt_temp_range_summary(Some((80.0, 92.0, 86.4)), "C"),
+            "80–92 °C · avg 86 °C"
+        );
+        assert_eq!(
+            fmt_temp_range_summary(Some((0.0, 100.0, 50.0)), "F"),
+            "32–212 °F · avg 122 °F"
+        );
     }
 }

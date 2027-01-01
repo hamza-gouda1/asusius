@@ -128,7 +128,7 @@ pub struct PaletteEntry {
     pub kind: PaletteKind,
 }
 
-const PALETTE_ACTIONS: [(&str, &str, &str, &str); 16] = [
+const PALETTE_ACTIONS: [(&str, &str, &str, &str); 17] = [
     (
         "profile:quiet",
         "Set profile: Quiet",
@@ -158,6 +158,12 @@ const PALETTE_ACTIONS: [(&str, &str, &str, &str); 16] = [
         "Battery charge limit: 100%",
         "charge limit 100 full trip",
         "battery-level-100-symbolic",
+    ),
+    (
+        "charge:oneshot",
+        "Battery: Charge to 100% once",
+        "charge oneshot full 100 once trip battery",
+        "battery-full-charged-symbolic",
     ),
     (
         "updates:check",
@@ -1868,6 +1874,7 @@ fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
         "profile:performance" => hub.send(GuiCommand::SetProfile(Profile::Performance)),
         "charge:80" => hub.send(GuiCommand::SetChargeLimit(80)),
         "charge:100" => hub.send(GuiCommand::SetChargeLimit(100)),
+        "charge:oneshot" => hub.send(GuiCommand::OneShotFullCharge),
         "updates:check" => {
             let skip_unreachable = AppConfig::load(Some(&config_path()))
                 .map(|c| c.updates.skip_unreachable)

@@ -30,8 +30,8 @@ use crate::prefs::load_prefs;
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{
-    classify_dgpu_culprits, fmt_bytes, fmt_duration, fmt_percent, fmt_rpm, fmt_temp, fmt_watts,
-    gpu_vendor_title, temp_value,
+    classify_dgpu_culprits, fmt_bytes, fmt_duration, fmt_percent, fmt_rpm, fmt_temp,
+    fmt_temp_range_summary, fmt_watts, gpu_vendor_title, temp_value,
 };
 
 const DGPU_LOST_TEXT: &str = "GPU unavailable: the NVIDIA driver lost the GPU (runtime power error). A restart usually recovers it.";
@@ -285,6 +285,7 @@ pub struct DgpuPage {
     mem_clock_chart: Chart,
     temp_chart: Chart,
     power_chart: Chart,
+    therm_range_vals: Vec<gtk4::Label>,
     video_panel: gtk4::Box,
     video_chart: Chart,
     stats: StatCells,
@@ -536,6 +537,12 @@ impl DgpuPage {
         });
         therm_panel.append(power_chart.widget());
         Chart::link_hover(&temp_chart, &power_chart);
+        let (therm_range_strip, therm_range_vals) = stat_strip(
+            &[("2-min temp range", "–"), ("2-min power range", "–")],
+            2,
+            2,
+        );
+        therm_panel.append(&therm_range_strip);
         awake_box.append(&therm_panel);
 
         // Processes panel
@@ -612,6 +619,7 @@ impl DgpuPage {
             mem_clock_chart,
             temp_chart,
             power_chart,
+            therm_range_vals,
             video_panel,
             video_chart,
             stats,
@@ -662,6 +670,22 @@ impl DgpuPage {
                 .sync_from_rings(&[&store.dgpu_enc, &store.dgpu_dec]);
             if !store.dgpu_enc.is_empty() || !store.dgpu_dec.is_empty() {
                 self.video_seen = true;
+            }
+            let min_t =
+                (store.latest_mono_t > 0.0).then_some((store.latest_mono_t - 120.0).max(0.0));
+            let t_txt = fmt_temp_range_summary(store.dgpu_temp.stats_since(min_t), &self.temp_unit);
+            let p_txt = match store.dgpu_power.stats_since(min_t) {
+                Some((lo, hi, _)) if (hi - lo).abs() < 0.2 => format!("Steady {lo:.1} W"),
+                Some((lo, hi, avg)) => format!("{lo:.0}–{hi:.0} W · avg {avg:.1} W"),
+                None => "–".into(),
+            };
+            if self.therm_range_vals.len() >= 2 {
+                if self.therm_range_vals[0].text() != t_txt {
+                    self.therm_range_vals[0].set_text(&t_txt);
+                }
+                if self.therm_range_vals[1].text() != p_txt {
+                    self.therm_range_vals[1].set_text(&p_txt);
+                }
             }
         };
     }
@@ -990,6 +1014,7 @@ impl PageWidget for DgpuPage {
         self.temp_unit = unit.to_string();
         Self::apply_temp_formatter(&self.temp_chart, &self.temp_unit);
         if let Some(snap) = self.last_snap.clone() {
+            self.sync_charts();
             self.apply_snapshot(&snap);
         }
     }

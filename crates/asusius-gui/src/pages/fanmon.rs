@@ -21,7 +21,7 @@ use crate::pages::{
 };
 use crate::prefs::load_prefs;
 use crate::shell::PageWidget;
-use crate::viewmodels::{fmt_rpm, fmt_temp, gpu_vendor_title, temp_value};
+use crate::viewmodels::{fmt_rpm, fmt_temp, fmt_temp_range_summary, gpu_vendor_title, temp_value};
 
 const WINDOW_S: f64 = 120.0;
 
@@ -180,6 +180,7 @@ pub struct FanMonPage {
     gpu_fan: FanCard,
     missing_note: gtk4::Label,
     temp_chart: Chart,
+    temp_range_vals: Vec<gtk4::Label>,
     sensors_grid: StatCells,
     sensors_known: BTreeSet<String>,
     session_peak_cpu: f64,
@@ -269,6 +270,9 @@ impl FanMonPage {
         Self::apply_temp_chart_formatter(&temp_chart, &temp_unit);
         temp_panel.append(&temp_legend);
         temp_panel.append(temp_chart.widget());
+        let (temp_range_strip, temp_range_vals) =
+            stat_strip(&[("CPU 2-min range", "–"), ("GPU 2-min range", "–")], 2, 2);
+        temp_panel.append(&temp_range_strip);
         temp_panel.append(&monitor_note(
             "The dGPU temperature is only read while it is awake. The fans are set by the firmware from its curve; edit the curves in Fan curves.",
         ));
@@ -291,6 +295,7 @@ impl FanMonPage {
             gpu_fan,
             missing_note,
             temp_chart,
+            temp_range_vals,
             sensors_grid,
             sensors_known: BTreeSet::new(),
             session_peak_cpu: 0.0,
@@ -341,6 +346,18 @@ impl FanMonPage {
                 &store.temp_ssd,
                 &store.temp_mem,
             ]);
+            let cpu_t_txt =
+                fmt_temp_range_summary(store.temp_cpu.stats_since(min_t), &self.temp_unit);
+            let gpu_t_txt =
+                fmt_temp_range_summary(store.temp_gpu.stats_since(min_t), &self.temp_unit);
+            if self.temp_range_vals.len() >= 2 {
+                if self.temp_range_vals[0].text() != cpu_t_txt {
+                    self.temp_range_vals[0].set_text(&cpu_t_txt);
+                }
+                if self.temp_range_vals[1].text() != gpu_t_txt {
+                    self.temp_range_vals[1].set_text(&gpu_t_txt);
+                }
+            }
         }
         (cpu_win_peak, gpu_win_peak)
     }

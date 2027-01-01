@@ -600,8 +600,10 @@ fn gui_lifecycle_temp_unit_and_focus_contracts() {
     let dash_src = include_str!("../src/pages/dashboard.rs");
     assert!(
         dash_src.contains("fn on_temp_unit_changed")
-            && dash_src.matches("hero_dgpu_chart.set_temp_unit(").count() >= 3,
-        "DashboardPage must sync hero_dgpu_chart temp_unit on init, telemetry, and unit change"
+            && dash_src.matches("sync_temp_labels()").count() >= 3
+            && dash_src.contains("self.hero_cpu_chart.sync_from_rings(&[&store.cpu_total])")
+            && dash_src.contains("self.hero_dgpu_chart.sync_from_rings(&[&store.dgpu_util])"),
+        "DashboardPage must bind hero charts to utilization rings and sync temp unit labels"
     );
     assert!(
         dash_src.contains(".saturating_sub(snap.mem.shmem_bytes)"),

@@ -690,6 +690,28 @@ impl SeriesRing {
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
 
+    /// Zero-allocation `(min, max, avg)` scan over finite values with `t >= min_t`.
+    pub fn stats_since(&self, min_t: Option<f64>) -> Option<(f64, f64, f64)> {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        for (&t, &v) in self.times.iter().zip(self.values.iter()) {
+            if let Some(mt) = min_t {
+                if t < mt {
+                    continue;
+                }
+            }
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                sum += v;
+                count += 1;
+            }
+        }
+        (count > 0 && lo.is_finite() && hi.is_finite()).then_some((lo, hi, sum / count as f64))
+    }
+
     /// Zero-allocation bucket downsampling directly from the ring buffer.
     #[allow(clippy::too_many_arguments)]
     pub fn window_points_into(
@@ -790,5 +812,26 @@ impl SeriesRing {
     pub fn clear(&mut self) {
         self.times.clear();
         self.values.clear();
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::SeriesRing;
+
+    #[test]
+    fn stats_since_computes_min_max_avg_and_skips_nan_and_old_samples() {
+        let mut r = SeriesRing::new(16);
+        assert_eq!(r.stats_since(None), None);
+        r.push(1.0, 10.0);
+        r.push(5.0, 80.0);
+        r.push(10.0, f64::NAN);
+        r.push(15.0, 90.0);
+        r.push(20.0, 100.0);
+
+        let (lo, hi, avg) = r.stats_since(Some(5.0)).unwrap();
+        assert_eq!((lo, hi), (80.0, 100.0));
+        assert!((avg - 90.0).abs() < 1e-9);
+        assert_eq!(r.stats_since(Some(25.0)), None);
     }
 }
