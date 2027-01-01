@@ -106,19 +106,16 @@ fn gpu_mode_and_action_roundtrip() {
 }
 
 #[test]
-fn cardwire_gpu_mode_and_backend_roundtrip() {
+fn cardwire_and_sysfs_gpu_mode_and_backend_roundtrip() {
     use asusius_core::GpuBackend;
 
     assert_eq!(GpuBackend::Cardwire.as_str(), "cardwire");
     assert_eq!(GpuBackend::Cardwire.display_name(), "cardwire");
     assert!(!GpuBackend::Cardwire.is_legacy());
-    assert_eq!(GpuBackend::Supergfxd.as_str(), "supergfxd");
-    assert_eq!(
-        GpuBackend::Supergfxd.display_name(),
-        "supergfxd (legacy fallback)"
-    );
-    assert!(GpuBackend::Supergfxd.is_legacy());
-    assert_eq!(GpuBackend::default(), GpuBackend::Supergfxd);
+    assert_eq!(GpuBackend::Sysfs.as_str(), "sysfs");
+    assert_eq!(GpuBackend::Sysfs.display_name(), "Asusius direct /sys");
+    assert!(!GpuBackend::Sysfs.is_legacy());
+    assert_eq!(GpuBackend::default(), GpuBackend::Sysfs);
 
     for (id, mode, name) in [
         (0, GpuMode::Integrated, "integrated"),
@@ -135,16 +132,16 @@ fn cardwire_gpu_mode_and_backend_roundtrip() {
     assert!(GpuMode::from_cardwire_u32(99).is_err());
     assert_eq!(GpuMode::AsusMuxDgpu.to_cardwire_u32(), None);
     assert_eq!(GpuMode::Vfio.to_cardwire_u32(), None);
-    assert_eq!(GpuMode::Manual.to_supergfx_u32(), None);
-    assert_eq!(GpuMode::Smart.to_supergfx_u32(), None);
-    assert_eq!(GpuMode::Hybrid.to_supergfx_u32(), Some(0));
-    assert_eq!(GpuMode::Integrated.to_supergfx_u32(), Some(1));
-    assert_eq!(GpuMode::AsusMuxDgpu.to_supergfx_u32(), Some(5));
 
-    // Legacy JSON without `backend` defaults cleanly to Supergfxd.
+    // Legacy JSON without `backend` defaults cleanly to Sysfs.
     let legacy_json = r#"{"mode":"hybrid","supported":["integrated","hybrid"],"pending_mode":null,"pending_action":null,"dgpu_power":"suspended"}"#;
     let decoded: asusius_core::GpuStatus = serde_json::from_str(legacy_json).unwrap();
-    assert_eq!(decoded.backend, GpuBackend::Supergfxd);
+    assert_eq!(decoded.backend, GpuBackend::Sysfs);
+
+    // Backwards-compat alias for historical "supergfxd" persisted JSON.
+    let old_backend_json = r#"{"mode":"hybrid","supported":["integrated","hybrid"],"pending_mode":null,"pending_action":null,"dgpu_power":"suspended","backend":"supergfxd"}"#;
+    let decoded_old: asusius_core::GpuStatus = serde_json::from_str(old_backend_json).unwrap();
+    assert_eq!(decoded_old.backend, GpuBackend::Sysfs);
 }
 
 #[test]

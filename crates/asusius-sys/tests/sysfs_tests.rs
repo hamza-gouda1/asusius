@@ -230,10 +230,10 @@ async fn mock_dbus_transport_handles_profile_gpu_battery_and_aura() {
     assert_eq!(mock.get_battery_threshold().await.unwrap(), 85);
     assert!(mock.set_battery_threshold(15).await.is_err());
 
-    let act = mock.set_gpu_mode(GpuMode::AsusMuxDgpu).await.unwrap();
-    assert_eq!(act, GpuAction::Reboot);
+    let act = mock.set_gpu_mode(GpuMode::Smart).await.unwrap();
+    assert_eq!(act, GpuAction::Nothing);
     let st = mock.get_gpu_status().await.unwrap();
-    assert_eq!(st.pending_mode, Some(GpuMode::AsusMuxDgpu));
+    assert_eq!(st.mode, GpuMode::Smart);
 
     let fx = KbdEffect {
         mode: 0,

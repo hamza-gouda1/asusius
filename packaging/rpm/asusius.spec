@@ -30,7 +30,6 @@ Requires:       polkit
 
 Suggests:       asusctl
 Suggests:       cardwire
-Suggests:       supergfxctl
 Suggests:       power-profiles-daemon
 Suggests:       tuned-ppd
 Suggests:       fwupd

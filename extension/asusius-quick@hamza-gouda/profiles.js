@@ -40,7 +40,7 @@ export function asusdChoices(ids) {
     return PROFILES.filter(p => have.has(p));
 }
 
-// supergfxd GfxMode numbering (legacy fallback)
+// Firmware /sys GPU mode numbering (direct asus-armoury / asus-nb-wmi)
 const GPU_NAMES = ['Hybrid', 'Integrated', 'NVIDIA (no modeset)', 'VFIO', 'eGPU', 'Dedicated (MUX)'];
 export const gpuModeName = mode => GPU_NAMES[mode] ?? null;
 
@@ -164,8 +164,8 @@ export class ProfileModel extends Emitter {
 }
 
 /**
- * Picks the first available GPU mode source (cardwire preferred, supergfxd legacy fallback).
- * sources = [{name: 'cardwire' | 'supergfxd', source, labelFn}]
+ * Picks the first available GPU mode source (cardwire preferred, native direct /sys fallback).
+ * sources = [{name: 'cardwire' | 'sysfs', source, labelFn}]
  */
 export class GpuModeModel extends Emitter {
     constructor(sources) {
@@ -188,7 +188,7 @@ export class GpuModeModel extends Emitter {
     }
 
     get legacy() {
-        return this.backend === 'supergfxd';
+        return false;
     }
 
     get mode() {
@@ -198,6 +198,15 @@ export class GpuModeModel extends Emitter {
     get modeName() {
         const a = this.active;
         return a ? a.labelFn(a.source.mode) : null;
+    }
+
+    refresh() {
+        if (this._destroyed)
+            return;
+        for (const s of this._sources) {
+            if (typeof s.source.refresh === 'function')
+                s.source.refresh();
+        }
     }
 
     destroy() {

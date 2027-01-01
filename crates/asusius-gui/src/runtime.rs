@@ -887,6 +887,7 @@ struct BackendCtx {
     disk_scan_cancel: Arc<AtomicBool>,
     updates_cancel: Arc<AtomicBool>,
     fake_gpu_status: std::sync::Mutex<GpuStatus>,
+    sysfs_pending_gpu_mode: std::sync::Mutex<Option<GpuMode>>,
     in_flight_updates: AtomicBool,
     in_flight_services: AtomicBool,
     in_flight_upower: AtomicBool,
@@ -1171,6 +1172,7 @@ async fn run_bg_loop(
             dgpu_power: Some("suspended".into()),
             backend: GpuBackend::Cardwire,
         }),
+        sysfs_pending_gpu_mode: std::sync::Mutex::new(None),
         in_flight_updates: AtomicBool::new(false),
         in_flight_services: AtomicBool::new(false),
         in_flight_upower: AtomicBool::new(false),
@@ -2758,16 +2760,7 @@ async fn handle_command(
             let Some(_g) = try_enter(&ctx.in_flight_gpu_status) else {
                 return;
             };
-            let res = if ctx.use_fake_world {
-                ctx.fake_gpu_status
-                    .lock()
-                    .map(|g| g.clone())
-                    .map_err(|_| "lock error".to_string())
-            } else if let Some(d) = ctx.dbus().await {
-                d.get_gpu_status().await.map_err(|e| e.to_string())
-            } else {
-                Err("GPU mode service unavailable (cardwire / supergfxd)".into())
-            };
+            let res = fetch_gpu_status_with_fallback(ctx).await;
             let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(res)).await;
         }
         GuiCommand::SetGpuMode(mode) => {
@@ -2780,28 +2773,47 @@ async fn handle_command(
                         g.pending_action = None;
                     } else {
                         g.pending_mode = Some(mode);
-                        g.pending_action = Some(asusius_core::models::GpuAction::Logout);
+                        g.pending_action = Some(asusius_core::models::GpuAction::Reboot);
                     }
                 }
                 Ok(format!("GPU mode set to {} (fake world)", mode.as_str()))
-            } else if let Some(d) = ctx.dbus().await {
-                d.set_gpu_mode(mode)
-                    .await
-                    .map(|act| format!("GPU mode set to {} ({act:?})", mode.as_str()))
-                    .map_err(|e| e.to_string())
             } else {
-                Err("GPU mode service unavailable (cardwire / supergfxd)".into())
+                let cw_res = match ctx.dbus().await {
+                    Some(d) => Some(d.set_gpu_mode(mode).await),
+                    None => None,
+                };
+                match cw_res {
+                    Some(Ok(act)) => {
+                        if let Ok(mut pm) = ctx.sysfs_pending_gpu_mode.lock() {
+                            *pm = None;
+                        }
+                        Ok(format!("GPU mode set to {} ({act:?})", mode.as_str()))
+                    }
+                    Some(Err(asusius_core::AsusiusError::BackendUnavailable(_))) | None => {
+                        match ctx.sysfs.set_gpu_mode(mode) {
+                            Ok(act) => {
+                                if let Ok(mut pm) = ctx.sysfs_pending_gpu_mode.lock() {
+                                    *pm = if act == asusius_core::models::GpuAction::Reboot {
+                                        Some(mode)
+                                    } else {
+                                        None
+                                    };
+                                }
+                                Ok(format!(
+                                    "GPU mode set to {} via direct /sys ({act:?})",
+                                    mode.as_str()
+                                ))
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Some(Err(e)) => Err(e.to_string()),
+                }
             };
             notify_res(ev_tx, res).await;
-            if ctx.use_fake_world {
-                let st_opt = ctx.fake_gpu_status.lock().ok().map(|g| g.clone());
-                if let Some(st) = st_opt {
-                    let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(Ok(st))).await;
-                }
-            } else if let Some(d) = ctx.dbus().await {
-                if let Ok(st) = d.get_gpu_status().await {
-                    let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(Ok(st))).await;
-                }
+            let refreshed = fetch_gpu_status_with_fallback(ctx).await;
+            if refreshed.is_ok() {
+                let _ = ev_tx.send(GuiEvent::GpuStatusLoaded(refreshed)).await;
             }
         }
         GuiCommand::FetchFanCurves {
@@ -3828,6 +3840,29 @@ async fn handle_command(
     }
 }
 
+async fn fetch_gpu_status_with_fallback(ctx: &BackendCtx) -> Result<GpuStatus, String> {
+    if ctx.use_fake_world {
+        return ctx
+            .fake_gpu_status
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| "lock error".to_string());
+    }
+    if let Some(d) = ctx.dbus().await {
+        if let Ok(st) = d.get_gpu_status().await {
+            return Ok(st);
+        }
+    }
+    let mut st = ctx.sysfs.get_gpu_status().map_err(|e| e.to_string())?;
+    if let Ok(pm) = ctx.sysfs_pending_gpu_mode.lock() {
+        if let Some(pending) = *pm {
+            st.pending_mode = Some(pending);
+            st.pending_action = Some(asusius_core::models::GpuAction::Reboot);
+        }
+    }
+    Ok(st)
+}
+
 async fn handle_upower_history(
     ctx: &BackendCtx,
     ev_tx: &async_channel::Sender<GuiEvent>,
@@ -4106,6 +4141,7 @@ mod tests {
                 dgpu_power: Some("suspended".into()),
                 backend: GpuBackend::Cardwire,
             }),
+            sysfs_pending_gpu_mode: std::sync::Mutex::new(None),
             in_flight_updates: AtomicBool::new(false),
             in_flight_services: AtomicBool::new(false),
             in_flight_upower: AtomicBool::new(false),

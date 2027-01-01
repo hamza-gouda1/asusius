@@ -18,7 +18,6 @@ pkgbase = asusius
 	depends = polkit
 	optdepends = asusctl: optional fallback for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting via asusd
 	optdepends = cardwire: instant rebootless GPU mode switching via cardwired
-	optdepends = supergfxctl: legacy GPU mode switching fallback through supergfxd
 	optdepends = gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures
 	optdepends = power-profiles-daemon: Quick Settings profile switching over kernel platform_profile
 	optdepends = fwupd: firmware update checks and staging in the Updates page

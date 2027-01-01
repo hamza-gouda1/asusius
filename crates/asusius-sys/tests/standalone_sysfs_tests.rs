@@ -231,6 +231,83 @@ fn tuf_kbd_rgb_and_armoury_bounds_work_via_direct_sysfs() {
     assert!(sysfs.set_attribute("charge_mode", 3).is_err());
 }
 
+#[test]
+fn native_sysfs_gpu_mode_switching_and_d3cold_read() {
+    use asusius_core::models::{GpuAction, GpuBackend, GpuMode};
+    use asusius_core::AsusiusError;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    let empty_sysfs = SysfsBackend::with_simulated_root(r).unwrap();
+    assert!(!empty_sysfs.has_gpu_mode_control());
+    assert!(matches!(
+        empty_sysfs.get_gpu_status().unwrap_err(),
+        AsusiusError::BackendUnavailable(_)
+    ));
+
+    let arm = "sys/class/firmware-attributes/asus-armoury/attributes";
+    mk(r, &format!("{arm}/gpu_mux_mode/type"), "enumeration\n");
+    mk(r, &format!("{arm}/gpu_mux_mode/possible_values"), "0;1\n");
+    mk(r, &format!("{arm}/gpu_mux_mode/current_value"), "1\n");
+    mk(r, &format!("{arm}/dgpu_disable/type"), "enumeration\n");
+    mk(r, &format!("{arm}/dgpu_disable/possible_values"), "0;1\n");
+    mk(r, &format!("{arm}/dgpu_disable/current_value"), "0\n");
+    mk(r, "sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+    mk(
+        r,
+        "sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+        "suspended\n",
+    );
+
+    let sysfs = SysfsBackend::with_simulated_root(r).unwrap();
+    assert!(sysfs.has_gpu_mode_control());
+    let st = sysfs.get_gpu_status().unwrap();
+    assert_eq!(st.backend, GpuBackend::Sysfs);
+    assert_eq!(st.mode, GpuMode::Hybrid);
+    assert_eq!(st.dgpu_power.as_deref(), Some("suspended"));
+    assert_eq!(
+        st.supported,
+        vec![GpuMode::Integrated, GpuMode::Hybrid, GpuMode::AsusMuxDgpu]
+    );
+
+    // No-op when already in target mode
+    assert_eq!(
+        sysfs.set_gpu_mode(GpuMode::Hybrid).unwrap(),
+        GpuAction::Nothing
+    );
+
+    // Unsupported cardwire-only mode rejected cleanly
+    assert!(matches!(
+        sysfs.set_gpu_mode(GpuMode::Smart).unwrap_err(),
+        AsusiusError::Validation(_)
+    ));
+
+    // Hybrid -> Dedicated MUX
+    assert_eq!(
+        sysfs.set_gpu_mode(GpuMode::AsusMuxDgpu).unwrap(),
+        GpuAction::Reboot
+    );
+    assert_eq!(sysfs.get_gpu_status().unwrap().mode, GpuMode::AsusMuxDgpu);
+
+    // Dedicated MUX -> Integrated must reset gpu_mux_mode back to 1 before dgpu_disable=1
+    assert_eq!(
+        sysfs.set_gpu_mode(GpuMode::Integrated).unwrap(),
+        GpuAction::Reboot
+    );
+    assert_eq!(sysfs.get_gpu_mux_mode(), Some(1));
+    assert_eq!(sysfs.get_dgpu_disable(), Some(1));
+    assert_eq!(sysfs.get_gpu_status().unwrap().mode, GpuMode::Integrated);
+
+    // Integrated -> Hybrid
+    assert_eq!(
+        sysfs.set_gpu_mode(GpuMode::Hybrid).unwrap(),
+        GpuAction::Reboot
+    );
+    assert_eq!(sysfs.get_dgpu_disable(), Some(0));
+    assert_eq!(sysfs.get_gpu_mux_mode(), Some(1));
+    assert_eq!(sysfs.get_gpu_status().unwrap().mode, GpuMode::Hybrid);
+}
+
 #[tokio::test]
 async fn backend_selection_priority_prefers_sysfs_then_optional_asusd_then_ppd() {
     assert_eq!(select_control_backend(true, true, true), Some("sysfs"));

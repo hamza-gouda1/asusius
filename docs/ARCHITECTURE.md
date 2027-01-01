@@ -16,7 +16,7 @@ Settings GJS extension (zero Python runtime dependency).
    descriptors for usage page `0xFF31` / report IDs `0x5D` and `0x5A` while excluding HID
    LampArray `0x0059` / `0x19B6`, with `#![deny(unsafe_code)]` and a single narrow
    `HIDIOCSFEATURE` ioctl block), plus `zbus` system D-Bus client (`cardwire` primary / legacy
-   `supergfxd` fallback, `power-profiles-daemon`, `systemd1`, `UPower`, `PackageKit`, `fwupd`,
+   `power-profiles-daemon`/`tuned-ppd`, `systemd1`, `UPower`, `PackageKit`, `fwupd`,
    and optional `asusd`), D3cold-safe `libloading` NVML sampler + `NoopNvml` isolation + dGPU
    wake-culprit detector, parallel `/proc` `ProcessWalker`, zero-thread arena-backed disk
    scanner, passive read-only `evdev` touchpad gesture observer, and `snapd`/APT pre-flight
@@ -48,8 +48,8 @@ Settings GJS extension (zero Python runtime dependency).
 ## Backend order
 
 For GPU mode switching, Asusius probes `org.opengamingcollective.cardwire` first (instant
-rebootless switching via eBPF LSM) and falls back to legacy `org.supergfxctl.Daemon`
-(`supergfxd`) only when `cardwire` is absent. Reboot-time GPU MUX (`gpu_mux_mode`) and
+rebootless switching via eBPF LSM) and falls back natively to Asusius's direct `/sys` firmware
+controls (`gpu_mux_mode` / `dgpu_disable` via `asusius-helper`) when `cardwire` is absent. Reboot-time GPU MUX (`gpu_mux_mode`) and
 `dgpu_disable` are controlled directly via `asus-armoury` in `/sys`.
 
 For all kernel-exposed ASUS controls (performance profiles via `platform_profile` /

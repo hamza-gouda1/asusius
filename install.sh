@@ -350,8 +350,9 @@ check_deps() {
         say "note: optional asusd/asusctl not found; modern kernels (6.12+) expose profiles, fan curves, TUF RGB, battery limits, and asus-armoury directly via /sys and asusius-helper."
     fi
     if ! command -v cardwired >/dev/null 2>&1 && ! command -v cardwire >/dev/null 2>&1 \
-        && ! command -v supergfxd >/dev/null 2>&1 && ! command -v supergfxctl >/dev/null 2>&1; then
-        say "note: cardwire/supergfxd not found; GPU mode switching requires cardwire (or legacy supergfxd)."
+        && [ ! -e /sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode ] \
+        && [ ! -e /sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable ]; then
+        say "note: cardwire and firmware GPU MUX attributes not found; install cardwire for instant GPU mode switching."
     fi
     if ! command -v pkexec >/dev/null 2>&1; then
         say "note: pkexec (polkit) not found; privileged direct sysfs writes will not elevate."

@@ -15,7 +15,7 @@ use asusius_sys::changelog::{
 use asusius_sys::culprits::detect_dgpu_culprits_with;
 use asusius_sys::dbus::{
     aura_mode_from_dbus, direction_to_name, parse_introspect_nodes, speed_to_name, DbusTransport,
-    MockDbusTransport, PPD_UPOWER_BUS, SUPERGFX_BUS,
+    MockDbusTransport, CARDWIRE_BUS, PPD_UPOWER_BUS,
 };
 use asusius_sys::disk::{bucket_for_name, reclaimable_tag};
 use asusius_sys::nvml::{NvmlProvider, NvmlSnapshot};
@@ -298,7 +298,7 @@ fn changelog_line_summarizer_collapses_blank_runs_and_caps_lines() {
 #[tokio::test]
 async fn mock_dbus_tracks_missing_owners_and_rejects_invalid_thresholds() {
     let mock = MockDbusTransport::default();
-    assert!(mock.name_has_owner(SUPERGFX_BUS).await.unwrap());
+    assert!(mock.name_has_owner(CARDWIRE_BUS).await.unwrap());
     assert!(mock.name_has_owner(PPD_UPOWER_BUS).await.unwrap());
     assert!(!mock.name_has_owner("org.example.Missing").await.unwrap());
     assert!(mock.set_battery_threshold(105).await.is_err());

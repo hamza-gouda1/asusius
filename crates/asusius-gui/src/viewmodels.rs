@@ -149,7 +149,7 @@ pub const NAV_ENTRIES: [NavEntry; 21] = [
         title: "GPU mode",
         icon_name: "asusius-gpu-mode-symbolic",
         section: NavSection::Laptop,
-        keywords: "hybrid integrated mux supergfxd culprits",
+        keywords: "hybrid integrated mux cardwire sysfs culprits",
         parkable: true,
         sample_hz: 1,
     },

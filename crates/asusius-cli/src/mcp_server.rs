@@ -367,7 +367,7 @@ pub fn build_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "set_gpu_mode",
             title: "Set GPU mode (high risk)",
-            description: "HIGH RISK. Switch GPU mode through cardwire (or legacy supergfxd fallback).",
+            description: "HIGH RISK. Switch GPU mode through cardwire (instant) or Asusius direct /sys firmware controls (restart required).",
             tier: ToolTier::High,
             rate_per_min: 4,
             writes: true,

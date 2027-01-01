@@ -5,14 +5,13 @@ use asusius_core::models::{GpuAction, GpuBackend, GpuMode};
 use asusius_core::AsusiusError;
 use asusius_sys::dbus::{
     decode_cardwire_status, select_gpu_backend, DbusTransport, MockDbusTransport, CARDWIRE_BUS,
-    SUPERGFX_BUS,
 };
 
 #[test]
-fn gpu_backend_selection_prefers_cardwire() {
+fn gpu_backend_selection_prefers_cardwire_then_sysfs() {
     assert_eq!(select_gpu_backend(true, true), Some(GpuBackend::Cardwire));
     assert_eq!(select_gpu_backend(true, false), Some(GpuBackend::Cardwire));
-    assert_eq!(select_gpu_backend(false, true), Some(GpuBackend::Supergfxd));
+    assert_eq!(select_gpu_backend(false, true), Some(GpuBackend::Sysfs));
     assert_eq!(select_gpu_backend(false, false), None);
 }
 
@@ -37,12 +36,8 @@ fn decode_cardwire_status_maps_modes_and_skips_unknown() {
 }
 
 #[tokio::test]
-async fn mock_prefers_cardwire_when_both_services_present() {
+async fn mock_uses_cardwire_and_reports_absent_when_unowned() {
     let mock = MockDbusTransport::with_cardwire();
-    mock.owners
-        .lock()
-        .unwrap()
-        .insert(SUPERGFX_BUS.into(), true);
 
     let st = mock.get_gpu_status().await.unwrap();
     assert_eq!(st.backend, GpuBackend::Cardwire);
@@ -57,39 +52,11 @@ async fn mock_prefers_cardwire_when_both_services_present() {
 
     let err = mock.set_gpu_mode(GpuMode::AsusMuxDgpu).await.unwrap_err();
     assert!(matches!(err, AsusiusError::Validation(_)));
-}
-
-#[tokio::test]
-async fn mock_falls_back_to_supergfxd_and_reports_absent() {
-    let mock = MockDbusTransport::default();
-    let st = mock.get_gpu_status().await.unwrap();
-    assert_eq!(st.backend, GpuBackend::Supergfxd);
-
-    assert!(matches!(
-        mock.set_gpu_mode(GpuMode::Smart).await.unwrap_err(),
-        AsusiusError::Validation(_)
-    ));
-    assert!(matches!(
-        mock.set_gpu_mode(GpuMode::Manual).await.unwrap_err(),
-        AsusiusError::Validation(_)
-    ));
-    assert_eq!(
-        mock.set_gpu_mode(GpuMode::Integrated).await.unwrap(),
-        GpuAction::Logout
-    );
-    assert_eq!(
-        mock.set_gpu_mode(GpuMode::AsusMuxDgpu).await.unwrap(),
-        GpuAction::Reboot
-    );
 
     mock.owners
         .lock()
         .unwrap()
         .insert(CARDWIRE_BUS.into(), false);
-    mock.owners
-        .lock()
-        .unwrap()
-        .insert(SUPERGFX_BUS.into(), false);
     assert!(matches!(
         mock.get_gpu_status().await.unwrap_err(),
         AsusiusError::BackendUnavailable(_)

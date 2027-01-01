@@ -418,7 +418,7 @@ fn mock_dbus_transport_set_profile_gpu_and_aura_roundtrip() {
         assert_eq!(d.get_battery_threshold().await.unwrap(), 75);
         d.set_gpu_mode(GpuMode::Integrated).await.unwrap();
         let gst = d.get_gpu_status().await.unwrap();
-        assert_eq!(gst.pending_mode, Some(GpuMode::Integrated));
+        assert_eq!(gst.mode, GpuMode::Integrated);
         d.set_kbd_effect(&KbdEffect {
             mode: 10,
             zone: 0,

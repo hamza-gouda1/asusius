@@ -171,31 +171,32 @@ impl Profile {
 pub enum GpuBackend {
     Cardwire,
     #[default]
-    Supergfxd,
+    #[serde(alias = "supergfxd")]
+    Sysfs,
 }
 
 impl GpuBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cardwire => "cardwire",
-            Self::Supergfxd => "supergfxd",
+            Self::Sysfs => "sysfs",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Cardwire => "cardwire",
-            Self::Supergfxd => "supergfxd (legacy fallback)",
+            Self::Sysfs => "Asusius direct /sys",
         }
     }
 
     pub fn is_legacy(self) -> bool {
-        matches!(self, Self::Supergfxd)
+        false
     }
 }
 
-/// GPU operating modes. Variants 0..=6 match supergfxd GfxMode numbering;
-/// `Manual` and `Smart` are cardwire modes.
+/// GPU operating modes. Variants include firmware `/sys` modes (`Integrated`,
+/// `Hybrid`, `AsusMuxDgpu`) and `cardwire` eBPF modes (`Manual`, `Smart`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GpuMode {
@@ -221,19 +222,6 @@ impl GpuMode {
             5 => Ok(Self::AsusMuxDgpu),
             6 => Ok(Self::None),
             _ => Err(AsusiusError::Validation(format!("unknown GPU mode id {v}"))),
-        }
-    }
-
-    pub fn to_supergfx_u32(self) -> Option<u32> {
-        match self {
-            Self::Hybrid => Some(0),
-            Self::Integrated => Some(1),
-            Self::NvidiaNoModeset => Some(2),
-            Self::Vfio => Some(3),
-            Self::AsusEgpu => Some(4),
-            Self::AsusMuxDgpu => Some(5),
-            Self::None => Some(6),
-            Self::Manual | Self::Smart => None,
         }
     }
 
@@ -297,7 +285,7 @@ impl GpuMode {
     }
 }
 
-/// supergfxd GfxUserAction numbering.
+/// Required follow-up action after a GPU mode transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GpuAction {

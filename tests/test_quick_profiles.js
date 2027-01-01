@@ -261,15 +261,16 @@ const sources = [
     new D.AsusdProfileSource(),
     new D.PpdProfileSource(),
     new D.CardwireGpuSource(),
-    new D.GpuModeSource(),
+    new D.SysfsGpuSource(),
 ];
 await new Promise(res => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => { res(); return GLib.SOURCE_REMOVE; }));
-print(`  live: asusd=${sources[0].available}/${sources[0].profile} ppd=${sources[1].available}/${sources[1].profile} cardwire=${sources[2].mode} supergfxd=${sources[3].mode}`);
+print(`  live: asusd=${sources[0].available}/${sources[0].profile} ppd=${sources[1].available}/${sources[1].profile} cardwire=${sources[2].mode} sysfs=${sources[3].mode}`);
 const generation = sources[0]._generation;
 sources.forEach(s => s.destroy());
 const lateProxy = {connect() { throw new Error('late proxy connected after destroy'); }};
 ok(!sources[0]._acceptProxy(lateProxy, generation), 'late async proxy cannot resurrect destroyed source');
-ok(sources.every(s => s.size === 0 && s._watchId === 0 && s._proxy === null), 'dbus sources fully cleaned up');
+ok(sources.slice(0, 3).every(s => s.size === 0 && s._watchId === 0 && s._proxy === null), 'dbus sources fully cleaned up');
+ok(sources[3].size === 0 && !sources[3].available && sources[3].mode === null, 'sysfs gpu source fully cleaned up');
 
 // --- ProxySource._update resets stale state when _read returns false ---
 {
@@ -286,30 +287,62 @@ ok(sources.every(s => s.size === 0 && s._watchId === 0 && s._proxy === null), 'd
     src.destroy();
 }
 
-// --- GpuModeSource._fetch discards stale generation responses ---
+// --- SysfsGpuSource reads firmware /sys files asynchronously and maps GPU modes ---
 {
-    const gpu = new D.GpuModeSource();
-    let capturedCb = null;
-    gpu._proxy = {
-        call(_m, _p, _f, _t, _c, cb) { capturedCb = cb; },
-        call_finish() { return {deepUnpack: () => [2]}; },
-    };
-    gpu._fetch();
-    gpu._generation++; // simulate service vanish/reappear before async reply arrives
-    capturedCb(gpu._proxy, {});
-    eq([gpu.mode, gpu.available], [null, false], 'stale GpuModeSource async reply is ignored');
-    gpu._proxy = null;
-    gpu.destroy();
+    const {default: Gio} = await import('gi://Gio');
+    const tmp = GLib.dir_make_tmp('asusius-sysfs-gpu-XXXXXX');
+    const arm = `${tmp}/sys/class/firmware-attributes/asus-armoury/attributes`;
+    GLib.mkdir_with_parents(`${arm}/gpu_mux_mode`, 0o700);
+    GLib.mkdir_with_parents(`${arm}/dgpu_disable`, 0o700);
+    GLib.file_set_contents(`${arm}/gpu_mux_mode/current_value`, '1\n');
+    GLib.file_set_contents(`${arm}/dgpu_disable/current_value`, '0\n');
+
+    const sg = new D.SysfsGpuSource(tmp);
+    const waitTick = () => new Promise(res => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => { res(); return GLib.SOURCE_REMOVE; }));
+    await waitTick();
+    eq([sg.available, sg.mode], [true, 0], 'SysfsGpuSource maps mux=1, dis=0 -> Hybrid (0)');
+
+    GLib.file_set_contents(`${arm}/dgpu_disable/current_value`, '1\n');
+    sg.refresh();
+    await waitTick();
+    eq([sg.available, sg.mode], [true, 1], 'SysfsGpuSource maps mux=1, dis=1 -> Integrated (1)');
+
+    GLib.file_set_contents(`${arm}/gpu_mux_mode/current_value`, '0\n');
+    sg.refresh();
+    await waitTick();
+    eq([sg.available, sg.mode], [true, 5], 'SysfsGpuSource maps mux=0 -> Dedicated MUX (5)');
+
+    sg.destroy();
+    ok(!sg.available && sg.mode === null && sg.size === 0, 'SysfsGpuSource destroy clears state');
+
+    for (const p of [
+        `${arm}/gpu_mux_mode/current_value`,
+        `${arm}/dgpu_disable/current_value`,
+        `${arm}/gpu_mux_mode`,
+        `${arm}/dgpu_disable`,
+        arm,
+        `${tmp}/sys/class/firmware-attributes/asus-armoury`,
+        `${tmp}/sys/class/firmware-attributes`,
+        `${tmp}/sys/class`,
+        `${tmp}/sys`,
+        tmp,
+    ]) {
+        try { Gio.File.new_for_path(p).delete(null); } catch {}
+    }
 }
 
-// --- GpuModeModel prefers cardwire and falls back to legacy supergfxd ---
+// --- GpuModeModel prefers cardwire and falls back to native direct /sys ---
 {
     class FakeGpu extends P.Emitter {
         constructor(available, mode) {
             super();
             this.available = available;
             this.mode = mode;
+            this.refreshes = 0;
             this.destroyed = false;
+        }
+        refresh() {
+            this.refreshes++;
         }
         destroy() {
             this.destroyed = true;
@@ -320,20 +353,24 @@ ok(sources.every(s => s.size === 0 && s._watchId === 0 && s._proxy === null), 'd
     const sg = new FakeGpu(true, 0);
     const gm = new P.GpuModeModel([
         {name: 'cardwire', source: cw, labelFn: P.cardwireModeName},
-        {name: 'supergfxd', source: sg, labelFn: P.gpuModeName},
+        {name: 'sysfs', source: sg, labelFn: P.gpuModeName},
     ]);
     let gpuEvents = 0;
     const subId = gm.connect(() => gpuEvents++);
-    eq([gm.backend, gm.modeName, gm.legacy], ['cardwire', 'Smart', false], 'cardwire preferred over supergfxd');
+    eq([gm.backend, gm.modeName, gm.legacy], ['cardwire', 'Smart', false], 'cardwire preferred over sysfs');
+    gm.refresh();
+    eq([cw.refreshes, sg.refreshes], [1, 1], 'GpuModeModel.refresh delegates to sources');
     cw.available = false;
     cw.emit();
-    eq([gm.backend, gm.modeName, gm.legacy, gpuEvents], ['supergfxd', 'Hybrid', true, 1], 'fallback to legacy supergfxd');
+    eq([gm.backend, gm.modeName, gm.legacy, gpuEvents], ['sysfs', 'Hybrid', false, 1], 'fallback to native sysfs');
     cw.available = true;
     cw.mode = 0;
     cw.emit();
     eq([gm.backend, gm.modeName, gm.legacy], ['cardwire', 'Integrated', false], 'cardwire recovery');
     gm.disconnect(subId);
     gm.destroy();
+    gm.refresh();
+    eq([cw.refreshes, sg.refreshes], [1, 1], 'GpuModeModel.refresh is no-op after destroy');
     ok(cw.destroyed && sg.destroyed && cw.size === 0 && sg.size === 0 && gm.size === 0, 'GpuModeModel cleaned up');
 }
 

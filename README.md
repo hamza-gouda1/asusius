@@ -86,7 +86,7 @@ Hardware-tested by the author on **ASUS TUF Gaming F16 (`FX608JHR`)**, Ubuntu 24
   key / drag editing, apply / revert / factory reset.
 - **GPU Mode & dGPU Sleep Assistant**: Instant, rebootless switching (`Integrated` / `Hybrid` /
   `Smart` / `Manual`) via **`cardwire`** (`org.opengamingcollective.cardwire`, eBPF LSM), with
-  automatic fallback to legacy **`supergfxd`** (`Integrated` / `Hybrid` / `Ultimate`) when
+  automatic fallback to Asusius's native direct `/sys` firmware switching (`Integrated` / `Hybrid` / `Ultimate`) when
   `cardwire` is absent. Inspect calm `D3cold` sleeping state without waking the GPU and classify
   wake culprits (`mutter`, user apps) with guided Sleep Assistant actions (`asusius culprits`).
 - **Display**: Per-monitor selector on multi-display setups, **automatic AC / battery refresh rate
@@ -139,7 +139,7 @@ Hardware-tested by the author on **ASUS TUF Gaming F16 (`FX608JHR`)**, Ubuntu 24
   `Alt+1–9` quick Monitor jumps, `asusius doctor [--hardware-report]`, and one-click anonymised
   JSON/Markdown snapshots on **About**.
 - **GNOME Quick Settings & Touchpad Gestures**: Top-bar profile toggle with `Fn+F5` OSD
-  sync, GPU mode (`cardwire` / legacy `supergfxd`) & charge limit readouts, and 3/4/5-finger swipe,
+  sync, GPU mode (`cardwire` / direct `/sys`) & charge limit readouts, and 3/4/5-finger swipe,
   pinch, rotation, and instant 4/5-finger tap bindings ([GESTURES.md](docs/GESTURES.md)).
 
 <p align="center">
@@ -157,7 +157,7 @@ drop-in replacement. "Partial" means present but narrower than the original.
 | Performance profiles | yes | yes | yes (profiles + custom coordinated presets) |
 | PPT power limits | yes | yes | yes, when firmware exposes bounds (see limitations) |
 | Fan curves | yes | yes | yes (8-point per profile/fan + draft overlay & verify) |
-| GPU mode (Eco / Standard / Ultimate) | yes | yes | yes (`cardwire` rebootless, legacy `supergfxd` fallback) + wake-culprit finder |
+| GPU mode (Eco / Standard / Ultimate) | yes | yes | yes (`cardwire` rebootless, native direct `/sys` fallback) + wake-culprit finder |
 | Charge limit | yes | yes | yes (+ one-shot 100%, wear trend & efficiency analytics) |
 | Display refresh & VRR | yes | yes | yes (auto AC/battery refresh rate + GNOME VRR) |
 | Keyboard RGB effects | yes (Aura Sync) | yes | partial: single-zone hardware + 10 daemon effects; no per-key RGB |
@@ -193,8 +193,7 @@ Development without hardware: `ASUSIUS_FAKE_WORLD=1 asusius-gui` or
 - Keyboard: per-key RGB is not supported. Hardware effects are single-zone, and software effects
   write one colour across the deck through `asusiusd`. Firmware hardware Breathe displays one colour
   only on TUF, so Two-colour Breathe uses the software two-colour gradient engine instead.
-- GPU mode switching is instant and rebootless with `cardwire` (eBPF LSM). The legacy `supergfxd`
-  fallback requires a log-out or reboot depending on the target mode.
+- GPU mode switching is instant and rebootless with `cardwire` (eBPF LSM). When `cardwire` is absent, Asusius switches firmware modes (`gpu_mux_mode` / `dgpu_disable`) directly via `/sys` and `asusius-helper` (restart required).
 - The Quick Settings extension targets GNOME Shell 45–49 (hardware-tested on GNOME Shell 46); X11
   and other laptop models remain community-reported.
 - Real `fwupd` firmware flashing is never executed automatically in tests; verified `fwupd` updates
@@ -254,7 +253,7 @@ Six-crate Rust workspace (`asusius-core`, `asusius-sys`, `asusius-helper`, `asus
                                        |
      +---------------------------------+---------------------------------+
  sysfs / proc / disk              D-Bus (cardwire / legacy         Optional asusd (older kernels,
- (primary on 6.12+ kernels)       supergfxd, PPD, UPower)          ROG per-key / AniMe / Slash)
+ (primary on 6.12+ kernels)       PPD, UPower)                     ROG per-key / AniMe / Slash)
                                        |
                   direct write -> EACCES -> pkexec asusius-helper (0-unsafe static Rust)
 ```
@@ -293,7 +292,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/UI.md](docs/UI.md).
 ## Credits and license
 
 Written by Hamza Gouda. Built on the work of the [OpenGamingCollective/cardwire](https://github.com/OpenGamingCollective/cardwire)
-and asus-linux (`asusd`, legacy `supergfxd`) projects and the kernel's `asus-wmi` and `asus-armoury`
+and asus-linux (`asusd`) projects and the kernel's `asus-wmi` and `asus-armoury`
 drivers; this project is not affiliated with ASUS. Version 3 or, at your option, any later version
 (SPDX: GPL-3.0-or-later). See [LICENSE](LICENSE).
 

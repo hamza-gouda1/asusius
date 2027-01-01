@@ -19,7 +19,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
 import {
-    AsusdProfileSource, CardwireGpuSource, GpuModeSource, PpdProfileSource,
+    AsusdProfileSource, CardwireGpuSource, PpdProfileSource, SysfsGpuSource,
 } from './dbus.js';
 import {GestureWatcher, shellActions} from './gestures.js';
 import {createGestureInput} from './gesture_input.js';
@@ -219,15 +219,14 @@ class AsusiusProfileToggle extends QuickMenuToggle {
             [this._asusd, this._asusd.connect(() => this.sync())],
             [this._gpu, this._gpu.connect(() => this.sync())],
         ];
-        if (this._daemonFallback) {
+        if (this._daemonFallback)
             this._ids.push([this._daemonFallback, this._daemonFallback.connect(() => this.sync())]);
-            this._menuOpenId = this.menu.connect('open-state-changed', (_m, open) => {
-                if (open && this._daemonFallback)
-                    this._daemonFallback.refreshFallback();
-            });
-        } else {
-            this._menuOpenId = 0;
-        }
+        this._menuOpenId = this.menu.connect('open-state-changed', (_m, open) => {
+            if (!open)
+                return;
+            this._daemonFallback?.refreshFallback();
+            this._gpu?.refresh?.();
+        });
         this.sync();
     }
 
@@ -342,9 +341,10 @@ export default class AsusiusQuickExtension extends Extension {
             // Lazy fallback: read status.json without spinning an idle reconnect loop.
             this._daemonFallback = createDaemonIpcSource({autoConnect: false});
             this._daemonFallback.refreshFallback();
+            this._sysfsGpu = new SysfsGpuSource();
             this._gpu = new GpuModeModel([
                 {name: 'cardwire', source: new CardwireGpuSource(), labelFn: cardwireModeName},
-                {name: 'supergfxd', source: new GpuModeSource(), labelFn: gpuModeName},
+                {name: 'sysfs', source: this._sysfsGpu, labelFn: gpuModeName},
             ]);
             this._model = new ProfileModel([
                 {name: 'ppd', source: this._ppd},
@@ -474,6 +474,7 @@ export default class AsusiusQuickExtension extends Extension {
         this._daemonFallback = null;
         this._gpu?.destroy();
         this._gpu = null;
+        this._sysfsGpu = null;
         this._asusd?.destroy();
         this._asusd = null;
         this._ppd?.destroy();

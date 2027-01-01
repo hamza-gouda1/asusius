@@ -12,7 +12,6 @@ license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'cairo' 'pango' 'hicolor-icon-theme' 'polkit')
 optdepends=('asusctl: optional fallback for older kernels, ROG per-key RGB, AniMe Matrix, or Slash Lighting via asusd'
             'cardwire: instant rebootless GPU mode switching via cardwired'
-            'supergfxctl: legacy GPU mode switching fallback through supergfxd'
             'gnome-shell: Quick Settings profile toggle and multi-finger touchpad gestures'
             'power-profiles-daemon: Quick Settings profile switching over kernel platform_profile'
             'fwupd: firmware update checks and staging in the Updates page'

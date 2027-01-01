@@ -102,7 +102,7 @@ Graph axes use unit-first Extended Wilkinson stepping (`BinaryBytes`, `DecimalBi
 total, temperatures 20 to 100 °C (rounded in °F), fans 0 to 7k rpm; rates, clocks, and power start
 from a generous minimum span with asymmetric hysteresis (immediate scale-up with 12 % headroom, scale-down when window peak stays below 45 %). The time axis is right-anchored and fixed (consistent sexagesimal ticks plus a warm-up `"Collecting · Xs / Ym"` pill during cold start).
 
-Laptop: Performance (3-card firmware profile triad, `"What controls this?"` policy explainer, `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Smart / Manual instant rebootless switching via `cardwire`, or legacy `supergfxd` fallback with Integrated / Hybrid / Ultimate;
+Laptop: Performance (3-card firmware profile triad, `"What controls this?"` policy explainer, `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Smart / Manual instant rebootless switching via `cardwire`, or native Asusius direct `/sys` fallback with Integrated / Hybrid / Ultimate;
 pending-restart banner; collapsed sleeping dGPU summary),
 Display (per-monitor selector, refresh rate, AC/Battery automatic refresh-rate rules, panel overdrive, GNOME VRR switch), Touchpad & gestures (touchpad
 send-events, tap to click, natural scrolling, **Pointer speed**, click method; swipe and pinch bindings
@@ -131,8 +131,8 @@ D-Bus names and signatures: `asusd` 6.3.5 (`SetFanCurve(u, (s, (yyyyyyyy), (yyyy
 `org.opengamingcollective.cardwire` at `/org/opengamingcollective/cardwire`
 (`org.opengamingcollective.cardwire.Mode`: `AvailableModes() -> au`, read/write `Mode: u`
 where `0 = Integrated`, `1 = Hybrid`, `2 = Manual`, `3 = Smart`;
-`org.opengamingcollective.cardwire.Manager`: `Status()`), and legacy `supergfxd` fallback
-(`SetMode(u) -> u`, `PendingMode`, `PendingUserAction`, `Power`, `Supported`). The keyboard
+`org.opengamingcollective.cardwire.Manager`: `Status()`), with native direct `/sys` fallback
+(`gpu_mux_mode` / `dgpu_disable` via `asusius-helper`) when `cardwire` is absent. The keyboard
 `LedModeData`/`Brightness` writes were run against asusd 6.3.5 on the FX608JHR (byte-identical
 to `asusctl aura effect`, read back after each Apply); the other write calls have only been
 tested against a recording transport.

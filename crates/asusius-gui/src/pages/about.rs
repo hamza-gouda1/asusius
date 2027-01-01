@@ -71,7 +71,7 @@ fn cap_backends(c: Capability, fake_world: bool) -> (&'static str, &'static str)
             "charge_control_end_threshold; optional asusd fallback",
         ),
         Capability::BatteryHealth => ("Direct sysfs", "power_supply"),
-        Capability::GpuMode => ("cardwire / legacy supergfxd", "asus-armoury reboot MUX"),
+        Capability::GpuMode => ("cardwire / Asusius direct /sys", "asus-armoury reboot MUX"),
         Capability::KbdBrightness => (
             "Direct sysfs",
             "asus::kbd_backlight; optional asusd fallback",

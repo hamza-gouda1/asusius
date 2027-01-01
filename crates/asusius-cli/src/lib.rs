@@ -1307,6 +1307,8 @@ pub fn probe_capabilities_live(
                 } else {
                     "sysfs"
                 }
+            } else if *k == Capability::GpuMode {
+                "Asusius direct /sys"
             } else {
                 "sysfs"
             };
@@ -1483,7 +1485,6 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
         tools = json!({
             "asusctl": probe_cmd_first_line("asusctl", &["--version"], ctx),
             "cardwire": probe_cmd_first_line("cardwire", &["--version"], ctx),
-            "supergfxctl": probe_cmd_first_line("supergfxctl", &["--version"], ctx),
             "gnome_shell": probe_cmd_first_line("gnome-shell", &["--version"], ctx),
             "polkit_helper": helper_path,
             "helper_status": helper_status,
@@ -1503,7 +1504,6 @@ pub fn build_hardware_report(sysfs: &SysfsBackend, ctx: &RedactContext) -> Value
             "services": {
                 "asusd": asusd_active,
                 "cardwired": probe_systemctl_active("cardwired.service", false),
-                "supergfxd": probe_systemctl_active("supergfxd.service", false),
                 "power_profiles": ppd_active,
                 "asusiusd": probe_systemctl_active("asusiusd.service", true),
             }
@@ -1872,19 +1872,17 @@ fn run_doctor(dargs: DoctorArgs, sysfs: &SysfsBackend, as_json: bool) -> (i32, S
         let opt_s =
             |k: &str| -> &str { tools.get(k).and_then(|v| v.as_str()).unwrap_or("missing") };
         lines.push(format!(
-            "Tools: asusctl(optional)={} | cardwire={} | supergfxctl(legacy)={} | gnome-shell={}",
+            "Tools: asusctl(optional)={} | cardwire={} | gnome-shell={}",
             opt_s("asusctl"),
             opt_s("cardwire"),
-            opt_s("supergfxctl"),
             opt_s("gnome_shell")
         ));
         if let Some(svcs) = tools.get("services").and_then(|v| v.as_object()) {
             let s_opt = |k: &str| -> &str { svcs.get(k).and_then(|v| v.as_str()).unwrap_or("?") };
             lines.push(format!(
-                "Services: asusd(optional)={} | cardwired={} | supergfxd(legacy)={} | ppd={} | asusiusd={}",
+                "Services: asusd(optional)={} | cardwired={} | ppd={} | asusiusd={}",
                 s_opt("asusd"),
                 s_opt("cardwired"),
-                s_opt("supergfxd"),
                 s_opt("power_profiles"),
                 s_opt("asusiusd")
             ));

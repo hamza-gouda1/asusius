@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Hamza Gouda
 //
-// System-bus sources built on Gio.DBusProxy. Everything is asynchronous, so the
-// shell never blocks on asusd, cardwire, supergfxd or power-profiles-daemon.
+// System-bus sources built on Gio.DBusProxy and direct async sysfs. Everything is asynchronous, so the
+// shell never blocks on asusd, cardwire, sysfs or power-profiles-daemon.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -21,7 +21,6 @@ const PPD_HADESS_PATH = '/net/hadess/PowerProfiles';
 const CARDWIRE = 'org.opengamingcollective.cardwire';
 const CARDWIRE_PATH = '/org/opengamingcollective/cardwire';
 const CARDWIRE_MODE_IFACE = 'org.opengamingcollective.cardwire.Mode';
-const SUPERGFX = 'org.supergfxctl.Daemon';
 
 /**
  * Watches one bus name and keeps a proxy to one object while it is owned.
@@ -293,46 +292,109 @@ export class CardwireGpuSource extends ProxySource {
     }
 }
 
-/** Legacy supergfxd current mode (method call, refreshed on its NotifyGfx signal). */
-export class GpuModeSource extends ProxySource {
-    constructor() {
-        super(SUPERGFX, '/org/supergfxctl/Gfx', SUPERGFX);
+/**
+ * Native Asusius direct /sys GPU mode reader (asus-armoury / asus-nb-wmi).
+ * Reads gpu_mux_mode and dgpu_disable asynchronously without D-Bus daemons.
+ */
+export class SysfsGpuSource extends Emitter {
+    constructor(root = '') {
+        super();
+        this._root = root.replace(/\/+$/, '');
+        this.available = false;
         this.mode = null;
+        this._destroyed = false;
+        this._generation = 0;
+        this._cancellable = new Gio.Cancellable();
+        this.refresh();
     }
 
-    _read() {
-        this._fetch();
-        return this.mode !== null;
-    }
-
-    _fetch() {
-        const proxy = this._proxy;
-        if (!proxy || this._destroyed)
-            return;
+    _readIntAsync(relPaths, done) {
+        let idx = 0;
         const generation = this._generation;
-        proxy.call('Mode', null, Gio.DBusCallFlags.NONE, 3000, this._cancellable,
-            (p, res) => {
+        const tryNext = () => {
+            if (this._destroyed || generation !== this._generation)
+                return;
+            if (idx >= relPaths.length) {
+                done(null);
+                return;
+            }
+            const fullPath = `${this._root}${relPaths[idx++]}`;
+            const file = Gio.File.new_for_path(fullPath);
+            file.load_contents_async(this._cancellable, (f, res) => {
+                if (this._destroyed || generation !== this._generation)
+                    return;
                 try {
-                    const mode = p.call_finish(res).deepUnpack()[0];
-                    if (this._destroyed || generation !== this._generation || this._proxy !== proxy)
-                        return;
-                    if (mode !== this.mode) {
-                        this.mode = mode;
-                        this.available = true;
-                        this.emit();
+                    const [ok, bytes] = f.load_contents_finish(res);
+                    if (ok && bytes) {
+                        const text = new TextDecoder('utf-8').decode(bytes).trim();
+                        if (/^-?\d+$/.test(text)) {
+                            done(parseInt(text, 10));
+                            return;
+                        }
                     }
                 } catch {
-                    // Not fatal: the readout just stays hidden.
+                    // Missing or unreadable sysfs path — try fallback.
                 }
+                tryNext();
             });
+        };
+        tryNext();
     }
 
-    _signal(name) {
-        if (name === 'NotifyGfx')
-            this._fetch();
+    refresh() {
+        if (this._destroyed)
+            return;
+        const generation = ++this._generation;
+        const muxPaths = [
+            '/sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode/current_value',
+            '/sys/devices/platform/asus-nb-wmi/gpu_mux_mode',
+        ];
+        const disPaths = [
+            '/sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable/current_value',
+            '/sys/devices/platform/asus-nb-wmi/dgpu_disable',
+        ];
+        let mux = undefined;
+        let dis = undefined;
+        const finalize = () => {
+            if (this._destroyed || generation !== this._generation)
+                return;
+            if (mux === undefined || dis === undefined)
+                return;
+            let nextAvail = false;
+            let nextMode = null;
+            if (mux !== null || dis !== null) {
+                nextAvail = true;
+                if (mux === 0)
+                    nextMode = 5; // Dedicated (MUX)
+                else if (dis === 1)
+                    nextMode = 1; // Integrated
+                else
+                    nextMode = 0; // Hybrid
+            }
+            if (nextAvail !== this.available || nextMode !== this.mode) {
+                this.available = nextAvail;
+                this.mode = nextMode;
+                this.emit();
+            }
+        };
+        this._readIntAsync(muxPaths, v => {
+            mux = v;
+            finalize();
+        });
+        this._readIntAsync(disPaths, v => {
+            dis = v;
+            finalize();
+        });
     }
 
-    _reset() {
+    destroy() {
+        if (this._destroyed)
+            return;
+        this._destroyed = true;
+        this._generation++;
+        this._cancellable.cancel();
+        this.available = false;
         this.mode = null;
+        this.clear();
     }
 }

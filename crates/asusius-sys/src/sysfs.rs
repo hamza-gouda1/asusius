@@ -1291,6 +1291,106 @@ impl SysfsBackend {
             .map(|v| v != 0)
     }
 
+    /// Return whether firmware `/sys` exposes `gpu_mux_mode` or `dgpu_disable`.
+    pub fn has_gpu_mode_control(&self) -> bool {
+        self.get_gpu_mux_mode().is_some() || self.get_dgpu_disable().is_some()
+    }
+
+    /// Read GPU mode status directly from firmware `/sys` (`asus-armoury` / `asus-nb-wmi`).
+    pub fn get_gpu_status(&self) -> Result<asusius_core::models::GpuStatus> {
+        use asusius_core::models::{GpuAction, GpuBackend, GpuMode, GpuStatus};
+
+        let mux = self.get_gpu_mux_mode();
+        let dgpu_dis = self.get_dgpu_disable();
+        if mux.is_none() && dgpu_dis.is_none() {
+            return Err(AsusiusError::BackendUnavailable(
+                "no firmware gpu_mux_mode or dgpu_disable sysfs attribute found".into(),
+            ));
+        }
+
+        let mut supported = Vec::new();
+        if dgpu_dis.is_some() {
+            supported.push(GpuMode::Integrated);
+        }
+        supported.push(GpuMode::Hybrid);
+        if mux.is_some() {
+            supported.push(GpuMode::AsusMuxDgpu);
+        }
+
+        let mode = if mux == Some(0) {
+            GpuMode::AsusMuxDgpu
+        } else if dgpu_dis == Some(1) {
+            GpuMode::Integrated
+        } else {
+            GpuMode::Hybrid
+        };
+
+        let pending_action = if self.armoury_pending_reboot() == Some(true) {
+            Some(GpuAction::Reboot)
+        } else {
+            None
+        };
+        let dgpu_power = read_dgpu_runtime_power_under(&self.p("sys/bus/pci/devices"));
+
+        Ok(GpuStatus {
+            mode,
+            supported,
+            pending_mode: None,
+            pending_action,
+            dgpu_power,
+            backend: GpuBackend::Sysfs,
+        })
+    }
+
+    /// Switch GPU mode directly via firmware `/sys` (`asus-armoury` / `asus-nb-wmi`).
+    pub fn set_gpu_mode(
+        &self,
+        mode: asusius_core::models::GpuMode,
+    ) -> Result<asusius_core::models::GpuAction> {
+        use asusius_core::models::{GpuAction, GpuMode};
+
+        let st = self.get_gpu_status()?;
+        if !st.supported.contains(&mode) {
+            return Err(AsusiusError::Validation(format!(
+                "GPU mode '{}' is not supported by firmware /sys attributes",
+                mode.as_str()
+            )));
+        }
+        if st.mode == mode {
+            return Ok(GpuAction::Nothing);
+        }
+
+        match mode {
+            GpuMode::Integrated => {
+                if self.get_gpu_mux_mode() == Some(0) {
+                    self.set_attribute("gpu_mux_mode", 1)?;
+                }
+                self.set_attribute("dgpu_disable", 1)?;
+            }
+            GpuMode::Hybrid => {
+                if self.get_dgpu_disable() == Some(1) {
+                    self.set_attribute("dgpu_disable", 0)?;
+                }
+                if self.get_gpu_mux_mode() == Some(0) {
+                    self.set_attribute("gpu_mux_mode", 1)?;
+                }
+            }
+            GpuMode::AsusMuxDgpu => {
+                if self.get_dgpu_disable() == Some(1) {
+                    self.set_attribute("dgpu_disable", 0)?;
+                }
+                self.set_attribute("gpu_mux_mode", 0)?;
+            }
+            _ => {
+                return Err(AsusiusError::Validation(format!(
+                    "GPU mode '{}' is not supported by firmware /sys attributes",
+                    mode.as_str()
+                )));
+            }
+        }
+        Ok(GpuAction::Reboot)
+    }
+
     pub fn get_battery_threshold(&self) -> Result<i64> {
         let bat = self
             .battery_dir()
@@ -2301,6 +2401,34 @@ pub fn populate_fake_world_root(root: &Path) -> Result<()> {
         "suspended\n",
     )?;
     Ok(())
+}
+
+/// Read the discrete NVIDIA GPU runtime PM status without waking a D3cold device.
+pub fn read_dgpu_runtime_power_under(pci_devices_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(pci_devices_dir).ok()?;
+    let mut devs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    devs.sort();
+    for dev in devs {
+        let Ok(vendor) = fs::read_to_string(dev.join("vendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case("0x10de") {
+            continue;
+        }
+        if let Ok(rt) = fs::read_to_string(dev.join("power/runtime_status")) {
+            let s = rt.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+        if let Ok(ps) = fs::read_to_string(dev.join("power_state")) {
+            let s = ps.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

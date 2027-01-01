@@ -827,7 +827,6 @@ fn sysusers_group_and_helper_permissions_parity_across_distros() {
     for sugg in [
         "asusctl",
         "cardwire",
-        "supergfxctl",
         "power-profiles-daemon",
         "fwupd",
         "flatpak",
@@ -837,6 +836,10 @@ fn sysusers_group_and_helper_permissions_parity_across_distros() {
             "deb/control missing Suggests {sugg}"
         );
     }
+    assert!(
+        !deb_ctrl.contains("supergfxctl"),
+        "abandoned supergfxctl must not appear in deb/control"
+    );
 
     let arch_install = read_repo("packaging/arch/asusius.install");
     assert!(
@@ -952,11 +955,11 @@ data = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert data["id"] == "io.github.hamzagouda.Asusius"
 assert data["command"] == "asusius-gui"
 args = set(data["finish-args"])
+assert "--system-talk-name=org.supergfxctl.Daemon" not in args, "abandoned supergfxd must not be requested"
 
 system_services = [
     "xyz.ljones.Asusd",
     "org.opengamingcollective.cardwire",
-    "org.supergfxctl.Daemon",
     "org.freedesktop.UPower",
     "org.freedesktop.UPower.PowerProfiles",
     "net.hadess.PowerProfiles",
