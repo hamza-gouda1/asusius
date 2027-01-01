@@ -13,6 +13,7 @@ pub mod palette;
 pub mod prefs;
 #[cfg(feature = "qa")]
 pub mod qa;
+pub mod review;
 pub mod runtime;
 pub mod shell;
 pub mod theme;

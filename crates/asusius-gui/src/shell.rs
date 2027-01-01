@@ -314,6 +314,13 @@ fn init_app_theme_and_actions(
 }
 
 pub fn build_application(initial_page: Option<String>) -> adw::Application {
+    build_application_with_review(initial_page, crate::review::ReviewLaunchConfig::default())
+}
+
+pub fn build_application_with_review(
+    initial_page: Option<String>,
+    review_cfg: crate::review::ReviewLaunchConfig,
+) -> adw::Application {
     let app = adw::Application::builder().application_id(APP_ID).build();
 
     let init_page = Rc::new(RefCell::new(initial_page));
@@ -376,6 +383,37 @@ pub fn build_application(initial_page: Option<String>) -> adw::Application {
             .filter(|k| find_nav_entry(k).is_some())
             .unwrap_or_else(|| "dashboard".to_string());
         let (win, st) = build_main_window_internal(app, &target);
+        if review_cfg.enabled {
+            let toast_ov = st.borrow().toast_overlay.clone();
+            let stack = st.borrow().stack.clone();
+            let st_get = Rc::downgrade(&st);
+            let get_page = Rc::new(move || {
+                st_get
+                    .upgrade()
+                    .map(|s| {
+                        let b = s.borrow();
+                        let key = b.active_key.clone();
+                        let title = b
+                            .page_titles
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| key.clone());
+                        (key, title)
+                    })
+                    .unwrap_or_else(|| ("dashboard".into(), "Dashboard".into()))
+            });
+            let st_nav = Rc::downgrade(&st);
+            let nav_fn = Rc::new(move |key: &str| {
+                if let Some(s) = st_nav.upgrade() {
+                    navigate_to(&s, key);
+                }
+            });
+            let file = review_cfg
+                .file
+                .clone()
+                .unwrap_or_else(crate::review::default_review_file_path);
+            crate::review::attach_review_overlay(&win, &toast_ov, &stack, get_page, nav_fn, file);
+        }
         active_states.borrow_mut().retain(|w| w.strong_count() > 0);
         active_states.borrow_mut().push(Rc::downgrade(&st));
         win.present();

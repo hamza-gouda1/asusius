@@ -1,0 +1,1171 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) Hamza Gouda
+
+#![forbid(unsafe_code)]
+#![deny(clippy::all)]
+
+//! Opt-in live click-to-highlight UI review & comment mode (`--review` or `ASUSIUS_REVIEW=1`).
+//! Zero widgets, handlers, or overhead are created when disabled.
+
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::theme::{is_dark, new_layout, sans_font_desc};
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewLaunchConfig {
+    pub enabled: bool,
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCategory {
+    Fix,
+    Design,
+    Copy,
+    Bug,
+}
+
+impl ReviewCategory {
+    pub const ALL: [Self; 4] = [Self::Fix, Self::Design, Self::Copy, Self::Bug];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fix => "Fix",
+            Self::Design => "Design",
+            Self::Copy => "Copy",
+            Self::Bug => "Bug",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewNote {
+    pub id: usize,
+    pub page_key: String,
+    pub page_title: String,
+    pub source_hint: String,
+    pub widget_type: String,
+    pub widget_name: String,
+    pub css_classes: Vec<String>,
+    pub text_snippet: String,
+    pub widget_path: String,
+    pub bounds: [i32; 4],
+    pub window_size: [i32; 2],
+    pub color_scheme: String,
+    pub category: ReviewCategory,
+    pub comment: String,
+}
+
+pub fn default_review_file_path() -> PathBuf {
+    if Path::new("Cargo.toml").is_file() && Path::new("crates/asusius-gui").is_dir() {
+        PathBuf::from("build/review-notes.md")
+    } else {
+        asusius_core::config::state_dir().join("review-notes.md")
+    }
+}
+
+pub fn sidecar_json_path(md_path: &Path) -> PathBuf {
+    let mut out = md_path.to_path_buf();
+    out.set_extension("json");
+    out
+}
+
+pub fn page_source_hint(page_key: &str, widget_path: &str) -> &'static str {
+    let path_low = widget_path.to_ascii_lowercase();
+    if path_low.contains("navigation-sidebar")
+        || path_low.contains("sidebar-brand")
+        || path_low.contains("headerbar")
+    {
+        return "crates/asusius-gui/src/shell.rs";
+    }
+    match page_key {
+        "dashboard" => "crates/asusius-gui/src/pages/dashboard.rs",
+        "processes" => "crates/asusius-gui/src/pages/processes.rs",
+        "services" => "crates/asusius-gui/src/pages/services.rs",
+        "cpu" => "crates/asusius-gui/src/pages/cpu.rs",
+        "memory" => "crates/asusius-gui/src/pages/memory.rs",
+        "dgpu" => "crates/asusius-gui/src/pages/dgpu.rs",
+        "igpu" => "crates/asusius-gui/src/pages/igpu.rs",
+        "fanmon" => "crates/asusius-gui/src/pages/fanmon.rs",
+        "storage" => "crates/asusius-gui/src/pages/storage.rs",
+        "network" => "crates/asusius-gui/src/pages/network.rs",
+        "performance" => "crates/asusius-gui/src/pages/performance.rs",
+        "fans" => "crates/asusius-gui/src/pages/fans.rs",
+        "gpu" => "crates/asusius-gui/src/pages/gpu.rs",
+        "display" => "crates/asusius-gui/src/pages/display.rs",
+        "gestures" => "crates/asusius-gui/src/pages/gestures.rs",
+        "battery" => "crates/asusius-gui/src/pages/battery.rs",
+        "keyboard" => "crates/asusius-gui/src/pages/keyboard.rs",
+        "automation" => "crates/asusius-gui/src/pages/automation.rs",
+        "agent" => "crates/asusius-gui/src/pages/agent.rs",
+        "updates" => "crates/asusius-gui/src/pages/updates.rs",
+        "about" => "crates/asusius-gui/src/pages/about.rs",
+        _ => "crates/asusius-gui/src/shell.rs",
+    }
+}
+
+pub fn format_review_markdown(notes: &[ReviewNote]) -> String {
+    let mut out = String::from("# Asusius Live UI Review Notes\n\n");
+    if notes.is_empty() {
+        out.push_str("_No review notes recorded yet._\n");
+        return out;
+    }
+    for n in notes {
+        let [x, y, w, h] = n.bounds;
+        let [ww, wh] = n.window_size;
+        let classes = if n.css_classes.is_empty() {
+            String::new()
+        } else {
+            format!(".{}", n.css_classes.join("."))
+        };
+        let snippet = if n.text_snippet.trim().is_empty() {
+            "(no visible text)".to_string()
+        } else {
+            format!("\"{}\"", n.text_snippet.replace('\n', " "))
+        };
+        out.push_str(&format!(
+            "## #{} [{}] {} (`{}`)\n",
+            n.id,
+            n.category.label(),
+            n.page_title,
+            n.source_hint
+        ));
+        out.push_str(&format!("- **Element:** `{}{}`", n.widget_type, classes));
+        if !n.widget_name.is_empty() && n.widget_name != n.widget_type {
+            out.push_str(&format!(" (`#{}`)", n.widget_name));
+        }
+        out.push('\n');
+        out.push_str(&format!("- **Text:** {snippet}\n"));
+        out.push_str(&format!("- **Path:** `{}`\n", n.widget_path));
+        out.push_str(&format!(
+            "- **Bounds:** `({x}, {y}, {w}×{h})` in `{ww}×{wh}` ({})\n",
+            n.color_scheme
+        ));
+        out.push_str(&format!("- **Comment:** {}\n\n", n.comment.trim()));
+    }
+    out
+}
+
+pub fn load_review_notes(md_path: &Path) -> Vec<ReviewNote> {
+    let json_path = sidecar_json_path(md_path);
+    let Ok(raw) = fs::read_to_string(json_path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_review_notes(md_path: &Path, notes: &[ReviewNote]) -> std::io::Result<()> {
+    if let Some(parent) = md_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(md_path, format_review_markdown(notes))?;
+    let json_path = sidecar_json_path(md_path);
+    let json = serde_json::to_string_pretty(notes).map_err(std::io::Error::other)?;
+    fs::write(json_path, json)?;
+    Ok(())
+}
+
+fn collapse_truncate(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in collapsed.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_widget_text(w: &gtk4::Widget, max_depth: usize) -> String {
+    if let Some(lbl) = w.downcast_ref::<gtk4::Label>() {
+        let t = lbl.text();
+        if !t.trim().is_empty() {
+            return collapse_truncate(&t, 80);
+        }
+    }
+    if let Some(btn) = w.downcast_ref::<gtk4::Button>() {
+        if let Some(t) = btn.label() {
+            if !t.trim().is_empty() {
+                return collapse_truncate(&t, 80);
+            }
+        }
+    }
+    if let Some(row) = w.downcast_ref::<adw::ActionRow>() {
+        let title = row.title();
+        let sub = row.subtitle().unwrap_or_default();
+        let combined = if sub.trim().is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} — {sub}")
+        };
+        if !combined.trim().is_empty() {
+            return collapse_truncate(&combined, 80);
+        }
+    }
+    if let Some(grp) = w.downcast_ref::<adw::PreferencesGroup>() {
+        let t = grp.title();
+        if !t.trim().is_empty() {
+            return collapse_truncate(&t, 80);
+        }
+    }
+    if max_depth == 0 {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = w.first_child();
+    while let Some(child) = cur {
+        if child.is_visible() {
+            let txt = extract_widget_text(&child, max_depth - 1);
+            if !txt.is_empty() && !parts.contains(&txt) {
+                parts.push(txt);
+                if parts.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        cur = child.next_sibling();
+    }
+    collapse_truncate(&parts.join(" · "), 80)
+}
+
+fn widget_descriptor(w: &gtk4::Widget) -> String {
+    let ty = w.type_().name();
+    let classes: Vec<String> = w
+        .css_classes()
+        .into_iter()
+        .map(|s| s.to_string())
+        .filter(|c| !c.is_empty())
+        .take(3)
+        .collect();
+    if classes.is_empty() {
+        ty.to_string()
+    } else {
+        format!("{ty}.{}", classes.join("."))
+    }
+}
+
+fn build_widget_path(w: &gtk4::Widget, stop_at: &gtk4::Widget) -> String {
+    let mut chain = Vec::new();
+    let mut cur = Some(w.clone());
+    while let Some(node) = cur {
+        if &node == stop_at {
+            break;
+        }
+        chain.push(widget_descriptor(&node));
+        if chain.len() >= 6 {
+            break;
+        }
+        cur = node.parent();
+    }
+    chain.reverse();
+    chain.join(" > ")
+}
+
+fn point_in_widget(w: &gtk4::Widget, rel_to: &gtk4::Widget, x: f64, y: f64) -> bool {
+    if let Some(b) = w.compute_bounds(rel_to) {
+        let bx = f64::from(b.x());
+        let by = f64::from(b.y());
+        let bw = f64::from(b.width());
+        let bh = f64::from(b.height());
+        x >= bx && x <= bx + bw && y >= by && y <= by + bh
+    } else {
+        false
+    }
+}
+
+#[derive(Clone)]
+struct PickedTarget {
+    widget_type: String,
+    widget_name: String,
+    css_classes: Vec<String>,
+    text_snippet: String,
+    widget_path: String,
+    source_hint: String,
+    bounds: [i32; 4],
+}
+
+fn pick_target_widget(
+    pick_root: &gtk4::Widget,
+    x: f64,
+    y: f64,
+    depth: usize,
+) -> Option<gtk4::Widget> {
+    let mut target = pick_root.pick(x, y, gtk4::PickFlags::DEFAULT)?;
+    if &target == pick_root {
+        return None;
+    }
+    for _ in 0..depth {
+        let Some(parent) = target.parent() else {
+            break;
+        };
+        if &parent == pick_root {
+            break;
+        }
+        target = parent;
+    }
+    Some(target)
+}
+
+fn snapshot_target(
+    w: &gtk4::Widget,
+    overlay: &gtk4::Widget,
+    page_key: &str,
+) -> Option<PickedTarget> {
+    let b = w.compute_bounds(overlay)?;
+    let css_classes: Vec<String> = w
+        .css_classes()
+        .into_iter()
+        .map(|s| s.to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let widget_path = build_widget_path(w, overlay);
+    let source_hint = page_source_hint(page_key, &widget_path).to_string();
+    Some(PickedTarget {
+        widget_type: w.type_().name().to_string(),
+        widget_name: w.widget_name().to_string(),
+        css_classes,
+        text_snippet: extract_widget_text(w, 3),
+        widget_path,
+        source_hint,
+        bounds: [
+            b.x().round() as i32,
+            b.y().round() as i32,
+            b.width().round().max(1.0) as i32,
+            b.height().round().max(1.0) as i32,
+        ],
+    })
+}
+
+struct ReviewState {
+    pick_mode: Cell<bool>,
+    ancestor_depth: Cell<usize>,
+    last_xy: Cell<Option<(f64, f64)>>,
+    hovered: RefCell<Option<PickedTarget>>,
+    pending_target: RefCell<Option<PickedTarget>>,
+    selected_cat: Cell<ReviewCategory>,
+    notes: RefCell<Vec<ReviewNote>>,
+    next_id: Cell<usize>,
+    review_file: PathBuf,
+}
+
+pub fn attach_review_overlay(
+    win: &adw::ApplicationWindow,
+    toast_overlay: &adw::ToastOverlay,
+    stack: &gtk4::Stack,
+    get_active_page: Rc<dyn Fn() -> (String, String)>,
+    navigate_to: Rc<dyn Fn(&str)>,
+    review_file: PathBuf,
+) {
+    let loaded = load_review_notes(&review_file);
+    let next_id = loaded.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+    let state = Rc::new(ReviewState {
+        pick_mode: Cell::new(false),
+        ancestor_depth: Cell::new(0),
+        last_xy: Cell::new(None),
+        hovered: RefCell::new(None),
+        pending_target: RefCell::new(None),
+        selected_cat: Cell::new(ReviewCategory::Fix),
+        notes: RefCell::new(loaded),
+        next_id: Cell::new(next_id),
+        review_file,
+    });
+
+    let overlay = gtk4::Overlay::new();
+    win.set_content(None::<&gtk4::Widget>);
+    overlay.set_child(Some(toast_overlay));
+    win.set_content(Some(&overlay));
+
+    // Transparent non-interactive drawing layer for highlight box & numbered pins
+    let canvas = gtk4::DrawingArea::new();
+    canvas.set_can_target(false);
+    canvas.set_focusable(false);
+    canvas.set_hexpand(true);
+    canvas.set_vexpand(true);
+    {
+        let st_d = Rc::clone(&state);
+        let get_page_d = Rc::clone(&get_active_page);
+        canvas.set_draw_func(move |_area, cr, width, height| {
+            let dark = is_dark();
+            let (page_key, _) = get_page_d();
+
+            // Draw numbered pins for notes on the active page
+            let notes = st_d.notes.borrow();
+            for note in notes.iter().filter(|n| n.page_key == page_key) {
+                let [x, y, _, _] = note.bounds;
+                let px = f64::from(x).clamp(12.0, (width - 14).max(12) as f64);
+                let py = f64::from(y).clamp(12.0, (height - 14).max(12) as f64);
+                cr.arc(px, py, 10.5, 0.0, std::f64::consts::TAU);
+                if dark {
+                    cr.set_source_rgba(0.824, 0.722, 0.557, 0.96);
+                } else {
+                    cr.set_source_rgba(0.478, 0.122, 0.169, 0.96);
+                }
+                let _ = cr.fill();
+
+                let layout = new_layout(cr);
+                layout.set_font_description(Some(&sans_font_desc(8.0, true)));
+                layout.set_text(&note.id.to_string());
+                let (tw, th) = layout.pixel_size();
+                if dark {
+                    cr.set_source_rgba(0.10, 0.08, 0.075, 1.0);
+                } else {
+                    cr.set_source_rgba(0.98, 0.96, 0.94, 1.0);
+                }
+                cr.move_to(px - f64::from(tw) / 2.0, py - f64::from(th) / 2.0);
+                pangocairo::functions::show_layout(cr, &layout);
+            }
+            drop(notes);
+
+            // Draw hovered widget highlight when Highlight mode is active
+            if !st_d.pick_mode.get() {
+                return;
+            }
+            let Some(ref target) = *st_d.hovered.borrow() else {
+                return;
+            };
+            let [x, y, w, h] = target.bounds;
+            let (fx, fy, fw, fh) = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+            if dark {
+                cr.set_source_rgba(0.824, 0.722, 0.557, 0.14);
+            } else {
+                cr.set_source_rgba(0.478, 0.122, 0.169, 0.11);
+            }
+            cr.rectangle(fx, fy, fw, fh);
+            let _ = cr.fill();
+
+            if dark {
+                cr.set_source_rgba(0.824, 0.722, 0.557, 0.95);
+            } else {
+                cr.set_source_rgba(0.478, 0.122, 0.169, 0.95);
+            }
+            cr.set_line_width(2.0);
+            cr.rectangle(fx + 1.0, fy + 1.0, (fw - 2.0).max(1.0), (fh - 2.0).max(1.0));
+            let _ = cr.stroke();
+
+            // Floating label pill
+            let snippet = if target.text_snippet.is_empty() {
+                String::new()
+            } else {
+                format!(" · \"{}\"", collapse_truncate(&target.text_snippet, 32))
+            };
+            let depth = st_d.ancestor_depth.get();
+            let tag = format!("{} {} [d:{depth}]", target.widget_type, snippet);
+            let layout = new_layout(cr);
+            layout.set_font_description(Some(&sans_font_desc(9.0, false)));
+            layout.set_text(&tag);
+            let (lw, lh) = layout.pixel_size();
+            let pad_x = 8.0;
+            let pad_y = 4.0;
+            let pw = f64::from(lw) + pad_x * 2.0;
+            let ph = f64::from(lh) + pad_y * 2.0;
+            let lx = fx.clamp(6.0, (f64::from(width) - pw - 6.0).max(6.0));
+            let ly = if fy > ph + 6.0 {
+                fy - ph - 4.0
+            } else {
+                (fy + fh + 4.0).min((f64::from(height) - ph - 6.0).max(6.0))
+            };
+            if dark {
+                cr.set_source_rgba(0.11, 0.086, 0.082, 0.95);
+            } else {
+                cr.set_source_rgba(0.10, 0.08, 0.075, 0.92);
+            }
+            cr.rectangle(lx, ly, pw, ph);
+            let _ = cr.fill();
+            cr.set_source_rgba(0.95, 0.93, 0.89, 1.0);
+            cr.move_to(lx + pad_x, ly + pad_y);
+            pangocairo::functions::show_layout(cr, &layout);
+        });
+    }
+    overlay.add_overlay(&canvas);
+
+    {
+        let canvas_w = canvas.downgrade();
+        stack.connect_visible_child_name_notify(move |_| {
+            if let Some(c) = canvas_w.upgrade() {
+                c.queue_draw();
+            }
+        });
+    }
+
+    // Floating Review Bar (bottom-right)
+    let review_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    review_bar.add_css_class("review-bar");
+    review_bar.set_halign(gtk4::Align::End);
+    review_bar.set_valign(gtk4::Align::End);
+    review_bar.set_margin_end(14);
+    review_bar.set_margin_bottom(14);
+
+    let pick_btn = gtk4::ToggleButton::with_label("Highlight");
+    pick_btn.add_css_class("pill-button");
+    pick_btn.set_tooltip_text(Some(
+        "Click any element to highlight and attach a comment (Ctrl+Shift+P). Scroll wheel widens/narrows selection.",
+    ));
+
+    let notes_btn = gtk4::MenuButton::new();
+    notes_btn.add_css_class("pill-button");
+    notes_btn.set_label(&format!("Notes ({})", state.notes.borrow().len()));
+    notes_btn.set_tooltip_text(Some("View, jump to, or delete saved review notes"));
+
+    let copy_btn = gtk4::Button::with_label("Copy");
+    copy_btn.add_css_class("pill-button");
+    copy_btn.set_tooltip_text(Some("Copy all review notes as Markdown to clipboard"));
+
+    review_bar.append(&pick_btn);
+    review_bar.append(&notes_btn);
+    review_bar.append(&copy_btn);
+    overlay.add_overlay(&review_bar);
+
+    let refresh_notes_count = {
+        let st_n = Rc::clone(&state);
+        let nb = notes_btn.clone();
+        let canvas_c = canvas.clone();
+        Rc::new(move || {
+            nb.set_label(&format!("Notes ({})", st_n.notes.borrow().len()));
+            canvas_c.queue_draw();
+        })
+    };
+
+    // Notes list popover
+    let notes_pop = gtk4::Popover::new();
+    let notes_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    notes_box.set_margin_top(10);
+    notes_box.set_margin_bottom(10);
+    notes_box.set_margin_start(10);
+    notes_box.set_margin_end(10);
+    notes_box.set_width_request(360);
+    notes_pop.set_child(Some(&notes_box));
+    notes_btn.set_popover(Some(&notes_pop));
+    {
+        let st_p = Rc::clone(&state);
+        let nb_box = notes_box.clone();
+        let nav_c = Rc::clone(&navigate_to);
+        let ref_c = Rc::clone(&refresh_notes_count);
+        let toast_w = toast_overlay.downgrade();
+        let pop_w = notes_pop.downgrade();
+        notes_pop.connect_show(move |_| {
+            while let Some(ch) = nb_box.first_child() {
+                nb_box.remove(&ch);
+            }
+            let list = st_p.notes.borrow().clone();
+            if list.is_empty() {
+                let empty = gtk4::Label::new(Some(
+                    "No notes yet. Click Highlight (or Ctrl+Shift+P) and click any widget.",
+                ));
+                empty.add_css_class("dim-label");
+                empty.set_wrap(true);
+                empty.set_xalign(0.0);
+                nb_box.append(&empty);
+                return;
+            }
+            let sc = gtk4::ScrolledWindow::new();
+            sc.set_max_content_height(320);
+            sc.set_propagate_natural_height(true);
+            let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+            for note in list {
+                let row = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let title = gtk4::Label::new(Some(&format!(
+                    "#{} [{}] {}",
+                    note.id,
+                    note.category.label(),
+                    note.page_title
+                )));
+                title.add_css_class("heading");
+                title.set_hexpand(true);
+                title.set_xalign(0.0);
+                let go = gtk4::Button::with_label("Open");
+                go.add_css_class("flat");
+                let key_c = note.page_key.clone();
+                let nav_row = Rc::clone(&nav_c);
+                let pop_row = pop_w.clone();
+                go.connect_clicked(move |_| {
+                    nav_row(&key_c);
+                    if let Some(p) = pop_row.upgrade() {
+                        p.popdown();
+                    }
+                });
+                let del = gtk4::Button::with_label("Delete");
+                del.add_css_class("flat");
+                let id_del = note.id;
+                let st_del = Rc::clone(&st_p);
+                let ref_del = Rc::clone(&ref_c);
+                let toast_del = toast_w.clone();
+                let pop_del = pop_w.clone();
+                del.connect_clicked(move |_| {
+                    {
+                        let mut v = st_del.notes.borrow_mut();
+                        v.retain(|n| n.id != id_del);
+                        let _ = save_review_notes(&st_del.review_file, &v);
+                    }
+                    ref_del();
+                    if let Some(t) = toast_del.upgrade() {
+                        t.add_toast(adw::Toast::new(&format!("Deleted review note #{id_del}")));
+                    }
+                    if let Some(p) = pop_del.upgrade() {
+                        p.popdown();
+                    }
+                });
+                top.append(&title);
+                top.append(&go);
+                top.append(&del);
+
+                let desc = gtk4::Label::new(Some(&format!(
+                    "{} — {}",
+                    note.source_hint,
+                    collapse_truncate(&note.comment, 90)
+                )));
+                desc.add_css_class("dim-label");
+                desc.set_wrap(true);
+                desc.set_xalign(0.0);
+                row.append(&top);
+                row.append(&desc);
+                inner.append(&row);
+            }
+            sc.set_child(Some(&inner));
+            nb_box.append(&sc);
+
+            let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let path_lbl = gtk4::Label::new(Some(&st_p.review_file.display().to_string()));
+            path_lbl.add_css_class("dim-label");
+            path_lbl.add_css_class("numeric");
+            path_lbl.set_hexpand(true);
+            path_lbl.set_xalign(0.0);
+            path_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            let clear = gtk4::Button::with_label("Clear all");
+            clear.add_css_class("destructive-action");
+            let st_clr = Rc::clone(&st_p);
+            let ref_clr = Rc::clone(&ref_c);
+            let pop_clr = pop_w.clone();
+            clear.connect_clicked(move |_| {
+                {
+                    let mut v = st_clr.notes.borrow_mut();
+                    v.clear();
+                    let _ = save_review_notes(&st_clr.review_file, &v);
+                }
+                ref_clr();
+                if let Some(p) = pop_clr.upgrade() {
+                    p.popdown();
+                }
+            });
+            foot.append(&path_lbl);
+            foot.append(&clear);
+            nb_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+            nb_box.append(&foot);
+        });
+    }
+
+    // Inline comment popover anchored at the clicked widget bounds
+    let comment_pop = gtk4::Popover::new();
+    comment_pop.set_parent(&overlay);
+    comment_pop.set_autohide(true);
+    let cp_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    cp_box.set_margin_top(12);
+    cp_box.set_margin_bottom(12);
+    cp_box.set_margin_start(12);
+    cp_box.set_margin_end(12);
+    cp_box.set_width_request(340);
+
+    let cp_title = gtk4::Label::new(Some("Review note"));
+    cp_title.add_css_class("heading");
+    cp_title.set_xalign(0.0);
+    let cp_meta = gtk4::Label::new(None);
+    cp_meta.add_css_class("dim-label");
+    cp_meta.set_wrap(true);
+    cp_meta.set_xalign(0.0);
+
+    let cat_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    cat_row.add_css_class("linked");
+    let mut first_cat: Option<gtk4::ToggleButton> = None;
+    for cat in ReviewCategory::ALL {
+        let tb = gtk4::ToggleButton::with_label(cat.label());
+        tb.add_css_class("review-cat-btn");
+        tb.set_hexpand(true);
+        if let Some(ref g) = first_cat {
+            tb.set_group(Some(g));
+        } else {
+            tb.set_active(true);
+            first_cat = Some(tb.clone());
+        }
+        let st_cat = Rc::clone(&state);
+        tb.connect_toggled(move |b| {
+            if b.is_active() {
+                st_cat.selected_cat.set(cat);
+            }
+        });
+        cat_row.append(&tb);
+    }
+
+    let text_view = gtk4::TextView::new();
+    text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+    text_view.set_top_margin(6);
+    text_view.set_bottom_margin(6);
+    text_view.set_left_margin(8);
+    text_view.set_right_margin(8);
+    let tv_scroll = gtk4::ScrolledWindow::new();
+    tv_scroll.set_min_content_height(76);
+    tv_scroll.set_has_frame(true);
+    tv_scroll.set_child(Some(&text_view));
+
+    let cp_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    cp_btns.set_halign(gtk4::Align::End);
+    let cancel_btn = gtk4::Button::with_label("Cancel");
+    let save_btn = gtk4::Button::with_label("Save note");
+    save_btn.add_css_class("suggested-action");
+    cp_btns.append(&cancel_btn);
+    cp_btns.append(&save_btn);
+
+    cp_box.append(&cp_title);
+    cp_box.append(&cp_meta);
+    cp_box.append(&cat_row);
+    cp_box.append(&tv_scroll);
+    cp_box.append(&cp_btns);
+    comment_pop.set_child(Some(&cp_box));
+
+    let do_save = {
+        let st_s = Rc::clone(&state);
+        let tv = text_view.clone();
+        let pop_w = comment_pop.downgrade();
+        let get_page_s = Rc::clone(&get_active_page);
+        let win_w = win.downgrade();
+        let toast_w = toast_overlay.downgrade();
+        let ref_s = Rc::clone(&refresh_notes_count);
+        Rc::new(move || {
+            let buf = tv.buffer();
+            let comment = buf
+                .text(&buf.start_iter(), &buf.end_iter(), false)
+                .trim()
+                .to_string();
+            if comment.is_empty() {
+                if let Some(t) = toast_w.upgrade() {
+                    t.add_toast(adw::Toast::new("Write a short comment before saving"));
+                }
+                return;
+            }
+            let Some(target) = st_s.pending_target.borrow_mut().take() else {
+                return;
+            };
+            let (page_key, page_title) = get_page_s();
+            let id = st_s.next_id.get();
+            st_s.next_id.set(id + 1);
+            let win_size = win_w
+                .upgrade()
+                .map(|w| [w.width(), w.height()])
+                .unwrap_or([0, 0]);
+            let note = ReviewNote {
+                id,
+                page_key,
+                page_title,
+                source_hint: target.source_hint,
+                widget_type: target.widget_type,
+                widget_name: target.widget_name,
+                css_classes: target.css_classes,
+                text_snippet: target.text_snippet,
+                widget_path: target.widget_path,
+                bounds: target.bounds,
+                window_size: win_size,
+                color_scheme: if is_dark() { "dark" } else { "light" }.into(),
+                category: st_s.selected_cat.get(),
+                comment,
+            };
+            let save_res = {
+                let mut v = st_s.notes.borrow_mut();
+                v.push(note);
+                save_review_notes(&st_s.review_file, &v)
+            };
+            buf.set_text("");
+            ref_s();
+            if let Some(p) = pop_w.upgrade() {
+                p.popdown();
+            }
+            if let Some(t) = toast_w.upgrade() {
+                match save_res {
+                    Ok(()) => t.add_toast(adw::Toast::new(&format!(
+                        "Saved #{id} to {}",
+                        st_s.review_file.display()
+                    ))),
+                    Err(e) => t.add_toast(adw::Toast::new(&format!("Failed to save note: {e}"))),
+                }
+            }
+        })
+    };
+
+    {
+        let pop_w = comment_pop.downgrade();
+        cancel_btn.connect_clicked(move |_| {
+            if let Some(p) = pop_w.upgrade() {
+                p.popdown();
+            }
+        });
+    }
+    {
+        let ds = Rc::clone(&do_save);
+        save_btn.connect_clicked(move |_| ds());
+    }
+    // Ctrl+Enter saves immediately from TextView
+    {
+        let key_tv = gtk4::EventControllerKey::new();
+        key_tv.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let ds = Rc::clone(&do_save);
+        key_tv.connect_key_pressed(move |_, key, _, mods| {
+            if mods.contains(gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+            {
+                ds();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        text_view.add_controller(key_tv);
+    }
+
+    // Highlight toggle button
+    {
+        let st_t = Rc::clone(&state);
+        let to_w = toast_overlay.downgrade();
+        let canvas_c = canvas.clone();
+        pick_btn.connect_toggled(move |b| {
+            let active = b.is_active();
+            st_t.pick_mode.set(active);
+            st_t.ancestor_depth.set(0);
+            if !active {
+                *st_t.hovered.borrow_mut() = None;
+            }
+            if let Some(to) = to_w.upgrade() {
+                if active {
+                    to.set_cursor_from_name(Some("crosshair"));
+                } else {
+                    to.set_cursor_from_name(None);
+                }
+            }
+            canvas_c.queue_draw();
+        });
+    }
+
+    // Copy Markdown button
+    {
+        let st_c = Rc::clone(&state);
+        let win_w = win.downgrade();
+        let toast_w = toast_overlay.downgrade();
+        copy_btn.connect_clicked(move |_| {
+            let notes = st_c.notes.borrow();
+            let md = format_review_markdown(&notes);
+            let n = notes.len();
+            if let Some(w) = win_w.upgrade() {
+                gtk4::prelude::WidgetExt::display(&w)
+                    .clipboard()
+                    .set_text(&md);
+            }
+            if let Some(t) = toast_w.upgrade() {
+                t.add_toast(adw::Toast::new(&format!(
+                    "Copied {n} note{} (saved in {})",
+                    if n == 1 { "" } else { "s" },
+                    st_c.review_file.display()
+                )));
+            }
+        });
+    }
+
+    // Helper closure to refresh hover target from pointer position
+    let update_hover = {
+        let st_h = Rc::clone(&state);
+        let overlay_w = overlay.downgrade();
+        let pick_root_w = toast_overlay.downgrade();
+        let bar_w = review_bar.downgrade();
+        let get_page_h = Rc::clone(&get_active_page);
+        let canvas_h = canvas.downgrade();
+        Rc::new(move |x: f64, y: f64| {
+            if !st_h.pick_mode.get() {
+                return;
+            }
+            let (Some(ov), Some(pr), Some(bar)) =
+                (overlay_w.upgrade(), pick_root_w.upgrade(), bar_w.upgrade())
+            else {
+                return;
+            };
+            let ov_w: gtk4::Widget = ov.upcast();
+            if point_in_widget(&bar.upcast(), &ov_w, x, y) {
+                *st_h.hovered.borrow_mut() = None;
+                if let Some(c) = canvas_h.upgrade() {
+                    c.queue_draw();
+                }
+                return;
+            }
+            st_h.last_xy.set(Some((x, y)));
+            let (page_key, _) = get_page_h();
+            let picked = pick_target_widget(&pr.upcast(), x, y, st_h.ancestor_depth.get())
+                .and_then(|w| snapshot_target(&w, &ov_w, &page_key));
+            *st_h.hovered.borrow_mut() = picked;
+            if let Some(c) = canvas_h.upgrade() {
+                c.queue_draw();
+            }
+        })
+    };
+
+    // Capture motion
+    {
+        let motion = gtk4::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let uh = Rc::clone(&update_hover);
+        motion.connect_motion(move |_, x, y| uh(x, y));
+        overlay.add_controller(motion);
+    }
+
+    // Capture scroll wheel to widen/narrow ancestor depth in Highlight mode
+    {
+        let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let st_sc = Rc::clone(&state);
+        let uh = Rc::clone(&update_hover);
+        let pop_w = comment_pop.downgrade();
+        scroll.connect_scroll(move |_, _, dy| {
+            if !st_sc.pick_mode.get() || pop_w.upgrade().is_some_and(|p| p.is_visible()) {
+                return glib::Propagation::Proceed;
+            }
+            let cur = st_sc.ancestor_depth.get();
+            let next = if dy < 0.0 {
+                cur.saturating_add(1).min(10)
+            } else if dy > 0.0 {
+                cur.saturating_sub(1)
+            } else {
+                cur
+            };
+            st_sc.ancestor_depth.set(next);
+            if let Some((x, y)) = st_sc.last_xy.get() {
+                uh(x, y);
+            }
+            glib::Propagation::Stop
+        });
+        overlay.add_controller(scroll);
+    }
+
+    // Capture click in Highlight mode to open inline comment popover without clicking app buttons
+    {
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let st_cl = Rc::clone(&state);
+        let ov_w = overlay.downgrade();
+        let pr_w = toast_overlay.downgrade();
+        let bar_w = review_bar.downgrade();
+        let pop_w = comment_pop.downgrade();
+        let cp_title_w = cp_title.downgrade();
+        let cp_meta_w = cp_meta.downgrade();
+        let tv_w = text_view.downgrade();
+        let get_page_cl = Rc::clone(&get_active_page);
+        let canvas_cl = canvas.downgrade();
+        click.connect_pressed(move |g, _, x, y| {
+            if !st_cl.pick_mode.get() || pop_w.upgrade().is_some_and(|p| p.is_visible()) {
+                return;
+            }
+            let (Some(ov), Some(pr), Some(bar), Some(pop_c)) = (
+                ov_w.upgrade(),
+                pr_w.upgrade(),
+                bar_w.upgrade(),
+                pop_w.upgrade(),
+            ) else {
+                return;
+            };
+            let ov_widget: gtk4::Widget = ov.upcast();
+            if point_in_widget(&bar.upcast(), &ov_widget, x, y) {
+                return;
+            }
+            let (page_key, page_title) = get_page_cl();
+            let Some(picked) = pick_target_widget(&pr.upcast(), x, y, st_cl.ancestor_depth.get())
+                .and_then(|w| snapshot_target(&w, &ov_widget, &page_key))
+            else {
+                return;
+            };
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            let [bx, by, bw, bh] = picked.bounds;
+            if let Some(t) = cp_title_w.upgrade() {
+                t.set_text(&format!("{page_title} · {}", picked.widget_type));
+            }
+            let snip = if picked.text_snippet.is_empty() {
+                "(no text)".to_string()
+            } else {
+                format!("\"{}\"", collapse_truncate(&picked.text_snippet, 48))
+            };
+            if let Some(m) = cp_meta_w.upgrade() {
+                m.set_text(&format!("{snip}\n{}", picked.source_hint));
+            }
+            *st_cl.pending_target.borrow_mut() = Some(picked.clone());
+            *st_cl.hovered.borrow_mut() = Some(picked);
+            if let Some(c) = canvas_cl.upgrade() {
+                c.queue_draw();
+            }
+            let rect = gdk::Rectangle::new(bx, by, bw.max(1), bh.max(1));
+            pop_c.set_pointing_to(Some(&rect));
+            pop_c.popup();
+            if let Some(tv) = tv_w.upgrade() {
+                tv.grab_focus();
+            }
+        });
+        overlay.add_controller(click);
+    }
+
+    // Keyboard shortcuts: Ctrl+Shift+P toggles Highlight mode, [ / ] adjust depth, Esc cancels
+    {
+        let key_ctl = gtk4::EventControllerKey::new();
+        key_ctl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let st_k = Rc::clone(&state);
+        let pick_btn_w = pick_btn.downgrade();
+        let pop_w = comment_pop.downgrade();
+        let uh = Rc::clone(&update_hover);
+        key_ctl.connect_key_pressed(move |_, key, _, mods| {
+            let ctrl_shift = mods.contains(gdk::ModifierType::CONTROL_MASK)
+                && mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if ctrl_shift && matches!(key, gdk::Key::p | gdk::Key::P) {
+                if let Some(pb) = pick_btn_w.upgrade() {
+                    pb.set_active(!pb.is_active());
+                }
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::Escape {
+                if let Some(p) = pop_w.upgrade() {
+                    if p.is_visible() {
+                        p.popdown();
+                        return glib::Propagation::Stop;
+                    }
+                }
+                if st_k.pick_mode.get() {
+                    if let Some(pb) = pick_btn_w.upgrade() {
+                        pb.set_active(false);
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
+            if st_k.pick_mode.get() && !pop_w.upgrade().is_some_and(|p| p.is_visible()) {
+                if key == gdk::Key::bracketleft {
+                    st_k.ancestor_depth
+                        .set(st_k.ancestor_depth.get().saturating_add(1).min(10));
+                    if let Some((x, y)) = st_k.last_xy.get() {
+                        uh(x, y);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::bracketright {
+                    st_k.ancestor_depth
+                        .set(st_k.ancestor_depth.get().saturating_sub(1));
+                    if let Some((x, y)) = st_k.last_xy.get() {
+                        uh(x, y);
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        overlay.add_controller(key_ctl);
+    }
+
+    // Unparent manually attached popover and clear draw closure before overlay finalizes
+    {
+        let pop_w = comment_pop.downgrade();
+        let canvas_w = canvas.downgrade();
+        win.connect_destroy(move |_| {
+            if let Some(p) = pop_w.upgrade() {
+                p.unparent();
+            }
+            if let Some(c) = canvas_w.upgrade() {
+                c.set_draw_func(|_, _, _, _| {});
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewmodels::NAV_ENTRIES;
+    use tempfile::tempdir;
+
+    #[test]
+    fn page_source_hint_covers_all_nav_entries_and_shell_chrome() {
+        for entry in &NAV_ENTRIES {
+            let hint = page_source_hint(entry.key, "Box.tile > Label");
+            assert!(
+                hint.starts_with("crates/asusius-gui/src/pages/") && hint.ends_with(".rs"),
+                "unexpected hint {hint} for {}",
+                entry.key
+            );
+        }
+        assert_eq!(
+            page_source_hint("dashboard", "ListBox.navigation-sidebar > ListBoxRow"),
+            "crates/asusius-gui/src/shell.rs"
+        );
+        assert_eq!(
+            page_source_hint("memory", "HeaderBar.titlebar > Button"),
+            "crates/asusius-gui/src/shell.rs"
+        );
+    }
+
+    #[test]
+    fn format_save_and_load_review_notes_roundtrip() {
+        let td = tempdir().unwrap();
+        let md_path = td.path().join("notes/review.md");
+        let notes = vec![
+            ReviewNote {
+                id: 1,
+                page_key: "dashboard".into(),
+                page_title: "Dashboard".into(),
+                source_hint: "crates/asusius-gui/src/pages/dashboard.rs".into(),
+                widget_type: "GtkLabel".into(),
+                widget_name: "GtkLabel".into(),
+                css_classes: vec!["hero-temp-val".into()],
+                text_snippet: "55 °C".into(),
+                widget_path: "Box.tile > Label.hero-temp-val".into(),
+                bounds: [260, 210, 84, 38],
+                window_size: [1280, 800],
+                color_scheme: "dark".into(),
+                category: ReviewCategory::Design,
+                comment: "Tighten spacing beneath the temperature readout".into(),
+            },
+            ReviewNote {
+                id: 2,
+                page_key: "memory".into(),
+                page_title: "Memory".into(),
+                source_hint: "crates/asusius-gui/src/pages/memory.rs".into(),
+                widget_type: "GtkButton".into(),
+                widget_name: "GtkButton".into(),
+                css_classes: vec![],
+                text_snippet: "Breakdown".into(),
+                widget_path: "Box > Button".into(),
+                bounds: [320, 340, 100, 34],
+                window_size: [1280, 800],
+                color_scheme: "light".into(),
+                category: ReviewCategory::Bug,
+                comment: "Clipped at narrow width".into(),
+            },
+        ];
+
+        save_review_notes(&md_path, &notes).unwrap();
+        let md = fs::read_to_string(&md_path).unwrap();
+        assert!(md.contains("#1 [Design] Dashboard (`crates/asusius-gui/src/pages/dashboard.rs`)"));
+        assert!(md.contains("Tighten spacing beneath the temperature readout"));
+        assert!(md.contains("#2 [Bug] Memory (`crates/asusius-gui/src/pages/memory.rs`)"));
+        assert!(md.contains("(260, 210, 84×38)"));
+
+        let reloaded = load_review_notes(&md_path);
+        assert_eq!(reloaded, notes);
+    }
+
+    #[test]
+    fn empty_review_notes_markdown_is_explicit() {
+        let md = format_review_markdown(&[]);
+        assert!(md.contains("No review notes recorded yet."));
+    }
+}

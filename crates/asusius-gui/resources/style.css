@@ -367,3 +367,16 @@ button.image-button { min-width: 36px; min-height: 36px; }
 .touch-target { min-height: 44px; min-width: 44px; }
 .content-area switch { min-height: 28px; }
 .bri-toggle > button { padding: 4px 10px; min-width: 0; }
+
+/* Floating live review mode bar (`asusius-gui --review`). */
+.review-bar {
+  background-color: @popover_bg_color;
+  border: 1px solid alpha(@gold_color, 0.55);
+  border-radius: 12px;
+  padding: 5px 6px;
+  box-shadow: 0 6px 18px alpha(#000000, 0.18), inset 0 1px 0 @rim_highlight;
+}
+.review-cat-btn {
+  padding: 4px 8px;
+  font-size: 0.90em;
+}

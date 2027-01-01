@@ -137,6 +137,12 @@ where `0 = Integrated`, `1 = Hybrid`, `2 = Manual`, `3 = Smart`;
 to `asusctl aura effect`, read back after each Apply); the other write calls have only been
 tested against a recording transport.
 
+`asusius-gui --review [--review-file PATH]` (or `ASUSIUS_REVIEW=1`) enables a zero-overhead-when-off
+live UI review mode: toggle **Highlight** (or `Ctrl+Shift+P`), hover any widget, use the scroll wheel
+(or `[` / `]`) to expand/shrink parent selection, click to attach a categorized comment (`Fix`,
+`Design`, `Copy`, `Bug`), and auto-save numbered notes with exact Rust source file hints to
+`build/review-notes.md` (+ `.json` sidecar) with one-click Markdown **Copy**.
+
 ## Tests and headless QA lint
 
 ```sh

@@ -8,7 +8,8 @@
 use std::path::PathBuf;
 
 use asusius_gui::lean::apply_renderer_before_gtk_init;
-use asusius_gui::shell::build_application;
+use asusius_gui::review::ReviewLaunchConfig;
+use asusius_gui::shell::build_application_with_review;
 use asusius_gui::VERSION;
 use clap::Parser;
 use gtk4::glib;
@@ -24,6 +25,14 @@ struct Args {
     /// Open directly on a named page (e.g. dashboard, performance, fans, updates).
     #[arg(short, long)]
     page: Option<String>,
+
+    /// Enable live click-to-highlight UI review & comment mode (also ASUSIUS_REVIEW=1).
+    #[arg(long)]
+    review: bool,
+
+    /// Output Markdown file for `--review` notes (defaults to build/review-notes.md in repo).
+    #[arg(long)]
+    review_file: Option<std::path::PathBuf>,
 
     /// Opt-in QA responsive audit across all 21 pages (`--features qa`).
     #[cfg(feature = "qa")]
@@ -115,7 +124,15 @@ fn main() -> glib::ExitCode {
     }
 
     let _ = renderer;
-    let app = build_application(args.page);
+    let review_enabled = args.review
+        || std::env::var("ASUSIUS_REVIEW")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let review_cfg = ReviewLaunchConfig {
+        enabled: review_enabled,
+        file: args.review_file,
+    };
+    let app = build_application_with_review(args.page, review_cfg);
     let empty: [&str; 0] = [];
     app.run_with_args(&empty)
 }
