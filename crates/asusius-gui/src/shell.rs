@@ -84,11 +84,14 @@ struct WindowState {
     graphics_chevron: Option<gtk4::Image>,
     graphics_expanded: Rc<Cell<bool>>,
     updates_badge: gtk4::Label,
+    updates_hdr_btn: gtk4::Button,
+    updates_hdr_label: gtk4::Label,
     header_title: adw::WindowTitle,
     content_page: adw::NavigationPage,
+    profile_chip: gtk4::MenuButton,
     profile_icon: gtk4::Image,
     profile_label: gtk4::Label,
-    pw_box: gtk4::Box,
+    pw_btn: gtk4::Button,
     pw_icon: gtk4::Image,
     pw_label: gtk4::Label,
     bps: [adw::Breakpoint; 4],
@@ -779,6 +782,29 @@ fn build_main_window_internal(
     let header_title = adw::WindowTitle::new("Dashboard", "");
     hdr.set_title_widget(Some(&header_title));
 
+    let updates_hdr_btn = gtk4::Button::new();
+    updates_hdr_btn.add_css_class("flat");
+    updates_hdr_btn.add_css_class("updates-hdr-btn");
+    updates_hdr_btn.set_valign(gtk4::Align::Center);
+    updates_hdr_btn.set_focus_on_click(false);
+    updates_hdr_btn.set_visible(false);
+    updates_hdr_btn.update_property(&[gtk4::accessible::Property::Label("Pending updates")]);
+    let upd_hdr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    upd_hdr_box.append(&gtk4::Image::from_icon_name(
+        "software-update-available-symbolic",
+    ));
+    let updates_hdr_label = gtk4::Label::new(Some("0"));
+    updates_hdr_label.add_css_class("numeric");
+    upd_hdr_box.append(&updates_hdr_label);
+    updates_hdr_btn.set_child(Some(&upd_hdr_box));
+
+    let pw_btn = gtk4::Button::new();
+    pw_btn.add_css_class("flat");
+    pw_btn.add_css_class("power-indicator-btn");
+    pw_btn.set_valign(gtk4::Align::Center);
+    pw_btn.set_focus_on_click(false);
+    pw_btn.set_tooltip_text(Some("Battery status — open Battery"));
+    pw_btn.update_property(&[gtk4::accessible::Property::Label("Battery status")]);
     let pw_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     pw_box.add_css_class("power-indicator");
     pw_box.set_valign(gtk4::Align::Center);
@@ -786,6 +812,7 @@ fn build_main_window_internal(
     let pw_label = gtk4::Label::new(Some("AC"));
     pw_box.append(&pw_icon);
     pw_box.append(&pw_label);
+    pw_btn.set_child(Some(&pw_box));
 
     let profile_chip = gtk4::MenuButton::new();
     profile_chip.add_css_class("flat");
@@ -815,7 +842,8 @@ fn build_main_window_internal(
     hdr.pack_end(&menu_btn);
     hdr.pack_end(&jump_btn);
     hdr.pack_end(&profile_chip);
-    hdr.pack_end(&pw_box);
+    hdr.pack_end(&updates_hdr_btn);
+    hdr.pack_end(&pw_btn);
     content_toolbar.add_top_bar(&hdr);
 
     let stack = gtk4::Stack::new();
@@ -851,7 +879,8 @@ fn build_main_window_internal(
     bp640.add_setter(&pw_label, "visible", Some(&false.to_value()));
     let bp460 = make_bp(460);
     bp460.add_setter(&split_view, "collapsed", Some(&true.to_value()));
-    bp460.add_setter(&pw_box, "visible", Some(&false.to_value()));
+    bp460.add_setter(&pw_btn, "visible", Some(&false.to_value()));
+    bp460.add_setter(&updates_hdr_btn, "visible", Some(&false.to_value()));
     bp460.add_setter(&profile_chip, "visible", Some(&false.to_value()));
     bp460.add_setter(&jump_btn, "visible", Some(&false.to_value()));
 
@@ -874,11 +903,14 @@ fn build_main_window_internal(
         graphics_chevron,
         graphics_expanded: Rc::clone(&graphics_expanded),
         updates_badge,
+        updates_hdr_btn: updates_hdr_btn.clone(),
+        updates_hdr_label,
         header_title,
         content_page,
+        profile_chip,
         profile_icon,
         profile_label,
-        pw_box,
+        pw_btn: pw_btn.clone(),
         pw_icon,
         pw_label,
         bps,
@@ -904,8 +936,43 @@ fn build_main_window_internal(
 
     // Initialize updates badge & cache from disk without blocking
     if let Some(cached) = read_updates_cache() {
-        apply_updates_badge(&state.borrow().updates_badge, cached.update_count());
+        let st_b = state.borrow();
+        apply_updates_badge(
+            &st_b.updates_badge,
+            &st_b.updates_hdr_btn,
+            &st_b.updates_hdr_label,
+            cached.update_count(),
+        );
+        drop(st_b);
         state.borrow_mut().last_updates = Some(cached);
+    }
+
+    // HeaderBar direct jumps for Updates count & Battery indicator
+    {
+        let st_u = Rc::downgrade(&state);
+        updates_hdr_btn.connect_clicked(move |_| {
+            if let Some(st_rc) = st_u.upgrade() {
+                let sb = st_rc.borrow().sidebar_list.clone();
+                if let Some(row) = find_sidebar_row(&sb, "updates") {
+                    sb.select_row(Some(&row));
+                } else {
+                    navigate_to(&st_rc, "updates");
+                }
+            }
+        });
+    }
+    {
+        let st_b = Rc::downgrade(&state);
+        pw_btn.connect_clicked(move |_| {
+            if let Some(st_rc) = st_b.upgrade() {
+                let sb = st_rc.borrow().sidebar_list.clone();
+                if let Some(row) = find_sidebar_row(&sb, "battery") {
+                    sb.select_row(Some(&row));
+                } else {
+                    navigate_to(&st_rc, "battery");
+                }
+            }
+        });
     }
 
     // Responsive breakpoint change dispatcher
@@ -1201,7 +1268,12 @@ fn build_main_window_internal(
     (win, state)
 }
 
-fn apply_updates_badge(badge: &gtk4::Label, count: usize) {
+fn apply_updates_badge(
+    badge: &gtk4::Label,
+    hdr_btn: &gtk4::Button,
+    hdr_lbl: &gtk4::Label,
+    count: usize,
+) {
     if count > 0 {
         let txt = if count > 99 {
             "99+".to_string()
@@ -1210,16 +1282,22 @@ fn apply_updates_badge(badge: &gtk4::Label, count: usize) {
         };
         badge.set_label(&txt);
         badge.set_visible(true);
+        hdr_lbl.set_label(&txt);
+        hdr_btn.set_visible(true);
         let tip = if count == 1 {
-            "1 update available".to_string()
+            "1 update available — open Updates".to_string()
         } else {
-            format!("{count} updates available")
+            format!("{count} updates available — open Updates")
         };
         badge.set_tooltip_text(Some(&tip));
+        hdr_btn.set_tooltip_text(Some(&tip));
     } else {
         badge.set_label("");
         badge.set_visible(false);
         badge.set_tooltip_text(None);
+        hdr_lbl.set_label("0");
+        hdr_btn.set_visible(false);
+        hdr_btn.set_tooltip_text(None);
     }
 }
 
@@ -1348,6 +1426,8 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
             let toast_ov_w = st.toast_overlay.downgrade();
             let toast_ov2_w = st.toast_overlay.downgrade();
             let badge_lbl_w = st.updates_badge.downgrade();
+            let hdr_upd_w = st.updates_hdr_btn.downgrade();
+            let hdr_upd_lbl_w = st.updates_hdr_label.downgrade();
             let sb_w = st.sidebar_list.downgrade();
             let st_nav = Rc::downgrade(state);
             let ctx = PageContext {
@@ -1374,8 +1454,12 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
                     }
                 }),
                 set_updates_badge: Rc::new(move |count| {
-                    if let Some(badge_lbl) = badge_lbl_w.upgrade() {
-                        apply_updates_badge(&badge_lbl, count);
+                    if let (Some(badge_lbl), Some(hb), Some(hl)) = (
+                        badge_lbl_w.upgrade(),
+                        hdr_upd_w.upgrade(),
+                        hdr_upd_lbl_w.upgrade(),
+                    ) {
+                        apply_updates_badge(&badge_lbl, &hb, &hl, count);
                     }
                 }),
                 app_resolver: Rc::clone(&st.app_resolver),
@@ -1624,6 +1708,11 @@ fn update_profile_chip_ui(st: &WindowState, prof: Option<&str>) {
     let (label, icon) = profile_display_info(prof);
     st.profile_label.set_text(label);
     st.profile_icon.set_icon_name(Some(icon));
+    for cls in ["tone-quiet", "tone-balanced", "tone-performance"] {
+        st.profile_chip.remove_css_class(cls);
+    }
+    let mood = crate::widgets::PowerMood::from_profile(prof.and_then(|p| Profile::parse(p).ok()));
+    st.profile_chip.add_css_class(mood.tone_class());
 }
 
 fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
@@ -1662,7 +1751,8 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
             let ico = battery_icon_name(snap.battery.percent, snap.battery.status.as_deref());
             st.pw_label.set_text(&txt);
             st.pw_icon.set_icon_name(Some(ico));
-            st.pw_box.set_tooltip_text(Some(&txt));
+            st.pw_btn
+                .set_tooltip_text(Some(&format!("{txt} — open Battery")));
             let active = st.active_key.clone();
             if let Some(page) = st.pages.get_mut(&active) {
                 page.on_telemetry(snap, &temp_unit);
@@ -1683,7 +1773,12 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
             st.last_status = Some((**ds).clone());
         }
         GuiEvent::UpdatesChecked(Ok(rep)) => {
-            apply_updates_badge(&st.updates_badge, rep.update_count());
+            apply_updates_badge(
+                &st.updates_badge,
+                &st.updates_hdr_btn,
+                &st.updates_hdr_label,
+                rep.update_count(),
+            );
             st.last_updates = Some(rep.clone());
             for p in st.pages.values_mut() {
                 p.on_event(&ev);
@@ -1734,9 +1829,19 @@ fn dispatch_gui_event(state: &Rc<RefCell<WindowState>>, ev: GuiEvent) {
                 }
                 IpcEventKind::UpdatesChanged => {
                     if let Some(cnt) = ipc_ev.data.get("count").and_then(|v| v.as_u64()) {
-                        apply_updates_badge(&st.updates_badge, cnt as usize);
+                        apply_updates_badge(
+                            &st.updates_badge,
+                            &st.updates_hdr_btn,
+                            &st.updates_hdr_label,
+                            cnt as usize,
+                        );
                     } else if let Some(cached) = read_updates_cache() {
-                        apply_updates_badge(&st.updates_badge, cached.update_count());
+                        apply_updates_badge(
+                            &st.updates_badge,
+                            &st.updates_hdr_btn,
+                            &st.updates_hdr_label,
+                            cached.update_count(),
+                        );
                     }
                 }
                 IpcEventKind::CulpritsChanged => {
@@ -2105,7 +2210,7 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
         .build();
     for (title, accel) in [
         ("Command palette & quick jump", "<Ctrl>k"),
-        ("Jump to Monitor pages 1–9", "<Alt>1 <Alt>2 <Alt>3"),
+        ("Jump to top pages 1–9", "<Alt>1 <Alt>2 <Alt>3"),
         ("Refresh active page", "<Ctrl>r F5"),
         ("Keyboard shortcuts", "<Ctrl>question F1"),
         ("Quit", "<Ctrl>q <Ctrl>w"),

@@ -33,8 +33,8 @@ GTK 4 + Libadwaita 1.5 in pure Rust (`gtk4-rs`, `libadwaita-rs`, `#![forbid(unsa
 
 ## Keyboard & Navigation Shortcuts
 
-- **`Ctrl+K`**: Actionable Command Palette — search all 21 pages or run 13 quick actions (`quiet`, `balanced`, `performance`, `charge 80`, `charge 100`, `check updates`, `scan culprits`, `copy diagnostics`, `enable/disable game mode`, `restore scenario`, toggle `°C`/`°F`, cycle appearance).
-- **`Alt+1` … `Alt+9`**: Jump directly to the first nine Monitor pages (`Dashboard` through `Storage`).
+- **`Ctrl+K`**: Actionable Command Palette — search all 21 pages or run 17 quick actions (`quiet`, `balanced`, `performance`, `charge 80`, `charge 100`, `charge:oneshot`, `check updates`, `scan culprits`, `copy diagnostics`, `enable/disable game mode`, `restore scenario`, toggle `°C`/`°F`, cycle appearance).
+- **`Alt+1` … `Alt+9`**: Jump directly to the top nine sidebar pages (`Dashboard`, `Updates`, and Monitor pages through `Storage`).
 - **`Ctrl+R` / `F5`**: Trigger on-demand refresh on the active page.
 - **`[`, `]`, `,`, `.`, Arrow keys**: Navigate and adjust fan curve points directly on the Fan Curve canvas.
 
@@ -84,7 +84,7 @@ GTK 4 + Libadwaita 1.5 in pure Rust (`gtk4-rs`, `libadwaita-rs`, `#![forbid(unsa
 
 ## Pages
 
-Monitor: Dashboard (hero CPU and RTX 5050 thermal/fan telemetry with sleeping dGPU state, quick summary rows, and `Power presets`), Processes (apps grouped
+Monitor: Dashboard (clickable utilization-first CPU and RTX 5050 hero sparklines with live temp/clock minis, sleeping dGPU state, direct one-shot 100% battery quick pill, deduplicated 5-card secondary grid, and visual `Power moods` strip with 3-bar gauges), Processes (apps grouped
 by systemd scope plus one "System processes" group, flat view, `Pause`/`Resume` live snapshot toggle, columns CPU, Memory,
 Swap (VmSwap), Drive (read + write), GPU, GPU memory and PID, each header carrying the
 machine-wide figure; sort, filter; Stop = SIGTERM and Force Stop =
@@ -102,17 +102,17 @@ Graph axes use unit-first Extended Wilkinson stepping (`BinaryBytes`, `DecimalBi
 total, temperatures 20 to 100 °C (rounded in °F), fans 0 to 7k rpm; rates, clocks, and power start
 from a generous minimum span with asymmetric hysteresis (immediate scale-up with 12 % headroom, scale-down when window peak stays below 45 %). The time axis is right-anchored and fixed (consistent sexagesimal ticks plus a warm-up `"Collecting · Xs / Ym"` pill during cold start).
 
-Laptop: Performance (3-card firmware profile triad, `"What controls this?"` policy explainer, `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Smart / Manual instant rebootless switching via `cardwire`, or native Asusius direct `/sys` fallback with Integrated / Hybrid / Ultimate;
+Laptop: Performance (3-card firmware profile triad with 3-bar mood gauges, `"What controls this?"` policy explainer, visual `Power presets` including `Everyday` + New/Duplicate/Edit/Delete modal editor, capability-gated CPU boost/EPP, Game mode with installed/running app picker and per-game preset overrides, collapsed Advanced power limits), Fan curves (8-point curve per fan and profile, mini-curve preset glyphs, gold dashed live-temp marker, independent per-fan confirmation; Apply / Revert / Factory), GPU mode (Integrated / Hybrid / Smart / Manual instant rebootless switching via `cardwire`, or native Asusius direct `/sys` fallback with Integrated / Hybrid / Ultimate and guided two-step `Via Hybrid first` switching between Ultimate and Integrated;
 pending-restart banner; collapsed sleeping dGPU summary),
-Display (per-monitor selector, refresh rate, AC/Battery automatic refresh-rate rules, panel overdrive, GNOME VRR switch), Touchpad & gestures (touchpad
+Display (per-monitor selector, refresh rate with battery-saving/high-refresh cues, AC/Battery automatic refresh-rate rules, panel overdrive, GNOME VRR switch), Touchpad & gestures (touchpad
 send-events, tap to click, natural scrolling, **Pointer speed**, click method; swipe and pinch bindings
 for the Quick Settings extension's gestures, off by default; see [GESTURES.md](GESTURES.md)),
-Battery (charge limit 20–100 with 60/80/100 presets, one-shot `Charge to 100% once`, health, **Efficiency & wear** profile/preset comparison and wear sparkline, multi-device UPower
+Battery (charge limit 20–100 with icon-tagged 60/80/100 presets, one-shot `Charge to 100% once` with `Active` badge, health, **Efficiency & wear** profile/preset comparison and wear sparkline, multi-device UPower
 history chart with unit-safe Wh/Ah handling), Keyboard (brightness, hardware & software effects, luminous preview, AC/battery idle timeout and firmware power-zone switches; see
 [EFFECTS.md](EFFECTS.md)). Automation: Rules (`asusiusd` service, rules with enable switches and an
 "Active" badge, add/edit dialog with app picker and dry-run Test, collapsed Interactive rule simulator, recent activity; see
 [AUTOMATION.md](AUTOMATION.md)), Agent access (access levels, standing approval guardrail, pending one-time approvals, high-risk confirmation,
-Revoke all and audit log; see [AGENT_API.md](AGENT_API.md)). System: Updates (package list first, `[All] [Security]` filter, `Skip packages from unreachable sources`, pre-dispatch cancellation, DeviceId/power checks before `fwupd`, live progress,
+Revoke all and audit log; see [AGENT_API.md](AGENT_API.md)). Overview & System: Updates (pinned under Overview and surfaced as a compact HeaderBar pill when pending; package list first, `[All] [Security]` filter, `Skip packages from unreachable sources`, pre-dispatch cancellation, DeviceId/power checks before `fwupd`, live progress,
 installed-version verification, transaction history and a restart banner; see
 [UPDATES.md](UPDATES.md)), About (`Laptop model`, read-only `System specifications` covering CPU, RAM/swap/zram, GPUs without waking D3cold, storage without serials/WWN, display, battery health, and OS/kernel/session, support table per capability).
 
@@ -138,10 +138,12 @@ to `asusctl aura effect`, read back after each Apply); the other write calls hav
 tested against a recording transport.
 
 `asusius-gui --review [--review-file PATH]` (or `ASUSIUS_REVIEW=1`) enables a zero-overhead-when-off
-live UI review mode: toggle **Highlight** (or `Ctrl+Shift+P`), hover any widget, use the scroll wheel
-(or `[` / `]`) to expand/shrink parent selection, click to attach a categorized comment (`Fix`,
-`Design`, `Copy`, `Bug`), and auto-save numbered notes with exact Rust source file hints to
-`build/review-notes.md` (+ `.json` sidecar) with one-click Markdown **Copy**.
+live UI review mode (`NON_UNIQUE`, so it always opens its own window alongside a running instance):
+toggle **Highlight** (or `Ctrl+Shift+P`), hover any widget, use `Shift`/`Ctrl` + scroll wheel
+(or `[` / `]`, or `↑ Parent` / `↓ Child` inside the comment popover) to expand/shrink parent selection
+without hijacking normal scrolling, click to attach or inline-edit a categorized comment (`Fix`,
+`Design`, `Copy`, `Bug`), press `Ctrl+Enter` to save, and auto-save numbered notes with exact Rust
+source file hints to `build/review-notes.md` (+ `.json` sidecar) with one-click Markdown **Copy**.
 
 ## Tests and headless QA lint
 

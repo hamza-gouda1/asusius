@@ -29,6 +29,7 @@ use crate::viewmodels::{
     fmt_bytes, fmt_duration, fmt_rate_bps, fmt_rpm, fmt_watts, gpu_vendor_title,
     profile_display_info, temp_value,
 };
+use crate::widgets::{PowerMood, PowerMoodGauge};
 
 const WINDOW_S: f64 = 60.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -703,6 +704,8 @@ pub struct DashboardPage {
     cards_bot: gtk4::FlowBox,
     preset_bar: gtk4::Box,
     presets_flow: gtk4::FlowBox,
+    preset_btns: Vec<(&'static str, gtk4::Button)>,
+    active_scenario: Option<String>,
     dgpu_culprit_count: Option<usize>,
     dgpu_culprits_requested: bool,
     updates_count: Option<usize>,
@@ -1187,42 +1190,91 @@ impl DashboardPage {
         cards_wrap.append(&cards_bot);
         root_box.append(&cards_wrap);
 
-        // Compact Power presets strip
-        let preset_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        // Visual-first Power presets strip (icon badge + micro-cue + 3-bar PowerMoodGauge)
+        let preset_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         preset_bar.add_css_class("tile");
         preset_bar.add_css_class("monitor-panel");
-        let preset_lbl = gtk4::Label::new(Some("Power presets"));
+        let preset_lbl = gtk4::Label::new(Some("Power moods"));
         preset_lbl.add_css_class("preset-row-label");
         preset_lbl.set_xalign(0.0);
+        preset_lbl.set_valign(gtk4::Align::Center);
         preset_bar.append(&preset_lbl);
 
         let presets_flow = gtk4::FlowBox::new();
         presets_flow.set_selection_mode(gtk4::SelectionMode::None);
-        presets_flow.set_homogeneous(false);
+        presets_flow.set_homogeneous(true);
         presets_flow.set_min_children_per_line(1);
-        presets_flow.set_max_children_per_line(4);
-        presets_flow.set_column_spacing(8);
-        presets_flow.set_row_spacing(6);
+        presets_flow.set_max_children_per_line(3);
+        presets_flow.set_column_spacing(10);
+        presets_flow.set_row_spacing(8);
         presets_flow.set_hexpand(true);
-        for (sid, sname) in [
-            ("quiet-study", "Quiet Study"),
-            ("balanced", "Everyday"),
-            ("docked-max", "Docked Max"),
+        let mut preset_btns: Vec<(&'static str, gtk4::Button)> = Vec::new();
+        for (sid, sname, scue, mood) in [
+            (
+                "quiet-study",
+                "Quiet Study",
+                "Silent · Cool",
+                PowerMood::Quiet,
+            ),
+            (
+                "balanced",
+                "Everyday",
+                "Balanced · Adaptive",
+                PowerMood::Balanced,
+            ),
+            (
+                "docked-max",
+                "Docked Max",
+                "Full power · Max fans",
+                PowerMood::Performance,
+            ),
         ] {
-            let b = gtk4::Button::with_label(sname);
-            b.add_css_class("preset-chip");
+            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            inner.set_valign(gtk4::Align::Center);
+
+            let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            badge.add_css_class("mood-icon-badge");
+            badge.add_css_class(mood.css_class());
+            badge.set_valign(gtk4::Align::Center);
+            badge.append(&gtk4::Image::from_icon_name(mood.icon_name()));
+            inner.append(&badge);
+
+            let texts = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+            texts.set_hexpand(true);
+            texts.set_valign(gtk4::Align::Center);
+            let title = gtk4::Label::new(Some(sname));
+            title.add_css_class("mood-title");
+            title.set_xalign(0.0);
+            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            let sub = gtk4::Label::new(Some(scue));
+            sub.add_css_class("mood-sub");
+            sub.set_xalign(0.0);
+            sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            texts.append(&title);
+            texts.append(&sub);
+            inner.append(&texts);
+
+            inner.append(PowerMoodGauge::new(mood).widget());
+
+            let b = gtk4::Button::new();
+            b.add_css_class("mood-card");
+            b.add_css_class(mood.css_class());
+            b.set_focus_on_click(false);
+            b.set_tooltip_text(Some(&format!("Apply {sname} ({scue})")));
+            b.set_child(Some(&inner));
             let hub_s = Rc::clone(&ctx.hub);
             let toast_s = Rc::clone(&ctx.toast);
             let sid_owned = sid.to_string();
             let sname_owned = sname.to_string();
             b.connect_clicked(move |_| {
                 hub_s.send(GuiCommand::ApplyScenario(sid_owned.clone()));
-                toast_s(&format!("Applying {sname_owned} preset…"));
+                toast_s(&format!("Applying {sname_owned}…"));
             });
             presets_flow.insert(&b, -1);
             if let Some(ch) = b.parent() {
                 ch.set_focusable(false);
             }
+            preset_btns.push((sid, b));
         }
         preset_bar.append(&presets_flow);
         let preset_more = action_button("More…", "flat", None);
@@ -1465,6 +1517,8 @@ impl DashboardPage {
             cards_bot,
             preset_bar,
             presets_flow,
+            preset_btns,
+            active_scenario: None,
             dgpu_culprit_count: None,
             dgpu_culprits_requested: false,
             updates_count: None,
@@ -1568,6 +1622,12 @@ impl DashboardPage {
             let (title, icon) = profile_display_info(Some(p.as_str()));
             self.pill_prof.icon.set_icon_name(Some(icon));
             self.pill_prof.label.set_text(title);
+            for cls in ["accent", "tone-quiet", "tone-balanced", "tone-performance"] {
+                self.pill_prof.btn.remove_css_class(cls);
+            }
+            self.pill_prof
+                .btn
+                .add_css_class(PowerMood::from_profile(Some(p)).tone_class());
             self.pill_prof
                 .btn
                 .set_tooltip_text(Some(&format!("{title} profile — click to cycle mode")));
@@ -1579,6 +1639,21 @@ impl DashboardPage {
         let gpu = self.gpu_status.borrow();
         if let Some(ref gs) = *gpu {
             self.pill_gpu.label.set_text(gpu_mode_pill_label(gs.mode));
+            for cls in ["tone-quiet", "tone-balanced", "tone-performance"] {
+                self.pill_gpu.btn.remove_css_class(cls);
+            }
+            let (g_ico, g_tone) = match gs.mode {
+                GpuMode::Integrated => ("power-profile-power-saver-symbolic", Some("tone-quiet")),
+                GpuMode::AsusMuxDgpu => ("video-display-symbolic", Some("tone-performance")),
+                GpuMode::Hybrid | GpuMode::Smart => {
+                    ("applications-graphics-symbolic", Some("tone-balanced"))
+                }
+                _ => ("applications-graphics-symbolic", None),
+            };
+            self.pill_gpu.icon.set_icon_name(Some(g_ico));
+            if let Some(t) = g_tone {
+                self.pill_gpu.btn.add_css_class(t);
+            }
             self.pill_gpu.set_visible(true);
         } else {
             self.pill_gpu.set_visible(false);
@@ -1633,9 +1708,29 @@ impl DashboardPage {
                     txt.push_str(&format!(" · {r} rpm"));
                 }
                 self.pill_therm.label.set_text(&txt);
+                for cls in ["gold", "tone-warm", "tone-hot"] {
+                    self.pill_therm.btn.remove_css_class(cls);
+                }
+                if snap.cpu.throttle_active || cpu_t.is_some_and(|t| t >= 88.0) {
+                    self.pill_therm.btn.add_css_class("tone-hot");
+                } else if cpu_t.is_some_and(|t| t >= 72.0) {
+                    self.pill_therm.btn.add_css_class("tone-warm");
+                }
                 self.pill_therm.set_visible(true);
             } else {
                 self.pill_therm.set_visible(false);
+            }
+        }
+        self.sync_preset_cards();
+    }
+
+    fn sync_preset_cards(&self) {
+        let active_id = self.active_scenario.as_deref();
+        for &(sid, ref btn) in &self.preset_btns {
+            if active_id == Some(sid) {
+                btn.add_css_class("mood-card-active");
+            } else {
+                btn.remove_css_class("mood-card-active");
             }
         }
     }
@@ -2246,6 +2341,7 @@ impl PageWidget for DashboardPage {
                 }
             }
         }
+        self.active_scenario = status.active_scenario.clone();
         self.update_pills();
         self.update_header_caption();
         self.update_readiness();
@@ -2298,13 +2394,8 @@ impl PageWidget for DashboardPage {
         } else {
             6
         });
-        self.presets_flow.set_max_children_per_line(if level >= 3 {
-            1
-        } else if narrow {
-            2
-        } else {
-            4
-        });
+        self.presets_flow
+            .set_max_children_per_line(if narrow { 1 } else { 3 });
         let compact = level >= 3;
         for card in [
             &self.mem_card,
@@ -2352,11 +2443,23 @@ impl PageWidget for DashboardPage {
                 self.setup_btn.set_sensitive(true);
             }
             GuiEvent::IpcPush(ipc) => {
+                let mut dirty = false;
                 if let Some(p_str) = ipc.data.get("profile").and_then(|v| v.as_str()) {
                     if let Ok(parsed) = Profile::parse(p_str) {
                         *self.profile_state.borrow_mut() = Some(parsed);
-                        self.update_pills();
+                        dirty = true;
                     }
+                }
+                if let Some(sc_v) = ipc
+                    .data
+                    .get("active_scenario")
+                    .or_else(|| ipc.data.get("scenario"))
+                {
+                    self.active_scenario = sc_v.as_str().map(ToString::to_string);
+                    dirty = true;
+                }
+                if dirty {
+                    self.update_pills();
                 }
             }
             _ => {}

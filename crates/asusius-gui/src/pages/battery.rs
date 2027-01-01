@@ -61,6 +61,15 @@ fn preset_button_label(pct: i64, narrow: bool) -> &'static str {
     }
 }
 
+fn preset_icon(pct: i64) -> &'static str {
+    match pct {
+        60 => "battery-level-60-symbolic",
+        80 => "battery-level-80-symbolic",
+        100 => "battery-level-100-symbolic",
+        _ => "battery-symbolic",
+    }
+}
+
 fn preset_tooltip(pct: i64) -> &'static str {
     match pct {
         60 => "60% · Desk: best for battery longevity when mostly plugged in",
@@ -827,10 +836,12 @@ struct UiRefs {
     custom_pill: gtk4::Label,
     limit_hint: gtk4::Label,
     presets_box: gtk4::Box,
-    preset_btns: Vec<(i64, gtk4::Button)>,
+    preset_btns: Vec<(i64, gtk4::Button, gtk4::Label)>,
     limit_adj: gtk4::Adjustment,
     limit_scale: gtk4::Scale,
     oneshot_row: adw::ActionRow,
+    oneshot_badge: gtk4::Label,
+    fake_mode: bool,
     limit_err_row: adw::ActionRow,
     current_limit: Cell<Option<i64>>,
     last_known_limit: Cell<Option<i64>>,
@@ -963,7 +974,16 @@ impl BatteryPage {
         let limit_adj = gtk4::Adjustment::new(80.0, 20.0, 100.0, 1.0, 5.0, 0.0);
         let mut preset_btns = Vec::with_capacity(CHARGE_PRESETS.len());
         for pct in CHARGE_PRESETS {
-            let b = gtk4::Button::with_label(preset_button_label(pct, false));
+            let b = gtk4::Button::new();
+            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            inner.set_halign(gtk4::Align::Center);
+            inner.set_valign(gtk4::Align::Center);
+            let ico = gtk4::Image::from_icon_name(preset_icon(pct));
+            ico.set_pixel_size(14);
+            let lbl = gtk4::Label::new(Some(preset_button_label(pct, false)));
+            inner.append(&ico);
+            inner.append(&lbl);
+            b.set_child(Some(&inner));
             b.add_css_class("numeric");
             b.set_tooltip_text(Some(preset_tooltip(pct)));
             let adj_w = limit_adj.downgrade();
@@ -973,7 +993,7 @@ impl BatteryPage {
                 }
             });
             presets_box.append(&b);
-            preset_btns.push((pct, b));
+            preset_btns.push((pct, b, lbl));
         }
         limit_top.append(&lim_val_box);
         limit_top.append(&limit_hint);
@@ -1007,12 +1027,23 @@ impl BatteryPage {
         lim_box.append(&end_labels);
         limit_group.add(&lim_box);
 
+        let fake_mode = std::env::var_os("ASUSIUS_FAKE_WORLD").is_some()
+            || std::env::var_os("ASUSIUS_FAKE_ROOT").is_some();
         let oneshot_row = adw::ActionRow::new();
         oneshot_row.set_title(&esc("Charge to 100% once"));
         oneshot_row.set_subtitle(&esc(
             "For a long trip. Returns to your charge limit afterwards.",
         ));
         oneshot_row.set_subtitle_lines(0);
+        let oneshot_badge = pill_label("Active", "gold");
+        oneshot_badge.set_visible(
+            !fake_mode
+                && asusius_core::config::load_one_shot_charge_state(
+                    &asusius_core::config::state_dir(),
+                )
+                .is_some(),
+        );
+        oneshot_row.add_suffix(&oneshot_badge);
         let oneshot_btn = action_button("Charge once", "suggested-action", None);
         oneshot_row.add_suffix(&oneshot_btn);
 
@@ -1297,6 +1328,8 @@ impl BatteryPage {
             limit_adj: limit_adj.clone(),
             limit_scale,
             oneshot_row,
+            oneshot_badge,
+            fake_mode,
             limit_err_row,
             current_limit: Cell::new(None),
             last_known_limit: Cell::new(None),
@@ -1373,6 +1406,7 @@ impl BatteryPage {
         oneshot_btn.connect_clicked(move |_| {
             let Some(u) = ui_os.upgrade() else { return };
             flush_charge_limit(&u);
+            u.oneshot_badge.set_visible(true);
             u.ctx.hub.send(GuiCommand::OneShotFullCharge);
         });
 
@@ -1491,7 +1525,7 @@ fn sync_limit_visuals(ui: &UiRefs, value: i64) {
     ui.limit_hint.set_text(charge_limit_hint(value));
     let is_preset = CHARGE_PRESETS.contains(&value);
     ui.custom_pill.set_visible(!is_preset);
-    for (pct, btn) in &ui.preset_btns {
+    for (pct, btn, _) in &ui.preset_btns {
         if *pct == value {
             btn.add_css_class("suggested-action");
         } else {
@@ -1512,6 +1546,9 @@ fn commit_charge_limit(ui: &UiRefs) {
         Ok(v) => {
             if ui.current_limit.get() != Some(v) {
                 ui.current_limit.set(Some(v));
+                if v < 100 {
+                    ui.oneshot_badge.set_visible(false);
+                }
                 ui.ctx.hub.send(GuiCommand::SetChargeLimit(v));
             }
         }
@@ -1939,6 +1976,13 @@ impl PageWidget for BatteryPage {
     }
 
     fn on_shown(&mut self) {
+        if !self.ui.fake_mode {
+            let active = asusius_core::config::load_one_shot_charge_state(
+                &asusius_core::config::state_dir(),
+            )
+            .is_some();
+            self.ui.oneshot_badge.set_visible(active);
+        }
         self.ui.ctx.hub.send(GuiCommand::FetchCapabilities);
         self.ui.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
         request_selected_history(&self.ui);
@@ -1966,8 +2010,8 @@ impl PageWidget for BatteryPage {
         } else {
             gtk4::Align::Fill
         });
-        for (pct, btn) in &self.ui.preset_btns {
-            btn.set_label(preset_button_label(*pct, narrow));
+        for (pct, _, lbl) in &self.ui.preset_btns {
+            lbl.set_text(preset_button_label(*pct, narrow));
         }
         self.ui.hist_head.set_orientation(if narrow {
             gtk4::Orientation::Vertical
@@ -2154,9 +2198,27 @@ impl PageWidget for BatteryPage {
                 if self.ui.pending_timer.borrow().is_none()
                     && (msg.contains("One-shot") || msg.contains("Charge limit")) =>
             {
+                if msg.contains("One-shot") {
+                    self.ui.oneshot_badge.set_visible(true);
+                } else if !self.ui.fake_mode {
+                    let active = asusius_core::config::load_one_shot_charge_state(
+                        &asusius_core::config::state_dir(),
+                    )
+                    .is_some();
+                    self.ui.oneshot_badge.set_visible(active);
+                } else if self.ui.current_limit.get().is_some_and(|v| v < 100) {
+                    self.ui.oneshot_badge.set_visible(false);
+                }
                 self.ui.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
             }
             GuiEvent::ActionErr(_) if self.ui.pending_timer.borrow().is_none() => {
+                if !self.ui.fake_mode {
+                    let active = asusius_core::config::load_one_shot_charge_state(
+                        &asusius_core::config::state_dir(),
+                    )
+                    .is_some();
+                    self.ui.oneshot_badge.set_visible(active);
+                }
                 // Re-sync charge limit from hardware if a write failed.
                 self.ui.ctx.hub.send(GuiCommand::FetchBatteryAnalytics);
             }

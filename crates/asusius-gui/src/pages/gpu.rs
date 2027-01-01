@@ -27,6 +27,7 @@ use crate::pages::{
 use crate::runtime::{GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{classify_dgpu_culprits, fmt_temp, fmt_watts};
+use crate::widgets::PowerMood;
 
 const GPU_UI_ORDER: [GpuMode; 8] = [
     GpuMode::Integrated,
@@ -66,6 +67,33 @@ fn gpu_mode_info(m: GpuMode) -> (&'static str, &'static str) {
         GpuMode::AsusEgpu => ("eGPU", "External GPU"),
         GpuMode::None => ("Unknown", ""),
     }
+}
+
+fn gpu_mode_badge(m: GpuMode) -> (&'static str, Option<&'static str>) {
+    match m {
+        GpuMode::Integrated => (
+            "power-profile-power-saver-symbolic",
+            Some(PowerMood::Quiet.css_class()),
+        ),
+        GpuMode::Hybrid | GpuMode::Smart => (
+            "applications-graphics-symbolic",
+            Some(PowerMood::Balanced.css_class()),
+        ),
+        GpuMode::AsusMuxDgpu => (
+            "video-display-symbolic",
+            Some(PowerMood::Performance.css_class()),
+        ),
+        _ => ("video-display-symbolic", None),
+    }
+}
+
+fn needs_via_hybrid(backend: GpuBackend, current: GpuMode, target: GpuMode) -> bool {
+    backend == GpuBackend::Sysfs
+        && matches!(
+            (current, target),
+            (GpuMode::AsusMuxDgpu, GpuMode::Integrated)
+                | (GpuMode::Integrated, GpuMode::AsusMuxDgpu)
+        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -297,8 +325,31 @@ fn trigger_switch(ui: &Rc<UiRefs>) {
     let Some(target) = selected_target_mode(ui) else {
         return;
     };
-    let need = gpu_switch_requirement(st.backend, st.mode, target);
     let name = gpu_mode_info(target).0;
+    if needs_via_hybrid(st.backend, st.mode, target) {
+        let cur_name = gpu_mode_info(st.mode).0;
+        let body = format!(
+            "Direct firmware switching between {cur_name} and {name} is a two-step change so the display MUX and dGPU power state stay safe. Switch to Hybrid and restart first, then choose {name}."
+        );
+        let ui_confirm = Rc::downgrade(ui);
+        confirm_dialog(
+            &ui.ctx.window,
+            "Switch via Hybrid first?",
+            &body,
+            "Switch to Hybrid",
+            true,
+            move || {
+                let Some(u) = ui_confirm.upgrade() else {
+                    return;
+                };
+                u.switching.set(true);
+                sync_switch_button(&u);
+                u.ctx.hub.send(GuiCommand::SetGpuMode(GpuMode::Hybrid));
+            },
+        );
+        return;
+    }
+    let need = gpu_switch_requirement(st.backend, st.mode, target);
     let body = match need {
         SwitchNeed::Instant => {
             format!(
@@ -471,6 +522,15 @@ impl PageWidget for GpuPage {
                             });
 
                             row.add_prefix(&chk);
+                            let (badge_icon, mood_cls) = gpu_mode_badge(mode);
+                            let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                            badge.add_css_class("mood-icon-badge");
+                            if let Some(cls) = mood_cls {
+                                badge.add_css_class(cls);
+                            }
+                            badge.set_valign(gtk4::Align::Center);
+                            badge.append(&gtk4::Image::from_icon_name(badge_icon));
+                            row.add_prefix(&badge);
                             row.set_activatable_widget(Some(&chk));
 
                             if mode == st.mode {
@@ -482,6 +542,8 @@ impl PageWidget for GpuPage {
                                     "Pending log out"
                                 };
                                 row.add_suffix(&pill_label(pill_txt, "gold"));
+                            } else if needs_via_hybrid(st.backend, st.mode, mode) {
+                                row.add_suffix(&pill_label("Via Hybrid first", "gold"));
                             } else {
                                 let consequence =
                                     match gpu_switch_requirement(st.backend, st.mode, mode) {

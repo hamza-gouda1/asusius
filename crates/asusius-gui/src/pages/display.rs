@@ -591,9 +591,35 @@ fn apply_display_state(ui: &Rc<UiRefs>, state: &DisplayState) {
         clear_rate_box(&ui.rate_box);
         let mut first: Option<gtk4::ToggleButton> = None;
         let mut rebuilt = Vec::with_capacity(opts.len());
-        for mode in opts {
+        let multiple = opts.len() >= 2;
+        let last_idx = opts.len().saturating_sub(1);
+        for (idx, mode) in opts.into_iter().enumerate() {
             let lbl = mode.label();
-            let b = gtk4::ToggleButton::with_label(&lbl);
+            let b = gtk4::ToggleButton::new();
+            let semantic = if multiple && idx == 0 && mode.refresh_hz <= 60.5 {
+                Some((
+                    "power-profile-power-saver-symbolic",
+                    "Battery-saving refresh rate",
+                ))
+            } else if multiple && idx == last_idx && mode.refresh_hz >= 119.5 {
+                Some(("video-display-symbolic", "Smooth high refresh rate"))
+            } else {
+                None
+            };
+            if let Some((icon_name, tip)) = semantic {
+                let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                inner.set_halign(gtk4::Align::Center);
+                inner.set_valign(gtk4::Align::Center);
+                let ico = gtk4::Image::from_icon_name(icon_name);
+                ico.set_pixel_size(14);
+                let txt = gtk4::Label::new(Some(&lbl));
+                inner.append(&ico);
+                inner.append(&txt);
+                b.set_child(Some(&inner));
+                b.set_tooltip_text(Some(tip));
+            } else {
+                b.set_label(&lbl);
+            }
             b.add_css_class("numeric");
             if let Some(ref g) = first {
                 b.set_group(Some(g));

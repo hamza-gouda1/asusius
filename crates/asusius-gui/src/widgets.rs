@@ -1356,6 +1356,194 @@ impl ColorSwatch {
     }
 }
 
+/// Visual power mood shared across Dashboard presets, Performance cards, and HeaderBar chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerMood {
+    Quiet,
+    Balanced,
+    Performance,
+}
+
+impl PowerMood {
+    pub fn from_profile(profile: Option<asusius_core::models::Profile>) -> Self {
+        use asusius_core::models::Profile;
+        match profile {
+            Some(Profile::Quiet) => Self::Quiet,
+            Some(Profile::Performance) => Self::Performance,
+            Some(Profile::Balanced) | None => Self::Balanced,
+        }
+    }
+
+    pub fn from_scenario(id: &str, profile: Option<asusius_core::models::Profile>) -> Self {
+        match id {
+            "quiet-study" => Self::Quiet,
+            "docked-max" => Self::Performance,
+            "balanced" => Self::Balanced,
+            _ => Self::from_profile(profile),
+        }
+    }
+
+    pub fn css_class(self) -> &'static str {
+        match self {
+            Self::Quiet => "mood-quiet",
+            Self::Balanced => "mood-balanced",
+            Self::Performance => "mood-performance",
+        }
+    }
+
+    pub fn tone_class(self) -> &'static str {
+        match self {
+            Self::Quiet => "tone-quiet",
+            Self::Balanced => "tone-balanced",
+            Self::Performance => "tone-performance",
+        }
+    }
+
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Self::Quiet => "weather-clear-night-symbolic",
+            Self::Balanced => "power-profile-balanced-symbolic",
+            Self::Performance => "power-profile-performance-symbolic",
+        }
+    }
+
+    pub fn lit_bars(self) -> usize {
+        match self {
+            Self::Quiet => 1,
+            Self::Balanced => 2,
+            Self::Performance => 3,
+        }
+    }
+
+    fn color(self) -> Rgba {
+        let pal = palette();
+        match self {
+            Self::Quiet => pal.teal,
+            Self::Balanced => pal.gold,
+            Self::Performance => pal.line,
+        }
+    }
+}
+
+/// Compact 3-bar ascending Cairo power mood gauge (1/3 Teal, 2/3 Brass, 3/3 Bordeaux).
+#[derive(Clone)]
+pub struct PowerMoodGauge {
+    area: gtk4::DrawingArea,
+}
+
+impl PowerMoodGauge {
+    pub fn new(mood: PowerMood) -> Self {
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(22);
+        area.set_content_height(16);
+        area.set_valign(gtk4::Align::Center);
+        area.set_focusable(false);
+        area.set_can_target(false);
+        connect_style_redraw(&area);
+        area.set_draw_func(move |_, cr, w, h| {
+            let pal = palette();
+            let (wf, hf) = (w as f64, h as f64);
+            let bar_w = 4.5_f64.min((wf - 6.0) / 3.0).max(2.5);
+            let gap = ((wf - bar_w * 3.0) / 2.0).max(1.5);
+            let heights = [hf * 0.42, hf * 0.70, hf * 0.96];
+            let lit = mood.lit_bars();
+            let accent = mood.color();
+            for (i, &bh) in heights.iter().enumerate() {
+                let x = (i as f64) * (bar_w + gap);
+                let y = hf - bh;
+                rounded_rect(cr, x, y, bar_w, bh, 1.8);
+                if i < lit {
+                    cr.set_source_rgba(accent.r, accent.g, accent.b, 0.95);
+                } else {
+                    cr.set_source_rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.16);
+                }
+                let _ = cr.fill();
+            }
+        });
+        Self { area }
+    }
+
+    pub fn widget(&self) -> &gtk4::DrawingArea {
+        &self.area
+    }
+}
+
+/// Tiny Cairo spark-slope glyph showing a fan preset's actual 8-point curve profile.
+#[derive(Clone)]
+pub struct FanPresetCurveGlyph {
+    area: gtk4::DrawingArea,
+}
+
+impl FanPresetCurveGlyph {
+    pub fn new(preset: FanPreset) -> Self {
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(28);
+        area.set_content_height(16);
+        area.set_valign(gtk4::Align::Center);
+        area.set_focusable(false);
+        area.set_can_target(false);
+        connect_style_redraw(&area);
+        let pts = preset.points();
+        let mood = match preset {
+            FanPreset::Silent | FanPreset::Cool => PowerMood::Quiet,
+            FanPreset::Balanced => PowerMood::Balanced,
+            FanPreset::Turbo => PowerMood::Performance,
+        };
+        area.set_draw_func(move |_, cr, w, h| {
+            let (wf, hf) = (w as f64, h as f64);
+            if wf < 8.0 || hf < 6.0 {
+                return;
+            }
+            let pad = 1.5;
+            let pw = wf - pad * 2.0;
+            let ph = hf - pad * 2.0;
+            let col = mood.color();
+
+            // Subtle baseline
+            cr.set_source_rgba(col.r, col.g, col.b, 0.18);
+            cr.set_line_width(1.0);
+            cr.move_to(pad, hf - pad);
+            cr.line_to(wf - pad, hf - pad);
+            let _ = cr.stroke();
+
+            let map_pt = |p: &FanPoint| {
+                let tx = ((p.temp - 20) as f64 / 90.0).clamp(0.0, 1.0);
+                let py = (p.pwm as f64 / 255.0).clamp(0.0, 1.0);
+                (pad + tx * pw, pad + (1.0 - py) * ph)
+            };
+
+            let (x0, y0) = map_pt(&pts[0]);
+            cr.move_to(x0, hf - pad);
+            cr.line_to(x0, y0);
+            for p in &pts[1..] {
+                let (x, y) = map_pt(p);
+                cr.line_to(x, y);
+            }
+            let (xl, _) = map_pt(&pts[7]);
+            cr.line_to(xl, hf - pad);
+            cr.close_path();
+            cr.set_source_rgba(col.r, col.g, col.b, 0.18);
+            let _ = cr.fill();
+
+            cr.move_to(x0, y0);
+            for p in &pts[1..] {
+                let (x, y) = map_pt(p);
+                cr.line_to(x, y);
+            }
+            cr.set_source_rgba(col.r, col.g, col.b, 0.96);
+            cr.set_line_width(1.75);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_line_cap(cairo::LineCap::Round);
+            let _ = cr.stroke();
+        });
+        Self { area }
+    }
+
+    pub fn widget(&self) -> &gtk4::DrawingArea {
+        &self.area
+    }
+}
+
 // -- 3. DiskUsageChart (2-level nested Treemap + 6-ring hierarchical Sunburst) --
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

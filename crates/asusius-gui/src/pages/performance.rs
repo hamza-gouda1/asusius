@@ -36,6 +36,7 @@ use crate::pages::{
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_rpm, fmt_temp};
+use crate::widgets::{PowerMood, PowerMoodGauge};
 
 const PROFILE_SPEC: [(Profile, &str, &str, &str); 3] = [
     (
@@ -268,6 +269,7 @@ impl PerformancePage {
         let mut profile_cards = Vec::new();
         let mut first_btn: Option<gtk4::ToggleButton> = None;
         for (prof, title, sub, icon) in PROFILE_SPEC {
+            let mood = PowerMood::from_profile(Some(prof));
             let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
             let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
             let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -278,6 +280,8 @@ impl PerformancePage {
             let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             spacer.set_hexpand(true);
             top.append(&spacer);
+
+            top.append(PowerMoodGauge::new(mood).widget());
 
             let tick = gtk4::Image::from_icon_name("object-select-symbolic");
             tick.add_css_class("card-tick");
@@ -301,6 +305,7 @@ impl PerformancePage {
             let btn = gtk4::ToggleButton::new();
             btn.set_child(Some(&bx));
             btn.add_css_class("profile-card");
+            btn.add_css_class(mood.css_class());
             if let Some(ref g) = first_btn {
                 btn.set_group(Some(g));
             } else {
@@ -947,16 +952,21 @@ fn rebuild_scenario_rows(ui: &Rc<UiRefs>) {
     let mut rows = ui.scen_rows.borrow_mut();
     let mut badges = ui.scen_badges.borrow_mut();
     for (sc, summary) in entries {
-        let icon = match sc.id.as_str() {
-            "quiet-study" => "weather-clear-night-symbolic",
-            "docked-max" => "power-profile-performance-symbolic",
-            _ => "power-profile-balanced-symbolic",
-        };
+        let mood = PowerMood::from_scenario(&sc.id, Some(sc.profile));
         let r = adw::ActionRow::new();
         r.set_title(&esc(&sc.name));
         r.set_subtitle(&esc(&summary));
         r.set_subtitle_lines(0);
-        r.add_prefix(&gtk4::Image::from_icon_name(icon));
+        let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        badge.add_css_class("mood-icon-badge");
+        badge.add_css_class(mood.css_class());
+        badge.set_valign(gtk4::Align::Center);
+        badge.append(&gtk4::Image::from_icon_name(mood.icon_name()));
+        r.add_prefix(&badge);
+
+        let gauge = PowerMoodGauge::new(mood);
+        gauge.widget().set_margin_end(4);
+        r.add_suffix(gauge.widget());
 
         let active_pill = pill_label("Active", "accent");
         active_pill.set_visible(active_id.as_deref() == Some(sc.id.as_str()));

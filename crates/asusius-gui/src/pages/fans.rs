@@ -26,7 +26,7 @@ use crate::pages::{
 use crate::runtime::{DaemonStatus, GuiCommand, GuiEvent};
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_rpm, fmt_temp, pwm_to_pct, FanPreset};
-use crate::widgets::{FanCurveCanvas, FAN_CURVE_KEYBOARD_HELP};
+use crate::widgets::{FanCurveCanvas, FanPresetCurveGlyph, FAN_CURVE_KEYBOARD_HELP};
 
 const PROFILE_ORDER: [Profile; 3] = [Profile::Quiet, Profile::Balanced, Profile::Performance];
 
@@ -549,8 +549,20 @@ impl FansPage {
         preset_flow.set_hexpand(true);
         let mut preset_btns = Vec::new();
         for preset in FanPreset::ALL {
-            let pb = gtk4::Button::with_label(preset.label());
+            let mood_cls = match preset {
+                FanPreset::Silent | FanPreset::Cool => "mood-quiet",
+                FanPreset::Balanced => "mood-balanced",
+                FanPreset::Turbo => "mood-performance",
+            };
+            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            inner.set_valign(gtk4::Align::Center);
+            inner.append(FanPresetCurveGlyph::new(preset).widget());
+            inner.append(&gtk4::Label::new(Some(preset.label())));
+            let pb = gtk4::Button::new();
+            pb.set_child(Some(&inner));
             pb.add_css_class("preset-chip");
+            pb.add_css_class(mood_cls);
+            pb.set_focus_on_click(false);
             pb.set_tooltip_text(Some(&format!(
                 "Load {} fan curve preset (preview before applying)",
                 preset.label()
