@@ -744,15 +744,56 @@ pub(crate) fn sleeping_rail_layout_y(h: f64, label_h: f64) -> (f64, f64, f64) {
     (cap_y, rail_y, tick_label_y)
 }
 
+fn sleeping_rail_ticks(
+    y_fixed: Option<(f64, f64)>,
+    is_f: bool,
+    wide: bool,
+) -> &'static [(f64, &'static str)] {
+    if y_fixed == Some((0.0, 100.0)) {
+        if wide {
+            &[
+                (0.0, "0%"),
+                (0.25, "25%"),
+                (0.50, "50%"),
+                (0.75, "75%"),
+                (1.0, "100%"),
+            ]
+        } else {
+            &[(0.0, "0%"), (0.50, "50%"), (1.0, "100%")]
+        }
+    } else {
+        match (is_f, wide) {
+            (false, true) => &[
+                (0.0, "20°"),
+                (0.25, "40°"),
+                (0.50, "60°"),
+                (0.75, "80°"),
+                (1.0, "100°"),
+            ],
+            (false, false) => &[(0.0, "20°"), (0.50, "60°"), (1.0, "100°")],
+            (true, true) => &[
+                (0.0, "70°"),
+                (0.25, "105°"),
+                (0.50, "140°"),
+                (0.75, "175°"),
+                (1.0, "210°"),
+            ],
+            (true, false) => &[(0.0, "70°"), (0.50, "140°"), (1.0, "210°")],
+        }
+    }
+}
+
 fn draw_sleeping_sparkline_rail(
     cr: &cairo::Context,
     w: f64,
     h: f64,
     msg: &str,
-    temp_unit: &str,
+    st: &ChartState,
     pal: &ChartPalette,
     dark: bool,
 ) {
+    let y_fixed = st.cfg.y_fixed;
+    let temp_unit = st.temp_unit.as_str();
     let gl = 2.0_f64;
     let gr = 4.0_f64;
     let pw = (w - gl - gr).max(8.0);
@@ -760,7 +801,13 @@ fn draw_sleeping_sparkline_rail(
     let layout = new_layout(cr);
     layout.set_font_description(Some(&mono_font_desc(7.5, false)));
     let is_f = temp_unit == "F";
-    layout.set_text(if is_f { "210°" } else { "100°" });
+    layout.set_text(if y_fixed == Some((0.0, 100.0)) {
+        "100%"
+    } else if is_f {
+        "210°"
+    } else {
+        "100°"
+    });
     let lh = f64::from(layout.pixel_size().1);
     let (cap_y, rail_y, tick_label_y) = sleeping_rail_layout_y(h, lh);
 
@@ -794,25 +841,9 @@ fn draw_sleeping_sparkline_rail(
     let _ = cr.stroke();
     cr.set_dash(&[], 0.0);
 
-    // Graduated thermal scale ticks below the rail (WCAG AA >= 4.5:1), unit-aware.
-    let ticks: &[(f64, &str)] = match (is_f, w >= 210.0) {
-        (false, true) => &[
-            (0.0, "20°"),
-            (0.25, "40°"),
-            (0.50, "60°"),
-            (0.75, "80°"),
-            (1.0, "100°"),
-        ],
-        (false, false) => &[(0.0, "20°"), (0.50, "60°"), (1.0, "100°")],
-        (true, true) => &[
-            (0.0, "70°"),
-            (0.25, "105°"),
-            (0.50, "140°"),
-            (0.75, "175°"),
-            (1.0, "210°"),
-        ],
-        (true, false) => &[(0.0, "70°"), (0.50, "140°"), (1.0, "210°")],
-    };
+    // Graduated resting scale ticks below the rail (WCAG AA >= 4.5:1):
+    // percentage for 0–100% utilization sparklines, unit-aware °C/°F for thermal rails.
+    let ticks = sleeping_rail_ticks(y_fixed, is_f, w >= 210.0);
     let tick_col = pal.dim.with_alpha(if dark { 0.72 } else { 0.88 });
     for &(frac, lbl) in ticks {
         let tx = (gl + frac * pw).round() + 0.5;
@@ -867,7 +898,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, scale_factor: i32, st: &mut C
         ChartEmptyState::Sleeping(msg) => {
             st.static_cache = None;
             if st.tier == ChartTier::Sparkline {
-                draw_sleeping_sparkline_rail(cr, w, h, msg, &st.temp_unit, pal, dark);
+                draw_sleeping_sparkline_rail(cr, w, h, msg, st, pal, dark);
                 return;
             }
             let layout = new_layout(cr);
@@ -3054,5 +3085,32 @@ mod tests {
                 "caption touches rail: h={h} lh={lh} cap_y={cap_y} rail_y={rail_y}"
             );
         }
+    }
+
+    #[test]
+    fn sleeping_rail_ticks_match_utilization_or_thermal_axis() {
+        let pct_wide: Vec<&str> = sleeping_rail_ticks(Some((0.0, 100.0)), false, true)
+            .iter()
+            .map(|(_, l)| *l)
+            .collect();
+        assert_eq!(pct_wide, vec!["0%", "25%", "50%", "75%", "100%"]);
+
+        let pct_narrow: Vec<&str> = sleeping_rail_ticks(Some((0.0, 100.0)), true, false)
+            .iter()
+            .map(|(_, l)| *l)
+            .collect();
+        assert_eq!(pct_narrow, vec!["0%", "50%", "100%"]);
+
+        let c_wide: Vec<&str> = sleeping_rail_ticks(Some((20.0, 100.0)), false, true)
+            .iter()
+            .map(|(_, l)| *l)
+            .collect();
+        assert_eq!(c_wide, vec!["20°", "40°", "60°", "80°", "100°"]);
+
+        let f_wide: Vec<&str> = sleeping_rail_ticks(Some((20.0, 100.0)), true, true)
+            .iter()
+            .map(|(_, l)| *l)
+            .collect();
+        assert_eq!(f_wide, vec!["70°", "105°", "140°", "175°", "210°"]);
     }
 }
