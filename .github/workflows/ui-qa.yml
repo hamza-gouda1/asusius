@@ -18,13 +18,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install headless UI and GTK 4 dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mutter dbus-x11 libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev pkg-config gsettings-desktop-schemas
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build opt-in QA GUI binary
         env:
           CARGO_INCREMENTAL: "0"
@@ -96,7 +98,7 @@ jobs:
           } > build/qa_report.md
       - name: Upload the complete QA report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: full-ui-qa-report
           path: |

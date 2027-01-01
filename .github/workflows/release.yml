@@ -28,7 +28,7 @@ jobs:
           if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
               raise SystemExit(f"Invalid release tag format: {tag!r}")
           PY
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           ref: ${{ inputs.tag }}
@@ -55,10 +55,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev pkg-config libglib2.0-bin gsettings-desktop-schemas desktop-file-utils appstream gjs shellcheck
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Rust verification
         env:
           CARGO_INCREMENTAL: "0"
@@ -95,7 +96,7 @@ jobs:
       attestations: write
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           ref: ${{ needs.verify.outputs.commit_sha }}
@@ -103,8 +104,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libpango1.0-dev libcairo2-dev pkg-config dpkg-dev libglib2.0-bin
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clean dist and build deterministic source archive and .deb package
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -115,14 +118,14 @@ jobs:
           CARGO_INCREMENTAL=0 bash packaging/deb/build-deb.sh dist
           (cd dist && sha256sum *.tar.gz *.deb > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             dist/*.tar.gz
             dist/*.deb
             dist/SHA256SUMS
       - name: Attach archive, .deb package, and checksum to the selected release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ inputs.tag }}
           generate_release_notes: true
