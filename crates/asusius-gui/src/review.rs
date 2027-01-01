@@ -9,8 +9,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gtk4::gdk;
 use gtk4::glib;
@@ -75,10 +77,57 @@ pub fn default_review_file_path() -> PathBuf {
     }
 }
 
+const MAX_REVIEW_JSON_BYTES: u64 = 4 * 1024 * 1024;
+static REVIEW_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
 pub fn sidecar_json_path(md_path: &Path) -> PathBuf {
     let mut out = md_path.to_path_buf();
     out.set_extension("json");
-    out
+    if out == md_path {
+        let mut s = md_path.as_os_str().to_os_string();
+        s.push(".notes.json");
+        PathBuf::from(s)
+    } else {
+        out
+    }
+}
+
+fn write_file_atomic_no_symlink(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite symlink {}", path.display()),
+            ));
+        }
+    }
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("review");
+    let pid = std::process::id();
+    let seq = REVIEW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 pub fn page_source_hint(page_key: &str, widget_path: &str) -> &'static str {
@@ -152,13 +201,22 @@ pub fn format_review_markdown(notes: &[ReviewNote]) -> String {
             "- **Bounds:** `({x}, {y}, {w}×{h})` in `{ww}×{wh}` ({})\n",
             n.color_scheme
         ));
-        out.push_str(&format!("- **Comment:** {}\n\n", n.comment.trim()));
+        out.push_str(&format!(
+            "- **Comment:** {}\n\n",
+            n.comment.trim().replace('\n', "\n  ")
+        ));
     }
     out
 }
 
 pub fn load_review_notes(md_path: &Path) -> Vec<ReviewNote> {
     let json_path = sidecar_json_path(md_path);
+    let Ok(meta) = fs::symlink_metadata(&json_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || meta.len() > MAX_REVIEW_JSON_BYTES {
+        return Vec::new();
+    }
     let Ok(raw) = fs::read_to_string(json_path) else {
         return Vec::new();
     };
@@ -171,10 +229,11 @@ pub fn save_review_notes(md_path: &Path, notes: &[ReviewNote]) -> std::io::Resul
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(md_path, format_review_markdown(notes))?;
     let json_path = sidecar_json_path(md_path);
+    let md = format_review_markdown(notes);
     let json = serde_json::to_string_pretty(notes).map_err(std::io::Error::other)?;
-    fs::write(json_path, json)?;
+    write_file_atomic_no_symlink(md_path, md.as_bytes())?;
+    write_file_atomic_no_symlink(&json_path, json.as_bytes())?;
     Ok(())
 }
 
@@ -464,7 +523,7 @@ pub fn attach_review_overlay(
                 format!(" · \"{}\"", collapse_truncate(&target.text_snippet, 32))
             };
             let depth = st_d.ancestor_depth.get();
-            let tag = format!("{} {} [d:{depth}]", target.widget_type, snippet);
+            let tag = format!("{}{} [d:{depth}]", target.widget_type, snippet);
             let layout = new_layout(cr);
             layout.set_font_description(Some(&sans_font_desc(9.0, false)));
             layout.set_text(&tag);
@@ -532,11 +591,15 @@ pub fn attach_review_overlay(
 
     let refresh_notes_count = {
         let st_n = Rc::clone(&state);
-        let nb = notes_btn.clone();
-        let canvas_c = canvas.clone();
+        let nb_w = notes_btn.downgrade();
+        let canvas_w = canvas.downgrade();
         Rc::new(move || {
-            nb.set_label(&format!("Notes ({})", st_n.notes.borrow().len()));
-            canvas_c.queue_draw();
+            if let Some(nb) = nb_w.upgrade() {
+                nb.set_label(&format!("Notes ({})", st_n.notes.borrow().len()));
+            }
+            if let Some(c) = canvas_w.upgrade() {
+                c.queue_draw();
+            }
         })
     };
 
@@ -552,12 +615,16 @@ pub fn attach_review_overlay(
     notes_btn.set_popover(Some(&notes_pop));
     {
         let st_p = Rc::clone(&state);
-        let nb_box = notes_box.clone();
+        let nb_box_w = notes_box.downgrade();
         let nav_c = Rc::clone(&navigate_to);
         let ref_c = Rc::clone(&refresh_notes_count);
         let toast_w = toast_overlay.downgrade();
         let pop_w = notes_pop.downgrade();
+        let win_w = win.downgrade();
         notes_pop.connect_show(move |_| {
+            let Some(nb_box) = nb_box_w.upgrade() else {
+                return;
+            };
             while let Some(ch) = nb_box.first_child() {
                 nb_box.remove(&ch);
             }
@@ -607,14 +674,25 @@ pub fn attach_review_overlay(
                 let toast_del = toast_w.clone();
                 let pop_del = pop_w.clone();
                 del.connect_clicked(move |_| {
-                    {
-                        let mut v = st_del.notes.borrow_mut();
-                        v.retain(|n| n.id != id_del);
-                        let _ = save_review_notes(&st_del.review_file, &v);
-                    }
-                    ref_del();
-                    if let Some(t) = toast_del.upgrade() {
-                        t.add_toast(adw::Toast::new(&format!("Deleted review note #{id_del}")));
+                    let mut next = st_del.notes.borrow().clone();
+                    next.retain(|n| n.id != id_del);
+                    match save_review_notes(&st_del.review_file, &next) {
+                        Ok(()) => {
+                            *st_del.notes.borrow_mut() = next;
+                            ref_del();
+                            if let Some(t) = toast_del.upgrade() {
+                                t.add_toast(adw::Toast::new(&format!(
+                                    "Deleted review note #{id_del}"
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(t) = toast_del.upgrade() {
+                                t.add_toast(adw::Toast::new(&format!(
+                                    "Failed to delete note #{id_del}: {e}"
+                                )));
+                            }
+                        }
                     }
                     if let Some(p) = pop_del.upgrade() {
                         p.popdown();
@@ -651,16 +729,44 @@ pub fn attach_review_overlay(
             let st_clr = Rc::clone(&st_p);
             let ref_clr = Rc::clone(&ref_c);
             let pop_clr = pop_w.clone();
+            let toast_clr = toast_w.clone();
+            let win_clr = win_w.clone();
             clear.connect_clicked(move |_| {
-                {
-                    let mut v = st_clr.notes.borrow_mut();
-                    v.clear();
-                    let _ = save_review_notes(&st_clr.review_file, &v);
-                }
-                ref_clr();
                 if let Some(p) = pop_clr.upgrade() {
                     p.popdown();
                 }
+                let Some(w) = win_clr.upgrade() else {
+                    return;
+                };
+                let st_go = Rc::clone(&st_clr);
+                let ref_go = Rc::clone(&ref_clr);
+                let toast_go = toast_clr.clone();
+                crate::pages::confirm_dialog(
+                    &w,
+                    "Clear all review notes?",
+                    "This removes all saved review notes from the review file on disk.",
+                    "Clear all",
+                    true,
+                    move || {
+                        let empty: Vec<ReviewNote> = Vec::new();
+                        match save_review_notes(&st_go.review_file, &empty) {
+                            Ok(()) => {
+                                st_go.notes.borrow_mut().clear();
+                                ref_go();
+                                if let Some(t) = toast_go.upgrade() {
+                                    t.add_toast(adw::Toast::new("Cleared all review notes"));
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(t) = toast_go.upgrade() {
+                                    t.add_toast(adw::Toast::new(&format!(
+                                        "Failed to clear notes: {e}"
+                                    )));
+                                }
+                            }
+                        }
+                    },
+                );
             });
             foot.append(&path_lbl);
             foot.append(&clear);
@@ -738,13 +844,16 @@ pub fn attach_review_overlay(
 
     let do_save = {
         let st_s = Rc::clone(&state);
-        let tv = text_view.clone();
+        let tv_w = text_view.downgrade();
         let pop_w = comment_pop.downgrade();
         let get_page_s = Rc::clone(&get_active_page);
         let win_w = win.downgrade();
         let toast_w = toast_overlay.downgrade();
         let ref_s = Rc::clone(&refresh_notes_count);
         Rc::new(move || {
+            let Some(tv) = tv_w.upgrade() else {
+                return;
+            };
             let buf = tv.buffer();
             let comment = buf
                 .text(&buf.start_iter(), &buf.end_iter(), false)
@@ -761,7 +870,6 @@ pub fn attach_review_overlay(
             };
             let (page_key, page_title) = get_page_s();
             let id = st_s.next_id.get();
-            st_s.next_id.set(id + 1);
             let win_size = win_w
                 .upgrade()
                 .map(|w| [w.width(), w.height()])
@@ -782,15 +890,17 @@ pub fn attach_review_overlay(
                 category: st_s.selected_cat.get(),
                 comment,
             };
-            let save_res = {
-                let mut v = st_s.notes.borrow_mut();
-                v.push(note);
-                save_review_notes(&st_s.review_file, &v)
-            };
-            buf.set_text("");
-            ref_s();
-            if let Some(p) = pop_w.upgrade() {
-                p.popdown();
+            let mut next = st_s.notes.borrow().clone();
+            next.push(note);
+            let save_res = save_review_notes(&st_s.review_file, &next);
+            if save_res.is_ok() {
+                st_s.next_id.set(id + 1);
+                *st_s.notes.borrow_mut() = next;
+                buf.set_text("");
+                ref_s();
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
             }
             if let Some(t) = toast_w.upgrade() {
                 match save_res {
@@ -837,7 +947,7 @@ pub fn attach_review_overlay(
     {
         let st_t = Rc::clone(&state);
         let to_w = toast_overlay.downgrade();
-        let canvas_c = canvas.clone();
+        let canvas_w = canvas.downgrade();
         pick_btn.connect_toggled(move |b| {
             let active = b.is_active();
             st_t.pick_mode.set(active);
@@ -852,7 +962,9 @@ pub fn attach_review_overlay(
                     to.set_cursor_from_name(None);
                 }
             }
-            canvas_c.queue_draw();
+            if let Some(c) = canvas_w.upgrade() {
+                c.queue_draw();
+            }
         });
     }
 
@@ -1012,6 +1124,7 @@ pub fn attach_review_overlay(
             pop_c.set_pointing_to(Some(&rect));
             pop_c.popup();
             if let Some(tv) = tv_w.upgrade() {
+                tv.buffer().set_text("");
                 tv.grab_focus();
             }
         });
@@ -1167,5 +1280,77 @@ mod tests {
     fn empty_review_notes_markdown_is_explicit() {
         let md = format_review_markdown(&[]);
         assert!(md.contains("No review notes recorded yet."));
+    }
+
+    #[test]
+    fn sidecar_json_path_never_collides_with_json_input() {
+        let td = tempdir().unwrap();
+        let json_input = td.path().join("notes.json");
+        let sidecar = sidecar_json_path(&json_input);
+        assert_ne!(sidecar, json_input);
+
+        let notes = vec![ReviewNote {
+            id: 1,
+            page_key: "gpu".into(),
+            page_title: "GPU mode".into(),
+            source_hint: "crates/asusius-gui/src/pages/gpu.rs".into(),
+            widget_type: "GtkButton".into(),
+            widget_name: "GtkButton".into(),
+            css_classes: vec![],
+            text_snippet: "Switch…".into(),
+            widget_path: "Box > Button".into(),
+            bounds: [10, 20, 80, 32],
+            window_size: [1280, 800],
+            color_scheme: "dark".into(),
+            category: ReviewCategory::Fix,
+            comment: "Check spacing".into(),
+        }];
+        save_review_notes(&json_input, &notes).unwrap();
+        assert!(fs::read_to_string(&json_input)
+            .unwrap()
+            .contains("# Asusius Live UI Review Notes"));
+        assert_eq!(load_review_notes(&json_input), notes);
+    }
+
+    #[test]
+    fn save_review_notes_refuses_symlink_target() {
+        let td = tempdir().unwrap();
+        let real_target = td.path().join("victim.txt");
+        fs::write(&real_target, "untouched").unwrap();
+        let md_link = td.path().join("review.md");
+        std::os::unix::fs::symlink(&real_target, &md_link).unwrap();
+
+        let err = save_review_notes(&md_link, &[]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&real_target).unwrap(), "untouched");
+
+        let md_ok = td.path().join("review2.md");
+        let json_link = sidecar_json_path(&md_ok);
+        std::os::unix::fs::symlink(&real_target, &json_link).unwrap();
+        let err = save_review_notes(&md_ok, &[]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&real_target).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn format_review_markdown_indents_multiline_comment() {
+        let notes = vec![ReviewNote {
+            id: 3,
+            page_key: "dashboard".into(),
+            page_title: "Dashboard".into(),
+            source_hint: "crates/asusius-gui/src/pages/dashboard.rs".into(),
+            widget_type: "GtkLabel".into(),
+            widget_name: "GtkLabel".into(),
+            css_classes: vec![],
+            text_snippet: "CPU".into(),
+            widget_path: "Box > Label".into(),
+            bounds: [1, 2, 3, 4],
+            window_size: [1280, 800],
+            color_scheme: "light".into(),
+            category: ReviewCategory::Copy,
+            comment: "First line\nSecond line".into(),
+        }];
+        let md = format_review_markdown(&notes);
+        assert!(md.contains("- **Comment:** First line\n  Second line\n"));
     }
 }

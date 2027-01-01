@@ -1342,12 +1342,14 @@ impl SysfsBackend {
         })
     }
 
-    /// Switch GPU mode directly via firmware `/sys` (`asus-armoury` / `asus-nb-wmi`).
-    pub fn set_gpu_mode(
+    /// Build validated firmware `/sys` write pairs for a GPU mode transition.
+    /// Rejects direct `AsusMuxDgpu <-> Integrated` switches so firmware/display state
+    /// never combines a MUX change with `dgpu_disable` before a reboot.
+    pub fn gpu_mode_write_pairs(
         &self,
         mode: asusius_core::models::GpuMode,
-    ) -> Result<asusius_core::models::GpuAction> {
-        use asusius_core::models::{GpuAction, GpuMode};
+    ) -> Result<Vec<(String, String)>> {
+        use asusius_core::models::GpuMode;
 
         let st = self.get_gpu_status()?;
         if !st.supported.contains(&mode) {
@@ -1357,29 +1359,33 @@ impl SysfsBackend {
             )));
         }
         if st.mode == mode {
-            return Ok(GpuAction::Nothing);
+            return Ok(Vec::new());
+        }
+        if matches!(
+            (st.mode, mode),
+            (GpuMode::AsusMuxDgpu, GpuMode::Integrated)
+                | (GpuMode::Integrated, GpuMode::AsusMuxDgpu)
+        ) {
+            return Err(AsusiusError::Validation(
+                "Switching directly between Ultimate (MUX) and Integrated via firmware /sys is not allowed before a reboot. Switch to Hybrid first, restart, and then switch to the target mode.".into(),
+            ));
         }
 
+        let mut pairs = Vec::new();
         match mode {
             GpuMode::Integrated => {
-                if self.get_gpu_mux_mode() == Some(0) {
-                    self.set_attribute("gpu_mux_mode", 1)?;
-                }
-                self.set_attribute("dgpu_disable", 1)?;
+                pairs.push(self.armoury_attr_write_pair("dgpu_disable", 1)?);
             }
             GpuMode::Hybrid => {
                 if self.get_dgpu_disable() == Some(1) {
-                    self.set_attribute("dgpu_disable", 0)?;
+                    pairs.push(self.armoury_attr_write_pair("dgpu_disable", 0)?);
                 }
                 if self.get_gpu_mux_mode() == Some(0) {
-                    self.set_attribute("gpu_mux_mode", 1)?;
+                    pairs.push(self.armoury_attr_write_pair("gpu_mux_mode", 1)?);
                 }
             }
             GpuMode::AsusMuxDgpu => {
-                if self.get_dgpu_disable() == Some(1) {
-                    self.set_attribute("dgpu_disable", 0)?;
-                }
-                self.set_attribute("gpu_mux_mode", 0)?;
+                pairs.push(self.armoury_attr_write_pair("gpu_mux_mode", 0)?);
             }
             _ => {
                 return Err(AsusiusError::Validation(format!(
@@ -1387,6 +1393,23 @@ impl SysfsBackend {
                     mode.as_str()
                 )));
             }
+        }
+        Ok(pairs)
+    }
+
+    /// Switch GPU mode directly via firmware `/sys` (`asus-armoury` / `asus-nb-wmi`).
+    pub fn set_gpu_mode(
+        &self,
+        mode: asusius_core::models::GpuMode,
+    ) -> Result<asusius_core::models::GpuAction> {
+        use asusius_core::models::GpuAction;
+
+        let pairs = self.gpu_mode_write_pairs(mode)?;
+        if pairs.is_empty() {
+            return Ok(GpuAction::Nothing);
+        }
+        for (abs, val) in pairs {
+            self.write_sysfs(&abs, &val)?;
         }
         Ok(GpuAction::Reboot)
     }
@@ -2404,6 +2427,7 @@ pub fn populate_fake_world_root(root: &Path) -> Result<()> {
 }
 
 /// Read the discrete NVIDIA GPU runtime PM status without waking a D3cold device.
+/// Filters by PCI display class (`0x03xxxx`) so sibling audio/USB-C functions are ignored.
 pub fn read_dgpu_runtime_power_under(pci_devices_dir: &Path) -> Option<String> {
     let entries = fs::read_dir(pci_devices_dir).ok()?;
     let mut devs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -2413,6 +2437,13 @@ pub fn read_dgpu_runtime_power_under(pci_devices_dir: &Path) -> Option<String> {
             continue;
         };
         if !vendor.trim().eq_ignore_ascii_case("0x10de") {
+            continue;
+        }
+        let Ok(class) = fs::read_to_string(dev.join("class")) else {
+            continue;
+        };
+        let class = class.trim();
+        if class.len() < 4 || !class[..4].eq_ignore_ascii_case("0x03") {
             continue;
         }
         if let Ok(rt) = fs::read_to_string(dev.join("power/runtime_status")) {

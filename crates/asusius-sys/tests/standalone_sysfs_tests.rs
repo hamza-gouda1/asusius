@@ -253,6 +253,7 @@ fn native_sysfs_gpu_mode_switching_and_d3cold_read() {
     mk(r, &format!("{arm}/dgpu_disable/possible_values"), "0;1\n");
     mk(r, &format!("{arm}/dgpu_disable/current_value"), "0\n");
     mk(r, "sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+    mk(r, "sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n");
     mk(
         r,
         "sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
@@ -282,14 +283,39 @@ fn native_sysfs_gpu_mode_switching_and_d3cold_read() {
         AsusiusError::Validation(_)
     ));
 
-    // Hybrid -> Dedicated MUX
+    // Hybrid -> Dedicated MUX (single-attribute write)
+    let mux_pairs = sysfs.gpu_mode_write_pairs(GpuMode::AsusMuxDgpu).unwrap();
+    assert_eq!(mux_pairs.len(), 1);
+    assert!(mux_pairs[0].0.ends_with("gpu_mux_mode/current_value"));
     assert_eq!(
         sysfs.set_gpu_mode(GpuMode::AsusMuxDgpu).unwrap(),
         GpuAction::Reboot
     );
     assert_eq!(sysfs.get_gpu_status().unwrap().mode, GpuMode::AsusMuxDgpu);
 
-    // Dedicated MUX -> Integrated must reset gpu_mux_mode back to 1 before dgpu_disable=1
+    // Direct Dedicated MUX -> Integrated is blocked and leaves firmware attributes untouched
+    assert!(matches!(
+        sysfs.set_gpu_mode(GpuMode::Integrated).unwrap_err(),
+        AsusiusError::Validation(_)
+    ));
+    assert_eq!(sysfs.get_gpu_mux_mode(), Some(0));
+    assert_eq!(sysfs.get_dgpu_disable(), Some(0));
+
+    // Step 1: Dedicated MUX -> Hybrid
+    let hyb_from_mux = sysfs.gpu_mode_write_pairs(GpuMode::Hybrid).unwrap();
+    assert_eq!(hyb_from_mux.len(), 1);
+    assert!(hyb_from_mux[0].0.ends_with("gpu_mux_mode/current_value"));
+    assert_eq!(
+        sysfs.set_gpu_mode(GpuMode::Hybrid).unwrap(),
+        GpuAction::Reboot
+    );
+    assert_eq!(sysfs.get_gpu_mux_mode(), Some(1));
+    assert_eq!(sysfs.get_dgpu_disable(), Some(0));
+
+    // Step 2: Hybrid -> Integrated
+    let int_pairs = sysfs.gpu_mode_write_pairs(GpuMode::Integrated).unwrap();
+    assert_eq!(int_pairs.len(), 1);
+    assert!(int_pairs[0].0.ends_with("dgpu_disable/current_value"));
     assert_eq!(
         sysfs.set_gpu_mode(GpuMode::Integrated).unwrap(),
         GpuAction::Reboot
@@ -298,7 +324,15 @@ fn native_sysfs_gpu_mode_switching_and_d3cold_read() {
     assert_eq!(sysfs.get_dgpu_disable(), Some(1));
     assert_eq!(sysfs.get_gpu_status().unwrap().mode, GpuMode::Integrated);
 
-    // Integrated -> Hybrid
+    // Direct Integrated -> Dedicated MUX is blocked and leaves firmware attributes untouched
+    assert!(matches!(
+        sysfs.set_gpu_mode(GpuMode::AsusMuxDgpu).unwrap_err(),
+        AsusiusError::Validation(_)
+    ));
+    assert_eq!(sysfs.get_gpu_mux_mode(), Some(1));
+    assert_eq!(sysfs.get_dgpu_disable(), Some(1));
+
+    // Step 1: Integrated -> Hybrid
     assert_eq!(
         sysfs.set_gpu_mode(GpuMode::Hybrid).unwrap(),
         GpuAction::Reboot
@@ -306,6 +340,46 @@ fn native_sysfs_gpu_mode_switching_and_d3cold_read() {
     assert_eq!(sysfs.get_dgpu_disable(), Some(0));
     assert_eq!(sysfs.get_gpu_mux_mode(), Some(1));
     assert_eq!(sysfs.get_gpu_status().unwrap().mode, GpuMode::Hybrid);
+
+    // Step 2: Hybrid -> Dedicated MUX
+    assert_eq!(
+        sysfs.set_gpu_mode(GpuMode::AsusMuxDgpu).unwrap(),
+        GpuAction::Reboot
+    );
+    assert_eq!(sysfs.get_gpu_mux_mode(), Some(0));
+    assert_eq!(sysfs.get_dgpu_disable(), Some(0));
+}
+
+#[test]
+fn read_dgpu_runtime_power_ignores_nvidia_audio_function() {
+    use asusius_sys::sysfs::read_dgpu_runtime_power_under;
+
+    let td = tempdir().unwrap();
+    let r = td.path();
+    let pci = r.join("sys/bus/pci/devices");
+
+    // Only NVIDIA HD Audio function (0x040300) present — must be ignored
+    mk(r, "sys/bus/pci/devices/0000:00:01.0/vendor", "0x10de\n");
+    mk(r, "sys/bus/pci/devices/0000:00:01.0/class", "0x040300\n");
+    mk(
+        r,
+        "sys/bus/pci/devices/0000:00:01.0/power/runtime_status",
+        "active\n",
+    );
+    assert_eq!(read_dgpu_runtime_power_under(&pci), None);
+
+    // Add real NVIDIA display controller (0x030000) — must return its status, not audio's
+    mk(r, "sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+    mk(r, "sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n");
+    mk(
+        r,
+        "sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+        "suspended\n",
+    );
+    assert_eq!(
+        read_dgpu_runtime_power_under(&pci).as_deref(),
+        Some("suspended")
+    );
 }
 
 #[tokio::test]

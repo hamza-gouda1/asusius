@@ -2790,7 +2790,24 @@ async fn handle_command(
                         Ok(format!("GPU mode set to {} ({act:?})", mode.as_str()))
                     }
                     Some(Err(asusius_core::AsusiusError::BackendUnavailable(_))) | None => {
-                        match ctx.sysfs.set_gpu_mode(mode) {
+                        let sysfs_res = match ctx.sysfs.set_gpu_mode(mode) {
+                            Ok(act) => Ok(act),
+                            Err(asusius_core::AsusiusError::PrivilegeRequired(_))
+                                if !ctx.is_simulated() =>
+                            {
+                                match ctx.sysfs.gpu_mode_write_pairs(mode) {
+                                    Ok(pairs) if pairs.is_empty() => {
+                                        Ok(asusius_core::models::GpuAction::Nothing)
+                                    }
+                                    Ok(pairs) => write_via_helper_async(&pairs, None, true)
+                                        .await
+                                        .map(|()| asusius_core::models::GpuAction::Reboot),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        };
+                        match sysfs_res {
                             Ok(act) => {
                                 if let Ok(mut pm) = ctx.sysfs_pending_gpu_mode.lock() {
                                     *pm = if act == asusius_core::models::GpuAction::Reboot {
