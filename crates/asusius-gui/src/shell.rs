@@ -330,7 +330,13 @@ pub fn build_application_with_review(
     initial_page: Option<String>,
     review_cfg: crate::review::ReviewLaunchConfig,
 ) -> adw::Application {
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let mut builder = adw::Application::builder().application_id(APP_ID);
+    if review_cfg.enabled {
+        // Allow `--review` to open its own live-review window even when an
+        // installed `asusius-gui` instance is already running.
+        builder = builder.flags(gio::ApplicationFlags::NON_UNIQUE);
+    }
+    let app = builder.build();
 
     let init_page = Rc::new(RefCell::new(initial_page));
     let styles_holder: Rc<RefCell<Option<Rc<ThemeStyles>>>> = Rc::new(RefCell::new(None));

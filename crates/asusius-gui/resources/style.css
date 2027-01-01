@@ -554,7 +554,16 @@ button.image-button { min-width: 36px; min-height: 36px; }
   padding: 5px 6px;
   box-shadow: 0 6px 18px alpha(#000000, 0.18), inset 0 1px 0 @rim_highlight;
 }
+.review-bar.review-bar-active {
+  border-color: @gold_color;
+  box-shadow: 0 0 0 2px alpha(@gold_color, 0.25), 0 6px 18px alpha(#000000, 0.22);
+}
 .review-cat-btn {
   padding: 4px 8px;
   font-size: 0.90em;
+}
+.review-step-btn {
+  padding: 2px 8px;
+  min-height: 24px;
+  font-size: 0.85em;
 }
