@@ -167,6 +167,7 @@ pub struct CpuPage {
     rapl_note: gtk4::Label,
     hybrid_lbl: gtk4::Label,
     pe_legend: gtk4::FlowBox,
+    core_meta_row: gtk4::Box,
     core_grid: CoreGrid,
     clock_chart: Chart,
     temp_legend: gtk4::FlowBox,
@@ -208,13 +209,10 @@ impl CpuPage {
         util_mode_box.append(&total_btn);
         util_mode_box.append(&brk_btn);
 
-        let util_hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        util_hdr_suffix.append(&util_legend.flow);
-        util_hdr_suffix.append(&util_mode_box);
         let (util_panel, _) = monitor_panel(
             "Utilisation",
             None,
-            Some(util_hdr_suffix.upcast_ref::<gtk4::Widget>()),
+            Some(util_mode_box.upcast_ref::<gtk4::Widget>()),
         );
         let (hero_strip, hero_vals) = hero_kpi_strip(
             &[
@@ -233,6 +231,7 @@ impl CpuPage {
         set_stat_cell_tooltip(&hero_vals[1], "CPU package thermal sensor");
         set_stat_cell_tooltip(&hero_vals[3], "Mean of scaling_cur_freq over all CPUs");
         util_panel.append(&hero_strip);
+        util_panel.append(&util_legend.flow);
 
         let util_chart = Chart::new(
             ChartConfig {
@@ -328,6 +327,8 @@ impl CpuPage {
         let hybrid_lbl = gtk4::Label::new(None);
         hybrid_lbl.add_css_class("section-caption");
         hybrid_lbl.add_css_class("numeric");
+        hybrid_lbl.set_xalign(0.0);
+        hybrid_lbl.set_wrap(true);
         hybrid_lbl.set_visible(false);
         let core_mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         core_mode_box.add_css_class("linked");
@@ -338,16 +339,15 @@ impl CpuPage {
         core_mode_box.append(&phys_btn);
         core_mode_box.append(&log_btn);
 
-        let core_hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        core_hdr_suffix.append(&hybrid_lbl);
-        core_hdr_suffix.append(&pe_legend);
-        core_hdr_suffix.append(&core_mode_box);
-
         let (cores_panel, _) = monitor_panel(
             "CPU cores",
             None,
-            Some(core_hdr_suffix.upcast_ref::<gtk4::Widget>()),
+            Some(core_mode_box.upcast_ref::<gtk4::Widget>()),
         );
+        let core_meta_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        core_meta_row.append(&hybrid_lbl);
+        core_meta_row.append(&pe_legend);
+        cores_panel.append(&core_meta_row);
         cores_panel.append(&monitor_note(
             "Grouped by P/E cluster with load tinting, dual-thread SMT bars, clock and core temperature. Hover any core for details.",
         ));
@@ -490,6 +490,7 @@ impl CpuPage {
             rapl_note,
             hybrid_lbl,
             pe_legend,
+            core_meta_row,
             core_grid,
             clock_chart,
             temp_legend,
@@ -826,6 +827,13 @@ impl PageWidget for CpuPage {
     fn on_breakpoint(&mut self, level: u8) {
         self.hero_strip
             .set_max_children_per_line(if level >= 2 { 2 } else { 4 });
+        self.core_meta_row.set_orientation(if level >= 2 {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        self.core_meta_row
+            .set_spacing(if level >= 2 { 4 } else { 10 });
     }
 
     fn on_static_info(&mut self, info: &StaticSystemInfo) {
