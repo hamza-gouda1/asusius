@@ -351,6 +351,30 @@ pub fn build_application_with_review(
         move |app| {
             init_app_theme_and_actions(app, &styles_holder);
             if let Some(act) = app
+                .lookup_action("scheme")
+                .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+            {
+                let states = Rc::clone(&active_states);
+                act.connect_change_state(move |a, val| {
+                    let Some(val) = val else { return };
+                    if let Some(s) = val.str() {
+                        a.set_state(val);
+                        apply_color_scheme(s);
+                        let mut p = load_prefs();
+                        p.scheme = s.to_string();
+                        let _ = save_prefs(&p);
+                        states
+                            .borrow_mut()
+                            .retain(|w_weak| w_weak.strong_count() > 0);
+                        let live: Vec<_> =
+                            states.borrow().iter().filter_map(|w| w.upgrade()).collect();
+                        for w_rc in live {
+                            w_rc.borrow_mut().prefs.scheme = s.to_string();
+                        }
+                    }
+                });
+            }
+            if let Some(act) = app
                 .lookup_action("temp_unit")
                 .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
             {
@@ -464,12 +488,8 @@ fn register_app_actions(app: &adw::Application) {
         &prefs.scheme.to_variant(),
     );
     scheme_act.connect_activate(|act, param| {
-        if let Some(s) = param.and_then(|v| v.str()) {
-            act.set_state(&s.to_variant());
-            apply_color_scheme(s);
-            let mut p = load_prefs();
-            p.scheme = s.to_string();
-            let _ = save_prefs(&p);
+        if let Some(v) = param {
+            act.change_state(v);
         }
     });
     app.add_action(&scheme_act);

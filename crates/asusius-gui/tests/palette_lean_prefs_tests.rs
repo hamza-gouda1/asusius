@@ -9,7 +9,7 @@ use asusius_gui::lean::{
 };
 use asusius_gui::palette::{
     hex_to_rgb, wcag_contrast_ratio, ACCENT_BORDEAUX, ACCENT_MERLOT_DAY, ACCENT_OXBLOOD_NOIR,
-    DARK_HEX, DARK_PALETTE, LIGHT_HEX, LIGHT_PALETTE, MORNING_TASTE_HEX,
+    DARK_HEX, DARK_PALETTE, LIGHT_HEX, LIGHT_PALETTE, MORNING_TASTE_HEX, NIGHT_TASTE_HEX,
 };
 use asusius_gui::prefs::UiPrefs;
 use tempfile::tempdir;
@@ -71,6 +71,35 @@ wcag_pair_cases! {
     wcag_morning_taste_accent_text_bg2 => (MORNING_TASTE_HEX.accent_text, MORNING_TASTE_HEX.bg_2, 4.5),
     wcag_morning_taste_gold_bg1 => (MORNING_TASTE_HEX.gold, MORNING_TASTE_HEX.bg_1, 4.5),
     wcag_morning_taste_gold_bg2 => (MORNING_TASTE_HEX.gold, MORNING_TASTE_HEX.bg_2, 4.5),
+
+    wcag_night_taste_fg0_bg1 => (NIGHT_TASTE_HEX.fg_0, NIGHT_TASTE_HEX.bg_1, 7.0),
+    wcag_night_taste_fg0_bg2 => (NIGHT_TASTE_HEX.fg_0, NIGHT_TASTE_HEX.bg_2, 7.0),
+    wcag_night_taste_fg0_bg3 => (NIGHT_TASTE_HEX.fg_0, NIGHT_TASTE_HEX.bg_3, 7.0),
+    wcag_night_taste_fg0_sidebar => (NIGHT_TASTE_HEX.fg_0, NIGHT_TASTE_HEX.sidebar, 7.0),
+    wcag_night_taste_fg1_bg1 => (NIGHT_TASTE_HEX.fg_1, NIGHT_TASTE_HEX.bg_1, 4.5),
+    wcag_night_taste_fg1_bg2 => (NIGHT_TASTE_HEX.fg_1, NIGHT_TASTE_HEX.bg_2, 4.5),
+    wcag_night_taste_fg1_sidebar => (NIGHT_TASTE_HEX.fg_1, NIGHT_TASTE_HEX.sidebar, 4.5),
+    wcag_night_taste_on_accent => (NIGHT_TASTE_HEX.on_accent, NIGHT_TASTE_HEX.accent, 4.5),
+    wcag_night_taste_accent_text_bg1 => (NIGHT_TASTE_HEX.accent_text, NIGHT_TASTE_HEX.bg_1, 4.5),
+    wcag_night_taste_accent_text_bg2 => (NIGHT_TASTE_HEX.accent_text, NIGHT_TASTE_HEX.bg_2, 4.5),
+    wcag_night_taste_gold_bg1 => (NIGHT_TASTE_HEX.gold, NIGHT_TASTE_HEX.bg_1, 4.5),
+    wcag_night_taste_gold_bg2 => (NIGHT_TASTE_HEX.gold, NIGHT_TASTE_HEX.bg_2, 4.5),
+}
+
+#[test]
+fn dark_palette_dim_meets_wcag_aa_on_night_obsidian_card() {
+    let bg = hex_to_rgb(NIGHT_TASTE_HEX.bg_2).unwrap();
+    let d = DARK_PALETTE.dim;
+    let blended = (
+        d.r * d.a + bg.0 * (1.0 - d.a),
+        d.g * d.a + bg.1 * (1.0 - d.a),
+        d.b * d.a + bg.2 * (1.0 - d.a),
+    );
+    let ratio = wcag_contrast_ratio(blended, bg);
+    assert!(
+        ratio >= 4.5,
+        "DARK_PALETTE.dim on NIGHT_TASTE_HEX.bg_2 contrast {ratio:.2} < 4.5"
+    );
 }
 
 #[test]
@@ -91,7 +120,7 @@ fn light_palette_dim_meets_wcag_aa_on_morning_parchment_card() {
 
 #[test]
 fn cvd_teal_series_meets_wcag_aa_on_dark_and_light_cards() {
-    let dark_bg = hex_to_rgb(DARK_HEX.bg_2).unwrap();
+    let dark_bg = hex_to_rgb(NIGHT_TASTE_HEX.bg_2).unwrap();
     let light_bg = hex_to_rgb(MORNING_TASTE_HEX.bg_2).unwrap();
     let d_ratio = wcag_contrast_ratio(
         (

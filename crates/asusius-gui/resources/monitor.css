@@ -53,7 +53,7 @@ flowboxchild.card-child:focus:focus-visible .card-go { opacity: 0.85; }
 .stat-caption { font-size: 0.85em; font-weight: 400; opacity: 0.72; }
 .stat-cell-value {
   font-feature-settings: "tnum";
-  font-size: 0.90em; font-weight: 400;
+  font-size: 0.95em; font-weight: 500;
 }
 button.legend-row {
   background: transparent;
@@ -124,12 +124,11 @@ button.legend-row:not(:checked) {
 .gpu-procs-head { padding: 0 4px 4px 4px; }
 .gpu-procs-row { padding: 5px 4px; border-top: 1px solid alpha(@window_fg_color, 0.06); }
 
-/* process & services tables */
+/* process & services tables (no inset top rim above column headers) */
 .proc-frame {
   border-radius: 12px;
   border: 1px solid @tile_border;
   background-color: @card_bg_color;
-  box-shadow: inset 0 1px 0 @rim_highlight;
 }
 columnview.proc-table { background-color: transparent; }
 columnview.proc-table > header {
@@ -155,10 +154,12 @@ columnview.proc-table > header > button > box { color: alpha(currentColor, 0.78)
 columnview.proc-table > header > button:hover > box { color: currentColor; }
 columnview.proc-table label { font-size: 0.94em; }
 columnview.proc-table label.numeric {
-  font-family: "@MONO@", monospace;
   font-weight: 400;
   font-feature-settings: "tnum";
-  font-size: 0.90em;
+  font-size: 0.94em;
+}
+columnview.proc-table label.cell-idle {
+  opacity: 0.42;
 }
 
 /* a standalone check button is an accessible target: at least 36 px high */

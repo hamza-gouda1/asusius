@@ -67,6 +67,22 @@ pub const MORNING_TASTE_HEX: PaletteHex = PaletteHex {
     sidebar: "#EFE9DF",
 };
 
+/// Warm obsidian Night tokens (elevation ladder: sidebar #100D0C < window #14100F
+/// < card/view #1C1615 < popover #251E1C) kept outside the generated Bordeaux block
+/// so `tools/sync_tuf_palette.py --check` stays green.
+pub const NIGHT_TASTE_HEX: PaletteHex = PaletteHex {
+    accent: "#9E2A47",
+    accent_text: "#D66B79",
+    bg_1: "#14100F",
+    bg_2: "#1C1615",
+    bg_3: "#251E1C",
+    fg_0: "#F2ECE4",
+    fg_1: "#C4B8AF",
+    gold: "#C6A15B",
+    on_accent: "#FAF5F0",
+    sidebar: "#100D0C",
+};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
     pub r: f64,
@@ -150,14 +166,14 @@ const fn rgba_from_hex(hex: &str, a: f64) -> Rgba {
 }
 
 pub const DARK_PALETTE: ChartPalette = ChartPalette {
-    line: rgba_from_hex(DARK_HEX.accent_text, 1.0),
-    fill: rgba_from_hex(DARK_HEX.accent, 1.0),
-    grid: rgba_from_hex(DARK_HEX.fg_0, 0.09),
-    dim: rgba_from_hex(DARK_HEX.fg_1, 0.75),
-    gold: rgba_from_hex(DARK_HEX.gold, 1.0),
-    point: rgba_from_hex(DARK_HEX.on_accent, 1.0),
-    bg_card: rgba_from_hex(DARK_HEX.bg_2, 1.0),
-    fg: rgba_from_hex(DARK_HEX.fg_0, 1.0),
+    line: rgba_from_hex(NIGHT_TASTE_HEX.accent_text, 1.0),
+    fill: rgba_from_hex(NIGHT_TASTE_HEX.accent, 1.0),
+    grid: rgba_from_hex(NIGHT_TASTE_HEX.fg_0, 0.08),
+    dim: rgba_from_hex(NIGHT_TASTE_HEX.fg_1, 0.78),
+    gold: rgba_from_hex(NIGHT_TASTE_HEX.gold, 1.0),
+    point: rgba_from_hex(NIGHT_TASTE_HEX.on_accent, 1.0),
+    bg_card: rgba_from_hex(NIGHT_TASTE_HEX.bg_2, 1.0),
+    fg: rgba_from_hex(NIGHT_TASTE_HEX.fg_0, 1.0),
     slate: Rgba::rgb(0.56, 0.68, 0.84),
     teal: rgba_from_hex("#5AA9B8", 1.0),
     sage: Rgba::rgb(0.55, 0.76, 0.62),

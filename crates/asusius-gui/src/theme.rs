@@ -209,9 +209,14 @@ impl ThemeStyles {
         let popover_dark = gtk4::CssProvider::new();
         popover_dark.load_from_string(POPOVER_DARK_CSS);
 
-        let prio_app = gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION;
-        let prio_pop = gtk4::STYLE_PROVIDER_PRIORITY_USER + 1;
-        gtk4::style_context_add_provider_for_display(display, &base, prio_app);
+        // Install above GTK_STYLE_PROVIDER_PRIORITY_USER (800) so Asusius's own
+        // Merlot-Day (Light) and Night palettes always win over desktop ~/.config/gtk-4.0/gtk.css
+        // rules that GTK4 loads unconditionally even under AdwColorScheme::ForceLight.
+        let prio_base = gtk4::STYLE_PROVIDER_PRIORITY_USER + 1;
+        let prio_dark = gtk4::STYLE_PROVIDER_PRIORITY_USER + 2;
+        let prio_pop = gtk4::STYLE_PROVIDER_PRIORITY_USER + 3;
+        let prio_pop_dark = gtk4::STYLE_PROVIDER_PRIORITY_USER + 4;
+        gtk4::style_context_add_provider_for_display(display, &base, prio_base);
         gtk4::style_context_add_provider_for_display(display, &popover, prio_pop);
 
         let dark_on = Rc::new(RefCell::new(false));
@@ -224,11 +229,11 @@ impl ThemeStyles {
                 let want = is_dark();
                 let mut cur = dark_on.borrow_mut();
                 if want && !*cur {
-                    gtk4::style_context_add_provider_for_display(&display, &dark, prio_app + 1);
+                    gtk4::style_context_add_provider_for_display(&display, &dark, prio_dark);
                     gtk4::style_context_add_provider_for_display(
                         &display,
                         &popover_dark,
-                        prio_pop + 1,
+                        prio_pop_dark,
                     );
                 } else if !want && *cur {
                     gtk4::style_context_remove_provider_for_display(&display, &dark);

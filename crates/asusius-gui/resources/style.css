@@ -59,6 +59,113 @@
 @define-color mood_balanced_color #73531D;
 @define-color mood_perf_color #7A1F2B;
 
+/* Complete Morning semantic & chrome tokens so external user gtk.css never leaks dark hexes */
+@define-color warning_color #8A5A10;
+@define-color warning_bg_color #8A5A10;
+@define-color warning_fg_color #FAF6F0;
+@define-color error_color #B3261E;
+@define-color error_bg_color #B3261E;
+@define-color error_fg_color #FAF6F0;
+@define-color destructive_color #B3261E;
+@define-color destructive_bg_color #B3261E;
+@define-color destructive_fg_color #FAF6F0;
+@define-color success_color #1D6E48;
+@define-color success_bg_color #1D6E48;
+@define-color success_fg_color #FAF6F0;
+@define-color headerbar_border_color alpha(#1A1513, 0.12);
+@define-color headerbar_shade_color alpha(#1A1513, 0.07);
+@define-color headerbar_darker_shade_color alpha(#1A1513, 0.12);
+@define-color sidebar_shade_color alpha(#1A1513, 0.06);
+@define-color sidebar_border_color alpha(#1A1513, 0.11);
+@define-color secondary_sidebar_bg_color #EAE2D6;
+@define-color secondary_sidebar_fg_color #1A1513;
+@define-color secondary_sidebar_backdrop_color #EFE9DF;
+@define-color secondary_sidebar_shade_color alpha(#1A1513, 0.06);
+@define-color card_shade_color alpha(#1A1513, 0.07);
+@define-color popover_shade_color alpha(#1A1513, 0.14);
+@define-color shade_color alpha(#1A1513, 0.08);
+@define-color scrollbar_outline_color alpha(#F6F2EA, 0.60);
+
+/* Neutralize hardcoded dark widget rules that external user themes may set at PRIORITY_USER */
+.card, card, list.boxed-list {
+  background-color: @card_bg_color;
+  color: @card_fg_color;
+  box-shadow: 0 0 0 1px @tile_border;
+}
+button.suggested-action {
+  background-image: none;
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+  box-shadow: none;
+}
+button.suggested-action:hover {
+  background-image: none;
+  background-color: shade(@accent_bg_color, 1.08);
+}
+button.suggested-action:active {
+  background-image: none;
+  background-color: shade(@accent_bg_color, 0.90);
+}
+button.destructive-action {
+  background-image: none;
+  background-color: alpha(@destructive_bg_color, 0.12);
+  color: @destructive_color;
+  border: 1px solid alpha(@destructive_bg_color, 0.32);
+  box-shadow: none;
+}
+button.destructive-action:hover {
+  background-image: none;
+  background-color: alpha(@destructive_bg_color, 0.20);
+}
+switch {
+  background-image: none;
+  background-color: alpha(#1A1513, 0.16);
+  color: @window_fg_color;
+  border: none;
+  box-shadow: none;
+}
+switch:checked {
+  background-image: none;
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+switch > slider {
+  background-image: none;
+  background-color: #FAF6F0;
+  box-shadow: 0 1px 2px alpha(#1A1513, 0.24);
+}
+scale > trough {
+  background-image: none;
+  background-color: alpha(#1A1513, 0.16);
+  border: none;
+  box-shadow: none;
+}
+scale > trough > highlight {
+  background-image: none;
+  background-color: @accent_bg_color;
+}
+scale > trough > slider {
+  background-image: none;
+  background-color: #FAF6F0;
+  border: 1px solid alpha(#1A1513, 0.26);
+  box-shadow: 0 1px 3px alpha(#1A1513, 0.18);
+}
+tooltip.background {
+  background-color: alpha(#1A1513, 0.94);
+  color: #FAF6F0;
+  border: 1px solid alpha(#F6F2EA, 0.14);
+}
+scrollbar slider {
+  background-color: alpha(#1A1513, 0.28);
+}
+scrollbar slider:hover {
+  background-color: alpha(@accent_bg_color, 0.55);
+}
+selection {
+  background-color: alpha(@accent_bg_color, 0.22);
+  color: @window_fg_color;
+}
+
 /* Accessible 2px focus ring scoped strictly to focused interactive controls (never ancestors/containers). */
 button:focus:focus-visible,
 row:focus:focus-visible,
@@ -102,9 +209,8 @@ switch:checked { background-color: @accent_bg_color; }
 }
 switch:checked > slider { background-color: @accent_fg_color; }
 
-/* Typography: single UI sans family (Geist on desktop) with tabular-nums on display figures;
- * Regular-weight Geist Mono strictly on compact instrument readouts & IDs so no bold mono
- * font file or extra scaled glyph caches are mapped. */
+/* Typography: single UI sans family (Geist on desktop) with tabular-nums on display figures
+ * and data tables for eye comfort and vertical alignment; Geist Mono strictly on code/IDs. */
 .stat-value,
 .hero-temp-val,
 .mini-value,
@@ -113,26 +219,32 @@ switch:checked > slider { background-color: @accent_fg_color; }
 .readiness-summary,
 .stat-sub,
 .section-caption,
-.numeric {
+.numeric,
+.scale-value,
+.stat-cell-value,
+.live-pill.numeric,
+.power-indicator label,
+.mono-num,
+.quick-pill.gold label {
   font-feature-settings: "tnum";
 }
 .scale-value,
-.stat-cell-value,
+.stat-cell-value {
+  font-weight: 500;
+  font-size: 0.95em;
+}
+.live-pill.numeric,
+.power-indicator label,
+.mono-num,
+.quick-pill.gold label {
+  font-size: 0.88em;
+}
 .curve-readout,
 .mono,
 .device-id {
   font-family: "@MONO@", monospace;
   font-weight: 400;
   font-size: 0.90em;
-  font-feature-settings: "tnum";
-}
-.live-pill.numeric,
-.power-indicator label,
-.mono-num,
-.quick-pill.gold label {
-  font-family: "@MONO@", monospace;
-  font-weight: 400;
-  font-size: 0.85em;
   font-feature-settings: "tnum";
 }
 

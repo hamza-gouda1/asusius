@@ -28,9 +28,10 @@ popover > arrow {
 
 popover > contents {
   border-radius: 12px;
+  border: 1px solid @tile_border;
   box-shadow: 0 1px 3px 1px alpha(black, 0.10),
               0 6px 18px 2px alpha(black, 0.10),
-              0 0 0 1px alpha(black, 0.10);
+              0 0 0 1px alpha(black, 0.06);
 }
 
 popover > arrow {
