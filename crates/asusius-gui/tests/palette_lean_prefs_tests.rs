@@ -8,8 +8,9 @@ use asusius_gui::lean::{
     find_intel_drm_device_id, find_intel_vulkan_icds, find_mesa_egl_vendors, resolve_renderer_plan,
 };
 use asusius_gui::palette::{
-    hex_to_rgb, wcag_contrast_ratio, ACCENT_BORDEAUX, ACCENT_MERLOT_DAY, ACCENT_OXBLOOD_NOIR,
-    DARK_HEX, DARK_PALETTE, LIGHT_HEX, LIGHT_PALETTE, MORNING_TASTE_HEX, NIGHT_TASTE_HEX,
+    hex_to_rgb, relative_luminance, wcag_contrast_ratio, ACCENT_BORDEAUX, ACCENT_MERLOT_DAY,
+    ACCENT_OXBLOOD_NOIR, DARK_HEX, DARK_PALETTE, LIGHT_HEX, LIGHT_PALETTE, MORNING_TASTE_HEX,
+    NIGHT_TASTE_HEX,
 };
 use asusius_gui::prefs::UiPrefs;
 use tempfile::tempdir;
@@ -87,7 +88,7 @@ wcag_pair_cases! {
 }
 
 #[test]
-fn dark_palette_dim_meets_wcag_aa_on_night_obsidian_card() {
+fn dark_palette_dim_meets_wcag_aa_on_night_card() {
     let bg = hex_to_rgb(NIGHT_TASTE_HEX.bg_2).unwrap();
     let d = DARK_PALETTE.dim;
     let blended = (
@@ -100,6 +101,49 @@ fn dark_palette_dim_meets_wcag_aa_on_night_obsidian_card() {
         ratio >= 4.5,
         "DARK_PALETTE.dim on NIGHT_TASTE_HEX.bg_2 contrast {ratio:.2} < 4.5"
     );
+}
+
+#[test]
+fn night_taste_matches_bordeaux_desktop_lightness_and_ladder() {
+    assert_eq!(NIGHT_TASTE_HEX.bg_1, DARK_HEX.bg_1);
+    assert_eq!(NIGHT_TASTE_HEX.bg_2, DARK_HEX.bg_2);
+    assert_eq!(NIGHT_TASTE_HEX.bg_3, DARK_HEX.bg_3);
+
+    let lum = |hex: &str| relative_luminance(hex_to_rgb(hex).unwrap());
+    let l_sidebar = lum(NIGHT_TASTE_HEX.sidebar);
+    let l_bg1 = lum(NIGHT_TASTE_HEX.bg_1);
+    let l_bg2 = lum(NIGHT_TASTE_HEX.bg_2);
+    let l_bg3 = lum(NIGHT_TASTE_HEX.bg_3);
+    assert!(
+        l_sidebar >= 0.009,
+        "Night sidebar {} luminance {l_sidebar:.6} < 0.009 (too dark)",
+        NIGHT_TASTE_HEX.sidebar
+    );
+    assert!(
+        l_sidebar < l_bg1 && l_bg1 < l_bg2 && l_bg2 < l_bg3,
+        "Night elevation ladder not monotonic: sidebar={l_sidebar:.6}, bg_1={l_bg1:.6}, bg_2={l_bg2:.6}, bg_3={l_bg3:.6}"
+    );
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dark_css = fs::read_to_string(manifest.join("resources/style-dark.css")).unwrap();
+    let (_, overrides) = dark_css
+        .split_once("/* END GENERATED BORDEAUX PALETTE */")
+        .expect("missing END GENERATED BORDEAUX PALETTE marker");
+
+    for token in [
+        "@define-color sidebar_bg_color #1E181B;",
+        "@define-color window_bg_color #201A1D;",
+        "@define-color card_bg_color #2B2327;",
+        "@define-color popover_bg_color #362C31;",
+        "@define-color accent_color #F2A8BA;",
+        "@define-color gold_color #D2B88E;",
+        "@define-color mood_quiet_color #63B4C4;",
+    ] {
+        assert!(
+            overrides.contains(token),
+            "post-marker style-dark.css missing {token}"
+        );
+    }
 }
 
 #[test]

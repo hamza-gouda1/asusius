@@ -29,57 +29,57 @@
 @define-color tile_border alpha(#F3ECEE, 0.06);
 /* END GENERATED BORDEAUX PALETTE */
 
-/* Taste Blueprint Night (warm obsidian) overrides — applied after the generated Bordeaux
- * block so tools/sync_tuf_palette.py --check stays green. Elevation ladder:
- * sidebar #100D0C < window/header #14100F < card/view/dialog #1C1615 < popover #251E1C. */
+/* Bordeaux Night Classic overrides — applied after the generated Bordeaux block so
+ * tools/sync_tuf_palette.py --check stays green. Elevation ladder:
+ * sidebar #1E181B < window/header #201A1D < card/view/dialog #2B2327 < popover #362C31. */
 @define-color accent_bg_color #9E2A47;
-@define-color accent_fg_color #FAF5F0;
-@define-color accent_color #D66B79;
-@define-color gold_color #C6A15B;
-@define-color window_bg_color #14100F;
-@define-color window_fg_color #F2ECE4;
-@define-color view_bg_color #1C1615;
-@define-color view_fg_color #F2ECE4;
-@define-color headerbar_bg_color #14100F;
-@define-color headerbar_fg_color #F2ECE4;
-@define-color headerbar_backdrop_color #120E0D;
-@define-color sidebar_bg_color #100D0C;
-@define-color sidebar_fg_color #C4B8AF;
-@define-color sidebar_backdrop_color #0E0B0A;
-@define-color card_bg_color #1C1615;
-@define-color card_fg_color #F2ECE4;
-@define-color dialog_bg_color #1C1615;
-@define-color dialog_fg_color #F2ECE4;
-@define-color popover_bg_color #251E1C;
-@define-color popover_fg_color #F2ECE4;
-@define-color thumbnail_bg_color #251E1C;
-@define-color tile_border alpha(#F2ECE4, 0.095);
-@define-color rim_highlight alpha(#F2ECE4, 0.07);
-@define-color mood_quiet_color #5AA9B8;
-@define-color mood_balanced_color #C6A15B;
-@define-color mood_perf_color #D66B79;
+@define-color accent_fg_color #FFF5F6;
+@define-color accent_color #F2A8BA;
+@define-color gold_color #D2B88E;
+@define-color window_bg_color #201A1D;
+@define-color window_fg_color #F3ECEE;
+@define-color view_bg_color #2B2327;
+@define-color view_fg_color #F3ECEE;
+@define-color headerbar_bg_color #201A1D;
+@define-color headerbar_fg_color #F3ECEE;
+@define-color headerbar_backdrop_color #1D171A;
+@define-color sidebar_bg_color #1E181B;
+@define-color sidebar_fg_color #CFC3C6;
+@define-color sidebar_backdrop_color #1B1518;
+@define-color card_bg_color #2B2327;
+@define-color card_fg_color #F3ECEE;
+@define-color dialog_bg_color #2B2327;
+@define-color dialog_fg_color #F3ECEE;
+@define-color popover_bg_color #362C31;
+@define-color popover_fg_color #F3ECEE;
+@define-color thumbnail_bg_color #362C31;
+@define-color tile_border alpha(#F3ECEE, 0.09);
+@define-color rim_highlight alpha(#F3ECEE, 0.065);
+@define-color mood_quiet_color #63B4C4;
+@define-color mood_balanced_color #D2B88E;
+@define-color mood_perf_color #F2A8BA;
 
 /* Complete Night semantic & chrome tokens */
 @define-color warning_color #E5B46E;
 @define-color warning_bg_color #C68E3F;
-@define-color warning_fg_color #14100F;
+@define-color warning_fg_color #181214;
 @define-color error_color #F08A82;
 @define-color error_bg_color #B33A3A;
-@define-color error_fg_color #FAF5F0;
+@define-color error_fg_color #FFF5F6;
 @define-color destructive_color #F08A82;
 @define-color destructive_bg_color #B33A3A;
-@define-color destructive_fg_color #FAF5F0;
+@define-color destructive_fg_color #FFF5F6;
 @define-color success_color #6EC295;
 @define-color success_bg_color #2C6E4D;
-@define-color success_fg_color #FAF5F0;
-@define-color headerbar_border_color alpha(#F2ECE4, 0.08);
+@define-color success_fg_color #FFF5F6;
+@define-color headerbar_border_color alpha(#F3ECEE, 0.08);
 @define-color headerbar_shade_color alpha(#000000, 0.36);
 @define-color headerbar_darker_shade_color alpha(#000000, 0.50);
 @define-color sidebar_shade_color alpha(#000000, 0.28);
-@define-color sidebar_border_color alpha(#F2ECE4, 0.07);
-@define-color secondary_sidebar_bg_color #120E0D;
-@define-color secondary_sidebar_fg_color #F2ECE4;
-@define-color secondary_sidebar_backdrop_color #100D0C;
+@define-color sidebar_border_color alpha(#F3ECEE, 0.07);
+@define-color secondary_sidebar_bg_color #1D171A;
+@define-color secondary_sidebar_fg_color #F3ECEE;
+@define-color secondary_sidebar_backdrop_color #1B1518;
 @define-color secondary_sidebar_shade_color alpha(#000000, 0.28);
 @define-color card_shade_color alpha(#000000, 0.34);
 @define-color popover_shade_color alpha(#000000, 0.42);
@@ -115,7 +115,7 @@ button.destructive-action:hover {
 }
 switch {
   background-image: none;
-  background-color: alpha(#F2ECE4, 0.14);
+  background-color: alpha(#F3ECEE, 0.14);
   color: @window_fg_color;
   border: none;
   box-shadow: none;
@@ -127,12 +127,12 @@ switch:checked {
 }
 switch > slider {
   background-image: none;
-  background-color: #F2ECE4;
+  background-color: #F3ECEE;
   box-shadow: 0 1px 2px alpha(#000000, 0.40);
 }
 scale > trough {
   background-image: none;
-  background-color: alpha(#F2ECE4, 0.14);
+  background-color: alpha(#F3ECEE, 0.14);
   border: none;
   box-shadow: none;
 }
@@ -142,17 +142,17 @@ scale > trough > highlight {
 }
 scale > trough > slider {
   background-image: none;
-  background-color: #F2ECE4;
+  background-color: #F3ECEE;
   border: 1px solid alpha(#000000, 0.28);
   box-shadow: 0 1px 3px alpha(#000000, 0.35);
 }
 tooltip.background {
-  background-color: alpha(#120E0D, 0.96);
-  color: #F2ECE4;
-  border: 1px solid alpha(#F2ECE4, 0.14);
+  background-color: alpha(#201A1D, 0.96);
+  color: #F3ECEE;
+  border: 1px solid alpha(#F3ECEE, 0.14);
 }
 scrollbar slider {
-  background-color: alpha(#F2ECE4, 0.24);
+  background-color: alpha(#F3ECEE, 0.24);
 }
 scrollbar slider:hover {
   background-color: alpha(@accent_color, 0.62);

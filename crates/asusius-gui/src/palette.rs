@@ -67,20 +67,20 @@ pub const MORNING_TASTE_HEX: PaletteHex = PaletteHex {
     sidebar: "#EFE9DF",
 };
 
-/// Warm obsidian Night tokens (elevation ladder: sidebar #100D0C < window #14100F
-/// < card/view #1C1615 < popover #251E1C) kept outside the generated Bordeaux block
-/// so `tools/sync_tuf_palette.py --check` stays green.
+/// Bordeaux Night Classic tokens (elevation ladder: sidebar #1E181B < window #201A1D
+/// < card/view #2B2327 < popover #362C31) matching the Bordeaux GNOME desktop surfaces
+/// while keeping the generated Bordeaux block intact for `tools/sync_tuf_palette.py --check`.
 pub const NIGHT_TASTE_HEX: PaletteHex = PaletteHex {
     accent: "#9E2A47",
-    accent_text: "#D66B79",
-    bg_1: "#14100F",
-    bg_2: "#1C1615",
-    bg_3: "#251E1C",
-    fg_0: "#F2ECE4",
-    fg_1: "#C4B8AF",
-    gold: "#C6A15B",
-    on_accent: "#FAF5F0",
-    sidebar: "#100D0C",
+    accent_text: "#F2A8BA",
+    bg_1: "#201A1D",
+    bg_2: "#2B2327",
+    bg_3: "#362C31",
+    fg_0: "#F3ECEE",
+    fg_1: "#CFC3C6",
+    gold: "#D2B88E",
+    on_accent: "#FFF5F6",
+    sidebar: "#1E181B",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,7 +175,7 @@ pub const DARK_PALETTE: ChartPalette = ChartPalette {
     bg_card: rgba_from_hex(NIGHT_TASTE_HEX.bg_2, 1.0),
     fg: rgba_from_hex(NIGHT_TASTE_HEX.fg_0, 1.0),
     slate: Rgba::rgb(0.56, 0.68, 0.84),
-    teal: rgba_from_hex("#5AA9B8", 1.0),
+    teal: rgba_from_hex("#63B4C4", 1.0),
     sage: Rgba::rgb(0.55, 0.76, 0.62),
     mauve: Rgba::rgb(0.76, 0.58, 0.82),
     rose: Rgba::rgb(0.95, 0.62, 0.55),
