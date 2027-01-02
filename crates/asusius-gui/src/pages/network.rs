@@ -73,17 +73,23 @@ impl IfaceCard {
         let make_rate_col = |caption: &str,
                              role: &'static str,
                              pat: Option<&'static [f64]>,
-                             filled: bool|
+                             filled: bool,
+                             primary: bool|
          -> (gtk4::Box, gtk4::Label) {
             let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            col.set_valign(gtk4::Align::End);
             let cap_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             cap_row.append(&legend_swatch_style(role, pat, filled));
             let cap = gtk4::Label::new(Some(caption));
-            cap.add_css_class("stat-caption");
+            cap.add_css_class("hero-kpi-label");
             cap.set_xalign(0.0);
             cap_row.append(&cap);
             let val = gtk4::Label::new(Some("–"));
-            val.add_css_class("stat-value");
+            val.add_css_class(if primary {
+                "hero-kpi-primary"
+            } else {
+                "hero-kpi-secondary"
+            });
             val.add_css_class("numeric");
             val.set_xalign(0.0);
             val.set_wrap(true);
@@ -92,8 +98,8 @@ impl IfaceCard {
             col.append(&val);
             (col, val)
         };
-        let (rx_col, rx_big) = make_rate_col("Receive", "primary", None, true);
-        let (tx_col, tx_big) = make_rate_col("Send", "gold", Some(&[5.0, 3.0]), false);
+        let (rx_col, rx_big) = make_rate_col("Receive", "primary", None, true, true);
+        let (tx_col, tx_big) = make_rate_col("Send", "gold", Some(&[5.0, 3.0]), false, false);
         rates_row.append(&rx_col);
         rates_row.append(&tx_col);
         panel.append(&rates_row);

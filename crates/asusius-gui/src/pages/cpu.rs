@@ -8,7 +8,8 @@
 //! stacked Utilisation 120s chart + 10-cell stat grid + RAPL note, structured Caches stat grid,
 //! CoreGrid with P/E legend, and Clock & Temperature 120s charts + 4-cell policy grid.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use asusius_sys::sampler::{CacheLevelInfo, StaticSystemInfo, TelemetrySnapshot};
 use gtk4::prelude::*;
@@ -20,7 +21,8 @@ use crate::charts::{
     legend_widget, Chart, ChartConfig, ChartSeriesSpec, CoreGrid, CoreGridInfo, LiveLegend,
 };
 use crate::pages::{
-    esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_strip, PageContext,
+    esc, hero_header, hero_kpi_strip, monitor_note, monitor_panel, monitor_scroll_page, stat_strip,
+    PageContext,
 };
 use crate::prefs::load_prefs;
 use crate::runtime::SharedTelemetryStore;
@@ -155,7 +157,9 @@ pub struct CpuPage {
     ctx: PageContext,
     hero_title: gtk4::Label,
     hero_sub: gtk4::Label,
+    hero_strip: gtk4::FlowBox,
     hero_vals: Vec<gtk4::Label>,
+    util_breakdown: Rc<Cell<bool>>,
     util_legend: LiveLegend,
     util_chart: Chart,
     sub_vals: Vec<gtk4::Label>,
@@ -185,18 +189,33 @@ impl CpuPage {
         let (hdr, hero_title, hero_sub, _) = hero_header("Processor", "Loading topology…");
         root_box.append(&hdr);
 
-        // 1. Utilisation panel: hero strip ABOVE chart, live legend, compact summary strip below
+        // 1. Utilisation panel: calm Total default with [Total | Breakdown] toggle
+        let util_breakdown = Rc::new(Cell::new(false));
         let util_legend = LiveLegend::new(&[
             ("User", "primary", None),
             ("System", "gold", None),
             ("I/O wait", "teal", None),
         ]);
+        util_legend.flow.set_visible(false);
+
+        let util_mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        util_mode_box.add_css_class("linked");
+        let total_btn = gtk4::ToggleButton::with_label("Total");
+        total_btn.set_active(true);
+        let brk_btn = gtk4::ToggleButton::with_label("Breakdown");
+        brk_btn.set_group(Some(&total_btn));
+        util_mode_box.append(&total_btn);
+        util_mode_box.append(&brk_btn);
+
+        let util_hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        util_hdr_suffix.append(&util_legend.flow);
+        util_hdr_suffix.append(&util_mode_box);
         let (util_panel, _) = monitor_panel(
             "Utilisation",
             None,
-            Some(util_legend.flow.upcast_ref::<gtk4::Widget>()),
+            Some(util_hdr_suffix.upcast_ref::<gtk4::Widget>()),
         );
-        let (hero_strip, hero_vals) = stat_strip(
+        let (hero_strip, hero_vals) = hero_kpi_strip(
             &[
                 ("Utilisation", "–"),
                 ("Temperature", "–"),
@@ -223,24 +242,60 @@ impl CpuPage {
                 min_span: 10.0,
                 unit_suffix: "%".into(),
                 compact: false,
-                stacked: true,
-                dense_grid: true,
+                stacked: false,
+                dense_grid: false,
                 monitor: true,
                 tooltip: true,
                 use_max: true,
-                show_stacked_total: true,
+                show_stacked_total: false,
                 ..ChartConfig::default()
             },
-            vec![
-                ChartSeriesSpec::new("User", "primary", true, false),
-                ChartSeriesSpec::new("System", "gold", true, false),
-                ChartSeriesSpec::new("I/O wait", "teal", true, false),
-            ],
+            vec![ChartSeriesSpec::new("Total", "primary", true, false)],
             420,
-            230,
+            170,
         );
         util_chart.set_formatter(|v| format!("{v:.0}%"));
         util_panel.append(util_chart.widget());
+
+        {
+            let mode_flag = Rc::clone(&util_breakdown);
+            let leg_w = util_legend.flow.downgrade();
+            let chart_c = util_chart.clone();
+            let hub_c = Rc::clone(&ctx.hub);
+            brk_btn.connect_toggled(move |b| {
+                let want_brk = b.is_active();
+                mode_flag.set(want_brk);
+                if let Some(lw) = leg_w.upgrade() {
+                    lw.set_visible(want_brk);
+                }
+                if want_brk {
+                    chart_c.set_series(
+                        vec![
+                            ChartSeriesSpec::new("User", "primary", true, false),
+                            ChartSeriesSpec::new("System", "gold", true, false),
+                            ChartSeriesSpec::new("I/O wait", "teal", true, false),
+                        ],
+                        true,
+                    );
+                } else {
+                    chart_c.set_series(
+                        vec![ChartSeriesSpec::new("Total", "primary", true, false)],
+                        false,
+                    );
+                }
+                if let Ok(store) = hub_c.telemetry_store().lock() {
+                    if want_brk {
+                        chart_c.sync_from_rings(&[
+                            &store.cpu_user,
+                            &store.cpu_sys,
+                            &store.cpu_iowait,
+                        ]);
+                    } else {
+                        chart_c.sync_from_rings(&[&store.cpu_total]);
+                    }
+                }
+            });
+        }
 
         let (sub_strip, sub_vals) = stat_strip(
             &[
@@ -405,7 +460,9 @@ impl CpuPage {
             ctx,
             hero_title,
             hero_sub,
+            hero_strip,
             hero_vals,
+            util_breakdown,
             util_legend,
             util_chart,
             sub_vals,
@@ -428,6 +485,8 @@ impl CpuPage {
             last_snap: None,
             hybrid_detected: false,
         };
+        Chart::link_hover(&page.util_chart, &page.clock_chart);
+        Chart::link_hover(&page.clock_chart, &page.temp_chart);
         page.sync_from_store();
         page
     }
@@ -441,8 +500,12 @@ impl CpuPage {
     }
 
     fn sync_with_store(&self, store: &SharedTelemetryStore) {
-        self.util_chart
-            .sync_from_rings(&[&store.cpu_user, &store.cpu_sys, &store.cpu_iowait]);
+        if self.util_breakdown.get() {
+            self.util_chart
+                .sync_from_rings(&[&store.cpu_user, &store.cpu_sys, &store.cpu_iowait]);
+        } else {
+            self.util_chart.sync_from_rings(&[&store.cpu_total]);
+        }
         self.clock_chart.sync_from_rings(&[&store.cpu_mhz]);
         self.temp_chart.sync_from_rings(&[&store.cpu_temp]);
     }
@@ -737,6 +800,11 @@ impl PageWidget for CpuPage {
 
     fn on_shown(&mut self) {
         self.sync_from_store();
+    }
+
+    fn on_breakpoint(&mut self, level: u8) {
+        self.hero_strip
+            .set_max_children_per_line(if level >= 2 { 2 } else { 4 });
     }
 
     fn on_static_info(&mut self, info: &StaticSystemInfo) {

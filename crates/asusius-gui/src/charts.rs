@@ -1305,7 +1305,7 @@ fn render_static_layer(
             let x = gl + frac * pw;
             if (st.cfg.dense_grid || !st.cfg.compact) && frac > 0.0 && frac < 1.0 {
                 let gx = x.round() + 0.5;
-                cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a);
+                cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, pal.grid.a * 0.45);
                 cr.move_to(gx, gt);
                 cr.line_to(gx, gt + ph);
                 let _ = cr.stroke();
@@ -1512,17 +1512,16 @@ fn render_static_layer(
                     let top_a = match (st.cfg.stacked, dark) {
                         (false, true) => 0.16,
                         (false, false) => 0.12,
-                        (true, true) => 0.38,
-                        (true, false) => 0.26,
+                        (true, true) => 0.22,
+                        (true, false) => 0.16,
+                    };
+                    let bot_a = match (st.cfg.stacked, dark) {
+                        (false, _) => 0.02,
+                        (true, true) => 0.06,
+                        (true, false) => 0.04,
                     };
                     grad.add_color_stop_rgba(0.0, col.r, col.g, col.b, top_a);
-                    grad.add_color_stop_rgba(
-                        1.0,
-                        col.r,
-                        col.g,
-                        col.b,
-                        if st.cfg.stacked { top_a * 0.62 } else { 0.02 },
-                    );
+                    grad.add_color_stop_rgba(1.0, col.r, col.g, col.b, bot_a);
                 }
                 let _ = cr.set_source(&grad);
                 let _ = cr.fill();
@@ -1561,9 +1560,28 @@ fn render_static_layer(
     }
     let _ = cr.restore();
 
-    // Live endpoint dot on newest sample of primary series (unclipped so brass halo stays crisp)
+    // Live endpoint dot on newest sample (cumulative top contour when stacked)
     if let (Some(xs), Some(ys)) = (st.buf_x.first(), st.buf_y.first()) {
-        if let (Some(&lx), Some(&ly)) = (xs.last(), ys.last()) {
+        if let (Some(&lx), Some(&ly_base)) = (xs.last(), ys.last()) {
+            let ly = if st.cfg.stacked {
+                let mut sum = 0.0;
+                let mut any = false;
+                for s_ys in &st.buf_y {
+                    if let Some(&v) = s_ys.last() {
+                        if v.is_finite() {
+                            sum += v;
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    sum
+                } else {
+                    f64::NAN
+                }
+            } else {
+                ly_base
+            };
             if lx.is_finite() && ly.is_finite() {
                 let px = if is_sparkline {
                     if ys.iter().filter(|v| v.is_finite()).count() == 1 {

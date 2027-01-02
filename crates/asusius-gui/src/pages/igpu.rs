@@ -16,7 +16,8 @@ use libadwaita::prelude::*;
 
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
 use crate::pages::{
-    esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell, PageContext,
+    esc, hero_header, hero_kpi_strip, monitor_note, monitor_panel, monitor_scroll_page, stat_cell,
+    PageContext,
 };
 use crate::shell::PageWidget;
 use crate::viewmodels::{fmt_percent, fmt_temp, gpu_vendor_title};
@@ -296,6 +297,7 @@ pub struct IgpuPage {
     sub_lbl: gtk4::Label,
     util_chart: Chart,
     clock_chart: Chart,
+    hero_vals: Vec<gtk4::Label>,
     stats: StatCells,
     engines_panel: gtk4::Box,
     engines_grid: StatCells,
@@ -327,6 +329,17 @@ impl IgpuPage {
         // Utilisation % panel
         let util_legend = legend_widget(&[("Render busy %", "primary", None)]);
         let (util_panel, _) = monitor_panel("Utilisation", None, Some(util_legend.upcast_ref()));
+        let (hero_strip, hero_vals) = hero_kpi_strip(
+            &[
+                ("Render busy", "–"),
+                ("Actual clock", "–"),
+                ("Active / Sleep", "–"),
+                ("Temperature", "–"),
+            ],
+            2,
+            4,
+        );
+        util_panel.append(&hero_strip);
         let util_chart = Chart::new(
             ChartConfig {
                 window_s: 120.0,
@@ -340,7 +353,7 @@ impl IgpuPage {
             },
             vec![ChartSeriesSpec::new("Render", "primary", true, false)],
             420,
-            180,
+            170,
         );
         util_panel.append(util_chart.widget());
 
@@ -439,6 +452,7 @@ impl IgpuPage {
             sub_lbl,
             util_chart,
             clock_chart,
+            hero_vals,
             stats,
             engines_panel,
             engines_grid,
@@ -487,6 +501,9 @@ impl IgpuPage {
                 .set_empty_state(crate::charts::ChartEmptyState::Unavailable(
                     "No integrated GPU detected".to_string(),
                 ));
+            for lbl in &self.hero_vals {
+                lbl.set_text("–");
+            }
             for k in ["util", "act_mhz", "awake_rc6", "clients"] {
                 self.stats.set(k, "–");
             }
@@ -516,12 +533,15 @@ impl IgpuPage {
             .or(self.static_pci.as_deref())
             .unwrap_or("–");
 
-        self.stats.set("util", &fmt_percent(ig.render_busy_pct));
+        let util_txt = fmt_percent(ig.render_busy_pct);
+        self.hero_vals[0].set_text(&util_txt);
+        self.stats.set("util", &util_txt);
         let act_txt = match ig.act_mhz {
             Some(0) => "0 MHz (asleep)".to_string(),
             Some(m) => format!("{m} MHz"),
             None => "–".to_string(),
         };
+        self.hero_vals[1].set_text(&act_txt);
         self.stats.set("act_mhz", &act_txt);
 
         self.stats.show("req_mhz", ig.req_mhz.is_some());
@@ -531,7 +551,9 @@ impl IgpuPage {
 
         let awake_s = fmt_percent(ig.awake_pct);
         let rc6_s = fmt_percent(ig.rc6_pct);
-        self.stats.set("awake_rc6", &format!("{awake_s} / {rc6_s}"));
+        let ar_txt = format!("{awake_s} / {rc6_s}");
+        self.hero_vals[2].set_text(&ar_txt);
+        self.stats.set("awake_rc6", &ar_txt);
 
         let n_clients = if ig.client_count > 0 {
             ig.client_count
@@ -542,7 +564,11 @@ impl IgpuPage {
 
         self.stats.show("temp", ig.temp_c.is_some());
         if let Some(t) = ig.temp_c {
-            self.stats.set("temp", &fmt_temp(Some(t), &self.temp_unit));
+            let t_txt = fmt_temp(Some(t), &self.temp_unit);
+            self.hero_vals[3].set_text(&t_txt);
+            self.stats.set("temp", &t_txt);
+        } else {
+            self.hero_vals[3].set_text("–");
         }
 
         let min_s = ig

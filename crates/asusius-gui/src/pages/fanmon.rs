@@ -112,7 +112,7 @@ impl FanCard {
         let big = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         big.set_hexpand(true);
         let val_lbl = gtk4::Label::new(Some("–"));
-        val_lbl.add_css_class("stat-value");
+        val_lbl.add_css_class("hero-kpi-primary");
         val_lbl.add_css_class("numeric");
         val_lbl.set_xalign(0.0);
         let unit_lbl = gtk4::Label::new(Some("rpm"));
@@ -123,7 +123,7 @@ impl FanCard {
         pair_row.append(&big);
 
         let temp_lbl = gtk4::Label::new(Some("–"));
-        temp_lbl.add_css_class("stat-value");
+        temp_lbl.add_css_class("hero-kpi-secondary");
         temp_lbl.add_css_class("numeric");
         temp_lbl.set_xalign(1.0);
         temp_lbl.set_valign(gtk4::Align::Center);
@@ -417,12 +417,12 @@ impl FanMonPage {
             };
         if let Some(t) = dgpu_t {
             self.gpu_fan.temp_lbl.remove_css_class("hero-temp-status");
-            self.gpu_fan.temp_lbl.add_css_class("stat-value");
+            self.gpu_fan.temp_lbl.add_css_class("hero-kpi-secondary");
             self.gpu_fan
                 .temp_lbl
                 .set_text(&fmt_temp(Some(t), &self.temp_unit));
         } else {
-            self.gpu_fan.temp_lbl.remove_css_class("stat-value");
+            self.gpu_fan.temp_lbl.remove_css_class("hero-kpi-secondary");
             self.gpu_fan.temp_lbl.add_css_class("hero-temp-status");
             self.gpu_fan.temp_lbl.set_text(gpu_fallback_lbl);
         }

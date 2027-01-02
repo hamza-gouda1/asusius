@@ -55,6 +55,27 @@ flowboxchild.card-child:focus:focus-visible .card-go { opacity: 0.85; }
   font-feature-settings: "tnum";
   font-size: 0.95em; font-weight: 500;
 }
+.hero-kpi-strip {
+  margin-bottom: 4px;
+}
+.hero-kpi-label {
+  font-size: 0.84em;
+  font-weight: 400;
+  opacity: 0.72;
+}
+.hero-kpi-primary {
+  font-feature-settings: "tnum";
+  font-size: 2.0em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.05;
+}
+.hero-kpi-secondary {
+  font-feature-settings: "tnum";
+  font-size: 1.32em;
+  font-weight: 600;
+  line-height: 1.15;
+}
 button.legend-row {
   background: transparent;
   border: 1px solid transparent;

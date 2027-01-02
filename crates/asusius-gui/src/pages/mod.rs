@@ -240,6 +240,54 @@ pub fn stat_strip(
     (wrap, vals)
 }
 
+/// Unified two-tier hero KPI strip placed above a monitor page's primary chart (no top rule):
+/// item 0 uses `.hero-kpi-primary` (2.0em, weight 600, tnum); items 1..N use `.hero-kpi-secondary`
+/// (1.32em, weight 600, tnum) so the primary metric leads clearly without dwarfing companions.
+pub fn hero_kpi_strip(
+    cells: &[(&str, &str)],
+    min_per_line: u32,
+    max_per_line: u32,
+) -> (gtk4::FlowBox, Vec<gtk4::Label>) {
+    let fb = gtk4::FlowBox::new();
+    fb.add_css_class("hero-kpi-strip");
+    fb.set_selection_mode(gtk4::SelectionMode::None);
+    fb.set_homogeneous(false);
+    fb.set_min_children_per_line(min_per_line.max(1));
+    fb.set_max_children_per_line(max_per_line.max(1));
+    fb.set_column_spacing(20);
+    fb.set_row_spacing(8);
+    let mut vals = Vec::with_capacity(cells.len());
+    for (idx, (cap, init)) in cells.iter().enumerate() {
+        let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        bx.set_valign(gtk4::Align::End);
+        let cap_lbl = gtk4::Label::new(Some(cap));
+        cap_lbl.add_css_class("hero-kpi-label");
+        cap_lbl.set_xalign(0.0);
+        cap_lbl.set_wrap(true);
+        cap_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+
+        let val_lbl = gtk4::Label::new(Some(init));
+        val_lbl.add_css_class(if idx == 0 {
+            "hero-kpi-primary"
+        } else {
+            "hero-kpi-secondary"
+        });
+        val_lbl.add_css_class("numeric");
+        val_lbl.set_xalign(0.0);
+        val_lbl.set_wrap(true);
+        val_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+
+        bx.append(&cap_lbl);
+        bx.append(&val_lbl);
+        fb.insert(&bx, -1);
+        if let Some(child) = bx.parent() {
+            child.set_focusable(false);
+        }
+        vals.push(val_lbl);
+    }
+    (fb, vals)
+}
+
 pub fn attention_banner(title: &str, button_label: Option<&str>) -> adw::Banner {
     let banner = adw::Banner::new(&esc(title));
     if let Some(lbl) = button_label {

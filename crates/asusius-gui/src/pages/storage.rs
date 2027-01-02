@@ -139,7 +139,7 @@ impl DrivePanel {
         let (panel, _) = monitor_panel(&title, None, Some(health_pill.upcast_ref()));
 
         // Single unified KPI strip (no duplicate Read/Write header readout)
-        let (top_strip, top_vals) = stat_strip(
+        let (top_strip, top_vals) = crate::pages::hero_kpi_strip(
             &[
                 ("Read", "–"),
                 ("Write", "–"),

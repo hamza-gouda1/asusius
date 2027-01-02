@@ -22,9 +22,9 @@ use libadwaita::prelude::*;
 use crate::chartmath::AxisScaleKind;
 use crate::charts::{legend_widget, Chart, ChartConfig, ChartRefLine, ChartSeriesSpec};
 use crate::pages::{
-    action_button, clear_pref_group_rows, confirm_dialog, esc, hero_header, monitor_note,
-    monitor_panel, monitor_scroll_page, pill_label, set_pill_tone, stat_cell, stat_strip,
-    PageContext,
+    action_button, clear_pref_group_rows, confirm_dialog, esc, hero_header, hero_kpi_strip,
+    monitor_note, monitor_panel, monitor_scroll_page, pill_label, set_pill_tone, stat_cell,
+    stat_strip, PageContext,
 };
 use crate::prefs::load_prefs;
 use crate::runtime::{GuiCommand, GuiEvent};
@@ -398,7 +398,7 @@ impl DgpuPage {
         let awake_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
         body.append(&awake_box);
 
-        let (top_strip, top_strip_vals) = stat_strip(
+        let (top_strip, top_strip_vals) = hero_kpi_strip(
             &[
                 ("Utilisation", "–"),
                 ("VRAM", "–"),
@@ -408,13 +408,13 @@ impl DgpuPage {
             2,
             4,
         );
-        awake_box.append(&top_strip);
 
         // Utilisation % panel
         let util_legend = legend_widget(&[("GPU", "primary", None)]);
         let (util_panel, _) = monitor_panel("Utilisation", None, Some(util_legend.upcast_ref()));
+        util_panel.append(&top_strip);
         let util_chart = Chart::new(
-            monitor_chart_cfg(Some((0.0, 100.0)), Some(0.0), 10.0, "%", true),
+            monitor_chart_cfg(Some((0.0, 100.0)), Some(0.0), 10.0, "%", false),
             vec![ChartSeriesSpec::new("GPU", "primary", true, false)],
             420,
             170,

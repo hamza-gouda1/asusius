@@ -145,17 +145,27 @@ impl AppSortMode {
     }
 }
 
-fn summary_card(caption: &str, tip: Option<&str>) -> (gtk4::Box, gtk4::Label, gtk4::Label) {
+fn summary_card(
+    caption: &str,
+    tip: Option<&str>,
+    primary: bool,
+) -> (gtk4::Box, gtk4::Label, gtk4::Label) {
     let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     bx.add_css_class("stat-cell");
+    bx.set_valign(gtk4::Align::End);
     let cap = gtk4::Label::new(Some(caption));
-    cap.add_css_class("stat-caption");
+    cap.add_css_class("hero-kpi-label");
     cap.set_xalign(0.0);
     cap.set_wrap(true);
     cap.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
     let val = gtk4::Label::new(Some("–"));
-    val.add_css_class("stat-cell-value");
+    val.add_css_class(if primary {
+        "hero-kpi-primary"
+    } else {
+        "hero-kpi-secondary"
+    });
+    val.add_css_class("numeric");
     val.set_xalign(0.0);
     val.set_wrap(true);
     val.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -367,32 +377,39 @@ impl MemoryPage {
         let (hdr, _hero_title, hero_sub, _) = hero_header("Memory", "");
         root_box.append(&hdr);
 
-        // 1. 4 summary cards
+        // 1. 4 summary cards inside a clean tile panel
+        let summary_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        summary_panel.add_css_class("tile");
+        summary_panel.add_css_class("monitor-panel");
         let summary_grid = gtk4::Grid::new();
         summary_grid.set_column_homogeneous(true);
-        summary_grid.set_column_spacing(10);
+        summary_grid.set_column_spacing(14);
         summary_grid.set_row_spacing(10);
 
-        let (c_use, u_val, u_sub) = summary_card("In use", Some("Total minus available memory"));
+        let (c_use, u_val, u_sub) =
+            summary_card("In use", Some("Total minus available memory"), true);
         let (c_av, a_val, a_sub) = summary_card(
             "Available",
             Some("Usable without swapping (includes reclaimable file cache)"),
+            false,
         );
         let (c_psi, p_val, p_sub) = summary_card(
             "Memory pressure",
             Some("Share of time tasks stalled for memory (Linux PSI avg10)"),
+            false,
         );
         let psi_pill = pill_label("–", "dim");
         psi_pill.set_halign(gtk4::Align::Start);
         psi_pill.set_margin_top(2);
         c_psi.append(&psi_pill);
-        let (c_swp, s_val, s_sub) = summary_card("Swap used", None);
+        let (c_swp, s_val, s_sub) = summary_card("Swap used", None, false);
 
         let summary_cells = vec![c_use, c_av, c_psi, c_swp];
         for (i, cell) in summary_cells.iter().enumerate() {
             summary_grid.attach(cell, i as i32, 0, 1, 1);
         }
-        root_box.append(&summary_grid);
+        summary_panel.append(&summary_grid);
+        root_box.append(&summary_panel);
 
         // 1b. Non-overlapping 6-segment Memory composition bar
         let comp_summary = gtk4::Label::new(Some("–"));
