@@ -144,6 +144,9 @@ toggle **Highlight** (or `Ctrl+Shift+P`), hover any widget, use `Shift`/`Ctrl` +
 without hijacking normal scrolling, click to attach or inline-edit a categorized comment (`Fix`,
 `Design`, `Copy`, `Bug`), press `Ctrl+Enter` to save, and auto-save numbered notes with exact Rust
 source file hints to `build/review-notes.md` (+ `.json` sidecar) with one-click Markdown **Copy**.
+Resolved notes can be marked done (**Done** / **Reopen**), stay saved in `build/review-notes.json`
+and under `## Resolved (Done)` in `build/review-notes.md`, and are hidden by default on the canvas
+and in the Notes popover until toggled with **Show done**.
 
 ## Tests and headless QA lint
 
