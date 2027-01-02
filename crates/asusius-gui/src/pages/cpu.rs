@@ -323,12 +323,14 @@ impl CpuPage {
             ("Performance core", "primary", None),
             ("Efficient core", "gold", None),
         ]);
+        pe_legend.set_hexpand(true);
         pe_legend.set_visible(false);
         let hybrid_lbl = gtk4::Label::new(None);
         hybrid_lbl.add_css_class("section-caption");
         hybrid_lbl.add_css_class("numeric");
         hybrid_lbl.set_xalign(0.0);
-        hybrid_lbl.set_wrap(true);
+        hybrid_lbl.set_valign(gtk4::Align::Center);
+        hybrid_lbl.set_wrap(false);
         hybrid_lbl.set_visible(false);
         let core_mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         core_mode_box.add_css_class("linked");

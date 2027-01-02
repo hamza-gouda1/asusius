@@ -388,31 +388,22 @@ impl IgpuPage {
         );
         util_panel.append(util_chart.widget());
 
-        let mut stats = StatCells::new(2, 4);
+        let mut stats = StatCells::new(2, 2);
         for (key, cap, tip) in [
-            ("util", "Render busy", None),
-            ("act_mhz", "Actual clock", Some("Current GPU frequency")),
             (
                 "req_mhz",
                 "Requested clock",
                 Some("Requested GPU frequency"),
             ),
             (
-                "awake_rc6",
-                "Active / Deep sleep",
-                Some("Share of time awake vs RC6 deep power-gating"),
-            ),
-            (
                 "clients",
                 "Active apps",
                 Some("Processes with active GPU render/video handles"),
             ),
-            ("temp", "Temperature", None),
         ] {
             stats.add(key, cap, tip);
         }
         stats.show("req_mhz", false);
-        stats.show("temp", false);
         util_panel.append(&stats.flow);
         util_panel.append(&monitor_note(
             "Utilisation reflects graphics work across apps in your user session. Integrated graphics shares system RAM.",
@@ -535,11 +526,8 @@ impl IgpuPage {
             for lbl in &self.hero_vals {
                 lbl.set_text("–");
             }
-            for k in ["util", "act_mhz", "awake_rc6", "clients"] {
-                self.stats.set(k, "–");
-            }
+            self.stats.set("clients", "–");
             self.stats.show("req_mhz", false);
-            self.stats.show("temp", false);
             self.det_driver.set_text("–");
             self.det_pci.set_text("–");
             self.det_link_row.set_visible(false);
@@ -566,14 +554,12 @@ impl IgpuPage {
 
         let util_txt = fmt_percent(ig.render_busy_pct);
         self.hero_vals[0].set_text(&util_txt);
-        self.stats.set("util", &util_txt);
         let act_txt = match ig.act_mhz {
             Some(0) => "0 MHz (asleep)".to_string(),
             Some(m) => format!("{m} MHz"),
             None => "–".to_string(),
         };
         self.hero_vals[1].set_text(&act_txt);
-        self.stats.set("act_mhz", &act_txt);
 
         self.stats.show("req_mhz", ig.req_mhz.is_some());
         if let Some(req) = ig.req_mhz {
@@ -584,7 +570,6 @@ impl IgpuPage {
         let rc6_s = fmt_percent(ig.rc6_pct);
         let ar_txt = format!("{awake_s} / {rc6_s}");
         self.hero_vals[2].set_text(&ar_txt);
-        self.stats.set("awake_rc6", &ar_txt);
 
         let n_clients = if ig.client_count > 0 {
             ig.client_count
@@ -593,11 +578,9 @@ impl IgpuPage {
         };
         self.stats.set("clients", &n_clients.to_string());
 
-        self.stats.show("temp", ig.temp_c.is_some());
         if let Some(t) = ig.temp_c {
             let t_txt = fmt_temp(Some(t), &self.temp_unit);
             self.hero_vals[3].set_text(&t_txt);
-            self.stats.set("temp", &t_txt);
         } else {
             self.hero_vals[3].set_text("–");
         }
@@ -709,7 +692,7 @@ impl PageWidget for IgpuPage {
         } else {
             gtk4::Orientation::Horizontal
         });
-        self.stats.set_max_columns(if level >= 2 { 2 } else { 4 });
+        self.stats.set_max_columns(2);
         self.engines_grid
             .set_max_columns(if level >= 2 { 2 } else { 5 });
         self.clients_table.set_show_pid(level < 3);
