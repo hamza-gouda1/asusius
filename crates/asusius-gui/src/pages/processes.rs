@@ -878,6 +878,11 @@ impl ProcessesPage {
                         return;
                     };
                     lab.set_label(&txt);
+                    if is_idle_proc_cell(&txt) {
+                        lab.add_css_class("cell-idle");
+                    } else {
+                        lab.remove_css_class("cell-idle");
+                    }
                     row_rc.borrow_mut().cells.insert(ckey.id(), lab.downgrade());
                 }
             });
@@ -1293,6 +1298,10 @@ fn fill_group(
     pending_splice
 }
 
+fn is_idle_proc_cell(txt: &str) -> bool {
+    matches!(txt, "0.0%" | "0.0 %" | "0 B/s" | "0 B" | "–")
+}
+
 fn update_bound_cells_for(row_rc: &SharedRow) {
     let (updates, icon_update) = {
         let r = row_rc.borrow();
@@ -1300,7 +1309,7 @@ fn update_bound_cells_for(row_rc: &SharedRow) {
         for (ckey, id, _, _, _) in ColKey::ALL {
             if let Some(weak_lbl) = r.cells.get(id) {
                 if let Some(lbl) = weak_lbl.upgrade() {
-                    ups.push((lbl, r.text(ckey)));
+                    ups.push((ckey, lbl, r.text(ckey)));
                 }
             }
         }
@@ -1311,9 +1320,16 @@ fn update_bound_cells_for(row_rc: &SharedRow) {
             .map(|im| (im, r.icon.clone(), r.kind == RowKind::App));
         (ups, ico_up)
     };
-    for (lbl, txt) in updates {
+    for (ckey, lbl, txt) in updates {
         if lbl.text() != txt {
             lbl.set_label(&txt);
+        }
+        if ckey != ColKey::Name {
+            if is_idle_proc_cell(&txt) {
+                lbl.add_css_class("cell-idle");
+            } else {
+                lbl.remove_css_class("cell-idle");
+            }
         }
     }
     if let Some((im, ico, is_app)) = icon_update {
@@ -2732,5 +2748,15 @@ mod tests {
         assert!(!paused);
         assert!(pending.is_none());
         assert_eq!(last[0].pid, 42);
+    }
+
+    #[test]
+    fn idle_proc_cell_matches_zero_and_dash_values() {
+        for v in ["0.0%", "0.0 %", "0 B/s", "0 B", "–"] {
+            assert!(is_idle_proc_cell(v), "expected idle for {v:?}");
+        }
+        for v in ["0.1%", "1.2 MiB/s", "95.4 MiB", "firefox"] {
+            assert!(!is_idle_proc_cell(v), "expected active for {v:?}");
+        }
     }
 }

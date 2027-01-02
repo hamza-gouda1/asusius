@@ -106,6 +106,8 @@ struct DrivePanel {
     await_chart: Chart,
     smart_strip: gtk4::Box,
     smart_vals: Vec<gtk4::Label>,
+    endurance_meter: Meter,
+    spare_meter: Meter,
     detail_vals: BTreeMap<&'static str, gtk4::Label>,
 }
 
@@ -253,6 +255,18 @@ impl DrivePanel {
                 "NVMe Percentage Used: rated TBW write wear consumed (not filesystem space used).",
             ));
         }
+        let endurance_meter = Meter::new(110, 4);
+        endurance_meter.widget().set_margin_top(2);
+        endurance_meter.widget().set_visible(false);
+        if let Some(bx) = smart_vals[0].parent().and_downcast::<gtk4::Box>() {
+            bx.append(endurance_meter.widget());
+        }
+        let spare_meter = Meter::new(110, 4);
+        spare_meter.widget().set_margin_top(2);
+        spare_meter.widget().set_visible(false);
+        if let Some(bx) = smart_vals[1].parent().and_downcast::<gtk4::Box>() {
+            bx.append(spare_meter.widget());
+        }
         smart_strip.set_visible(false);
         panel.append(&smart_strip);
 
@@ -291,6 +305,8 @@ impl DrivePanel {
             await_chart,
             smart_strip,
             smart_vals,
+            endurance_meter,
+            spare_meter,
             detail_vals,
         }
     }
@@ -351,12 +367,26 @@ impl DrivePanel {
                     .map(|u| format!("{u}%"))
                     .unwrap_or_else(|| "–".into()),
             );
+            if let Some(u) = d.smart_percentage_used {
+                self.endurance_meter
+                    .set_fraction((f64::from(u) / 100.0).clamp(0.0, 1.0), u >= 80);
+                self.endurance_meter.widget().set_visible(true);
+            } else {
+                self.endurance_meter.widget().set_visible(false);
+            }
             set_text_if_changed(
                 &self.smart_vals[1],
                 &d.smart_available_spare
                     .map(|s| format!("{s}%"))
                     .unwrap_or_else(|| "–".into()),
             );
+            if let Some(s) = d.smart_available_spare {
+                self.spare_meter
+                    .set_fraction((f64::from(s) / 100.0).clamp(0.0, 1.0), s <= 20);
+                self.spare_meter.widget().set_visible(true);
+            } else {
+                self.spare_meter.widget().set_visible(false);
+            }
             set_text_if_changed(
                 &self.smart_vals[2],
                 &d.smart_media_errors

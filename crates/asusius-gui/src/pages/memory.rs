@@ -26,7 +26,7 @@ use serde_json::json;
 use crate::chartmath::{AxisScaleKind, SeriesRing};
 use crate::charts::{
     classify_psi_pressure, compute_memory_composition, legend_swatch_style, Chart, ChartConfig,
-    ChartRefLine, ChartSeriesSpec, MemoryCompositionBar,
+    ChartRefLine, ChartSeriesSpec, MemoryCompositionBar, Meter,
 };
 use crate::pages::{
     hero_header, monitor_note, monitor_panel, monitor_scroll_page, pill_label, set_pill_tone,
@@ -240,6 +240,7 @@ struct AppRowSlot {
     box_: gtk4::Box,
     img: gtk4::Image,
     name: gtk4::Label,
+    meter: Meter,
     size: gtk4::Label,
     growth: gtk4::Label,
     cap: gtk4::Label,
@@ -257,6 +258,9 @@ impl AppRowSlot {
         name.set_hexpand(true);
         name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         line.append(&name);
+        let meter = Meter::new(64, 5);
+        meter.widget().set_valign(gtk4::Align::Center);
+        line.append(meter.widget());
         let size = gtk4::Label::new(None);
         size.add_css_class("numeric");
         size.set_xalign(1.0);
@@ -280,6 +284,7 @@ impl AppRowSlot {
             box_,
             img,
             name,
+            meter,
             size,
             growth,
             cap,
@@ -356,7 +361,7 @@ struct MemPageInner {
 
     det_toggle: gtk4::ToggleButton,
     det_reveal: gtk4::Revealer,
-    detail_vals: Vec<gtk4::Label>,
+    detail_vals: HashMap<&'static str, gtk4::Label>,
 
     app_toggle: gtk4::ToggleButton,
     app_reveal: gtk4::Revealer,
@@ -698,39 +703,71 @@ impl MemoryPage {
         app_panel_box.append(&app_reveal);
         root_box.append(&app_panel_box);
 
-        // 4. 18-field System memory details panel
+        // 4. 18-field System memory details panel organized into 4 logical groups
         let (det_panel, det_suffix) = monitor_panel("System memory details", None, None);
         let det_toggle = gtk4::ToggleButton::with_label("Show");
         det_toggle.set_valign(gtk4::Align::Center);
         det_suffix.append(&det_toggle);
-        let (det_fb, detail_vals) = stat_grid(
-            &[
-                ("Total", "–"),
-                ("Available", "–"),
-                ("Active / Inactive Anon", "–"),
-                ("Active / Inactive File", "–"),
-                ("Shared (tmpfs, shm)", "–"),
-                ("Slab", "–"),
-                ("Slab reclaimable", "–"),
-                ("Slab unreclaimable", "–"),
-                ("Buffers", "–"),
-                ("Cached", "–"),
-                ("Dirty", "–"),
-                ("Writeback", "–"),
-                ("Page tables", "–"),
-                ("Kernel stacks", "–"),
-                ("Swap cached", "–"),
-                ("Committed VM", "–"),
-                ("Module temperature", "–"),
-                ("PSI (some / full)", "–"),
-            ],
-            2,
-            4,
-        );
+        let det_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        let mut detail_vals: HashMap<&'static str, gtk4::Label> = HashMap::new();
+        let groups: [(&str, &[(&'static str, &'static str)]); 4] = [
+            (
+                "Processes",
+                &[
+                    ("total", "Total"),
+                    ("available", "Available"),
+                    ("anon", "Active / Inactive Anon"),
+                    ("shmem", "Shared (tmpfs, shm)"),
+                ],
+            ),
+            (
+                "File cache",
+                &[
+                    ("file", "Active / Inactive File"),
+                    ("buffers", "Buffers"),
+                    ("cached", "Cached"),
+                    ("dirty", "Dirty"),
+                    ("writeback", "Writeback"),
+                ],
+            ),
+            (
+                "Kernel",
+                &[
+                    ("slab", "Slab"),
+                    ("sreclaim", "Slab reclaimable"),
+                    ("sunreclaim", "Slab unreclaimable"),
+                    ("pagetables", "Page tables"),
+                    ("kstack", "Kernel stacks"),
+                ],
+            ),
+            (
+                "Swap & VM",
+                &[
+                    ("swap_cached", "Swap cached"),
+                    ("committed", "Committed VM"),
+                    ("dimm_temp", "Module temperature"),
+                    ("psi", "PSI (some / full)"),
+                ],
+            ),
+        ];
+        for (title, items) in groups {
+            let g_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            let g_cap = gtk4::Label::new(Some(title));
+            g_cap.add_css_class("section-caption");
+            g_cap.set_xalign(0.0);
+            g_box.append(&g_cap);
+            let pairs: Vec<(&str, &str)> = items.iter().map(|&(_, label)| (label, "–")).collect();
+            let (fb, vals) = stat_grid(&pairs, 2, 4);
+            for ((key, _), lbl) in items.iter().zip(vals) {
+                detail_vals.insert(*key, lbl);
+            }
+            g_box.append(&fb);
+            det_box.append(&g_box);
+        }
         let det_reveal = gtk4::Revealer::new();
         det_reveal.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
         det_reveal.set_reveal_child(false);
-        det_reveal.set_child(Some(&det_fb));
+        det_reveal.set_child(Some(&det_box));
         det_panel.append(&det_reveal);
         root_box.append(&det_panel);
 
@@ -1534,6 +1571,7 @@ fn refresh_app_panel(rc: &Rc<RefCell<MemPageInner>>) {
     let app_mode = st.app_mode;
     let baseline_age = st.app_baseline_t.map(|t| t.elapsed().as_secs_f64());
     let apps = st.last_apps.clone();
+    let last_total_bytes = st.last_total_bytes;
     let resolver = Rc::clone(&st.ctx.app_resolver);
 
     let Some(ref mut panel) = st.app_panel else {
@@ -1572,8 +1610,13 @@ fn refresh_app_panel(rc: &Rc<RefCell<MemPageInner>>) {
         return;
     }
 
+    let denom = (last_total_bytes as f64)
+        .max(ranked[0].0.size_bytes as f64)
+        .max(1.0);
     for (idx, (row, name, icon)) in ranked.iter().enumerate() {
         let slot = &panel.slots[idx];
+        let share = (row.size_bytes as f64 / denom).clamp(0.0, 1.0);
+        slot.meter.set_fraction(share, share >= 0.25);
         if let Some(ref ico) = icon {
             let already_same = slot
                 .img
@@ -1776,38 +1819,53 @@ fn render_snapshot(rc: &Rc<RefCell<MemPageInner>>, snap: &TelemetrySnapshot) {
         };
         st.zswap_val.set_text(&zswap_txt);
 
-        // 18-field System memory details
+        // 18-field System memory details (grouped)
         let inact_anon = m.anon_bytes.saturating_sub(m.active_anon_bytes);
         let inact_file = m.file_bytes.saturating_sub(m.active_file_bytes);
-        st.detail_vals[0].set_text(&fmt_bytes(m.total_bytes));
-        st.detail_vals[1].set_text(&fmt_bytes(m.available_bytes));
-        st.detail_vals[2].set_text(&format!(
-            "{} · {}",
-            fmt_bytes(m.active_anon_bytes),
-            fmt_bytes(inact_anon)
-        ));
-        st.detail_vals[3].set_text(&format!(
-            "{} · {}",
-            fmt_bytes(m.active_file_bytes),
-            fmt_bytes(inact_file)
-        ));
-        st.detail_vals[4].set_text(&fmt_bytes(m.shmem_bytes));
-        st.detail_vals[5].set_text(&fmt_bytes(m.slab_bytes));
-        st.detail_vals[6].set_text(&fmt_bytes(m.sreclaimable_bytes));
-        st.detail_vals[7].set_text(&fmt_bytes(m.sunreclaim_bytes));
-        st.detail_vals[8].set_text(&fmt_bytes(m.buffers_bytes));
-        st.detail_vals[9].set_text(&fmt_bytes(m.cached_bytes));
-        st.detail_vals[10].set_text(&fmt_bytes(m.dirty_bytes));
-        st.detail_vals[11].set_text(&fmt_bytes(m.writeback_bytes));
-        st.detail_vals[12].set_text(&fmt_bytes(m.page_tables_bytes));
-        st.detail_vals[13].set_text(&fmt_bytes(m.kernel_stack_bytes));
-        st.detail_vals[14].set_text(&fmt_bytes(m.swap_cached_bytes));
-        st.detail_vals[15].set_text(&format!(
-            "{} of {}",
-            fmt_bytes(m.committed_as_bytes),
-            fmt_bytes(m.commit_limit_bytes)
-        ));
-        st.detail_vals[16].set_text(
+        let set_det = |k: &str, v: &str| {
+            if let Some(lbl) = st.detail_vals.get(k) {
+                set_text_if_changed(lbl, v);
+            }
+        };
+        set_det("total", &fmt_bytes(m.total_bytes));
+        set_det("available", &fmt_bytes(m.available_bytes));
+        set_det(
+            "anon",
+            &format!(
+                "{} · {}",
+                fmt_bytes(m.active_anon_bytes),
+                fmt_bytes(inact_anon)
+            ),
+        );
+        set_det(
+            "file",
+            &format!(
+                "{} · {}",
+                fmt_bytes(m.active_file_bytes),
+                fmt_bytes(inact_file)
+            ),
+        );
+        set_det("shmem", &fmt_bytes(m.shmem_bytes));
+        set_det("slab", &fmt_bytes(m.slab_bytes));
+        set_det("sreclaim", &fmt_bytes(m.sreclaimable_bytes));
+        set_det("sunreclaim", &fmt_bytes(m.sunreclaim_bytes));
+        set_det("buffers", &fmt_bytes(m.buffers_bytes));
+        set_det("cached", &fmt_bytes(m.cached_bytes));
+        set_det("dirty", &fmt_bytes(m.dirty_bytes));
+        set_det("writeback", &fmt_bytes(m.writeback_bytes));
+        set_det("pagetables", &fmt_bytes(m.page_tables_bytes));
+        set_det("kstack", &fmt_bytes(m.kernel_stack_bytes));
+        set_det("swap_cached", &fmt_bytes(m.swap_cached_bytes));
+        set_det(
+            "committed",
+            &format!(
+                "{} of {}",
+                fmt_bytes(m.committed_as_bytes),
+                fmt_bytes(m.commit_limit_bytes)
+            ),
+        );
+        set_det(
+            "dimm_temp",
             &m.dimm_temp_c
                 .map(|t| fmt_temp(Some(t), &st.temp_unit))
                 .unwrap_or_else(|| "no sensor".into()),
@@ -1817,7 +1875,7 @@ fn render_snapshot(rc: &Rc<RefCell<MemPageInner>>, snap: &TelemetrySnapshot) {
             (Some(s), None) => format!("{s:.2}% · –"),
             _ => "–".into(),
         };
-        st.detail_vals[17].set_text(&psi_pair);
+        set_det("psi", &psi_pair);
     }
 
     sync_charts(rc);

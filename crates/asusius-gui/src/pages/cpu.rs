@@ -18,7 +18,8 @@ use libadwaita::prelude::*;
 
 use crate::chartmath::{AxisScaleKind, SeriesRing};
 use crate::charts::{
-    legend_widget, Chart, ChartConfig, ChartSeriesSpec, CoreGrid, CoreGridInfo, LiveLegend,
+    legend_widget, Chart, ChartConfig, ChartSeriesSpec, CoreGrid, CoreGridInfo, CoreGridMode,
+    LiveLegend,
 };
 use crate::pages::{
     esc, hero_header, hero_kpi_strip, monitor_note, monitor_panel, monitor_scroll_page, stat_strip,
@@ -328,19 +329,39 @@ impl CpuPage {
         hybrid_lbl.add_css_class("section-caption");
         hybrid_lbl.add_css_class("numeric");
         hybrid_lbl.set_visible(false);
+        let core_mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        core_mode_box.add_css_class("linked");
+        let phys_btn = gtk4::ToggleButton::with_label("Cores");
+        phys_btn.set_active(true);
+        let log_btn = gtk4::ToggleButton::with_label("All threads");
+        log_btn.set_group(Some(&phys_btn));
+        core_mode_box.append(&phys_btn);
+        core_mode_box.append(&log_btn);
+
         let core_hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         core_hdr_suffix.append(&hybrid_lbl);
         core_hdr_suffix.append(&pe_legend);
+        core_hdr_suffix.append(&core_mode_box);
 
         let (cores_panel, _) = monitor_panel(
-            "Logical CPUs",
+            "CPU cores",
             None,
             Some(core_hdr_suffix.upcast_ref::<gtk4::Widget>()),
         );
         cores_panel.append(&monitor_note(
-            "Each tile shows usage over the last minute, current clock and physical core temperature.",
+            "Grouped by P/E cluster with load tinting, dual-thread SMT bars, clock and core temperature. Hover any core for details.",
         ));
         let core_grid = CoreGrid::new(420, 120);
+        {
+            let cg = core_grid.clone();
+            log_btn.connect_toggled(move |b| {
+                cg.set_mode(if b.is_active() {
+                    CoreGridMode::Logical
+                } else {
+                    CoreGridMode::Physical
+                });
+            });
+        }
         cores_panel.append(core_grid.widget());
         root_box.append(&cores_panel);
 
@@ -676,11 +697,11 @@ impl CpuPage {
                 let ring = store_guard
                     .as_ref()
                     .and_then(|s| s.cores.get(&(i as u32)).cloned())
-                    .unwrap_or_else(|| SeriesRing::new(90));
+                    .unwrap_or_else(|| SeriesRing::new(120));
                 CoreGridInfo {
                     cpu_idx: i as u32,
                     kind: c.core_type.clone(),
-                    core_id: Some(i as u32),
+                    core_id: c.core_id.or(Some(i as u32)),
                     thread,
                     pct: c.total_pct,
                     mhz: c.mhz,

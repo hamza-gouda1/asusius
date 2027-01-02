@@ -70,6 +70,8 @@ pub struct CpuCoreTick {
     #[serde(default)]
     pub core_type: Option<String>,
     #[serde(default)]
+    pub core_id: Option<u32>,
+    #[serde(default)]
     pub temp_c: Option<f64>,
 }
 
@@ -1164,6 +1166,7 @@ impl TelemetrySampler {
                 iowait_pct: w,
                 mhz,
                 core_type,
+                core_id: phys_id.map(|id| id as u32),
                 temp_c: ctemp,
             });
         }
@@ -2574,6 +2577,11 @@ impl FakeWorld {
                 iowait_pct: pct * 0.05,
                 mhz: Some(2200.0 + pct * 28.0),
                 core_type: Some(if c < 16 { "P".into() } else { "E".into() }),
+                core_id: Some(if c < 16 {
+                    (c / 2) as u32
+                } else {
+                    (8 + (c - 16)) as u32
+                }),
                 temp_c: Some(temp_c - 4.0 + (c % 4) as f64),
             });
         }
@@ -2873,5 +2881,26 @@ mod d3cold_guard_tests {
             "suspended hwmon must not be read: {:?}",
             fans.readings
         );
+    }
+
+    #[test]
+    fn fake_world_pairs_p_threads_into_physical_cores_and_separates_e_cores() {
+        let mut world = FakeWorld::new(FakeWorldMode::Normal);
+        let snap = world.advance(1.0);
+        assert_eq!(snap.cpu.per_core.len(), 24);
+        let mut p_counts = std::collections::BTreeMap::<u32, usize>::new();
+        let mut e_counts = std::collections::BTreeMap::<u32, usize>::new();
+        for core in &snap.cpu.per_core {
+            let cid = core.core_id.expect("fake world core_id must be set");
+            match core.core_type.as_deref() {
+                Some("P") => *p_counts.entry(cid).or_default() += 1,
+                Some("E") => *e_counts.entry(cid).or_default() += 1,
+                other => panic!("unexpected core_type: {other:?}"),
+            }
+        }
+        assert_eq!(p_counts.len(), 8);
+        assert!(p_counts.values().all(|&n| n == 2));
+        assert_eq!(e_counts.len(), 8);
+        assert!(e_counts.values().all(|&n| n == 1));
     }
 }

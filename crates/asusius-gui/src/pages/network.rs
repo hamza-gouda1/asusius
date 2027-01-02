@@ -7,7 +7,7 @@
 //! Network monitor page: aggregate physical RX/TX 120 s chart, virtual interface toggle,
 //! and per-interface cards with 120 s charts and 6-cell stat grids.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -17,12 +17,15 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::chartmath::AxisScaleKind;
-use crate::charts::{legend_swatch_style, legend_widget, Chart, ChartConfig, ChartSeriesSpec};
+use crate::charts::{
+    legend_swatch_style, legend_widget, rounded_rect, Chart, ChartConfig, ChartSeriesSpec,
+};
 use crate::pages::{
     a11y_name, esc, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_strip,
     PageContext,
 };
 use crate::shell::PageWidget;
+use crate::theme::{connect_style_redraw, palette};
 use crate::viewmodels::{fmt_bytes, fmt_rate_bits, fmt_rate_bps};
 
 pub fn friendly_iface_title(n: &NetSample) -> &'static str {
@@ -39,6 +42,68 @@ pub fn show_aggregate_panel(active_phys_count: usize) -> bool {
     active_phys_count >= 2
 }
 
+pub fn wifi_signal_bars(signal_dbm: Option<i32>, quality_70: Option<u32>) -> u8 {
+    if let Some(dbm) = signal_dbm {
+        if dbm >= -55 {
+            4
+        } else if dbm >= -67 {
+            3
+        } else if dbm >= -75 {
+            2
+        } else {
+            1
+        }
+    } else if let Some(q) = quality_70 {
+        if q >= 55 {
+            4
+        } else if q >= 40 {
+            3
+        } else if q >= 25 {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
+fn make_wifi_signal_widget(bars: Rc<Cell<u8>>) -> gtk4::DrawingArea {
+    let area = gtk4::DrawingArea::new();
+    area.set_content_width(22);
+    area.set_content_height(14);
+    area.set_valign(gtk4::Align::Center);
+    area.set_focusable(false);
+    connect_style_redraw(&area);
+    area.set_draw_func(move |_, cr, w, h| {
+        let active = bars.get().min(4);
+        let pal = palette();
+        let bar_w = 3.5_f64;
+        let gap = 2.0_f64;
+        let total_w = 4.0 * bar_w + 3.0 * gap;
+        let start_x = ((w as f64) - total_w).max(0.0) * 0.5;
+        let base_y = (h as f64) - 1.0;
+        let heights = [4.0_f64, 6.5, 9.5, 12.0];
+        let active_col = match active {
+            3 | 4 => pal.fill,
+            2 => pal.gold,
+            _ => pal.rose,
+        };
+        for (i, bh) in heights.iter().enumerate() {
+            let x = start_x + (i as f64) * (bar_w + gap);
+            let y = base_y - bh;
+            rounded_rect(cr, x, y, bar_w, *bh, 1.0);
+            if (i as u8) < active {
+                cr.set_source_rgba(active_col.r, active_col.g, active_col.b, 0.94);
+            } else {
+                cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.28);
+            }
+            let _ = cr.fill();
+        }
+    });
+    area
+}
+
 struct IfaceCard {
     panel: gtk4::Box,
     is_virtual: bool,
@@ -47,6 +112,7 @@ struct IfaceCard {
     tx_big: gtk4::Label,
     chart: Chart,
     strip_vals: Vec<gtk4::Label>,
+    signal_indicator: Option<(gtk4::DrawingArea, Rc<Cell<u8>>)>,
 }
 
 fn format_net_rate(bps: f64, use_bits: bool) -> String {
@@ -60,11 +126,23 @@ fn format_net_rate(bps: f64, use_bits: bool) -> String {
 impl IfaceCard {
     fn new(n: &NetSample, use_bits: bool) -> Self {
         let title = friendly_iface_title(n);
+        let is_wifi = n.is_wireless || n.kind.eq_ignore_ascii_case("wifi");
         let raw_lbl = gtk4::Label::new(Some(&n.iface));
         raw_lbl.add_css_class("dim-label");
         raw_lbl.add_css_class("numeric");
         raw_lbl.set_valign(gtk4::Align::Center);
-        let (panel, _) = monitor_panel(title, None, Some(raw_lbl.upcast_ref()));
+        let hdr_suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        hdr_suffix.set_valign(gtk4::Align::Center);
+        let signal_indicator = if is_wifi {
+            let bars = Rc::new(Cell::new(wifi_signal_bars(n.signal_dbm, n.quality_70)));
+            let da = make_wifi_signal_widget(Rc::clone(&bars));
+            hdr_suffix.append(&da);
+            Some((da, bars))
+        } else {
+            None
+        };
+        hdr_suffix.append(&raw_lbl);
+        let (panel, _) = monitor_panel(title, None, Some(hdr_suffix.upcast_ref()));
 
         // Paired ↑ / ↓ live rates directly above chart
         let rates_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
@@ -157,6 +235,7 @@ impl IfaceCard {
             tx_big,
             chart,
             strip_vals,
+            signal_indicator,
         }
     }
 
@@ -200,6 +279,16 @@ impl IfaceCard {
         self.strip_vals[0].set_text(&link);
         self.strip_vals[1].set_text(&fmt_bytes(n.rx_total_bytes));
         self.strip_vals[2].set_text(&fmt_bytes(n.tx_total_bytes));
+        if let Some((ref da, ref bars)) = self.signal_indicator {
+            let next_bars = wifi_signal_bars(n.signal_dbm, n.quality_70);
+            if bars.get() != next_bars {
+                bars.set(next_bars);
+                if da.is_mapped() {
+                    da.queue_draw();
+                }
+            }
+            da.set_tooltip_text(Some(&link));
+        }
     }
 }
 
@@ -624,5 +713,18 @@ mod tests {
         assert!(show_aggregate_panel(2));
         assert_eq!(format_net_rate(1_250_000.0, true), "10.0 Mbps");
         assert_eq!(format_net_rate(1_048_576.0, false), "1.0 MiB/s");
+    }
+
+    #[test]
+    fn wifi_signal_bars_buckets_dbm_and_quality() {
+        assert_eq!(wifi_signal_bars(Some(-45), None), 4);
+        assert_eq!(wifi_signal_bars(Some(-62), None), 3);
+        assert_eq!(wifi_signal_bars(Some(-72), None), 2);
+        assert_eq!(wifi_signal_bars(Some(-84), None), 1);
+        assert_eq!(wifi_signal_bars(None, Some(60)), 4);
+        assert_eq!(wifi_signal_bars(None, Some(45)), 3);
+        assert_eq!(wifi_signal_bars(None, Some(30)), 2);
+        assert_eq!(wifi_signal_bars(None, Some(10)), 1);
+        assert_eq!(wifi_signal_bars(None, None), 0);
     }
 }

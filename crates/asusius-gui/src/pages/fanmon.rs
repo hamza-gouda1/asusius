@@ -14,7 +14,7 @@ use asusius_sys::sampler::{StaticSystemInfo, TelemetrySnapshot};
 use gtk4::prelude::*;
 
 use crate::chartmath::{AxisScaleKind, SeriesRing};
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec, Meter};
 use crate::pages::{
     action_button, hero_header, monitor_note, monitor_panel, monitor_scroll_page, stat_cell,
     stat_strip, PageContext,
@@ -42,13 +42,76 @@ fn ring_min_max(ring: &SeriesRing, min_t: Option<f64>) -> Option<(f64, f64)> {
     ring.min_max_since(min_t)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SensorGroup {
+    Cpu,
+    Gpu,
+    Storage,
+    MemoryBoard,
+}
+
+impl SensorGroup {
+    const ALL: [Self; 4] = [Self::Cpu, Self::Gpu, Self::Storage, Self::MemoryBoard];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Storage => "Storage",
+            Self::MemoryBoard => "Memory & board",
+        }
+    }
+}
+
+fn classify_sensor_group(key: &str, label: &str, source: &str) -> SensorGroup {
+    if key == "__cpu_pkg" {
+        return SensorGroup::Cpu;
+    }
+    if key == "__dgpu" {
+        return SensorGroup::Gpu;
+    }
+    let hay = format!(
+        "{} {}",
+        source.to_ascii_lowercase(),
+        label.to_ascii_lowercase()
+    );
+    if [
+        "coretemp", "k10temp", "zenpower", "cpu", "package", "tctl", "tdie", "peci",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+    {
+        SensorGroup::Cpu
+    } else if ["nvidia", "amdgpu", "nouveau", "i915", "xe", "gpu"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        SensorGroup::Gpu
+    } else if ["nvme", "drivetemp", "ssd", "hdd", "sata"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        SensorGroup::Storage
+    } else {
+        SensorGroup::MemoryBoard
+    }
+}
+
 struct StatCells {
+    section: gtk4::Box,
     flow: gtk4::FlowBox,
-    cells: HashMap<String, (gtk4::Widget, gtk4::Label)>,
+    cells: HashMap<String, (gtk4::Widget, gtk4::Label, Meter)>,
+    has_visible: bool,
 }
 
 impl StatCells {
-    fn new(min_cols: u32, max_cols: u32) -> Self {
+    fn new(title: &str, min_cols: u32, max_cols: u32) -> Self {
+        let section = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let cap = gtk4::Label::new(Some(title));
+        cap.add_css_class("section-caption");
+        cap.set_xalign(0.0);
+        section.append(&cap);
+
         let flow = gtk4::FlowBox::new();
         flow.set_selection_mode(gtk4::SelectionMode::None);
         flow.set_homogeneous(true);
@@ -56,9 +119,13 @@ impl StatCells {
         flow.set_max_children_per_line(max_cols.max(1));
         flow.set_column_spacing(10);
         flow.set_row_spacing(10);
+        section.append(&flow);
+        section.set_visible(false);
         Self {
+            section,
             flow,
             cells: HashMap::new(),
+            has_visible: false,
         }
     }
 
@@ -67,24 +134,42 @@ impl StatCells {
             return;
         }
         let (bx, val) = stat_cell(caption, "–", tooltip);
+        let meter = Meter::new(110, 4);
+        meter.widget().set_margin_top(2);
+        meter.widget().set_visible(false);
+        bx.append(meter.widget());
         self.flow.insert(&bx, -1);
         if let Some(child) = bx.parent() {
             child.set_focusable(false);
-            self.cells.insert(key.to_string(), (child, val));
+            self.cells.insert(key.to_string(), (child, val, meter));
         }
     }
 
-    fn set(&self, key: &str, text: &str) {
-        if let Some((_, lbl)) = self.cells.get(key) {
+    fn set_temp(&self, key: &str, text: &str, temp_c: Option<f64>) {
+        if let Some((_, lbl, meter)) = self.cells.get(key) {
             if lbl.text() != text {
                 lbl.set_text(text);
+            }
+            if let Some(t) = temp_c.filter(|v| v.is_finite()) {
+                let frac = ((t - 20.0) / 80.0).clamp(0.0, 1.0);
+                meter.set_fraction(frac, t >= 80.0);
+                meter.widget().set_visible(true);
+            } else {
+                meter.widget().set_visible(false);
             }
         }
     }
 
     fn show(&self, key: &str, visible: bool) {
-        if let Some((child, _)) = self.cells.get(key) {
+        if let Some((child, _, _)) = self.cells.get(key) {
             child.set_visible(visible);
+        }
+    }
+
+    fn set_section_visible(&mut self, visible: bool) {
+        if self.has_visible != visible {
+            self.has_visible = visible;
+            self.section.set_visible(visible);
         }
     }
 
@@ -181,8 +266,8 @@ pub struct FanMonPage {
     missing_note: gtk4::Label,
     temp_chart: Chart,
     temp_range_vals: Vec<gtk4::Label>,
-    sensors_grid: StatCells,
-    sensors_known: BTreeSet<String>,
+    sensor_groups: HashMap<SensorGroup, StatCells>,
+    sensors_known: HashMap<String, SensorGroup>,
     session_peak_cpu: f64,
     session_peak_gpu: f64,
     temp_unit: String,
@@ -278,10 +363,16 @@ impl FanMonPage {
         ));
         body.append(&temp_panel);
 
-        // Uncapped All sensors panel
+        // Uncapped All sensors panel grouped by subsystem with inline thermal bars
         let (sensors_panel, _) = monitor_panel("All sensors", None, None);
-        let sensors_grid = StatCells::new(1, 4);
-        sensors_panel.append(&sensors_grid.flow);
+        let sensors_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let mut sensor_groups = HashMap::with_capacity(4);
+        for grp in SensorGroup::ALL {
+            let cells = StatCells::new(grp.title(), 1, 4);
+            sensors_stack.append(&cells.section);
+            sensor_groups.insert(grp, cells);
+        }
+        sensors_panel.append(&sensors_stack);
         body.append(&sensors_panel);
 
         let mut page = Self {
@@ -296,8 +387,8 @@ impl FanMonPage {
             missing_note,
             temp_chart,
             temp_range_vals,
-            sensors_grid,
-            sensors_known: BTreeSet::new(),
+            sensor_groups,
+            sensors_known: HashMap::new(),
             session_peak_cpu: 0.0,
             session_peak_gpu: 0.0,
             temp_unit,
@@ -459,18 +550,26 @@ impl FanMonPage {
             self.missing_note.set_visible(true);
         }
 
-        // Uncapped All sensors grid updated in-place
-        let mut entries: Vec<(String, String, String)> = Vec::new();
+        // Uncapped All sensors grid grouped by subsystem, updated in-place
+        let mut entries: Vec<(SensorGroup, String, String, String, Option<f64>)> = Vec::new();
         entries.push((
+            SensorGroup::Cpu,
             "__cpu_pkg".into(),
             "CPU package".into(),
             fmt_temp(cpu_t, &self.temp_unit),
+            cpu_t,
         ));
         let dgpu_title = gpu_vendor_title(
             snap.dgpu.name.as_deref().or(self.dgpu_name.as_deref()),
             "dGPU",
         );
-        entries.push(("__dgpu".into(), dgpu_title, dgpu_t_txt));
+        entries.push((
+            SensorGroup::Gpu,
+            "__dgpu".into(),
+            dgpu_title,
+            dgpu_t_txt,
+            dgpu_t,
+        ));
         let mut label_counts: HashMap<&str, usize> = HashMap::new();
         for tr in &snap.fans.readings {
             *label_counts.entry(tr.label.as_str()).or_insert(0) += 1;
@@ -483,22 +582,43 @@ impl FanMonPage {
             } else {
                 format!("{} ({})", tr.label, tr.source)
             };
-            entries.push((key, cap, fmt_temp(Some(tr.temp_c), &self.temp_unit)));
+            let grp = classify_sensor_group(&key, &tr.label, &tr.source);
+            entries.push((
+                grp,
+                key,
+                cap,
+                fmt_temp(Some(tr.temp_c), &self.temp_unit),
+                Some(tr.temp_c),
+            ));
         }
 
-        let active_keys: BTreeSet<String> = entries.iter().map(|(k, _, _)| k.clone()).collect();
-        for old in &self.sensors_known {
-            if !active_keys.contains(old) {
-                self.sensors_grid.show(old, false);
+        let active_keys: BTreeSet<String> =
+            entries.iter().map(|(_, k, _, _, _)| k.clone()).collect();
+        for (old_key, old_grp) in &self.sensors_known {
+            if !active_keys.contains(old_key) {
+                if let Some(grid) = self.sensor_groups.get(old_grp) {
+                    grid.show(old_key, false);
+                }
             }
         }
-        for (key, cap, val) in &entries {
-            if !self.sensors_known.contains(key) {
-                self.sensors_known.insert(key.clone());
-                self.sensors_grid.add(key, cap, None);
+        let mut group_has_any: HashMap<SensorGroup, bool> = HashMap::new();
+        for (grp, key, cap, val, temp_c) in &entries {
+            if !self.sensors_known.contains_key(key) {
+                self.sensors_known.insert(key.clone(), *grp);
+                if let Some(grid) = self.sensor_groups.get_mut(grp) {
+                    grid.add(key, cap, None);
+                }
             }
-            self.sensors_grid.show(key, true);
-            self.sensors_grid.set(key, val);
+            if let Some(grid) = self.sensor_groups.get(grp) {
+                grid.show(key, true);
+                grid.set_temp(key, val, *temp_c);
+            }
+            group_has_any.insert(*grp, true);
+        }
+        for grp in SensorGroup::ALL {
+            if let Some(grid) = self.sensor_groups.get_mut(&grp) {
+                grid.set_section_visible(group_has_any.get(&grp).copied().unwrap_or(false));
+            }
         }
 
         let n_fans = snap
@@ -578,8 +698,10 @@ impl PageWidget for FanMonPage {
         }
         self.fans_flow
             .set_max_children_per_line(if stacked { 1 } else { 2 });
-        self.sensors_grid
-            .set_max_columns(if stacked { 2 } else { 4 });
+        let sensor_cols = if stacked { 2 } else { 4 };
+        for grid in self.sensor_groups.values() {
+            grid.set_max_columns(sensor_cols);
+        }
     }
 
     fn save_state(&self) -> Option<serde_json::Value> {
@@ -604,5 +726,38 @@ impl PageWidget for FanMonPage {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_sensor_group_routes_subsystems() {
+        assert_eq!(
+            classify_sensor_group("__cpu_pkg", "CPU package", ""),
+            SensorGroup::Cpu
+        );
+        assert_eq!(
+            classify_sensor_group("coretemp::Core 0", "Core 0", "coretemp"),
+            SensorGroup::Cpu
+        );
+        assert_eq!(
+            classify_sensor_group("__dgpu", "GeForce RTX 5050", ""),
+            SensorGroup::Gpu
+        );
+        assert_eq!(
+            classify_sensor_group("i915::edge", "edge", "i915"),
+            SensorGroup::Gpu
+        );
+        assert_eq!(
+            classify_sensor_group("nvme::Composite", "Composite", "nvme"),
+            SensorGroup::Storage
+        );
+        assert_eq!(
+            classify_sensor_group("spd5118::DIMM", "DIMM", "spd5118"),
+            SensorGroup::MemoryBoard
+        );
     }
 }

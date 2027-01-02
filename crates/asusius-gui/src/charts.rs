@@ -1796,7 +1796,13 @@ fn draw_text_aligned(
     pangocairo::functions::show_layout(cr, layout);
 }
 
-// -- CoreGrid (`168x74` per-core mini sparkline cards with P/E badge, MHz, temp) --
+// -- CoreGrid (Clustered P/E hybrid topology with Physical SMT pairing, heat tint, hover) --
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreGridMode {
+    Physical,
+    Logical,
+}
 
 #[derive(Debug, Clone)]
 pub struct CoreGridInfo {
@@ -1810,17 +1816,234 @@ pub struct CoreGridInfo {
     pub ring: SeriesRing,
 }
 
+#[derive(Debug, Clone)]
+pub struct CoreClusterCell {
+    pub label: String,
+    pub badge: String,
+    pub is_ecore: bool,
+    pub pct: f64,
+    pub thread_pcts: Vec<f64>,
+    pub mhz: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub ring: SeriesRing,
+}
+
+fn average_rings(a: &SeriesRing, b: &SeriesRing) -> SeriesRing {
+    if a.is_empty() {
+        return b.clone();
+    }
+    if b.is_empty() {
+        return a.clone();
+    }
+    let mut out = SeriesRing::new(a.len().max(b.len()).max(120));
+    let (ta, va) = a.to_slices();
+    let (_, vb) = b.to_slices();
+    for (i, (&t, &v1)) in ta.iter().zip(va.iter()).enumerate() {
+        let v2 = vb.get(i).copied().unwrap_or(v1);
+        out.push(t, (v1 + v2) * 0.5);
+    }
+    out
+}
+
+pub fn build_core_clusters(
+    infos: &[CoreGridInfo],
+    mode: CoreGridMode,
+) -> (Vec<CoreClusterCell>, Vec<CoreClusterCell>) {
+    let mut p_raw: Vec<&CoreGridInfo> = Vec::new();
+    let mut e_raw: Vec<&CoreGridInfo> = Vec::new();
+    for info in infos {
+        if info.kind.as_deref() == Some("E") {
+            e_raw.push(info);
+        } else {
+            p_raw.push(info);
+        }
+    }
+
+    let make_logical =
+        |items: &[&CoreGridInfo], prefix: &str, is_e: bool| -> Vec<CoreClusterCell> {
+            items
+                .iter()
+                .enumerate()
+                .map(|(idx, info)| CoreClusterCell {
+                    label: format!("CPU {}", info.cpu_idx),
+                    badge: if info.kind.as_deref() == Some("P") {
+                        format!("P · T{}", info.thread)
+                    } else if info.kind.as_deref() == Some("E") {
+                        format!("{prefix}{idx}")
+                    } else {
+                        String::new()
+                    },
+                    is_ecore: is_e,
+                    pct: info.pct,
+                    thread_pcts: vec![info.pct],
+                    mhz: info.mhz,
+                    temp_c: info.temp_c,
+                    ring: info.ring.clone(),
+                })
+                .collect()
+        };
+
+    if mode == CoreGridMode::Logical {
+        return (
+            make_logical(&p_raw, "P", false),
+            make_logical(&e_raw, "E", true),
+        );
+    }
+
+    // Physical mode: pair SMT siblings sharing the same physical core_id
+    let mut p_groups: Vec<(u32, Vec<&CoreGridInfo>)> = Vec::new();
+    for info in &p_raw {
+        let key = info.core_id.unwrap_or(info.cpu_idx);
+        if let Some((_, bucket)) = p_groups.iter_mut().find(|(k, _)| *k == key) {
+            bucket.push(info);
+        } else {
+            p_groups.push((key, vec![info]));
+        }
+    }
+    let has_any_hybrid = !e_raw.is_empty() && !p_raw.is_empty();
+    let p_cells = p_groups
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (_, mut group))| {
+            group.sort_by_key(|c| c.cpu_idx);
+            let n = group.len().max(1) as f64;
+            let pct = group.iter().map(|c| c.pct).sum::<f64>() / n;
+            let thread_pcts: Vec<f64> = group.iter().map(|c| c.pct).collect();
+            let mhz_vals: Vec<f64> = group.iter().filter_map(|c| c.mhz).collect();
+            let mhz = (!mhz_vals.is_empty())
+                .then(|| mhz_vals.iter().sum::<f64>() / mhz_vals.len() as f64);
+            let temp_c = group
+                .iter()
+                .filter_map(|c| c.temp_c)
+                .fold(None::<f64>, |acc, t| Some(acc.map_or(t, |a| a.max(t))));
+            let ring = if group.len() >= 2 {
+                average_rings(&group[0].ring, &group[1].ring)
+            } else {
+                group[0].ring.clone()
+            };
+            let label = if has_any_hybrid {
+                format!("P{idx}")
+            } else {
+                format!("Core {idx}")
+            };
+            let badge = if group.len() >= 2 {
+                format!(
+                    "{}T · #{}·{}",
+                    group.len(),
+                    group[0].cpu_idx,
+                    group[1].cpu_idx
+                )
+            } else {
+                format!("CPU {}", group[0].cpu_idx)
+            };
+            CoreClusterCell {
+                label,
+                badge,
+                is_ecore: false,
+                pct,
+                thread_pcts,
+                mhz,
+                temp_c,
+                ring,
+            }
+        })
+        .collect();
+
+    let e_cells = e_raw
+        .into_iter()
+        .enumerate()
+        .map(|(idx, info)| CoreClusterCell {
+            label: format!("E{idx}"),
+            badge: format!("CPU {}", info.cpu_idx),
+            is_ecore: true,
+            pct: info.pct,
+            thread_pcts: vec![info.pct],
+            mhz: info.mhz,
+            temp_c: info.temp_c,
+            ring: info.ring.clone(),
+        })
+        .collect();
+
+    (p_cells, e_cells)
+}
+
+fn core_cluster_cols(avail_w: f64, count: usize, min_w: f64, gap: f64) -> usize {
+    let raw = (((avail_w + gap) / (min_w + gap)).floor() as usize).max(1);
+    if count >= 8 && raw >= 8 {
+        8
+    } else if count >= 4 && raw >= 4 {
+        4
+    } else if count >= 2 && raw >= 2 {
+        2
+    } else {
+        raw.min(count.max(1)).max(1)
+    }
+}
+
+fn core_grid_layout_height(
+    w: f64,
+    p_len: usize,
+    e_len: usize,
+    mode: CoreGridMode,
+) -> (usize, usize, i32) {
+    let gap = CoreGrid::GAP as f64;
+    let ch = CoreGrid::CELL_H as f64;
+    let min_w = if mode == CoreGridMode::Physical {
+        172.0
+    } else {
+        142.0
+    };
+    let head_h = 22.0;
+    let sec_gap = 14.0;
+    let p_cols = if p_len > 0 {
+        core_cluster_cols(w.max(200.0), p_len, min_w, gap)
+    } else {
+        1
+    };
+    let e_cols = if e_len > 0 {
+        core_cluster_cols(w.max(200.0), e_len, min_w, gap)
+    } else {
+        1
+    };
+    let mut h = 0.0;
+    if p_len > 0 {
+        let rows = p_len.div_ceil(p_cols) as f64;
+        if e_len > 0 {
+            h += head_h;
+        }
+        h += rows * ch + (rows - 1.0).max(0.0) * gap;
+    }
+    if e_len > 0 {
+        if p_len > 0 {
+            h += sec_gap + head_h;
+        }
+        let rows = e_len.div_ceil(e_cols) as f64;
+        h += rows * ch + (rows - 1.0).max(0.0) * gap;
+    }
+    (p_cols, e_cols, h.ceil().max(CoreGrid::CELL_H as f64) as i32)
+}
+
+#[derive(Clone)]
+struct CoreHitRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    cell: CoreClusterCell,
+}
+
 #[derive(Clone)]
 pub struct CoreGrid {
     area: gtk4::DrawingArea,
     infos: Rc<RefCell<Vec<CoreGridInfo>>>,
     temp_unit: Rc<RefCell<String>>,
-    cols: Rc<RefCell<usize>>,
+    mode: Rc<std::cell::Cell<CoreGridMode>>,
+    last_w: Rc<std::cell::Cell<f64>>,
+    hover_idx: Rc<std::cell::Cell<Option<usize>>>,
 }
 
 impl CoreGrid {
-    const CELL_W: i32 = 168;
-    const CELL_H: i32 = 82;
+    const CELL_H: i32 = 88;
     const GAP: i32 = 8;
 
     pub fn new(width: i32, height: i32) -> Self {
@@ -1828,27 +2051,61 @@ impl CoreGrid {
         area.set_content_width(width.min(240));
         area.set_content_height(height.max(Self::CELL_H));
         area.set_hexpand(true);
+        area.set_focus_on_click(false);
         let infos = Rc::new(RefCell::new(Vec::<CoreGridInfo>::new()));
         let temp_unit = Rc::new(RefCell::new("C".to_string()));
-        let cols = Rc::new(RefCell::new(4usize));
+        let mode = Rc::new(std::cell::Cell::new(CoreGridMode::Physical));
+        let last_w = Rc::new(std::cell::Cell::new(width.max(420) as f64));
+        let hits = Rc::new(RefCell::new(Vec::<CoreHitRect>::new()));
+        let hover_idx = Rc::new(std::cell::Cell::new(None::<usize>));
 
         let infos_r = Rc::clone(&infos);
-        let cols_r = Rc::clone(&cols);
+        let mode_r = Rc::clone(&mode);
+        let lw_r = Rc::clone(&last_w);
         area.connect_resize(move |a, w, _| {
-            let new_cols = ((w + Self::GAP) / (Self::CELL_W + Self::GAP)).max(1) as usize;
-            let n = infos_r.borrow().len().max(1);
-            let rows = n.div_ceil(new_cols).max(1) as i32;
-            let want_h = rows * (Self::CELL_H + Self::GAP) - Self::GAP;
-            if *cols_r.borrow() != new_cols || a.content_height() != want_h {
-                *cols_r.borrow_mut() = new_cols;
+            lw_r.set(w.max(200) as f64);
+            let (p_cells, e_cells) = build_core_clusters(&infos_r.borrow(), mode_r.get());
+            let (_, _, want_h) =
+                core_grid_layout_height(w as f64, p_cells.len(), e_cells.len(), mode_r.get());
+            if a.content_height() != want_h {
                 a.set_content_height(want_h);
             }
         });
 
+        let motion = gtk4::EventControllerMotion::new();
+        let hits_m = Rc::clone(&hits);
+        let hover_m = Rc::clone(&hover_idx);
+        let area_m = area.downgrade();
+        motion.connect_motion(move |_, x, y| {
+            let found = hits_m
+                .borrow()
+                .iter()
+                .position(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
+            if hover_m.get() != found {
+                hover_m.set(found);
+                if let Some(a) = area_m.upgrade() {
+                    a.queue_draw();
+                }
+            }
+        });
+        let hover_l = Rc::clone(&hover_idx);
+        let area_l = area.downgrade();
+        motion.connect_leave(move |_| {
+            if hover_l.get().is_some() {
+                hover_l.set(None);
+                if let Some(a) = area_l.upgrade() {
+                    a.queue_draw();
+                }
+            }
+        });
+        area.add_controller(motion);
+
         connect_style_redraw(&area);
         let infos_d = Rc::clone(&infos);
         let unit_d = Rc::clone(&temp_unit);
-        let cols_d = Rc::clone(&cols);
+        let mode_d = Rc::clone(&mode);
+        let hits_d = Rc::clone(&hits);
+        let hover_d = Rc::clone(&hover_idx);
         area.set_draw_func(move |_, cr, w, h| {
             draw_core_grid(
                 cr,
@@ -1856,19 +2113,39 @@ impl CoreGrid {
                 h as f64,
                 &infos_d.borrow(),
                 &unit_d.borrow(),
-                *cols_d.borrow(),
+                mode_d.get(),
+                &mut hits_d.borrow_mut(),
+                hover_d.get(),
             );
         });
         Self {
             area,
             infos,
             temp_unit,
-            cols,
+            mode,
+            last_w,
+            hover_idx,
         }
     }
 
     pub fn widget(&self) -> &gtk4::DrawingArea {
         &self.area
+    }
+
+    pub fn set_mode(&self, next: CoreGridMode) {
+        if self.mode.get() != next {
+            self.mode.set(next);
+            self.hover_idx.set(None);
+            let (p_cells, e_cells) = build_core_clusters(&self.infos.borrow(), next);
+            let (_, _, want_h) =
+                core_grid_layout_height(self.last_w.get(), p_cells.len(), e_cells.len(), next);
+            if self.area.content_height() != want_h {
+                self.area.set_content_height(want_h);
+            }
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
     }
 
     pub fn update(&self, core_loads: &[f64]) {
@@ -1883,7 +2160,7 @@ impl CoreGrid {
                     .iter()
                     .enumerate()
                     .map(|(i, &p)| {
-                        let mut ring = SeriesRing::new(90);
+                        let mut ring = SeriesRing::new(120);
                         ring.push(now_t, p);
                         CoreGridInfo {
                             cpu_idx: i as u32,
@@ -1903,9 +2180,13 @@ impl CoreGrid {
                     c.ring.push(now_t, p);
                 }
             }
-            let c_cnt = (*self.cols.borrow()).max(1);
-            let rows = list.len().max(1).div_ceil(c_cnt) as i32;
-            let want_h = rows * (Self::CELL_H + Self::GAP) - Self::GAP;
+            let (p_cells, e_cells) = build_core_clusters(&list, self.mode.get());
+            let (_, _, want_h) = core_grid_layout_height(
+                self.last_w.get(),
+                p_cells.len(),
+                e_cells.len(),
+                self.mode.get(),
+            );
             if self.area.content_height() != want_h {
                 self.area.set_content_height(want_h);
             }
@@ -1921,9 +2202,13 @@ impl CoreGrid {
             let mut list = self.infos.borrow_mut();
             list.clear();
             list.extend_from_slice(new_infos);
-            let c_cnt = (*self.cols.borrow()).max(1);
-            let rows = list.len().max(1).div_ceil(c_cnt) as i32;
-            let want_h = rows * (Self::CELL_H + Self::GAP) - Self::GAP;
+            let (p_cells, e_cells) = build_core_clusters(&list, self.mode.get());
+            let (_, _, want_h) = core_grid_layout_height(
+                self.last_w.get(),
+                p_cells.len(),
+                e_cells.len(),
+                self.mode.get(),
+            );
             if self.area.content_height() != want_h {
                 self.area.set_content_height(want_h);
             }
@@ -1934,23 +2219,72 @@ impl CoreGrid {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_cluster_summary(
+    cr: &cairo::Context,
+    lay: &pango::Layout,
+    title: &str,
+    cells: &[CoreClusterCell],
+    y: f64,
+    w: f64,
+    rgb: Rgba,
+    temp_unit: &str,
+    pal: &ChartPalette,
+) {
+    let n = cells.len().max(1) as f64;
+    let avg_pct = cells.iter().map(|c| c.pct).sum::<f64>() / n;
+    let mhz_vals: Vec<f64> = cells.iter().filter_map(|c| c.mhz).collect();
+    let max_temp = cells
+        .iter()
+        .filter_map(|c| c.temp_c)
+        .fold(None::<f64>, |acc, t| Some(acc.map_or(t, |a| a.max(t))));
+    let mut parts = vec![format!("avg {avg_pct:.0}%")];
+    if !mhz_vals.is_empty() {
+        let avg_ghz = (mhz_vals.iter().sum::<f64>() / mhz_vals.len() as f64) / 1000.0;
+        parts.push(format!("{avg_ghz:.2} GHz"));
+    }
+    if let Some(t) = max_temp {
+        parts.push(format!("max {:.0}°", temp_value(t, temp_unit)));
+    }
+    let small = sans_font_desc(9.0, false);
+    lay.set_font_description(Some(&small));
+    draw_text_aligned(cr, lay, title, 2.0, y + 3.0, rgb, "left", "top");
+    draw_text_aligned(
+        cr,
+        lay,
+        &parts.join(" · "),
+        w - 2.0,
+        y + 3.0,
+        pal.dim,
+        "right",
+        "top",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_core_grid(
     cr: &cairo::Context,
     w: f64,
-    _h: f64,
+    h: f64,
     infos: &[CoreGridInfo],
     temp_unit: &str,
-    cols: usize,
+    mode: CoreGridMode,
+    hits: &mut Vec<CoreHitRect>,
+    hover_idx: Option<usize>,
 ) {
     let pal = palette();
     let dark = is_dark();
+    hits.clear();
     if infos.is_empty() || w < 24.0 {
         return;
     }
-    let cols = cols.max(1);
+    let (p_cells, e_cells) = build_core_clusters(infos, mode);
+    let (p_cols, e_cols, _) = core_grid_layout_height(w, p_cells.len(), e_cells.len(), mode);
     let gap = CoreGrid::GAP as f64;
     let ch = CoreGrid::CELL_H as f64;
-    let cw = ((w - gap * ((cols - 1) as f64)) / (cols as f64)).max(40.0);
+    let head_h = 22.0;
+    let sec_gap = 14.0;
+    let is_hybrid = !p_cells.is_empty() && !e_cells.is_empty();
 
     let lay = new_layout(cr);
     let small = sans_font_desc(9.0, false);
@@ -1967,115 +2301,234 @@ fn draw_core_grid(
 
     let mut ox = Vec::with_capacity(64);
     let mut oy = Vec::with_capacity(64);
+    let mut y_cursor = 0.0_f64;
 
-    for (idx, info) in infos.iter().enumerate() {
-        let r = idx / cols;
-        let c = idx % cols;
-        let x0 = (c as f64) * (cw + gap);
-        let y0 = (r as f64) * (ch + gap);
+    let groups: [(&str, &[CoreClusterCell], usize, Rgba); 2] = [
+        ("Performance cores", &p_cells, p_cols, pal.line),
+        ("Efficient cores", &e_cells, e_cols, pal.gold),
+    ];
 
-        rounded_rect(cr, x0, y0, cw, ch, 10.0);
-        if dark {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.04);
-        } else {
-            cr.set_source_rgba(0.20, 0.08, 0.10, 0.045);
+    for (gtitle, cells, cols, rgb) in groups {
+        if cells.is_empty() {
+            continue;
         }
-        let _ = cr.fill();
-
-        let is_ecore = info.kind.as_deref() == Some("E");
-        let rgb = if is_ecore { pal.gold } else { pal.line };
-
-        // Lower sparkline (height 28px) — zero-alloc ring scan
-        let (gx, gy, gw, gh) = (x0 + 1.0, y0 + ch - 30.0, (cw - 2.0).max(4.0), 28.0);
-        if !info.ring.is_empty() {
-            info.ring
-                .window_points_into(t0, t1, gw, 2.0, true, 1.0, 1.0, &mut ox, &mut oy);
-            for (a, b) in segments(&oy) {
-                if b - a < 2 {
-                    continue;
-                }
-                let pts: Vec<(f64, f64)> = (a..b)
-                    .map(|i| (gx + ox[i], gy + gh - (oy[i].clamp(0.0, 100.0) / 100.0) * gh))
-                    .collect();
-                cr.move_to(pts[0].0, gy + gh);
-                for &(px, py) in &pts {
-                    cr.line_to(px, py);
-                }
-                cr.line_to(pts[pts.len() - 1].0, gy + gh);
-                cr.close_path();
-                cr.set_source_rgba(rgb.r, rgb.g, rgb.b, if dark { 0.30 } else { 0.20 });
-                let _ = cr.fill();
-
-                cr.move_to(pts[0].0, pts[0].1);
-                for &(px, py) in &pts[1..] {
-                    cr.line_to(px, py);
-                }
-                cr.set_source_rgba(rgb.r, rgb.g, rgb.b, 0.95);
-                cr.set_line_width(1.2);
-                let _ = cr.stroke();
-            }
+        if is_hybrid {
+            draw_cluster_summary(cr, &lay, gtitle, cells, y_cursor, w, rgb, temp_unit, pal);
+            y_cursor += head_h;
         }
+        let cols = cols.max(1);
+        let cw = ((w - gap * ((cols - 1) as f64)) / (cols as f64)).max(40.0);
+        for (idx, cell) in cells.iter().enumerate() {
+            let r = idx / cols;
+            let c = idx % cols;
+            let x0 = (c as f64) * (cw + gap);
+            let y0 = y_cursor + (r as f64) * (ch + gap);
+            let hit_i = hits.len();
+            let hovered = hover_idx == Some(hit_i);
+            hits.push(CoreHitRect {
+                x: x0,
+                y: y0,
+                w: cw,
+                h: ch,
+                cell: cell.clone(),
+            });
 
-        // Top row: CPU N + P/E-core tag
-        lay.set_font_description(Some(&small));
-        draw_text_aligned(
-            cr,
-            &lay,
-            &format!("CPU {}", info.cpu_idx),
-            x0 + 10.0,
-            y0 + 6.0,
-            pal.dim,
-            "left",
-            "top",
-        );
-        if let Some(ref k) = info.kind {
-            let tag = if k == "P" {
-                format!("P-core · T{}", info.thread)
+            // Pre-attentive load-intensity heat tint
+            let heat = (cell.pct / 100.0).clamp(0.0, 1.0);
+            rounded_rect(cr, x0, y0, cw, ch, 10.0);
+            let base_a = if dark { 0.032 } else { 0.035 };
+            if dark {
+                cr.set_source_rgba(1.0, 1.0, 1.0, base_a);
             } else {
-                format!("{k}-core")
-            };
+                cr.set_source_rgba(0.16, 0.10, 0.09, base_a);
+            }
+            let _ = cr.fill();
+
+            if heat > 0.02 {
+                rounded_rect(cr, x0, y0, cw, ch, 10.0);
+                let tint_a = if dark {
+                    0.04 + heat * 0.18
+                } else {
+                    0.03 + heat * 0.14
+                };
+                cr.set_source_rgba(rgb.r, rgb.g, rgb.b, tint_a);
+                let _ = cr.fill();
+            }
+
+            // Sparkline (height 26px at bottom)
+            let (gx, gy, gw, gh) = (x0 + 1.0, y0 + ch - 28.0, (cw - 2.0).max(4.0), 26.0);
+            if !cell.ring.is_empty() {
+                cell.ring
+                    .window_points_into(t0, t1, gw, 2.0, true, 1.0, 1.0, &mut ox, &mut oy);
+                for (a, b) in segments(&oy) {
+                    if b - a < 2 {
+                        continue;
+                    }
+                    let pts: Vec<(f64, f64)> = (a..b)
+                        .map(|i| (gx + ox[i], gy + gh - (oy[i].clamp(0.0, 100.0) / 100.0) * gh))
+                        .collect();
+                    cr.move_to(pts[0].0, gy + gh);
+                    for &(px, py) in &pts {
+                        cr.line_to(px, py);
+                    }
+                    cr.line_to(pts[pts.len() - 1].0, gy + gh);
+                    cr.close_path();
+                    cr.set_source_rgba(rgb.r, rgb.g, rgb.b, if dark { 0.24 } else { 0.16 });
+                    let _ = cr.fill();
+
+                    cr.move_to(pts[0].0, pts[0].1);
+                    for &(px, py) in &pts[1..] {
+                        cr.line_to(px, py);
+                    }
+                    cr.set_source_rgba(rgb.r, rgb.g, rgb.b, 0.92);
+                    cr.set_line_width(1.25);
+                    let _ = cr.stroke();
+                }
+            }
+
+            // Border (subtle brass outline on hover)
+            rounded_rect(cr, x0 + 0.5, y0 + 0.5, cw - 1.0, ch - 1.0, 10.0);
+            if hovered {
+                cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.85);
+                cr.set_line_width(1.4);
+            } else {
+                cr.set_source_rgba(
+                    pal.grid.r,
+                    pal.grid.g,
+                    pal.grid.b,
+                    if dark { 0.10 } else { 0.12 },
+                );
+                cr.set_line_width(1.0);
+            }
+            let _ = cr.stroke();
+
+            // Row 1: Core label + badge
+            lay.set_font_description(Some(&small));
             draw_text_aligned(
                 cr,
                 &lay,
-                &tag,
-                x0 + cw - 9.0,
+                &cell.label,
+                x0 + 10.0,
                 y0 + 6.0,
-                Rgba::new(rgb.r, rgb.g, rgb.b, 0.92),
+                pal.dim,
+                "left",
+                "top",
+            );
+            if !cell.badge.is_empty() {
+                draw_text_aligned(
+                    cr,
+                    &lay,
+                    &cell.badge,
+                    x0 + cw - 9.0,
+                    y0 + 6.0,
+                    Rgba::new(rgb.r, rgb.g, rgb.b, 0.92),
+                    "right",
+                    "top",
+                );
+            }
+
+            // Row 2: % + GHz · temp
+            lay.set_font_description(Some(&big));
+            draw_text_aligned(
+                cr,
+                &lay,
+                &format!("{:.0}%", cell.pct),
+                x0 + 10.0,
+                y0 + 22.0,
+                pal.fg,
+                "left",
+                "top",
+            );
+            lay.set_font_description(Some(&small));
+            let mut sub = match cell.mhz {
+                Some(m) if m > 0.0 => format!("{:.2} GHz", m / 1000.0),
+                _ => "–".into(),
+            };
+            if let Some(tc) = cell.temp_c.filter(|t| t.is_finite()) {
+                sub.push_str(&format!(" · {:.0}°", temp_value(tc, temp_unit)));
+            }
+            draw_text_aligned(
+                cr,
+                &lay,
+                &sub,
+                x0 + cw - 9.0,
+                y0 + 25.0,
+                pal.dim,
                 "right",
                 "top",
             );
-        }
 
-        // Second row: big % on left, GHz · temp on right
-        lay.set_font_description(Some(&big));
-        draw_text_aligned(
-            cr,
-            &lay,
-            &format!("{:.0}%", info.pct),
-            x0 + 10.0,
-            y0 + 22.0,
-            pal.fg,
-            "left",
-            "top",
-        );
-        lay.set_font_description(Some(&small));
-        let mut sub = match info.mhz {
-            Some(m) if m > 0.0 => format!("{:.2} GHz", m / 1000.0),
-            _ => "–".into(),
-        };
-        if let Some(tc) = info.temp_c.filter(|t| t.is_finite()) {
-            sub.push_str(&format!(" · {:.0}°", temp_value(tc, temp_unit)));
+            // Row 3: Dual-thread T0/T1 split activity bar for paired physical SMT cores
+            if cell.thread_pcts.len() >= 2 && cw >= 96.0 {
+                let bx = x0 + 10.0;
+                let by = y0 + 44.0;
+                let bw = ((cw - 24.0) * 0.5).max(16.0);
+                let bh = 4.0;
+                for (ti, &tp) in cell.thread_pcts.iter().take(2).enumerate() {
+                    let tx = bx + (ti as f64) * (bw + 4.0);
+                    rounded_rect(cr, tx, by, bw, bh, 2.0);
+                    cr.set_source_rgba(pal.grid.r, pal.grid.g, pal.grid.b, 0.16);
+                    let _ = cr.fill();
+                    let fw = (bw * (tp / 100.0).clamp(0.0, 1.0)).max(0.0);
+                    if fw > 0.5 {
+                        rounded_rect(cr, tx, by, fw, bh, 2.0);
+                        let alpha = if ti == 0 { 0.90 } else { 0.62 };
+                        cr.set_source_rgba(rgb.r, rgb.g, rgb.b, alpha);
+                        let _ = cr.fill();
+                    }
+                }
+            }
         }
-        draw_text_aligned(
-            cr,
-            &lay,
-            &sub,
-            x0 + cw - 9.0,
-            y0 + 25.0,
-            pal.dim,
-            "right",
-            "top",
-        );
+        let rows = cells.len().div_ceil(cols) as f64;
+        y_cursor += rows * ch + (rows - 1.0).max(0.0) * gap + sec_gap;
+    }
+
+    // Floating hover tooltip card
+    if let Some(hi) = hover_idx {
+        if let Some(hr) = hits.get(hi) {
+            let mut tip_parts = vec![format!("{} · {:.1}%", hr.cell.label, hr.cell.pct)];
+            if hr.cell.thread_pcts.len() >= 2 {
+                tip_parts.push(format!(
+                    "T0 {:.0}% / T1 {:.0}%",
+                    hr.cell.thread_pcts[0], hr.cell.thread_pcts[1]
+                ));
+            }
+            if let Some(m) = hr.cell.mhz.filter(|v| *v > 0.0) {
+                tip_parts.push(format!("{:.2} GHz", m / 1000.0));
+            }
+            if let Some(t) = hr.cell.temp_c.filter(|v| v.is_finite()) {
+                tip_parts.push(format!(
+                    "{:.0}°{}",
+                    temp_value(t, temp_unit),
+                    if temp_unit == "F" { "F" } else { "C" }
+                ));
+            }
+            let txt = tip_parts.join("  ·  ");
+            lay.set_font_description(Some(&small));
+            lay.set_text(&txt);
+            let (tw, th) = lay.pixel_size();
+            let pw = f64::from(tw) + 16.0;
+            let ph = f64::from(th) + 10.0;
+            let tx = (hr.x + (hr.w - pw) * 0.5).clamp(2.0, (w - pw - 2.0).max(2.0));
+            let ty = if hr.y >= ph + 6.0 {
+                hr.y - ph - 4.0
+            } else {
+                (hr.y + hr.h + 4.0).min((h - ph - 2.0).max(2.0))
+            };
+            rounded_rect(cr, tx, ty, pw, ph, 7.0);
+            if dark {
+                cr.set_source_rgba(0.09, 0.075, 0.07, 0.96);
+            } else {
+                cr.set_source_rgba(0.10, 0.08, 0.075, 0.94);
+            }
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(pal.gold.r, pal.gold.g, pal.gold.b, 0.55);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+            cr.set_source_rgba(0.95, 0.93, 0.89, 1.0);
+            cr.move_to(tx + 8.0, ty + 5.0);
+            pangocairo::functions::show_layout(cr, &lay);
+        }
     }
 }
 
@@ -2730,15 +3183,71 @@ impl MemoryCompositionBar {
         area.set_content_height(height.clamp(46, 68));
         area.set_hexpand(true);
         area.set_vexpand(false);
+        area.set_focus_on_click(false);
         area.add_css_class("mem-comp-bar");
         area.set_accessible_role(gtk4::AccessibleRole::Img);
 
         let comp = Rc::new(RefCell::new(None::<MemoryComposition>));
+        let hover_idx = Rc::new(RefCell::new(None::<usize>));
+        let seg_rects = Rc::new(RefCell::new(Vec::<(f64, f64, usize)>::new()));
         connect_style_redraw(&area);
         let st = Rc::clone(&comp);
+        let hv = Rc::clone(&hover_idx);
+        let sr = Rc::clone(&seg_rects);
         area.set_draw_func(move |_, cr, w, h| {
-            draw_memory_composition_bar(cr, w as f64, h as f64, *st.borrow());
+            draw_memory_composition_bar(
+                cr,
+                w as f64,
+                h as f64,
+                *st.borrow(),
+                *hv.borrow(),
+                &mut sr.borrow_mut(),
+            );
         });
+
+        let motion = gtk4::EventControllerMotion::new();
+        {
+            let hv_m = Rc::clone(&hover_idx);
+            let sr_m = Rc::clone(&seg_rects);
+            let aw = area.downgrade();
+            motion.connect_motion(move |_, x, y| {
+                let next = if (2.0..=26.0).contains(&y) {
+                    sr_m.borrow()
+                        .iter()
+                        .find(|(x0, x1, _)| x >= *x0 && x <= *x1)
+                        .map(|&(_, _, idx)| idx)
+                } else {
+                    None
+                };
+                let changed = {
+                    let mut cur = hv_m.borrow_mut();
+                    if *cur != next {
+                        *cur = next;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    if let Some(a) = aw.upgrade() {
+                        a.queue_draw();
+                    }
+                }
+            });
+        }
+        {
+            let hv_l = Rc::clone(&hover_idx);
+            let aw = area.downgrade();
+            motion.connect_leave(move |_| {
+                if hv_l.borrow_mut().take().is_some() {
+                    if let Some(a) = aw.upgrade() {
+                        a.queue_draw();
+                    }
+                }
+            });
+        }
+        area.add_controller(motion);
+
         Self { area, comp }
     }
 
@@ -2782,7 +3291,10 @@ fn draw_memory_composition_bar(
     w: f64,
     h: f64,
     comp: Option<MemoryComposition>,
+    hover_idx: Option<usize>,
+    seg_rects: &mut Vec<(f64, f64, usize)>,
 ) {
+    seg_rects.clear();
     let pal = palette();
     let dark = is_dark();
     if w < 40.0 || h < 30.0 {
@@ -2877,6 +3389,13 @@ fn draw_memory_composition_bar(
         if sw <= 0.5 {
             continue;
         }
+        seg_rects.push((cur_x, cur_x + sw, i));
+        let is_hovered = hover_idx == Some(i);
+        let dim_mul = if hover_idx.is_some() && !is_hovered {
+            0.55
+        } else {
+            1.0
+        };
         let (_, _, col, hollow) = seg_specs[i];
         if hollow {
             rounded_rect(
@@ -2887,15 +3406,33 @@ fn draw_memory_composition_bar(
                 bar_h - 1.0,
                 rad,
             );
-            cr.set_source_rgba(col.r, col.g, col.b, 0.36);
-            cr.set_line_width(1.0);
+            cr.set_source_rgba(
+                col.r,
+                col.g,
+                col.b,
+                if is_hovered { 0.80 } else { 0.36 * dim_mul },
+            );
+            cr.set_line_width(if is_hovered { 1.4 } else { 1.0 });
             cr.set_dash(&[3.0, 2.5], 0.0);
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
         } else {
             rounded_rect(cr, cur_x, bar_y, sw, bar_h, rad);
-            cr.set_source_rgba(col.r, col.g, col.b, 0.92);
+            cr.set_source_rgba(col.r, col.g, col.b, 0.92 * dim_mul);
             let _ = cr.fill();
+            if is_hovered {
+                rounded_rect(
+                    cr,
+                    cur_x + 0.5,
+                    bar_y + 0.5,
+                    (sw - 1.0).max(1.0),
+                    bar_h - 1.0,
+                    rad,
+                );
+                cr.set_source_rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.65);
+                cr.set_line_width(1.2);
+                let _ = cr.stroke();
+            }
         }
         if i <= 3 {
             split_x = Some(cur_x + sw + gap * 0.5);
@@ -2913,13 +3450,60 @@ fn draw_memory_composition_bar(
         let _ = cr.stroke();
     }
 
-    // Responsive Geist Mono micro-legend row underneath
+    // Responsive Geist Mono micro-legend row underneath (or inline hover detail pill)
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let lay = new_layout(cr);
     lay.set_font_description(Some(&mono_font_desc(7.5, false)));
     let text_col = pal.dim.with_alpha(if dark { 0.84 } else { 0.94 });
     let text_y = (bar_y + bar_h + 9.0).min((h - 14.0).max(bar_y + bar_h + 5.0));
     let sw_sz = 6.0_f64;
+
+    if let Some(hi) = hover_idx.filter(|&i| i < seg_specs.len()) {
+        let (name, bytes, col, hollow) = seg_specs[hi];
+        let gib = bytes as f64 / GIB;
+        let pct = (bytes as f64 / tot) * 100.0;
+        let size_txt = if gib >= 0.1 || bytes == 0 {
+            format!("{gib:.2} GiB")
+        } else {
+            format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0))
+        };
+        let detail = format!("{name} · {size_txt} ({pct:.1}%)");
+        lay.set_text(&detail);
+        let (tw, th) = lay.pixel_size();
+        let pill_w = (sw_sz + 6.0 + f64::from(tw) + 12.0).min((w - 2.0).max(20.0));
+        let pill_h = (f64::from(th) + 4.0).max(14.0);
+        let anchor_x = seg_rects
+            .iter()
+            .find(|(_, _, idx)| *idx == hi)
+            .map(|(xa, xb, _)| (xa + xb) * 0.5)
+            .unwrap_or(x0);
+        let px = (anchor_x - pill_w * 0.5).clamp(x0, (w - pill_w - 1.0).max(x0));
+        let py = (text_y - 2.0).min((h - pill_h).max(bar_y + bar_h + 2.0));
+        rounded_rect(cr, px, py, pill_w, pill_h, 4.0);
+        cr.set_source_rgba(
+            pal.grid.r,
+            pal.grid.g,
+            pal.grid.b,
+            if dark { 0.22 } else { 0.12 },
+        );
+        let _ = cr.fill();
+        let sy = py + (pill_h - sw_sz) * 0.5;
+        if hollow {
+            rounded_rect(cr, px + 6.0 + 0.5, sy + 0.5, sw_sz - 1.0, sw_sz - 1.0, 1.5);
+            cr.set_source_rgba(col.r, col.g, col.b, 0.85);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+        } else {
+            rounded_rect(cr, px + 6.0, sy, sw_sz, sw_sz, 1.5);
+            cr.set_source_rgba(col.r, col.g, col.b, col.a);
+            let _ = cr.fill();
+        }
+        cr.set_source_rgba(pal.fg.r, pal.fg.g, pal.fg.b, 0.96);
+        cr.move_to((px + 6.0 + sw_sz + 5.0).round(), (py + 2.0).round());
+        pangocairo::functions::show_layout(cr, &lay);
+        return;
+    }
+
     let mut lx = x0;
     for &(name, bytes, col, hollow) in &seg_specs {
         if bytes == 0 && name == "Zram" {
@@ -3130,5 +3714,44 @@ mod tests {
             .map(|(_, l)| *l)
             .collect();
         assert_eq!(f_wide, vec!["70°", "105°", "140°", "175°", "210°"]);
+    }
+
+    #[test]
+    fn core_grid_pairs_8p16t_and_8e8t_without_dropping_threads() {
+        let mut infos = Vec::new();
+        for i in 0..16u32 {
+            infos.push(CoreGridInfo {
+                cpu_idx: i,
+                kind: Some("P".into()),
+                core_id: Some(i / 2),
+                thread: i % 2,
+                pct: 30.0 + (i as f64),
+                mhz: Some(4200.0),
+                temp_c: Some(60.0 + (i / 2) as f64),
+                ring: SeriesRing::new(120),
+            });
+        }
+        for i in 16..24u32 {
+            infos.push(CoreGridInfo {
+                cpu_idx: i,
+                kind: Some("E".into()),
+                core_id: Some(8 + (i - 16)),
+                thread: 0,
+                pct: 10.0 + (i as f64),
+                mhz: Some(2800.0),
+                temp_c: Some(50.0),
+                ring: SeriesRing::new(120),
+            });
+        }
+        let (p_phys, e_phys) = build_core_clusters(&infos, CoreGridMode::Physical);
+        assert_eq!(p_phys.len(), 8);
+        assert_eq!(e_phys.len(), 8);
+        assert_eq!(p_phys[0].label, "P0");
+        assert_eq!(p_phys[0].thread_pcts.len(), 2);
+        assert_eq!(e_phys[0].label, "E0");
+
+        let (p_log, e_log) = build_core_clusters(&infos, CoreGridMode::Logical);
+        assert_eq!(p_log.len(), 16);
+        assert_eq!(e_log.len(), 8);
     }
 }

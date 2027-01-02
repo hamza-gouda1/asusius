@@ -14,7 +14,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec};
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartSeriesSpec, Meter};
 use crate::pages::{
     esc, hero_header, hero_kpi_strip, monitor_note, monitor_panel, monitor_scroll_page, stat_cell,
     PageContext,
@@ -83,7 +83,7 @@ fn make_detail_row(title: &str, tooltip: Option<&str>) -> (adw::ActionRow, gtk4:
 
 struct StatCells {
     flow: gtk4::FlowBox,
-    cells: HashMap<String, (gtk4::Widget, gtk4::Label)>,
+    cells: HashMap<String, (gtk4::Widget, gtk4::Label, Option<Meter>)>,
 }
 
 impl StatCells {
@@ -102,27 +102,49 @@ impl StatCells {
     }
 
     fn add(&mut self, key: &str, caption: &str, tooltip: Option<&str>) {
+        self.add_inner(key, caption, tooltip, false);
+    }
+
+    fn add_with_meter(&mut self, key: &str, caption: &str, tooltip: Option<&str>) {
+        self.add_inner(key, caption, tooltip, true);
+    }
+
+    fn add_inner(&mut self, key: &str, caption: &str, tooltip: Option<&str>, with_meter: bool) {
         if self.cells.contains_key(key) {
             return;
         }
         let (bx, val) = stat_cell(caption, "–", tooltip);
+        let meter = if with_meter {
+            let m = Meter::new(110, 4);
+            m.widget().set_margin_top(2);
+            bx.append(m.widget());
+            Some(m)
+        } else {
+            None
+        };
         self.flow.insert(&bx, -1);
         if let Some(child) = bx.parent() {
             child.set_focusable(false);
-            self.cells.insert(key.to_string(), (child, val));
+            self.cells.insert(key.to_string(), (child, val, meter));
         }
     }
 
     fn set(&self, key: &str, text: &str) {
-        if let Some((_, lbl)) = self.cells.get(key) {
+        if let Some((_, lbl, _)) = self.cells.get(key) {
             if lbl.text() != text {
                 lbl.set_text(text);
             }
         }
     }
 
+    fn set_meter(&self, key: &str, frac: f64, warn: bool) {
+        if let Some((_, _, Some(meter))) = self.cells.get(key) {
+            meter.set_fraction(frac, warn);
+        }
+    }
+
     fn show(&self, key: &str, visible: bool) {
-        if let Some((child, _)) = self.cells.get(key) {
+        if let Some((child, _, _)) = self.cells.get(key) {
             child.set_visible(visible);
         }
     }
@@ -136,6 +158,7 @@ struct ClientRowWidgets {
     row: gtk4::Box,
     comm_lbl: gtk4::Label,
     pid_lbl: gtk4::Label,
+    meter: Meter,
     busy_lbl: gtk4::Label,
 }
 
@@ -210,19 +233,23 @@ impl ClientTable {
         while self.pool.len() < active_rows.len() {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
             row.add_css_class("gpu-procs-row");
-            let comm_lbl = make_cell_label("", &["numeric"], 0.0, None, true, true);
+            let comm_lbl = make_cell_label("", &[], 0.0, None, true, true);
             let pid_lbl =
                 make_cell_label("", &["dim-label", "numeric"], 1.0, Some(6), false, false);
+            let meter = Meter::new(64, 5);
+            meter.widget().set_valign(gtk4::Align::Center);
             let busy_lbl = make_cell_label("", &["numeric"], 1.0, Some(8), false, false);
             pid_lbl.set_visible(self.show_pid);
             row.append(&comm_lbl);
             row.append(&pid_lbl);
+            row.append(meter.widget());
             row.append(&busy_lbl);
             self.root.append(&row);
             self.pool.push(ClientRowWidgets {
                 row,
                 comm_lbl,
                 pid_lbl,
+                meter,
                 busy_lbl,
             });
         }
@@ -241,6 +268,10 @@ impl ClientTable {
                 if slot.pid_lbl.text() != pid_txt {
                     slot.pid_lbl.set_text(&pid_txt);
                 }
+                slot.meter.set_fraction(
+                    (client.render_pct / 100.0).clamp(0.0, 1.0),
+                    client.render_pct >= 80.0,
+                );
                 let pct_txt = format!("{:.1} %", client.render_pct);
                 if slot.busy_lbl.text() != pct_txt {
                     slot.busy_lbl.set_text(&pct_txt);
@@ -617,10 +648,13 @@ impl IgpuPage {
             for (k, &val) in &ig.engines {
                 if !self.engines_known.contains(k) {
                     self.engines_known.insert(k.clone());
-                    self.engines_grid.add(k, engine_display_label(k), None);
+                    self.engines_grid
+                        .add_with_meter(k, engine_display_label(k), None);
                 }
                 self.engines_grid.show(k, true);
                 self.engines_grid.set(k, &format!("{val:.1}%"));
+                self.engines_grid
+                    .set_meter(k, (val / 100.0).clamp(0.0, 1.0), val >= 85.0);
             }
         }
 

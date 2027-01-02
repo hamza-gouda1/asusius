@@ -20,7 +20,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::chartmath::AxisScaleKind;
-use crate::charts::{legend_widget, Chart, ChartConfig, ChartRefLine, ChartSeriesSpec};
+use crate::charts::{legend_widget, Chart, ChartConfig, ChartRefLine, ChartSeriesSpec, Meter};
 use crate::pages::{
     action_button, clear_pref_group_rows, confirm_dialog, esc, hero_header, hero_kpi_strip,
     monitor_note, monitor_panel, monitor_scroll_page, pill_label, set_pill_tone, stat_cell,
@@ -87,13 +87,21 @@ impl StatCells {
     }
 }
 
-type GpuProcKey = Vec<(u32, String, String, String, String)>;
+#[derive(Clone, PartialEq)]
+struct GpuProcRow {
+    pid: u32,
+    name: String,
+    kind: String,
+    vram_bytes: Option<u64>,
+    vram_txt: String,
+    sm_pct: Option<f64>,
+}
 
 struct ProcTable {
     root: gtk4::Box,
     empty: gtk4::Label,
     pid_labels: Vec<gtk4::Label>,
-    last_key: Option<GpuProcKey>,
+    last_key: Option<(Option<u64>, Vec<GpuProcRow>)>,
     show_pid: bool,
 }
 
@@ -119,11 +127,12 @@ impl ProcTable {
         }
     }
 
-    fn set_rows(&mut self, rows: Vec<(u32, String, String, String, String)>) {
-        if self.last_key.as_ref() == Some(&rows) {
+    fn set_rows(&mut self, rows: Vec<GpuProcRow>, vram_total_bytes: Option<u64>) {
+        let next_key = (vram_total_bytes, rows.clone());
+        if self.last_key.as_ref() == Some(&next_key) {
             return;
         }
-        self.last_key = Some(rows.clone());
+        self.last_key = Some(next_key);
         self.pid_labels.clear();
         while let Some(child) = self.root.first_child() {
             self.root.remove(&child);
@@ -133,42 +142,64 @@ impl ProcTable {
             return;
         }
 
+        let show_sm = rows.iter().any(|r| r.sm_pct.is_some());
+        let max_row_vram = rows.iter().filter_map(|r| r.vram_bytes).max().unwrap_or(0);
+        let denom = vram_total_bytes
+            .filter(|&v| v > 0)
+            .unwrap_or(max_row_vram.max(1));
+
         let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         head.add_css_class("gpu-procs-head");
         let h_proc = make_cell_label("Process", &["stat-caption"], 0.0, None, true, true);
         let h_pid = make_cell_label("PID", &["stat-caption"], 1.0, Some(6), false, false);
         let h_type = make_cell_label("Type", &["stat-caption"], 1.0, Some(5), false, false);
         let h_vram = make_cell_label("VRAM", &["stat-caption"], 1.0, Some(9), false, false);
-        let h_sm = make_cell_label("SM%", &["stat-caption"], 1.0, Some(6), false, false);
         self.pid_labels.push(h_pid.clone());
         head.append(&h_proc);
         head.append(&h_pid);
         head.append(&h_type);
         head.append(&h_vram);
-        head.append(&h_sm);
+        if show_sm {
+            let h_sm = make_cell_label("SM%", &["stat-caption"], 1.0, Some(6), false, false);
+            head.append(&h_sm);
+        }
         self.root.append(&head);
 
-        for (pid, name, kind, vram, sm) in rows {
+        for pr in rows {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
             row.add_css_class("gpu-procs-row");
-            let c_name = make_cell_label(&name, &["numeric"], 0.0, None, true, true);
+            let c_name = make_cell_label(&pr.name, &[], 0.0, None, true, true);
             let c_pid = make_cell_label(
-                &pid.to_string(),
+                &pr.pid.to_string(),
                 &["dim-label", "numeric"],
                 1.0,
                 Some(6),
                 false,
                 false,
             );
-            let c_kind = make_cell_label(&kind, &["numeric"], 1.0, Some(5), false, false);
-            let c_vram = make_cell_label(&vram, &["numeric"], 1.0, Some(9), false, false);
-            let c_sm = make_cell_label(&sm, &["numeric"], 1.0, Some(6), false, false);
+            let c_kind = make_cell_label(&pr.kind, &["numeric"], 1.0, Some(5), false, false);
+            let meter = Meter::new(64, 5);
+            meter.widget().set_valign(gtk4::Align::Center);
+            let frac = pr
+                .vram_bytes
+                .map(|b| (b as f64 / denom as f64).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            meter.set_fraction(frac, frac >= 0.75);
+            let c_vram = make_cell_label(&pr.vram_txt, &["numeric"], 1.0, Some(9), false, false);
             self.pid_labels.push(c_pid.clone());
             row.append(&c_name);
             row.append(&c_pid);
             row.append(&c_kind);
+            row.append(meter.widget());
             row.append(&c_vram);
-            row.append(&c_sm);
+            if show_sm {
+                let sm_txt = pr
+                    .sm_pct
+                    .map(|v| format!("{v:.0}%"))
+                    .unwrap_or_else(|| "–".into());
+                let c_sm = make_cell_label(&sm_txt, &["numeric"], 1.0, Some(6), false, false);
+                row.append(&c_sm);
+            }
             self.root.append(&row);
         }
         self.set_show_pid(self.show_pid);
@@ -820,7 +851,7 @@ impl DgpuPage {
             self.stats.set("source", format_source(d.source.as_deref()));
             self.clear_active_metrics();
             self.video_panel.set_visible(false);
-            self.procs.set_rows(Vec::new());
+            self.procs.set_rows(Vec::new(), None);
             self.idle_released_since = None;
             return;
         }
@@ -842,7 +873,7 @@ impl DgpuPage {
             self.stats.set("source", "–");
             self.clear_active_metrics();
             self.video_panel.set_visible(false);
-            self.procs.set_rows(Vec::new());
+            self.procs.set_rows(Vec::new(), None);
             self.idle_released_since = None;
             return;
         }
@@ -894,7 +925,7 @@ impl DgpuPage {
             self.awake_box.set_visible(false);
             self.clear_active_metrics();
             self.video_panel.set_visible(false);
-            self.procs.set_rows(Vec::new());
+            self.procs.set_rows(Vec::new(), None);
             self.idle_released_since = None;
             return;
         }
@@ -923,7 +954,7 @@ impl DgpuPage {
                 self.fill_active_metrics(d, snap);
             }
             self.video_panel.set_visible(false);
-            self.procs.set_rows(Vec::new());
+            self.procs.set_rows(Vec::new(), None);
             return;
         }
 
@@ -949,7 +980,7 @@ impl DgpuPage {
                 .cmp(&a.vram_bytes.unwrap_or(0))
                 .then_with(|| a.pid.cmp(&b.pid))
         });
-        let rows: Vec<(u32, String, String, String, String)> = sorted_procs
+        let rows: Vec<GpuProcRow> = sorted_procs
             .into_iter()
             .take(16)
             .map(|pr| {
@@ -962,11 +993,19 @@ impl DgpuPage {
                 } else {
                     pr.kind
                 };
-                let vram = pr.vram_bytes.map(fmt_bytes).unwrap_or_else(|| "–".into());
-                (pr.pid, name, kind, vram, "–".into())
+                let vram_txt = pr.vram_bytes.map(fmt_bytes).unwrap_or_else(|| "–".into());
+                GpuProcRow {
+                    pid: pr.pid,
+                    name,
+                    kind,
+                    vram_bytes: pr.vram_bytes,
+                    vram_txt,
+                    sm_pct: None,
+                }
             })
             .collect();
-        self.procs.set_rows(rows);
+        self.procs
+            .set_rows(rows, d.vram_total_bytes.or(self.static_vram_total));
     }
 }
 
