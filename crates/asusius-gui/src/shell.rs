@@ -74,20 +74,21 @@ struct WindowState {
     window: adw::ApplicationWindow,
     stack: gtk4::Stack,
     toast_overlay: adw::ToastOverlay,
-    split_view: adw::NavigationSplitView,
+    split_view: adw::OverlaySplitView,
     sidebar_list: gtk4::ListBox,
+    system_list: gtk4::ListBox,
     sidebar_scroll: gtk4::ScrolledWindow,
     row_titles: HashMap<String, gtk4::Label>,
     page_titles: HashMap<String, String>,
     row_by_key: HashMap<String, gtk4::ListBoxRow>,
     graphics_row: Option<gtk4::ListBoxRow>,
     graphics_chevron: Option<gtk4::Image>,
+    graphics_revealers: Vec<(String, gtk4::Revealer)>,
     graphics_expanded: Rc<Cell<bool>>,
     updates_badge: gtk4::Label,
     updates_hdr_btn: gtk4::Button,
     updates_hdr_label: gtk4::Label,
     header_title: adw::WindowTitle,
-    content_page: adw::NavigationPage,
     profile_chip: gtk4::MenuButton,
     profile_icon: gtk4::Image,
     profile_label: gtk4::Label,
@@ -524,12 +525,7 @@ pub struct QaWindowController {
 impl QaWindowController {
     pub fn navigate(&self, key: &str) {
         self.state.borrow_mut().bypass_unsaved_prompt = true;
-        let sb = self.state.borrow().sidebar_list.clone();
-        if let Some(row) = find_sidebar_row(&sb, key) {
-            sb.select_row(Some(&row));
-        } else {
-            navigate_to(&self.state, key);
-        }
+        select_nav_row(&self.state, key);
         self.state.borrow_mut().bypass_unsaved_prompt = false;
     }
 
@@ -660,15 +656,17 @@ fn build_main_window_internal(
     let fake_mode = std::env::var_os("ASUSIUS_FAKE_WORLD").is_some()
         || std::env::var_os("ASUSIUS_FAKE_ROOT").is_some();
 
-    let split_view = adw::NavigationSplitView::new();
+    let split_view = adw::OverlaySplitView::new();
     split_view.set_min_sidebar_width(210.0);
     split_view.set_max_sidebar_width(260.0);
     split_view.set_sidebar_width_fraction(0.24);
+    split_view.set_pin_sidebar(false);
+    split_view.set_show_sidebar(true);
 
-    // Sidebar page
-    let sidebar_page = adw::NavigationPage::builder().title("Asusius").build();
+    // Sidebar toolbar: scrollable primary nav + pinned bottom SYSTEM section (no scrolling for Updates)
     let sidebar_toolbar = adw::ToolbarView::new();
     let sb_header = adw::HeaderBar::new();
+    sb_header.add_css_class("main-headerbar");
     let brand_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     brand_box.add_css_class("sidebar-brand");
     if let Some(tex) = app_icon_texture() {
@@ -680,12 +678,25 @@ fn build_main_window_internal(
     brand_lbl.add_css_class("brand-title");
     brand_box.append(&brand_lbl);
     sb_header.set_title_widget(Some(&brand_box));
+
+    let sb_hide_btn = gtk4::Button::from_icon_name("sidebar-show-symbolic");
+    sb_hide_btn.add_css_class("flat");
+    sb_hide_btn.set_valign(gtk4::Align::Center);
+    sb_hide_btn.set_focus_on_click(false);
+    sb_hide_btn.set_tooltip_text(Some("Hide sidebar (F9)"));
+    sb_hide_btn.update_property(&[gtk4::accessible::Property::Label("Hide sidebar")]);
+    sb_header.pack_end(&sb_hide_btn);
     sidebar_toolbar.add_top_bar(&sb_header);
 
     let sidebar_list = gtk4::ListBox::new();
     sidebar_list.set_selection_mode(gtk4::SelectionMode::Single);
     sidebar_list.set_focusable(false);
     sidebar_list.add_css_class("navigation-sidebar");
+
+    let system_list = gtk4::ListBox::new();
+    system_list.set_selection_mode(gtk4::SelectionMode::Single);
+    system_list.set_focusable(false);
+    system_list.add_css_class("navigation-sidebar");
 
     let updates_badge = gtk4::Label::new(None);
     updates_badge.add_css_class("nav-badge");
@@ -699,9 +710,15 @@ fn build_main_window_internal(
     let mut last_section: Option<NavSection> = None;
     let mut graphics_row: Option<gtk4::ListBoxRow> = None;
     let mut graphics_chevron: Option<gtk4::Image> = None;
+    let mut graphics_revealers: Vec<(String, gtk4::Revealer)> = Vec::new();
     let graphics_expanded = Rc::new(Cell::new(true));
 
     for entry in &NAV_ENTRIES {
+        let target_list = if entry.section == NavSection::System {
+            &system_list
+        } else {
+            &sidebar_list
+        };
         if last_section != Some(entry.section) {
             last_section = Some(entry.section);
             if let Some(heading) = nav_section_heading(entry.section) {
@@ -714,7 +731,7 @@ fn build_main_window_internal(
                 lbl.add_css_class("sidebar-section");
                 lbl.set_xalign(0.0);
                 hdr_row.set_child(Some(&lbl));
-                sidebar_list.append(&hdr_row);
+                target_list.append(&hdr_row);
             }
         }
         if entry.key == "dgpu" {
@@ -735,20 +752,18 @@ fn build_main_window_internal(
             let chev = gtk4::Image::from_icon_name("pan-down-symbolic");
             chev.set_pixel_size(14);
             chev.add_css_class("dim-label");
+            chev.add_css_class("sidebar-chevron");
             hbox.append(&ico);
             hbox.append(&lbl);
             hbox.append(&chev);
             grp_row.set_child(Some(&hbox));
-            sidebar_list.append(&grp_row);
+            target_list.append(&grp_row);
             graphics_row = Some(grp_row);
             graphics_chevron = Some(chev);
         }
         let is_gfx_child = matches!(entry.key, "dgpu" | "igpu");
         let row = gtk4::ListBoxRow::new();
         row.set_widget_name(entry.key);
-        if is_gfx_child {
-            row.add_css_class("sidebar-subrow");
-        }
         let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         hbox.set_margin_top(4);
         hbox.set_margin_bottom(4);
@@ -764,7 +779,27 @@ fn build_main_window_internal(
         if entry.key == "updates" {
             hbox.append(&updates_badge);
         }
-        row.set_child(Some(&hbox));
+        if is_gfx_child {
+            row.add_css_class("sidebar-subrow");
+            hbox.add_css_class("sidebar-subrow-inner");
+            let rev = gtk4::Revealer::new();
+            rev.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
+            rev.set_transition_duration(170);
+            rev.set_reveal_child(true);
+            rev.set_child(Some(&hbox));
+            let row_w = row.downgrade();
+            rev.connect_child_revealed_notify(move |r| {
+                if !r.reveals_child() && !r.is_child_revealed() {
+                    if let Some(rw) = row_w.upgrade() {
+                        rw.set_visible(false);
+                    }
+                }
+            });
+            row.set_child(Some(&rev));
+            graphics_revealers.push((entry.key.to_string(), rev));
+        } else {
+            row.set_child(Some(&hbox));
+        }
         row_by_key.insert(entry.key.to_string(), row.clone());
         row_titles.insert(entry.key.to_string(), lbl);
         let full_title = match entry.key {
@@ -774,14 +809,24 @@ fn build_main_window_internal(
             _ => entry.title,
         };
         page_titles.insert(entry.key.to_string(), full_title.to_string());
-        sidebar_list.append(&row);
+        target_list.append(&row);
     }
 
     let sb_scroll = gtk4::ScrolledWindow::new();
     sb_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     sb_scroll.set_focusable(false);
+    sb_scroll.set_vexpand(true);
     sb_scroll.set_child(Some(&sidebar_list));
-    sidebar_toolbar.set_content(Some(&sb_scroll));
+
+    let system_dock = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    system_dock.add_css_class("sidebar-system-dock");
+    system_dock.append(&system_list);
+
+    let sb_body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    sb_body.set_vexpand(true);
+    sb_body.append(&sb_scroll);
+    sb_body.append(&system_dock);
+    sidebar_toolbar.set_content(Some(&sb_body));
 
     if fake_mode {
         let foot = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -797,16 +842,23 @@ fn build_main_window_internal(
         sidebar_toolbar.add_bottom_bar(&foot);
     }
 
-    sidebar_page.set_child(Some(&sidebar_toolbar));
-    split_view.set_sidebar(Some(&sidebar_page));
+    split_view.set_sidebar(Some(&sidebar_toolbar));
 
-    // Content page
-    let content_page = adw::NavigationPage::builder().title("Dashboard").build();
+    // Content pane
     let content_toolbar = adw::ToolbarView::new();
     let hdr = adw::HeaderBar::new();
     hdr.add_css_class("main-headerbar");
     let header_title = adw::WindowTitle::new("Dashboard", "");
     hdr.set_title_widget(Some(&header_title));
+
+    let hdr_sidebar_btn = gtk4::Button::from_icon_name("sidebar-show-symbolic");
+    hdr_sidebar_btn.add_css_class("flat");
+    hdr_sidebar_btn.set_valign(gtk4::Align::Center);
+    hdr_sidebar_btn.set_focus_on_click(false);
+    hdr_sidebar_btn.set_tooltip_text(Some("Show sidebar (F9)"));
+    hdr_sidebar_btn.update_property(&[gtk4::accessible::Property::Label("Show sidebar")]);
+    hdr_sidebar_btn.set_visible(false);
+    hdr.pack_start(&hdr_sidebar_btn);
 
     let updates_hdr_btn = gtk4::Button::new();
     updates_hdr_btn.add_css_class("flat");
@@ -874,17 +926,52 @@ fn build_main_window_internal(
 
     let stack = gtk4::Stack::new();
     stack.add_css_class("content-area");
-    stack.set_transition_type(gtk4::StackTransitionType::None);
-    stack.set_transition_duration(0);
+    stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+    stack.set_transition_duration(140);
     stack.set_hhomogeneous(false);
     stack.set_vhomogeneous(false);
     stack.set_vexpand(true);
     stack.set_hexpand(true);
     content_toolbar.set_content(Some(&stack));
-    content_page.set_child(Some(&content_toolbar));
-    split_view.set_content(Some(&content_page));
+    split_view.set_content(Some(&content_toolbar));
 
-    // ToastOverlay wraps full NavigationSplitView cleanly (`f532e93:window.py`)
+    // Sync sidebar retract / reveal buttons across desktop toggle & narrow breakpoints
+    {
+        let sv_h = split_view.downgrade();
+        sb_hide_btn.connect_clicked(move |_| {
+            if let Some(sv) = sv_h.upgrade() {
+                sv.set_show_sidebar(false);
+            }
+        });
+    }
+    {
+        let sv_s = split_view.downgrade();
+        hdr_sidebar_btn.connect_clicked(move |_| {
+            if let Some(sv) = sv_s.upgrade() {
+                sv.set_show_sidebar(!sv.shows_sidebar());
+            }
+        });
+    }
+    {
+        let sb_b = sb_hide_btn.downgrade();
+        let hd_b = hdr_sidebar_btn.downgrade();
+        let sync_btns = move |sv: &adw::OverlaySplitView| {
+            let shown = sv.shows_sidebar();
+            let collapsed = sv.is_collapsed();
+            if let Some(b) = sb_b.upgrade() {
+                b.set_visible(shown);
+            }
+            if let Some(b) = hd_b.upgrade() {
+                b.set_visible(!shown || collapsed);
+            }
+        };
+        let sync1 = sync_btns.clone();
+        split_view.connect_show_sidebar_notify(move |sv| sync1(sv));
+        let sync2 = sync_btns;
+        split_view.connect_collapsed_notify(move |sv| sync2(sv));
+    }
+
+    // ToastOverlay wraps full OverlaySplitView cleanly
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&split_view));
     win.set_content(Some(&toast_overlay));
@@ -917,22 +1004,23 @@ fn build_main_window_internal(
 
     let state = Rc::new(RefCell::new(WindowState {
         window: win.clone(),
-        stack,
+        stack: stack.clone(),
         toast_overlay,
-        split_view,
+        split_view: split_view.clone(),
         sidebar_list: sidebar_list.clone(),
+        system_list: system_list.clone(),
         sidebar_scroll: sb_scroll,
         row_titles,
         page_titles,
         row_by_key: row_by_key.clone(),
         graphics_row,
         graphics_chevron,
+        graphics_revealers,
         graphics_expanded: Rc::clone(&graphics_expanded),
         updates_badge,
         updates_hdr_btn: updates_hdr_btn.clone(),
         updates_hdr_label,
         header_title,
-        content_page,
         profile_chip,
         profile_icon,
         profile_label,
@@ -978,12 +1066,7 @@ fn build_main_window_internal(
         let st_u = Rc::downgrade(&state);
         updates_hdr_btn.connect_clicked(move |_| {
             if let Some(st_rc) = st_u.upgrade() {
-                let sb = st_rc.borrow().sidebar_list.clone();
-                if let Some(row) = find_sidebar_row(&sb, "updates") {
-                    sb.select_row(Some(&row));
-                } else {
-                    navigate_to(&st_rc, "updates");
-                }
+                select_nav_row(&st_rc, "updates");
             }
         });
     }
@@ -991,12 +1074,36 @@ fn build_main_window_internal(
         let st_b = Rc::downgrade(&state);
         pw_btn.connect_clicked(move |_| {
             if let Some(st_rc) = st_b.upgrade() {
-                let sb = st_rc.borrow().sidebar_list.clone();
-                if let Some(row) = find_sidebar_row(&sb, "battery") {
-                    sb.select_row(Some(&row));
-                } else {
-                    navigate_to(&st_rc, "battery");
+                select_nav_row(&st_rc, "battery");
+            }
+        });
+    }
+
+    // Defer LRU eviction until GtkStack crossfade completes so the outgoing page stays live during fade
+    {
+        let st_tr = Rc::downgrade(&state);
+        stack.connect_transition_running_notify(move |stk| {
+            if stk.is_transition_running() {
+                return;
+            }
+            let Some(st_rc) = st_tr.upgrade() else {
+                return;
+            };
+            let evicted = {
+                let mut st = st_rc.borrow_mut();
+                let mut any = false;
+                while st.pages.len() > MAX_LIVE_PAGES {
+                    let active = st.active_key.clone();
+                    if !evict_one_lru_except(&mut st, &[&active]) {
+                        break;
+                    }
+                    any = true;
                 }
+                any
+            };
+            if evicted {
+                st_rc.borrow().app_resolver.trim_cache();
+                asusius_sys::mem::trim_heap();
             }
         });
     }
@@ -1041,75 +1148,95 @@ fn build_main_window_internal(
         }
     });
 
-    // Row selection navigation with unsaved-draft guard
-    let st_sel = Rc::downgrade(&state);
-    sidebar_list.connect_row_selected(move |sb, row| {
-        let Some(st_rc) = st_sel.upgrade() else {
-            return;
-        };
-        if let Some(r) = row {
-            let key = r.widget_name().to_string();
-            if find_nav_entry(&key).is_none() {
+    // Row selection navigation with unsaved-draft guard across primary & docked System lists
+    for (list, other_list) in [(&sidebar_list, &system_list), (&system_list, &sidebar_list)] {
+        let st_sel = Rc::downgrade(&state);
+        let other_w = other_list.downgrade();
+        list.connect_row_selected(move |sb, row| {
+            let Some(st_rc) = st_sel.upgrade() else {
                 return;
-            }
-            let (suppress, bypass, prev, has_dirty, win) = {
-                let st = st_rc.borrow();
-                let dirty = !st.bypass_unsaved_prompt
-                    && st.active_key != key
-                    && st
-                        .pages
-                        .get(&st.active_key)
-                        .is_some_and(|p| p.has_unsaved_changes());
-                (
-                    st.suppress_row_select,
-                    st.bypass_unsaved_prompt,
-                    st.active_key.clone(),
-                    dirty,
-                    st.window.clone(),
-                )
             };
-            if suppress {
-                return;
-            }
-            if bypass || !has_dirty {
-                navigate_to(&st_rc, &key);
-                return;
-            }
-            let st_dlg = Rc::clone(&st_rc);
-            let sb_c = sb.clone();
-            let prev_title = find_nav_entry(&prev).map(|e| e.title).unwrap_or("this page");
-            let dlg = adw::AlertDialog::new(
-                Some("Discard unsaved changes?"),
-                Some(&format!(
-                    "You have unapplied changes on {prev_title}. Switch pages anyway and discard them?"
-                )),
-            );
-            dlg.add_response("stay", "Stay");
-            dlg.add_response("discard", "Discard changes");
-            dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
-            dlg.set_default_response(Some("stay"));
-            dlg.set_close_response("stay");
-            let key_c = key.clone();
-            dlg.connect_response(None, move |_, resp| {
-                if resp == "discard" {
-                    {
-                        let mut st = st_dlg.borrow_mut();
-                        if let Some(p) = st.pages.get_mut(&prev) {
-                            p.discard_unsaved_changes();
-                        }
-                    }
-                    navigate_to(&st_dlg, &key_c);
-                } else {
-                    st_dlg.borrow_mut().suppress_row_select = true;
-                    if let Some(old_row) = find_sidebar_row(&sb_c, &prev) {
-                        sb_c.select_row(Some(&old_row));
-                    }
-                    st_dlg.borrow_mut().suppress_row_select = false;
+            if let Some(r) = row {
+                let key = r.widget_name().to_string();
+                if find_nav_entry(&key).is_none() {
+                    return;
                 }
-            });
-            dlg.present(Some(&win));
-        }
-    });
+                let (suppress, bypass, prev, has_dirty, win) = {
+                    let st = st_rc.borrow();
+                    let dirty = !st.bypass_unsaved_prompt
+                        && st.active_key != key
+                        && st
+                            .pages
+                            .get(&st.active_key)
+                            .is_some_and(|p| p.has_unsaved_changes());
+                    (
+                        st.suppress_row_select,
+                        st.bypass_unsaved_prompt,
+                        st.active_key.clone(),
+                        dirty,
+                        st.window.clone(),
+                    )
+                };
+                if suppress {
+                    return;
+                }
+                if bypass || !has_dirty {
+                    if let Some(other) = other_w.upgrade() {
+                        st_rc.borrow_mut().suppress_row_select = true;
+                        other.unselect_all();
+                        st_rc.borrow_mut().suppress_row_select = false;
+                    }
+                    navigate_to(&st_rc, &key);
+                    return;
+                }
+                let st_dlg = Rc::clone(&st_rc);
+                let prev_title = find_nav_entry(&prev).map(|e| e.title).unwrap_or("this page");
+                let dlg = adw::AlertDialog::new(
+                    Some("Discard unsaved changes?"),
+                    Some(&format!(
+                        "You have unapplied changes on {prev_title}. Switch pages anyway and discard them?"
+                    )),
+                );
+                dlg.add_response("stay", "Stay");
+                dlg.add_response("discard", "Discard changes");
+                dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+                dlg.set_default_response(Some("stay"));
+                dlg.set_close_response("stay");
+                let key_c = key.clone();
+                let sb_c = sb.clone();
+                let other_c = other_w.clone();
+                dlg.connect_response(None, move |_, resp| {
+                    if resp == "discard" {
+                        {
+                            let mut st = st_dlg.borrow_mut();
+                            if let Some(p) = st.pages.get_mut(&prev) {
+                                p.discard_unsaved_changes();
+                            }
+                        }
+                        if let Some(other) = other_c.upgrade() {
+                            st_dlg.borrow_mut().suppress_row_select = true;
+                            other.unselect_all();
+                            st_dlg.borrow_mut().suppress_row_select = false;
+                        }
+                        navigate_to(&st_dlg, &key_c);
+                    } else {
+                        st_dlg.borrow_mut().suppress_row_select = true;
+                        let owning_prev = st_dlg.borrow().row_by_key.get(&prev).cloned();
+                        if let Some(old_row) = owning_prev {
+                            if find_sidebar_row(&sb_c, &prev).is_some() {
+                                sb_c.select_row(Some(&old_row));
+                            } else if let Some(other) = other_c.upgrade() {
+                                sb_c.unselect_all();
+                                other.select_row(Some(&old_row));
+                            }
+                        }
+                        st_dlg.borrow_mut().suppress_row_select = false;
+                    }
+                });
+                dlg.present(Some(&win));
+            }
+        });
+    }
 
     // Window close guard for unsaved changes
     let st_close = Rc::downgrade(&state);
@@ -1232,16 +1359,21 @@ fn build_main_window_internal(
     win.add_action(&shortcuts_act);
     app.set_accels_for_action("win.shortcuts", &["<Ctrl>question", "F1"]);
 
+    let toggle_sidebar_act = gio::SimpleAction::new("toggle-sidebar", None);
+    let sv_tgl = split_view.downgrade();
+    toggle_sidebar_act.connect_activate(move |_, _| {
+        if let Some(sv) = sv_tgl.upgrade() {
+            sv.set_show_sidebar(!sv.shows_sidebar());
+        }
+    });
+    win.add_action(&toggle_sidebar_act);
+    app.set_accels_for_action("win.toggle-sidebar", &["F9", "<Ctrl>backslash"]);
+
     let about_act = gio::SimpleAction::new("about-page", None);
     let st_ab = Rc::downgrade(&state);
     about_act.connect_activate(move |_, _| {
         if let Some(st_rc) = st_ab.upgrade() {
-            let sb = st_rc.borrow().sidebar_list.clone();
-            if let Some(row) = find_sidebar_row(&sb, "about") {
-                sb.select_row(Some(&row));
-            } else {
-                navigate_to(&st_rc, "about");
-            }
+            select_nav_row(&st_rc, "about");
         }
     });
     win.add_action(&about_act);
@@ -1252,12 +1384,7 @@ fn build_main_window_internal(
         if let Some(st_rc) = st_ns.upgrade() {
             if let Some(idx) = param.and_then(|v| v.get::<i32>()) {
                 if let Some(entry) = NAV_ENTRIES.get(idx as usize) {
-                    let sb = st_rc.borrow().sidebar_list.clone();
-                    if let Some(row) = find_sidebar_row(&sb, entry.key) {
-                        sb.select_row(Some(&row));
-                    } else {
-                        navigate_to(&st_rc, entry.key);
-                    }
+                    select_nav_row(&st_rc, entry.key);
                 }
             }
         }
@@ -1270,11 +1397,7 @@ fn build_main_window_internal(
     }
 
     // Select initial page
-    if let Some(row) = row_by_key.get(initial_page) {
-        sidebar_list.select_row(Some(row));
-    } else {
-        navigate_to(&state, initial_page);
-    }
+    select_nav_row(&state, initial_page);
 
     // Consume background events on GTK main thread via async_channel
     let st_ev = Rc::downgrade(&state);
@@ -1341,17 +1464,26 @@ fn sync_graphics_rows(st: &WindowState) {
         grp.set_visible(dgpu_ok || igpu_ok);
     }
     if let Some(ref chev) = st.graphics_chevron {
-        chev.set_icon_name(Some(if expanded {
-            "pan-down-symbolic"
+        if expanded {
+            chev.remove_css_class("chevron-collapsed");
         } else {
-            "pan-end-symbolic"
-        }));
+            chev.add_css_class("chevron-collapsed");
+        }
     }
-    if let Some(row) = st.row_by_key.get("dgpu") {
-        row.set_visible(dgpu_ok && expanded);
-    }
-    if let Some(row) = st.row_by_key.get("igpu") {
-        row.set_visible(igpu_ok && expanded);
+    for (k, rev) in &st.graphics_revealers {
+        let allowed = if k == "dgpu" { dgpu_ok } else { igpu_ok };
+        let show = allowed && expanded;
+        if let Some(row) = st.row_by_key.get(k) {
+            if show {
+                row.set_visible(true);
+                rev.set_reveal_child(true);
+            } else {
+                rev.set_reveal_child(false);
+                if !rev.is_child_revealed() {
+                    row.set_visible(false);
+                }
+            }
+        }
     }
 }
 
@@ -1396,10 +1528,16 @@ fn sync_active_page_demand(st: &WindowState) {
 }
 
 fn evict_one_lru(st: &mut WindowState, keep_key: &str) -> bool {
+    evict_one_lru_except(st, &[keep_key])
+}
+
+fn evict_one_lru_except(st: &mut WindowState, keep_keys: &[&str]) -> bool {
     let victim = st
         .lru_order
         .iter()
-        .find(|k| k.as_str() != keep_key && st.pages.get(*k).is_some_and(|p| p.can_park()))
+        .find(|k| {
+            !keep_keys.contains(&k.as_str()) && st.pages.get(*k).is_some_and(|p| p.can_park())
+        })
         .cloned();
     let Some(vkey) = victim else {
         return false;
@@ -1423,6 +1561,42 @@ fn evict_one_lru(st: &mut WindowState, keep_key: &str) -> bool {
     true
 }
 
+fn select_nav_row(state: &Rc<RefCell<WindowState>>, key: &str) {
+    let (primary_sb, system_sb, primary_row, system_row) = {
+        let st = state.borrow();
+        let pr = find_sidebar_row(&st.sidebar_list, key);
+        let sr = find_sidebar_row(&st.system_list, key);
+        (st.sidebar_list.clone(), st.system_list.clone(), pr, sr)
+    };
+    if let Some(row) = primary_row {
+        {
+            let mut st = state.borrow_mut();
+            st.suppress_row_select = true;
+            system_sb.unselect_all();
+            st.suppress_row_select = false;
+        }
+        if primary_sb.selected_row().as_ref() == Some(&row) {
+            navigate_to(state, key);
+        } else {
+            primary_sb.select_row(Some(&row));
+        }
+    } else if let Some(row) = system_row {
+        {
+            let mut st = state.borrow_mut();
+            st.suppress_row_select = true;
+            primary_sb.unselect_all();
+            st.suppress_row_select = false;
+        }
+        if system_sb.selected_row().as_ref() == Some(&row) {
+            navigate_to(state, key);
+        } else {
+            system_sb.select_row(Some(&row));
+        }
+    } else {
+        navigate_to(state, key);
+    }
+}
+
 fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
     let Some(entry) = find_nav_entry(key) else {
         return;
@@ -1432,8 +1606,11 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
         let mut pre_evicted = false;
         {
             let mut st = state.borrow_mut();
+            // Keep the outgoing active page alive so GtkStack can crossfade cleanly;
+            // excess pages are evicted right after transition finishes (or immediately if disabled).
+            let prev = st.active_key.clone();
             while st.pages.len() >= MAX_LIVE_PAGES {
-                if !evict_one_lru(&mut st, key) {
+                if !evict_one_lru_except(&mut st, &[key, &prev]) {
                     break;
                 }
                 pre_evicted = true;
@@ -1454,19 +1631,12 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
             let badge_lbl_w = st.updates_badge.downgrade();
             let hdr_upd_w = st.updates_hdr_btn.downgrade();
             let hdr_upd_lbl_w = st.updates_hdr_label.downgrade();
-            let sb_w = st.sidebar_list.downgrade();
             let st_nav = Rc::downgrade(state);
             let ctx = PageContext {
                 hub: Rc::clone(&st.hub),
                 navigate: Rc::new(move |target| {
-                    if let Some(sb) = sb_w.upgrade() {
-                        if let Some(row) = find_sidebar_row(&sb, target) {
-                            sb.select_row(Some(&row));
-                            return;
-                        }
-                    }
                     if let Some(s_rc) = st_nav.upgrade() {
-                        navigate_to(&s_rc, target);
+                        select_nav_row(&s_rc, target);
                     }
                 }),
                 toast: Rc::new(move |msg| {
@@ -1575,23 +1745,30 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
             })
             .unwrap_or_else(|| entry.title.to_string());
         st.header_title.set_title(&dyn_title);
-        st.content_page.set_title(&dyn_title);
         st.active_key = key.to_string();
         st.lru_order.retain(|k| k != key);
         st.lru_order.push(key.to_string());
-        st.split_view.set_show_content(true);
+        if st.split_view.is_collapsed() {
+            st.split_view.set_show_sidebar(false);
+        }
         sync_active_page_demand(&st);
 
         let mut evicted_any = false;
-        while st.pages.len() > MAX_LIVE_PAGES {
-            let active = st.active_key.clone();
-            if !evict_one_lru(&mut st, &active) {
-                break;
+        if !st.stack.is_transition_running() {
+            while st.pages.len() > MAX_LIVE_PAGES {
+                let active = st.active_key.clone();
+                if !evict_one_lru(&mut st, &active) {
+                    break;
+                }
+                evicted_any = true;
             }
-            evicted_any = true;
         }
 
-        let reveal = st.row_by_key.get(key).cloned();
+        let reveal = if entry.section == NavSection::System {
+            None
+        } else {
+            st.row_by_key.get(key).cloned()
+        };
         (prev, evicted_any, reveal)
     };
 
@@ -1975,12 +2152,7 @@ fn build_primary_menu() -> gio::Menu {
 fn execute_palette_item(state: &Rc<RefCell<WindowState>>, id: &str) {
     if let Some(key) = id.strip_prefix("page:") {
         if find_nav_entry(key).is_some() {
-            let sb = state.borrow().sidebar_list.clone();
-            if let Some(sb_row) = find_sidebar_row(&sb, key) {
-                sb.select_row(Some(&sb_row));
-            } else {
-                navigate_to(state, key);
-            }
+            select_nav_row(state, key);
         }
         return;
     }
@@ -2235,6 +2407,7 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
         .title("Navigation & actions")
         .build();
     for (title, accel) in [
+        ("Toggle sidebar", "F9 <Ctrl>backslash"),
         ("Command palette & quick jump", "<Ctrl>k"),
         ("Jump to top pages 1–9", "<Alt>1 <Alt>2 <Alt>3"),
         ("Refresh active page", "<Ctrl>r F5"),

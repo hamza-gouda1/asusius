@@ -597,7 +597,7 @@ nav_section_matrix! {
     ns_kbd => ("keyboard", NavSection::Laptop, true),
     ns_auto => ("automation", NavSection::Automation, true),
     ns_agent => ("agent", NavSection::Automation, true),
-    ns_upd => ("updates", NavSection::Overview, true),
+    ns_upd => ("updates", NavSection::System, true),
     ns_abt => ("about", NavSection::System, true),
 }
 

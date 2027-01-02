@@ -468,6 +468,8 @@ impl ServicesPage {
         loading_box.append(&load_inner);
 
         let content_stack = gtk4::Stack::new();
+        content_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        content_stack.set_transition_duration(140);
         content_stack.set_vexpand(true);
         content_stack.add_named(&sw, Some("list"));
         content_stack.add_named(&loading_box, Some("loading"));

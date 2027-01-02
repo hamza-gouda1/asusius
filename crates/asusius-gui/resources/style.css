@@ -255,13 +255,37 @@ switch:checked > slider { background-color: @accent_fg_color; }
   padding: 2px 10px;
   margin: 1px 6px;
   border-radius: 9px;
+  transition: background-color 170ms cubic-bezier(0.22, 1, 0.36, 1),
+              color 170ms cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 170ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .navigation-sidebar > row.sidebar-group-header {
   min-height: 28px;
   padding: 0;
   margin: 0;
 }
-.navigation-sidebar > row.sidebar-subrow { font-size: 0.96em; }
+.navigation-sidebar > row.sidebar-subrow {
+  font-size: 0.96em;
+  min-height: 0;
+  padding: 0 10px;
+  margin: 0 6px;
+}
+.navigation-sidebar > row.sidebar-subrow .sidebar-subrow-inner {
+  min-height: 34px;
+  padding: 2px 0;
+}
+.sidebar-system-dock {
+  border-top: 1px solid @tile_border;
+  background-color: @sidebar_bg_color;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.sidebar-chevron {
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.sidebar-chevron.chevron-collapsed {
+  transform: rotate(-90deg);
+}
 .navigation-sidebar > row:selected {
   background-color: alpha(@accent_bg_color, 0.14);
   color: @window_fg_color;
@@ -286,6 +310,9 @@ switch:checked > slider { background-color: @accent_fg_color; }
   border: 1px solid alpha(@accent_bg_color, 0.22);
   box-shadow: inset 0 1px 0 @rim_highlight;
   min-height: 28px;
+  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+              color 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .profile-chip:hover { background-color: alpha(@accent_bg_color, 0.22); }
 .profile-chip.tone-quiet {
@@ -311,8 +338,14 @@ switch:checked > slider { background-color: @accent_fg_color; }
   border: 1px solid alpha(@accent_bg_color, 0.34);
   color: @accent_color;
   font-weight: 600;
+  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .updates-hdr-btn:hover { background-color: alpha(@accent_bg_color, 0.24); }
+.power-indicator-btn {
+  border-radius: 999px;
+  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 .power-indicator-btn {
   border-radius: 999px;
   padding: 2px 8px;
@@ -504,7 +537,9 @@ button.hero-half-btn {
   border-radius: 10px;
   background-color: transparent;
   border: 1px solid transparent;
-  transition: background-color 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
+  transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 button.hero-half-btn:hover {
   background-color: alpha(@window_fg_color, 0.035);
@@ -521,7 +556,9 @@ button.mood-card {
   background-color: alpha(@window_fg_color, 0.03);
   border: 1px solid @tile_border;
   box-shadow: inset 0 1px 0 @rim_highlight;
-  transition: background-color 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
+  transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 button.mood-card .mood-title { font-weight: 600; font-size: 0.94em; }
 button.mood-card .mood-sub { font-size: 0.80em; font-weight: 400; opacity: 0.72; }

@@ -36,7 +36,7 @@ fn nav_entries_exact_21_pages_contract() {
         .iter()
         .filter(|e| e.section == NavSection::System)
         .count();
-    assert_eq!((over, mon, lap, auto_n, sys_n), (2, 8, 7, 2, 2));
+    assert_eq!((over, mon, lap, auto_n, sys_n), (1, 8, 7, 2, 3));
 
     let keys: BTreeSet<&str> = NAV_ENTRIES.iter().map(|e| e.key).collect();
     assert_eq!(keys.len(), 21);
@@ -83,7 +83,7 @@ nav_key_cases! {
     nk_auto => ("automation", NavSection::Automation, 1),
     nk_agent => ("agent", NavSection::Automation, 1),
     nk_svcs => ("services", NavSection::System, 1),
-    nk_upd => ("updates", NavSection::Overview, 1),
+    nk_upd => ("updates", NavSection::System, 1),
     nk_about => ("about", NavSection::System, 1),
 }
 
