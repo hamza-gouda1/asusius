@@ -1527,18 +1527,25 @@ fn sync_active_page_demand(st: &WindowState) {
     st.hub.set_page_demand(wp, wv, hz);
 }
 
+pub(crate) fn select_lru_victim(
+    lru_order: &[String],
+    keep_keys: &[&str],
+    can_park: impl Fn(&str) -> bool,
+) -> Option<String> {
+    lru_order
+        .iter()
+        .find(|k| !keep_keys.contains(&k.as_str()) && can_park(k.as_str()))
+        .cloned()
+}
+
 fn evict_one_lru(st: &mut WindowState, keep_key: &str) -> bool {
     evict_one_lru_except(st, &[keep_key])
 }
 
 fn evict_one_lru_except(st: &mut WindowState, keep_keys: &[&str]) -> bool {
-    let victim = st
-        .lru_order
-        .iter()
-        .find(|k| {
-            !keep_keys.contains(&k.as_str()) && st.pages.get(*k).is_some_and(|p| p.can_park())
-        })
-        .cloned();
+    let victim = select_lru_victim(&st.lru_order, keep_keys, |k| {
+        st.pages.get(k).is_some_and(|p| p.can_park())
+    });
     let Some(vkey) = victim else {
         return false;
     };
@@ -1754,14 +1761,18 @@ fn navigate_to(state: &Rc<RefCell<WindowState>>, key: &str) {
         sync_active_page_demand(&st);
 
         let mut evicted_any = false;
-        if !st.stack.is_transition_running() {
-            while st.pages.len() > MAX_LIVE_PAGES {
-                let active = st.active_key.clone();
-                if !evict_one_lru(&mut st, &active) {
-                    break;
-                }
-                evicted_any = true;
+        let transitioning = st.stack.is_transition_running();
+        while st.pages.len() > MAX_LIVE_PAGES {
+            let active = st.active_key.clone();
+            let evicted = if transitioning && prev != active {
+                evict_one_lru_except(&mut st, &[active.as_str(), prev.as_str()])
+            } else {
+                evict_one_lru(&mut st, &active)
+            };
+            if !evicted {
+                break;
             }
+            evicted_any = true;
         }
 
         let reveal = if entry.section == NavSection::System {
@@ -2450,7 +2461,8 @@ fn show_shortcuts(parent: &adw::ApplicationWindow) {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_page_demand, compute_sidebar_scroll_target, park_decision, PageWidget, ParkDecision,
+        compute_page_demand, compute_sidebar_scroll_target, park_decision, select_lru_victim,
+        PageWidget, ParkDecision,
     };
     use crate::runtime::GuiBackendHub;
     use std::cell::Cell;
@@ -2596,6 +2608,32 @@ mod tests {
         assert_eq!(
             compute_sidebar_scroll_target(820.0, 40.0, 100.0, 700.0, 1000.0),
             Some(208.0)
+        );
+    }
+
+    #[test]
+    fn select_lru_victim_protects_crossfade_pair_and_evicts_third_page() {
+        let lru = vec!["cpu".to_string(), "memory".to_string(), "dgpu".to_string()];
+        // During crossfade between memory (prev) and dgpu (active), cpu is evicted immediately.
+        assert_eq!(
+            select_lru_victim(&lru, &["dgpu", "memory"], |_| true),
+            Some("cpu".to_string())
+        );
+        // With only the active + outgoing pair left, neither is evicted during crossfade.
+        let pair = vec!["memory".to_string(), "dgpu".to_string()];
+        assert_eq!(
+            select_lru_victim(&pair, &["dgpu", "memory"], |_| true),
+            None
+        );
+        // Once crossfade finishes, only active is protected so oldest idle page is evicted.
+        assert_eq!(
+            select_lru_victim(&pair, &["dgpu"], |_| true),
+            Some("memory".to_string())
+        );
+        // Non-parkable oldest page is skipped for the next parkable older page.
+        assert_eq!(
+            select_lru_victim(&lru, &["dgpu"], |k| k != "cpu"),
+            Some("memory".to_string())
         );
     }
 }
