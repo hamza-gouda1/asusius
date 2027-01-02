@@ -834,6 +834,7 @@ fn build_main_window_internal(
         let mode_lbl = gtk4::Label::new(Some("Demo mode · Simulated hardware"));
         mode_lbl.add_css_class("sidebar-mode");
         mode_lbl.set_xalign(0.0);
+        mode_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         mode_lbl.set_margin_top(8);
         mode_lbl.set_margin_bottom(10);
         mode_lbl.set_margin_start(16);
